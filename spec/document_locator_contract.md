@@ -153,6 +153,30 @@ recover the heading block text (or a rendered fragment of it) and active heading
 locators must be retained for every body block, including overlap fragments.
 Chunk text and heading context locators are verified separately.
 
+## Stored source validation
+
+`server/graph_service/business/document_integrity.py` is the shared trust boundary for
+stored documents. Besides page identity and chunk digests, it cross-checks locators against
+the source blocks they resolve to:
+
+- `kind`, `table_index`, `row_index` and `section_path` of a chunk locator must equal the
+  resolved source block's locator (with `section_path` compared to the block's effective
+  `section_path or locator.section_path`).
+- A block reference without character offsets claims the whole block, so the block text must
+  be recoverable from `chunk.text`. Character offsets must recover a non-empty fragment that
+  appears in `chunk.text`.
+- A page-only locator with character offsets must recover text from the referenced page
+  (or its structured text blocks) and that fragment must appear in `chunk.text`. Page-only
+  locators without character offsets remain valid for legacy sources.
+- Source block IDs are unique, block and chunk sequences are unique and contiguous from
+  zero, and each block's locator names its own `sequence`.
+- A document with body source blocks must have chunks; blank-page and heading-only documents
+  may legitimately have none.
+
+Heading context keeps its exemption from verbatim `chunk.text` only when the recovered
+heading fragment is the heading text or a truncated prefix of it and the chunk's rendered
+section path shares the heading's section chain. An unrelated heading claim is rejected.
+
 ## Normalization and coverage
 
 Recursive chunk splitting trims boundary whitespace around sentence/line

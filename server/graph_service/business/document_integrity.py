@@ -116,6 +116,8 @@ def _validate_page_range(
         raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
     page_count = getattr(document, 'page_count', 0)
     if page_numbers:
+        if page_end - page_start + 1 > len(page_numbers):
+            raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
         if any(page_number not in page_numbers for page_number in range(page_start, page_end + 1)):
             raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
         if isinstance(page_count, int) and page_count > 0 and page_end > page_count:
@@ -131,10 +133,44 @@ def _is_heading_source_block(block: DocumentSourceBlock) -> bool:
     return block.block_type == 'heading' or block.locator.kind == 'heading'
 
 
+def _effective_section_path(block: DocumentSourceBlock) -> tuple[str, ...]:
+    return block.section_path or block.locator.section_path
+
+
+def _validate_heading_recovered(
+    block: DocumentSourceBlock,
+    recovered: str,
+    chunk_text: str,
+    chunk_section_path: tuple[str, ...],
+) -> None:
+    """Keep heading context only when its text or section chain is recoverable.
+
+    Heading locators may be retained as section context without appearing in the
+    rendered chunk text.  That exemption is limited to a heading text (or a
+    truncated prefix of it) whose section path shares the chunk's rendered
+    section chain; an arbitrary unrelated heading claim is rejected.
+    """
+
+    if recovered in chunk_text:
+        return
+    if not block.text.startswith(recovered):
+        raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
+    block_section = _effective_section_path(block)
+    if (
+        block_section
+        and chunk_section_path
+        and len(chunk_section_path) <= len(block_section)
+        and block_section[: len(chunk_section_path)] == chunk_section_path
+    ):
+        return
+    raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
+
+
 def _validate_block_locator_fragment(
     block: DocumentSourceBlock,
     locator: Any,
     chunk_text: str,
+    chunk_section_path: tuple[str, ...],
 ) -> None:
     char_start = locator.char_start
     char_end = locator.char_end
@@ -163,7 +199,43 @@ def _validate_block_locator_fragment(
     recovered = block.text[relative_start:relative_end]
     if not recovered.strip():
         raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
-    if not is_heading and recovered not in chunk_text:
+    if is_heading:
+        _validate_heading_recovered(block, recovered, chunk_text, chunk_section_path)
+    elif recovered not in chunk_text:
+        raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
+
+
+def _validate_block_level_claim(
+    block: DocumentSourceBlock,
+    chunk_text: str,
+    chunk_section_path: tuple[str, ...],
+) -> None:
+    """Verify a locator that names a block without character offsets.
+
+    A block-level claim covers the whole block, so its text must be recoverable
+    from the chunk.  Heading blocks keep the section-context exemption.
+    """
+
+    if _is_heading_source_block(block):
+        _validate_heading_recovered(block, block.text, chunk_text, chunk_section_path)
+    elif block.text not in chunk_text:
+        raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
+
+
+def _validate_locator_block_correspondence(
+    locator: Any,
+    block: DocumentSourceBlock,
+) -> None:
+    """Require a chunk locator to agree with the block it resolves to."""
+
+    if locator.kind != block.locator.kind:
+        raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
+    if (
+        locator.table_index != block.locator.table_index
+        or locator.row_index != block.locator.row_index
+    ):
+        raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
+    if locator.section_path != _effective_section_path(block):
         raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
 
 
@@ -176,6 +248,8 @@ def _resolve_block_locator_range(
     if block_start is None and block_end is None:
         return ()
     if not _is_int(block_start) or not _is_int(block_end) or block_start > block_end:
+        raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
+    if block_end - block_start + 1 > len(source_blocks_by_sequence):
         raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
     if any(
         sequence not in source_blocks_by_sequence for sequence in range(block_start, block_end + 1)
@@ -206,17 +280,66 @@ def _validate_locator_page_correspondence(
         raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
 
 
+def _page_text_candidates(page: PageContent) -> list[str]:
+    candidates = [page.text]
+    if page.text_blocks:
+        candidates.append('\n'.join(page.text_blocks))
+    if page.layout_items:
+        candidates.append('\n'.join(item.text for item in page.layout_items))
+    return candidates
+
+
+def _validate_page_locator_fragment(
+    locator: Any,
+    pages: list[PageContent],
+    chunk_text: str,
+) -> None:
+    """Require a page-only character locator to recover real page text.
+
+    Page locators have no block to anchor their offsets, so the recovered
+    fragment must come from the referenced page text (or its structured text
+    blocks) and appear in the chunk.  Locators without character offsets stay
+    accepted for legacy page-only sources.
+    """
+
+    char_start = locator.char_start
+    char_end = locator.char_end
+    if char_start is None or char_end is None:
+        return
+    if not _is_int(char_start) or not _is_int(char_end):
+        raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
+    if char_start < 0 or char_end < char_start:
+        raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
+    ordered_pages = sorted(pages, key=lambda page: page.page_number)
+    candidates = ['\n'.join(page.text for page in ordered_pages)]
+    for page in ordered_pages:
+        candidates.extend(_page_text_candidates(page))
+    for candidate in candidates:
+        if char_end > len(candidate):
+            continue
+        recovered = candidate[char_start:char_end]
+        if recovered.strip() and recovered in chunk_text:
+            return
+    raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
+
+
 def _validate_chunk_source_attribution(
     document: Any,
     chunk: DocumentChunk,
     source_blocks_by_sequence: dict[int, DocumentSourceBlock],
     page_numbers: set[int],
+    pages_by_number: dict[int, PageContent],
 ) -> None:
     if (chunk.page_start is None) != (chunk.page_end is None):
         raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
     if chunk.page_start is not None and chunk.page_end is not None:
         _validate_page_range(document, chunk.page_start, chunk.page_end, page_numbers)
     if chunk.page_start is None and not chunk.source_locators:
+        raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
+    chunk_section_path = getattr(chunk, 'section_path', ())
+    if not isinstance(chunk_section_path, tuple) or not all(
+        isinstance(part, str) and part for part in chunk_section_path
+    ):
         raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
     for locator in chunk.source_locators:
         blocks = _resolve_block_locator_range(locator, source_blocks_by_sequence)
@@ -234,20 +357,29 @@ def _validate_chunk_source_attribution(
             )
             if block_part != locator_part:
                 raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
+            _validate_locator_block_correspondence(locator, resolved_block)
         if (locator.char_start is None) != (locator.char_end is None):
             raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
         if locator.char_start is not None and locator.char_end is not None:
             if block is not None:
                 # Character offsets stay in the documented single-block coordinate
                 # space of block_start even when the locator names a block range.
-                _validate_block_locator_fragment(block, locator, chunk.text)
-            elif (
-                not _is_int(locator.char_start)
-                or not _is_int(locator.char_end)
-                or locator.char_start < 0
-                or locator.char_end < locator.char_start
-            ):
-                raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
+                _validate_block_locator_fragment(block, locator, chunk.text, chunk_section_path)
+            else:
+                _validate_page_locator_fragment(
+                    locator,
+                    [
+                        page
+                        for page_number, page in pages_by_number.items()
+                        if locator.page_start <= page_number <= locator.page_end
+                    ]
+                    if locator.page_start is not None and locator.page_end is not None
+                    else [],
+                    chunk.text,
+                )
+        elif blocks:
+            for resolved_block in blocks:
+                _validate_block_level_claim(resolved_block, chunk.text, chunk_section_path)
         if locator.page_start is not None and locator.page_end is not None:
             _validate_page_range(document, locator.page_start, locator.page_end, page_numbers)
             _validate_locator_page_correspondence(locator, blocks)
@@ -328,24 +460,43 @@ def validate_document_source(
     if not isinstance(document_id, str) or document.document_id != document_id:
         raise DocumentIntegrityError(DOCUMENT_IDENTITY_ERROR)
     page_numbers = validate_document_pages(document, requested_document_id=document_id)
+    pages: list[PageContent] = list(getattr(document, 'pages', ()) or ())
+    pages_by_number: dict[int, PageContent] = {page.page_number: page for page in pages}
 
     should_hash = compute_snapshot or expected is not None
     hasher = _snapshot_hasher(document) if should_hash else None
     if hasher is not None:
-        for page in getattr(document, 'pages', ()) or ():
+        for page in pages:
             _update_snapshot_hash(hasher, _page_snapshot_payload(page))
 
     source_blocks_by_sequence: dict[int, DocumentSourceBlock] = {}
+    seen_block_ids: set[str] = set()
     for block in getattr(document, 'source_blocks', ()) or ():
         if block.document_id != document_id:
             raise DocumentIntegrityError(SOURCE_BLOCK_IDENTITY_ERROR)
-        if block.sequence in source_blocks_by_sequence:
+        block_id = getattr(block, 'block_id', None)
+        if not isinstance(block_id, str) or not block_id or block_id in seen_block_ids:
             raise DocumentIntegrityError(DOCUMENT_INTEGRITY_ERROR)
-        source_blocks_by_sequence[block.sequence] = block
+        seen_block_ids.add(block_id)
+        sequence = getattr(block, 'sequence', None)
+        if not _is_int(sequence) or sequence < 0 or sequence in source_blocks_by_sequence:
+            raise DocumentIntegrityError(DOCUMENT_INTEGRITY_ERROR)
+        if block.locator.block_start != sequence or block.locator.block_end != sequence:
+            raise DocumentIntegrityError(DOCUMENT_INTEGRITY_ERROR)
+        source_blocks_by_sequence[sequence] = block
         if hasher is not None:
             _update_snapshot_hash(hasher, _block_snapshot_payload(block))
+    if source_blocks_by_sequence and set(source_blocks_by_sequence) != set(
+        range(len(source_blocks_by_sequence))
+    ):
+        raise DocumentIntegrityError(DOCUMENT_INTEGRITY_ERROR)
 
     chunks = list(getattr(document, 'chunks', ()) or ())
+    if not chunks and any(
+        block.block_type not in {'boilerplate', 'heading'}
+        for block in source_blocks_by_sequence.values()
+    ):
+        raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
     seen_chunk_ids: set[str] = set()
     seen_chunk_sequences: set[int] = set()
     for chunk in chunks:
@@ -360,6 +511,8 @@ def validate_document_source(
         verify_document_chunk(document, chunk)
         if hasher is not None:
             _update_snapshot_hash(hasher, chunk.model_dump(mode='json', exclude={'text'}))
+    if seen_chunk_sequences and seen_chunk_sequences != set(range(len(seen_chunk_sequences))):
+        raise DocumentIntegrityError(CHUNK_INTEGRITY_ERROR)
 
     snapshot = hasher.hexdigest() if hasher is not None else None
     if expected is not None and snapshot != expected:
@@ -371,6 +524,7 @@ def validate_document_source(
             chunk,
             source_blocks_by_sequence,
             page_numbers,
+            pages_by_number,
         )
 
     return snapshot

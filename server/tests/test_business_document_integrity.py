@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from io import BytesIO
 from types import SimpleNamespace
-from typing import Literal
+from typing import Any, Literal
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
@@ -48,15 +48,20 @@ def _block(
     page_end: int | None = None,
     part_path: str | None = None,
     part_role: PartRole | None = None,
+    section_path: tuple[str, ...] = (),
+    table_index: int | None = None,
+    row_index: int | None = None,
+    block_id: str | None = None,
 ) -> DocumentSourceBlock:
     if char_start is not None and char_end is None:
         char_end = char_start + len(text)
     return DocumentSourceBlock(
-        block_id=f'document:txt:{sequence}',
+        block_id=block_id or f'document:txt:{sequence}',
         document_id='document',
         block_type=block_type,
         text=text,
         sequence=sequence,
+        section_path=section_path,
         locator=SourceLocator(
             kind=kind,
             block_start=sequence,
@@ -67,6 +72,9 @@ def _block(
             page_end=page_end,
             part_path=part_path,
             part_role=part_role,
+            section_path=section_path,
+            table_index=table_index,
+            row_index=row_index,
         ),
     )
 
@@ -80,6 +88,7 @@ def _chunk(
     page_start: int | None = None,
     page_end: int | None = None,
     parser_version: str = 'parser-v1',
+    section_path: tuple[str, ...] = (),
 ) -> DocumentChunk:
     return DocumentChunk(
         chunk_id=chunk_id or f'corpus:document:{sequence}',
@@ -89,6 +98,7 @@ def _chunk(
         text=text,
         page_start=page_start,
         page_end=page_end,
+        section_path=section_path,
         source_locators=locators,
         sequence=sequence,
         text_sha256=sha256_bytes(text.encode()),
@@ -315,6 +325,128 @@ def test_validate_document_source_rejects_unrecoverable_source_fragment(
         validate_document_source(document)
 
 
+def test_validate_document_source_rejects_page_locator_fragment_outside_page_text() -> None:
+    page = PageContent(document_id='document', page_number=1, text='Page body text.')
+    locator = SourceLocator(
+        kind='pdf_page', page_start=1, page_end=1, char_start=0, char_end=99_999
+    )
+    chunk = _chunk('Unrelated chunk body.', locators=(locator,), page_start=1, page_end=1)
+    document = _document(pages=(page,), chunks=(chunk,), page_count=1)
+
+    with pytest.raises(DocumentIntegrityError):
+        validate_document_source(document)
+
+
+def test_validate_document_source_accepts_page_locator_fragment_from_page_text() -> None:
+    page = PageContent(document_id='document', page_number=1, text='Page body text.')
+    locator = SourceLocator(
+        kind='pdf_page',
+        page_start=1,
+        page_end=1,
+        char_start=0,
+        char_end=len(page.text),
+    )
+    chunk = _chunk(page.text, locators=(locator,), page_start=1, page_end=1)
+    document = _document(pages=(page,), chunks=(chunk,), page_count=1)
+
+    assert validate_document_source(document) is not None
+
+
+def test_validate_document_source_rejects_page_locator_with_oversized_range() -> None:
+    page = PageContent(document_id='document', page_number=1, text='Page body text.')
+    locator = SourceLocator(
+        kind='pdf_page', page_start=1, page_end=10**12, char_start=0, char_end=1
+    )
+    chunk = _chunk('P', locators=(locator,), page_start=1, page_end=1)
+    document = _document(pages=(page,), chunks=(chunk,), page_count=1)
+
+    with pytest.raises(DocumentIntegrityError):
+        validate_document_source(document)
+
+
+def test_validate_document_source_rejects_page_locator_char_end_past_page_text() -> None:
+    page = PageContent(document_id='document', page_number=1, text='Page body text.')
+    locator = SourceLocator(
+        kind='pdf_page', page_start=1, page_end=1, char_start=0, char_end=len(page.text) + 1
+    )
+    chunk = _chunk(page.text, locators=(locator,), page_start=1, page_end=1)
+    document = _document(pages=(page,), chunks=(chunk,), page_count=1)
+
+    with pytest.raises(DocumentIntegrityError):
+        validate_document_source(document)
+
+
+def test_validate_document_source_rejects_block_locator_with_oversized_range() -> None:
+    block = _block()
+    locator = SourceLocator(kind='paragraph', block_start=0, block_end=10**12)
+    document = _document(source_blocks=(block,), chunks=(_chunk(locators=(locator,)),))
+
+    with pytest.raises(DocumentIntegrityError):
+        validate_document_source(document)
+
+
+def test_validate_document_source_rejects_block_level_claim_with_unrelated_text() -> None:
+    block = _block(char_start=None, char_end=None)
+    locator = SourceLocator(kind='paragraph', block_start=0, block_end=0)
+    chunk = _chunk('Arbitrary unrelated body.', locators=(locator,))
+    document = _document(source_blocks=(block,), chunks=(chunk,))
+
+    with pytest.raises(DocumentIntegrityError):
+        validate_document_source(document)
+
+
+@pytest.mark.parametrize(
+    'locator_fields',
+    [
+        {'kind': 'table_row'},
+        {'table_index': 7},
+        {'row_index': 3},
+        {'table_index': 7, 'row_index': 3},
+        {'section_path': ('Fabricated', 'Section')},
+    ],
+)
+def test_validate_document_source_rejects_locator_fields_not_matching_block(
+    locator_fields: dict[str, Any],
+) -> None:
+    block = _block(TEXT, sequence=0, block_type='paragraph', kind='paragraph')
+    locator_fields = {'kind': 'paragraph', **locator_fields}
+    locator = SourceLocator(
+        block_start=0,
+        block_end=0,
+        char_start=0,
+        char_end=len(TEXT),
+        **locator_fields,
+    )
+    chunk = _chunk(TEXT, locators=(locator,))
+    document = _document(source_blocks=(block,), chunks=(chunk,))
+
+    with pytest.raises(DocumentIntegrityError):
+        validate_document_source(document)
+
+
+def test_validate_document_source_accepts_matching_table_row_locator() -> None:
+    block = _block(
+        'Alpha | Screening',
+        block_type='table_row',
+        kind='table_row',
+        table_index=0,
+        row_index=1,
+    )
+    locator = SourceLocator(
+        kind='table_row',
+        block_start=0,
+        block_end=0,
+        char_start=0,
+        char_end=len(block.text),
+        table_index=0,
+        row_index=1,
+    )
+    chunk = _chunk(block.text, locators=(locator,))
+    document = _document(source_blocks=(block,), chunks=(chunk,))
+
+    assert validate_document_source(document) is not None
+
+
 def test_validate_document_source_rejects_duplicate_page_numbers() -> None:
     first = PageContent(document_id='document', page_number=1, text='First page.')
     duplicate = PageContent(document_id='document', page_number=1, text='Duplicate page.')
@@ -337,6 +469,69 @@ def test_validate_document_source_rejects_duplicate_chunk_sequences() -> None:
 
     with pytest.raises(DocumentIntegrityError):
         validate_document_source(document)
+
+
+def test_validate_document_source_rejects_duplicate_source_block_ids() -> None:
+    first = _block('First block.', sequence=0, block_id='document:duplicate')
+    second = _block('Second block.', sequence=1, block_id='document:duplicate')
+    locator = SourceLocator(kind='paragraph', block_start=0, block_end=1)
+    chunk = _chunk('First block.\nSecond block.', locators=(locator,))
+    document = _document(source_blocks=(first, second), chunks=(chunk,))
+
+    with pytest.raises(DocumentIntegrityError):
+        validate_document_source(document)
+
+
+def test_validate_document_source_rejects_source_block_sequence_gap() -> None:
+    first = _block('First block.', sequence=0)
+    third = _block('Third block.', sequence=2)
+    locator = SourceLocator(kind='paragraph', block_start=0, block_end=0)
+    chunk = _chunk('First block.', locators=(locator,))
+    document = _document(source_blocks=(first, third), chunks=(chunk,))
+
+    with pytest.raises(DocumentIntegrityError):
+        validate_document_source(document)
+
+
+def test_validate_document_source_rejects_chunk_sequence_gap() -> None:
+    block = _block()
+    locator = SourceLocator(
+        kind='paragraph', block_start=0, block_end=0, char_start=0, char_end=len(TEXT)
+    )
+    chunk = _chunk(locators=(locator,), sequence=1)
+    document = _document(source_blocks=(block,), chunks=(chunk,))
+
+    with pytest.raises(DocumentIntegrityError):
+        validate_document_source(document)
+
+
+def test_validate_document_source_rejects_block_locator_sequence_mismatch() -> None:
+    block = _block('Alpha supports Beta.', sequence=0)
+    mismatched = block.model_copy(
+        update={'locator': block.locator.model_copy(update={'block_start': 1, 'block_end': 1})}
+    )
+    chunk = _chunk(
+        block.text,
+        locators=(SourceLocator(kind='paragraph', block_start=0, block_end=0),),
+    )
+    document = _document(source_blocks=(mismatched,), chunks=(chunk,))
+
+    with pytest.raises(DocumentIntegrityError):
+        validate_document_source(document)
+
+
+def test_validate_document_source_rejects_empty_chunks_for_body_blocks() -> None:
+    document = _document(source_blocks=(_block(),), chunks=())
+
+    with pytest.raises(DocumentIntegrityError):
+        validate_document_source(document)
+
+
+def test_validate_document_source_accepts_empty_chunks_without_body_blocks() -> None:
+    blank_page = PageContent(document_id='document', page_number=1, text='')
+    document = _document(pages=(blank_page,), chunks=(), page_count=1)
+
+    assert validate_document_source(document) is not None
 
 
 def test_validate_document_source_rejects_heading_kind_locator_on_non_heading_block() -> None:
@@ -364,6 +559,7 @@ def test_validate_document_source_accepts_pdf_heading_context_not_in_chunk_text(
         char_end=5,
         page_start=1,
         page_end=1,
+        section_path=('第一章',),
     )
     paragraph = _block(
         '正文段落。',
@@ -392,13 +588,93 @@ def test_validate_document_source_accepts_pdf_heading_context_not_in_chunk_text(
             page_end=1,
             char_start=0,
             char_end=5,
+            section_path=('第一章',),
         ),
     )
     page = PageContent(document_id='document', page_number=1, text_blocks=('第一章', '正文段落。'))
-    chunk = _chunk('正文段落。', locators=locators, page_start=1, page_end=1)
+    chunk = _chunk(
+        '正文段落。',
+        locators=locators,
+        page_start=1,
+        page_end=1,
+        section_path=('第一章',),
+    )
     document = _document(pages=(page,), source_blocks=(heading, paragraph), chunks=(chunk,))
 
     assert validate_document_source(document) is not None
+
+
+def test_validate_document_source_rejects_heading_context_not_recoverable() -> None:
+    heading = _block(
+        'Chapter One',
+        block_type='heading',
+        kind='heading',
+        section_path=('Chapter One',),
+    )
+    locator = SourceLocator(
+        kind='heading',
+        block_start=0,
+        block_end=0,
+        char_start=0,
+        char_end=len(heading.text),
+        section_path=('Chapter One',),
+    )
+    chunk = _chunk('Unrelated body text.', locators=(locator,))
+    document = _document(source_blocks=(heading,), chunks=(chunk,))
+
+    with pytest.raises(DocumentIntegrityError):
+        validate_document_source(document)
+
+
+def test_validate_document_source_accepts_heading_context_from_section_path() -> None:
+    heading = _block(
+        'Chapter One',
+        block_type='heading',
+        kind='heading',
+        section_path=('Chapter One',),
+    )
+    locator = SourceLocator(
+        kind='heading',
+        block_start=0,
+        block_end=0,
+        char_start=0,
+        char_end=len(heading.text),
+        section_path=('Chapter One',),
+    )
+    chunk = _chunk(
+        'Unrelated body text.',
+        locators=(locator,),
+        section_path=('Chapter One',),
+    )
+    document = _document(source_blocks=(heading,), chunks=(chunk,))
+
+    assert validate_document_source(document) is not None
+
+
+def test_validate_document_source_rejects_heading_middle_fragment_as_context() -> None:
+    heading = _block(
+        'Chapter One',
+        block_type='heading',
+        kind='heading',
+        section_path=('Chapter One',),
+    )
+    locator = SourceLocator(
+        kind='heading',
+        block_start=0,
+        block_end=0,
+        char_start=8,
+        char_end=11,
+        section_path=('Chapter One',),
+    )
+    chunk = _chunk(
+        'Unrelated body text.',
+        locators=(locator,),
+        section_path=('Chapter One',),
+    )
+    document = _document(source_blocks=(heading,), chunks=(chunk,))
+
+    with pytest.raises(DocumentIntegrityError):
+        validate_document_source(document)
 
 
 def test_validate_document_source_rejects_block_range_with_missing_intermediate_sequence() -> None:
