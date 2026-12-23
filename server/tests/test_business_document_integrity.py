@@ -33,7 +33,7 @@ BlockType = Literal['paragraph', 'heading', 'list_item', 'table_row', 'code_bloc
 LocatorKind = Literal[
     'pdf_page', 'paragraph', 'heading', 'list_item', 'table_row', 'code_block', 'text_block'
 ]
-PartRole = Literal['header', 'footer', 'footnote', 'endnote']
+PartRole = Literal['header', 'footer', 'footnote', 'endnote', 'comment']
 
 
 def _block(

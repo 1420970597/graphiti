@@ -15,7 +15,7 @@ version, never mixed within one block snapshot:
 | TXT | `plain-text-structure-v1` | Document-relative offsets into the decoded source; `decoded_source[char_start:char_end] == block.text`. |
 | DOC (antiword) | `antiword-utf8-structure-v1` | Document-relative offsets into the antiword UTF-8 output; `decoded_source[char_start:char_end] == block.text`. |
 | HTML/HTM | `html-structure-v2` | Normalized block-local offsets; `char_start == 0` and `char_end == len(block.text)`. |
-| DOCX | `docx-structure-v1` | Normalized block-local offsets; `char_start == 0` and `char_end == len(block.text)`. |
+| DOCX | `docx-structure-v2` | Normalized block-local offsets; `char_start == 0` and `char_end == len(block.text)`. |
 | Markdown | `markdown-structure-v2` | Normalized block-local offsets; `char_start == 0` and `char_end == len(block.text)`. |
 
 Markdown v2 block text removes heading markers and line endings, labels table
@@ -52,21 +52,23 @@ numbers are fabricated for non-PDF formats.
 
 ## DOCX parts, headings and relationship boundaries
 
-DOCX `docx-structure-v1` emits body blocks from `word/document.xml` first in
+DOCX `docx-structure-v2` emits body blocks from `word/document.xml` first in
 document order (preserving existing body sequences and table indexes), then
 extracts supported canonical internal parts in deterministic order:
 
 1. `word/header1.xml`, `word/header2.xml`, ... sorted numerically;
 2. `word/footer1.xml`, `word/footer2.xml`, ... sorted numerically;
 3. `word/footnotes.xml` (children in XML order);
-4. `word/endnotes.xml` (children in XML order).
+4. `word/endnotes.xml` (children in XML order);
+5. `word/comments.xml` (children in XML order).
 
 Each auxiliary block keeps normalized block-local offsets (`char_start == 0`,
 `char_end == len(block.text)`), sequence and block locators, and sets
 `locator.part_path` to the actual validated ZIP member name and `locator.part_role`
-to `header`, `footer`, `footnote` or `endnote`. Body blocks and legacy stored
-locators leave both fields unset; serialization omits unset part fields so prior
-source snapshots, `source_blocks_sha256`, and stored locator JSON stay byte-stable.
+to `header`, `footer`, `footnote`, `endnote` or `comment`. Body blocks and legacy
+stored locators leave both fields unset; serialization omits unset part fields so
+prior source snapshots, `source_blocks_sha256`, and stored locator JSON stay
+byte-stable.
 Typed dataset exports keep both fields end to end: JSONL records carry them in
 their locator objects, and GRPO Parquet `grpo.parquet.v8` declares nullable
 `part_path`/`part_role` columns in the typed locator struct. Historical
@@ -75,8 +77,15 @@ locators keep the legacy omitted-field shape.
 Auxiliary parts continue global `table_index` numbering, preserve paragraph,
 list-item and table row order within each part, and never set page fields or
 fabricate page numbers. Chunking treats each part as a structure boundary so
-chunks and overlap do not merge across body, header, footer, footnote or endnote
-parts.
+chunks and overlap do not merge across body, header, footer, footnote, endnote or
+comment parts.
+
+DOCX tables keep row structure through `table_index` and `row_index`. A nested
+table receives its own global `table_index` and is emitted immediately after the
+row that contains it, so nested cell text is never flattened into the parent cell
+text. A row supplies column labels for later rows only when Word marks it with
+`w:trPr/w:tblHeader` (an explicit off value such as `w:val="0"` disables the
+marker); an unmarked first row is ordinary data.
 
 Paragraph headings in DOCX body and auxiliary parts use only exact supported
 paragraph style names: case-insensitive `heading` optionally followed by spaces
@@ -95,8 +104,11 @@ safe XML rule rejecting `DOCTYPE`/`ENTITY` declarations. Relationship parts
 not used to discover or fetch content: missing relation data does not fabricate
 blocks (canonical internal parts are still read), duplicate references or
 duplicate relationship entries cannot duplicate blocks, and external or escaping
-relationship targets are never followed. Unsupported content (images,
-drawing/shape modeling, comments, tracked changes, equations, block-level
+relationship targets are never followed. Embedded `w:altChunk` content is
+rejected with an actionable parse error instead of being silently dropped,
+because resolving it would require following relationship targets and parsing
+foreign payloads. Unsupported content (images,
+drawing/shape modeling, tracked changes, equations, block-level
 content controls, non-canonical part names, external targets and per-section/page
 header/footer mapping) is not extracted or claimed as complete at registration;
 packages with no extractable text in supported locations still fail the existing

@@ -12,7 +12,7 @@ import tempfile
 import time
 import zipfile
 import zlib
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from html.parser import HTMLParser
 from io import BytesIO
 from pathlib import Path
@@ -30,6 +30,7 @@ from business_core.documents import (
 
 _DOC_OLE_MAGIC = bytes.fromhex('D0CF11E0A1B11AE1')
 _DOCX_MAIN_DOCUMENT = 'word/document.xml'
+_DOCX_COMMENTS_PART = 'word/comments.xml'
 _DOCX_FOOTNOTES_PART = 'word/footnotes.xml'
 _DOCX_ENDNOTES_PART = 'word/endnotes.xml'
 _DOCX_HEADER_PART_RE = re.compile(r'word/header([1-9][0-9]*)\.xml')
@@ -39,7 +40,7 @@ _DOCX_MAX_MEMBERS = 2_000
 _DOCX_MAX_UNCOMPRESSED_BYTES = 128 * 1024 * 1024
 _DOCX_MAX_XML_BYTES = 64 * 1024 * 1024
 _DOCX_ENCRYPTED_FLAGS = 0x1 | 0x40
-_DocxPartRole = Literal['header', 'footer', 'footnote', 'endnote']
+_DocxPartRole = Literal['header', 'footer', 'footnote', 'endnote', 'comment']
 _DOC_MAX_INPUT_BYTES = 128 * 1024 * 1024
 _DOC_MAX_OUTPUT_BYTES = 32 * 1024 * 1024
 _DOC_TIMEOUT_SECONDS = 30
@@ -1533,6 +1534,41 @@ def _parse_docx_xml(xml_bytes: bytes, *, description: str) -> ElementTree.Elemen
         raise DocumentParseError(f'DOCX {description} XML is invalid') from error
 
 
+def _iter_docx_elements(root: ElementTree.Element) -> Iterator[ElementTree.Element]:
+    """Yield ``root`` and its descendants in document order without recursion.
+
+    ``ElementTree.Element.iter`` delegates through nested generators, so a
+    deeply nested but size-valid package part can exhaust the interpreter
+    recursion limit. An explicit stack keeps traversal depth independent of the
+    Python call stack.
+    """
+
+    pending = [root]
+    while pending:
+        element = pending.pop()
+        yield element
+        children = list(element)
+        pending.extend(children[::-1])
+
+
+def _reject_docx_alt_chunk(root: ElementTree.Element, *, description: str) -> None:
+    """Fail loudly instead of silently dropping embedded altChunk content.
+
+    ``w:altChunk`` points at an alternative-format part through a relationship.
+    Resolving it would mean following relationship targets and parsing foreign
+    payloads, so unsupported embedded content is reported to the caller rather
+    than skipped.
+    """
+
+    alt_chunk_tag = f'{{{_W_NS}}}altChunk'
+    if any(element.tag == alt_chunk_tag for element in _iter_docx_elements(root)):
+        raise DocumentParseError(
+            f'DOCX {description} contains embedded altChunk content, which is not '
+            'supported; convert or merge the embedded content into native '
+            'WordprocessingML and retry'
+        )
+
+
 def _docx_auxiliary_parts(
     members: dict[str, zipfile.ZipInfo],
 ) -> list[tuple[str, _DocxPartRole]]:
@@ -1556,6 +1592,8 @@ def _docx_auxiliary_parts(
         parts.append((_DOCX_FOOTNOTES_PART, 'footnote'))
     if _DOCX_ENDNOTES_PART in members:
         parts.append((_DOCX_ENDNOTES_PART, 'endnote'))
+    if _DOCX_COMMENTS_PART in members:
+        parts.append((_DOCX_COMMENTS_PART, 'comment'))
     return parts
 
 
@@ -1571,6 +1609,7 @@ def _parse_docx_archive(archive: zipfile.ZipFile, *, document_id: str) -> Parsed
         too_large_message='DOCX main document content is too large',
     )
     root = _parse_docx_xml(xml_bytes, description='main document')
+    _reject_docx_alt_chunk(root, description='main document')
     body = root.find('w:body', _NS)
     if body is None:
         raise DocumentParseError('DOCX has no document body')
@@ -1589,6 +1628,7 @@ def _parse_docx_archive(archive: zipfile.ZipFile, *, document_id: str) -> Parsed
             too_large_message='DOCX package part content is too large',
         )
         part_root = _parse_docx_xml(part_xml, description=f'{part_role} part')
+        _reject_docx_alt_chunk(part_root, description=f'{part_role} part')
         table_index = _append_docx_auxiliary_part(
             part_path,
             part_role,
@@ -1600,7 +1640,7 @@ def _parse_docx_archive(archive: zipfile.ZipFile, *, document_id: str) -> Parsed
     return ParsedTextDocument(
         source_format='docx',
         content_type='application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-        parser_version='docx-structure-v1',
+        parser_version='docx-structure-v2',
         source_blocks=tuple(blocks),
     )
 
@@ -1672,38 +1712,115 @@ def _append_docx_blocks(
                 )
             )
         elif element.tag == f'{{{_W_NS}}}tbl':
-            rows = element.findall('w:tr', _NS)
-            header_cells = (
-                [_docx_cell_text(cell) for cell in rows[0].findall('w:tc', _NS)] if rows else []
+            table_index = _append_docx_table(
+                element,
+                document_id=document_id,
+                blocks=blocks,
+                table_index=table_index,
+                heading_outline=heading_outline,
+                part_path=part_path,
+                part_role=part_role,
             )
-            for row_index, row in enumerate(rows):
-                cells = [_docx_cell_text(cell) for cell in row.findall('w:tc', _NS)]
-                if row_index == 0:
-                    value = ' | '.join(cells)
-                else:
-                    value = ' | '.join(
-                        f'{header_cells[index]}: {cell}' if index < len(header_cells) else cell
-                        for index, cell in enumerate(cells)
-                    )
-                if not value.strip():
-                    continue
-                blocks.append(
-                    _block(
-                        document_id=document_id,
-                        source_format='docx',
-                        sequence=len(blocks),
-                        text=value,
-                        block_type='table_row',
-                        char_start=0,
-                        char_end=len(value),
-                        section_path=heading_outline.section_path(),
-                        table_index=table_index,
-                        row_index=row_index,
-                        part_path=part_path,
-                        part_role=part_role,
-                    )
-                )
+    return table_index
+
+
+class _DocxTableFrame:
+    """Iteration state for one open table while nested tables are walked."""
+
+    __slots__ = (
+        'header_cells',
+        'nested_index',
+        'nested_tables',
+        'row_index',
+        'rows',
+        'table_index',
+    )
+
+    def __init__(self, table: ElementTree.Element, table_index: int) -> None:
+        self.table_index = table_index
+        self.rows = table.findall('w:tr', _NS)
+        self.row_index = 0
+        self.header_cells: list[str] = []
+        self.nested_tables: list[ElementTree.Element] = []
+        self.nested_index = 0
+
+
+def _append_docx_table(
+    table: ElementTree.Element,
+    *,
+    document_id: str,
+    blocks: list[DocumentSourceBlock],
+    table_index: int,
+    heading_outline: _HeadingOutline,
+    part_path: str | None,
+    part_role: _DocxPartRole | None,
+) -> int:
+    """Emit table rows in document order while walking nested tables iteratively.
+
+    A nested table gets its own global ``table_index`` and is emitted right
+    after the row that contains it, so its cells are neither flattened into the
+    parent cell text nor confused with the parent table. Only rows Word marks
+    with ``w:trPr/w:tblHeader`` supply column labels for later rows; an
+    unmarked first row stays plain data. An explicit frame stack preserves that
+    order without tying depth to the Python call stack, since table nesting is
+    attacker-controlled and package size alone does not bound it.
+    """
+
+    frames = [_DocxTableFrame(table, table_index)]
+    table_index += 1
+    while frames:
+        frame = frames[-1]
+        if frame.nested_index < len(frame.nested_tables):
+            nested_table = frame.nested_tables[frame.nested_index]
+            frame.nested_index += 1
+            frames.append(_DocxTableFrame(nested_table, table_index))
             table_index += 1
+            continue
+        if frame.row_index >= len(frame.rows):
+            frames.pop()
+            continue
+        row = frame.rows[frame.row_index]
+        row_index = frame.row_index
+        frame.row_index += 1
+        cells: list[str] = []
+        nested_tables: list[ElementTree.Element] = []
+        for cell in row.findall('w:tc', _NS):
+            cell_text, cell_tables = _docx_cell_content(cell)
+            cells.append(cell_text)
+            nested_tables.extend(cell_tables)
+        is_header = _docx_row_is_header(row)
+        if is_header and not frame.header_cells:
+            frame.header_cells = list(cells)
+        if is_header:
+            value = ' | '.join(cells)
+        elif frame.header_cells:
+            value = ' | '.join(
+                f'{frame.header_cells[index]}: {cell}'
+                if index < len(frame.header_cells) and frame.header_cells[index]
+                else cell
+                for index, cell in enumerate(cells)
+            )
+        else:
+            value = ' | '.join(cells)
+        if value.strip():
+            blocks.append(
+                _block(
+                    document_id=document_id,
+                    source_format='docx',
+                    sequence=len(blocks),
+                    text=value,
+                    block_type='table_row',
+                    char_start=0,
+                    char_end=len(value),
+                    section_path=heading_outline.section_path(),
+                    table_index=frame.table_index,
+                    row_index=row_index,
+                    part_path=part_path,
+                    part_role=part_role,
+                )
+            )
+        frame.nested_tables = nested_tables
+        frame.nested_index = 0
     return table_index
 
 
@@ -1721,15 +1838,21 @@ def _append_docx_auxiliary_part(
         'footer': f'{{{_W_NS}}}ftr',
         'footnote': f'{{{_W_NS}}}footnotes',
         'endnote': f'{{{_W_NS}}}endnotes',
+        'comment': f'{{{_W_NS}}}comments',
     }
     if root.tag != expected_root_tags[part_role]:
         raise DocumentParseError(f'DOCX {part_role} part XML root is invalid')
-    if part_role in {'footnote', 'endnote'}:
-        note_tag = f'{{{_W_NS}}}{"footnote" if part_role == "footnote" else "endnote"}'
-        for note in root:
-            if note.tag == note_tag:
+    item_tags: dict[_DocxPartRole, str] = {
+        'footnote': f'{{{_W_NS}}}footnote',
+        'endnote': f'{{{_W_NS}}}endnote',
+        'comment': f'{{{_W_NS}}}comment',
+    }
+    item_tag = item_tags.get(part_role)
+    if item_tag is not None:
+        for item in root:
+            if item.tag == item_tag:
                 table_index = _append_docx_blocks(
-                    note,
+                    item,
                     document_id=document_id,
                     blocks=blocks,
                     table_index=table_index,
@@ -1749,7 +1872,7 @@ def _append_docx_auxiliary_part(
 
 def _docx_paragraph_text(element: ElementTree.Element) -> str:
     parts: list[str] = []
-    for child in element.iter():
+    for child in _iter_docx_elements(element):
         if child.tag == f'{{{_W_NS}}}t':
             parts.append(child.text or '')
         elif child.tag == f'{{{_W_NS}}}tab':
@@ -1759,9 +1882,45 @@ def _docx_paragraph_text(element: ElementTree.Element) -> str:
     return ''.join(parts).strip()
 
 
-def _docx_cell_text(element: ElementTree.Element) -> str:
-    paragraphs = [_docx_paragraph_text(paragraph) for paragraph in element.findall('.//w:p', _NS)]
-    return ' / '.join(value for value in paragraphs if value)
+def _docx_cell_parts(
+    element: ElementTree.Element,
+) -> tuple[list[ElementTree.Element], list[ElementTree.Element]]:
+    paragraphs: list[ElementTree.Element] = []
+    tables: list[ElementTree.Element] = []
+    pending = list(element)
+    pending.reverse()
+    while pending:
+        child = pending.pop()
+        if child.tag == f'{{{_W_NS}}}p':
+            paragraphs.append(child)
+        elif child.tag == f'{{{_W_NS}}}tbl':
+            tables.append(child)
+        else:
+            children = list(child)
+            pending.extend(children[::-1])
+    return paragraphs, tables
+
+
+def _docx_cell_content(element: ElementTree.Element) -> tuple[str, list[ElementTree.Element]]:
+    """Return direct cell paragraph text plus nested tables, without flattening.
+
+    Paragraphs inside a nested table belong to that table's own rows, so this
+    walk stops at ``w:tbl`` and recurses only through wrappers such as
+    ``w:sdt``/``w:customXml``. Each nested table is returned separately so the
+    caller can emit it with its own table identity and source order.
+    """
+
+    paragraphs, tables = _docx_cell_parts(element)
+    text = ' / '.join(value for value in (_docx_paragraph_text(p) for p in paragraphs) if value)
+    return text, tables
+
+
+def _docx_row_is_header(row: ElementTree.Element) -> bool:
+    marker = row.find('w:trPr/w:tblHeader', _NS)
+    if marker is None:
+        return False
+    value = marker.get(f'{{{_W_NS}}}val')
+    return value is None or value.strip().lower() not in {'0', 'false', 'off'}
 
 
 def _parse_doc(content: bytes, *, document_id: str) -> ParsedTextDocument:
