@@ -6,21 +6,15 @@ from httpx import ASGITransport, AsyncClient
 from graph_service.config import get_settings
 from graph_service.main import app
 from graph_service.routers import ingest
-from graph_service.zep_graphiti import get_graphiti
 
 
 @pytest.fixture
 def client():
-    async def override_get_graphiti():
-        return None
-
     async def override_get_settings():
         return object()
 
-    app.dependency_overrides[get_graphiti] = override_get_graphiti
     app.dependency_overrides[get_settings] = override_get_settings
     yield AsyncClient(transport=ASGITransport(app=app), base_url='http://test')
-    app.dependency_overrides.pop(get_graphiti, None)
     app.dependency_overrides.pop(get_settings, None)
 
 

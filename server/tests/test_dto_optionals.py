@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -7,7 +8,7 @@ from httpx import ASGITransport, AsyncClient
 from graph_service.config import get_settings
 from graph_service.main import app
 from graph_service.routers import ingest
-from graph_service.zep_graphiti import get_graphiti
+from graph_service.zep_graphiti import get_graphiti_factory
 
 
 @pytest.fixture
@@ -15,14 +16,14 @@ def client():
     async def override_get_settings():
         return object()
 
-    async def override_get_graphiti():
-        return _FakeGraphiti([])
+    async def override_get_graphiti_factory():
+        return _FakeGraphitiFactory(_FakeGraphiti([]))
 
     app.dependency_overrides[get_settings] = override_get_settings
-    app.dependency_overrides[get_graphiti] = override_get_graphiti
+    app.dependency_overrides[get_graphiti_factory] = override_get_graphiti_factory
     yield AsyncClient(transport=ASGITransport(app=app), base_url='http://test')
     app.dependency_overrides.pop(get_settings, None)
-    app.dependency_overrides.pop(get_graphiti, None)
+    app.dependency_overrides.pop(get_graphiti_factory, None)
 
 
 class _FakeGraphiti:
@@ -32,6 +33,15 @@ class _FakeGraphiti:
     async def search(self, **kwargs):
         self.queries.append(kwargs)
         return SimpleNamespace(edges=[])
+
+
+class _FakeGraphitiFactory:
+    def __init__(self, graphiti):
+        self.graphiti = graphiti
+
+    @asynccontextmanager
+    async def __call__(self):
+        yield self.graphiti
 
 
 def test_openapi_distinguishes_optional_request_fields_from_required_fields():
@@ -97,7 +107,10 @@ async def test_add_messages_accepts_omitted_null_and_explicit_role(client, monke
 @pytest.mark.asyncio
 async def test_get_memory_accepts_omitted_null_and_explicit_center_node_uuid(client):
     queries = []
-    app.dependency_overrides[get_graphiti] = lambda: _FakeGraphiti(queries)
+    async def override_get_graphiti_factory():
+        return _FakeGraphitiFactory(_FakeGraphiti(queries))
+
+    app.dependency_overrides[get_graphiti_factory] = override_get_graphiti_factory
 
     payload = {
         'group_id': 'dto-optionals',

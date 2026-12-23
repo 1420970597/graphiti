@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import asynccontextmanager
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -6,7 +7,7 @@ from httpx import ASGITransport, AsyncClient
 from graph_service.config import get_settings
 from graph_service.main import app
 from graph_service.routers import ingest
-from graph_service.zep_graphiti import get_graphiti
+from graph_service.zep_graphiti import get_graphiti_factory
 
 
 @pytest.fixture
@@ -92,10 +93,15 @@ async def test_get_memory_composes_query_with_shared_message_format(client):
 
             return SearchResult()
 
-    async def override_get_graphiti():
-        return FakeGraphiti()
+    class FakeGraphitiFactory:
+        @asynccontextmanager
+        async def __call__(self):
+            yield FakeGraphiti()
 
-    app.dependency_overrides[get_graphiti] = override_get_graphiti
+    async def override_get_graphiti_factory():
+        return FakeGraphitiFactory()
+
+    app.dependency_overrides[get_graphiti_factory] = override_get_graphiti_factory
     try:
         async with client as test_client:
             response = await test_client.post(
@@ -111,7 +117,7 @@ async def test_get_memory_composes_query_with_shared_message_format(client):
                 },
             )
     finally:
-        app.dependency_overrides.pop(get_graphiti, None)
+        app.dependency_overrides.pop(get_graphiti_factory, None)
 
     assert response.status_code == 200
     assert captured_queries == [

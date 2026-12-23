@@ -1,3 +1,5 @@
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Annotated
 
 from fastapi import Depends, HTTPException
@@ -15,7 +17,7 @@ from graphiti_core.llm_client import (  # type: ignore
 from graphiti_core.llm_client.openai_base_client import DEFAULT_MODEL  # type: ignore
 from graphiti_core.nodes import EntityNode  # type: ignore
 
-from graph_service.config import ZepEnvDep, db_backend_error
+from graph_service.config import Settings, ZepEnvDep, db_backend_error
 from graph_service.dto import FactResult
 
 
@@ -104,13 +106,37 @@ def _create_graphiti_client(settings: ZepEnvDep) -> ZepGraphiti:
     raise ValueError(db_backend_error(settings.db_backend))
 
 
-async def get_graphiti(settings: ZepEnvDep):
-    client = _create_graphiti_client(settings)
+class ZepGraphitiFactory:
+    """Request-scoped factory for short-lived Zep graph clients.
 
-    try:
+    FastAPI resolves dependencies before it binds path, query, and body
+    parameters, so creating the client inside a dependency would construct a
+    graph driver (and schedule its index setup) even for requests that are later
+    rejected with a 422. Handlers call this factory only after FastAPI has
+    validated the request, and each client is closed on success, error, or
+    cancellation.
+    """
+
+    def __init__(self, settings: Settings):
+        self._settings = settings
+
+    @asynccontextmanager
+    async def __call__(self) -> AsyncIterator[ZepGraphiti]:
+        client = _create_graphiti_client(self._settings)
+        try:
+            yield client
+        finally:
+            await client.close()
+
+
+async def get_graphiti_factory(settings: ZepEnvDep) -> ZepGraphitiFactory:
+    return ZepGraphitiFactory(settings)
+
+
+async def get_graphiti(settings: ZepEnvDep) -> AsyncIterator[ZepGraphiti]:
+    """Supply the existing eager dependency used by business routes."""
+    async with ZepGraphitiFactory(settings)() as client:
         yield client
-    finally:
-        await client.close()
 
 
 async def initialize_graphiti(settings: ZepEnvDep):
@@ -136,4 +162,5 @@ def get_fact_result_from_edge(edge: EntityEdge):
     )
 
 
+ZepGraphitiFactoryDep = Annotated[ZepGraphitiFactory, Depends(get_graphiti_factory)]
 ZepGraphitiDep = Annotated[ZepGraphiti, Depends(get_graphiti)]
