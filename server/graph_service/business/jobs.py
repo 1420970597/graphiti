@@ -217,6 +217,9 @@ class QueueDepth:
     queued: int
     running: int
     retry_wait: int
+    oldest_claimable_waiting_age_seconds: float | None
+    expired_running_leases: int
+    unreconciled_terminal: int
 
 
 class JobNotFoundError(JobQueueError):
@@ -412,6 +415,13 @@ class SQLiteJobQueue:
                 self._connection.execute(
                     'CREATE INDEX IF NOT EXISTS business_jobs_actor_active '
                     'ON business_jobs(actor_subject, status) WHERE actor_subject IS NOT NULL'
+                )
+                # Partial over unreconciled rows only: the queue-depth terminal
+                # count seeks terminal statuses here instead of reading retained
+                # history or decoding payloads.
+                self._connection.execute(
+                    'CREATE INDEX IF NOT EXISTS business_jobs_unreconciled '
+                    'ON business_jobs(status) WHERE domain_reconciled = 0'
                 )
                 self._connection.commit()
             except BaseException:
@@ -1114,21 +1124,74 @@ class SQLiteJobQueue:
             ).fetchall()
         return [self._job_from_row(row) for row in rows]
 
-    def queue_depth(self) -> QueueDepth:
-        """Return aggregate active-work counters without user or scope identifiers."""
+    def queue_depth(self, *, now: datetime | None = None) -> QueueDepth:
+        """Return aggregate active-work counters without user or scope identifiers.
+
+        Active counters stay exact and only read active statuses. The three
+        operator gauges are read by one SQL statement with one observed clock,
+        so they describe one snapshot:
+
+        - ``oldest_claimable_waiting_age_seconds`` is measured from
+          ``available_at`` for queued/retry_wait rows that are already
+          available at the clock, using the same inclusive ``<=`` boundary as
+          :meth:`claim_next`. It is ``None`` when no waiting row is claimable.
+        - ``expired_running_leases`` counts running rows whose lease is expired
+          at the same boundary, i.e. work a live worker no longer owns.
+        - ``unreconciled_terminal`` counts terminal rows with
+          ``domain_reconciled = 0``. Stored payloads are never decoded, so
+          malformed rows are included, and the partial unreconciled index keeps
+          the read off reconciled history.
+        """
+        observed = now or _utc_now()
+        current = _iso(observed)
+        active_statuses = _active_status_values()
+        terminal_statuses = (
+            JobStatus.SUCCEEDED.value,
+            JobStatus.FAILED.value,
+            JobStatus.CANCELLED.value,
+        )
         with self._lock:
             rows = self._connection.execute(
-                'SELECT status, COUNT(*) AS total FROM business_jobs GROUP BY status'
+                'SELECT status, COUNT(*) AS total FROM business_jobs '
+                'WHERE status IN (?, ?, ?) GROUP BY status',
+                active_statuses,
             ).fetchall()
-        counts = {row['status']: row['total'] for row in rows}
+            counts = {row['status']: row['total'] for row in rows}
+            signals = self._connection.execute(
+                'SELECT '
+                '(SELECT MIN(available_at) FROM business_jobs '
+                ' WHERE status IN (?, ?) AND available_at <= ?) AS oldest_waiting_at, '
+                '(SELECT COUNT(*) FROM business_jobs '
+                ' WHERE status = ? AND lease_expires_at <= ?) AS expired_running_leases, '
+                '(SELECT COUNT(*) FROM business_jobs '
+                ' WHERE domain_reconciled = 0 AND status IN (?, ?, ?)) '
+                'AS unreconciled_terminal',
+                (
+                    JobStatus.QUEUED.value,
+                    JobStatus.RETRY_WAIT.value,
+                    current,
+                    JobStatus.RUNNING.value,
+                    current,
+                    *terminal_statuses,
+                ),
+            ).fetchone()
         queued = counts.get(JobStatus.QUEUED.value, 0)
         running = counts.get(JobStatus.RUNNING.value, 0)
         retry_wait = counts.get(JobStatus.RETRY_WAIT.value, 0)
+        oldest_waiting_at = _parse_datetime(signals['oldest_waiting_at'])
+        oldest_waiting_age = (
+            max(0.0, (observed - oldest_waiting_at).total_seconds())
+            if oldest_waiting_at is not None
+            else None
+        )
         return QueueDepth(
             active=queued + running + retry_wait,
             queued=queued,
             running=running,
             retry_wait=retry_wait,
+            oldest_claimable_waiting_age_seconds=oldest_waiting_age,
+            expired_running_leases=int(signals['expired_running_leases']),
+            unreconciled_terminal=int(signals['unreconciled_terminal']),
         )
 
     def active_job_count(self, *, actor_subject: str | None = None) -> int:

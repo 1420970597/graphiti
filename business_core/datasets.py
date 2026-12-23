@@ -564,17 +564,20 @@ def _validate_evidence_refs(evidence_refs: Any, *, context: str) -> None:
         _validate_evidence_reference_payload(reference, context=context)
 
 
+PROVENANCE_REQUIRED_FIELDS = (
+    'graph_version',
+    'scenario_snapshot_id',
+    'model_id',
+    'prompt_version',
+    'generator_version',
+    'schema_version',
+)
+
+
 def _validate_provenance_fields(payload: Any, *, context: str) -> Mapping[str, Any]:
     if not isinstance(payload, Mapping):
         raise DatasetValidationError(f'{context}: provenance must be an object')
-    for field in (
-        'graph_version',
-        'scenario_snapshot_id',
-        'model_id',
-        'prompt_version',
-        'generator_version',
-        'schema_version',
-    ):
+    for field in PROVENANCE_REQUIRED_FIELDS:
         if not _is_nonblank(payload.get(field)):
             raise DatasetValidationError(f'{context}: provenance {field} must not be blank')
     return payload
@@ -964,13 +967,22 @@ def read_grpo_parquet(content: bytes, *, require_approved: bool = True) -> list[
         table = parquet.read_table(BytesIO(content))
     except Exception as exc:
         raise DatasetValidationError('GRPO export is not a readable Parquet file') from exc
-    expected_schema = GrpoExporter.arrow_schema(pa)
     actual_schema_version = (table.schema.metadata or {}).get(b'schema_version')
-    if actual_schema_version != GrpoExporter.schema_version.encode(
-        'ascii'
-    ) or not table.schema.equals(expected_schema):
+    schema_version = (
+        actual_schema_version.decode('ascii', errors='replace')
+        if actual_schema_version is not None
+        else None
+    )
+    if schema_version not in GrpoExporter.readable_schema_versions:
         raise DatasetValidationError(
-            f'GRPO export schema does not match {GrpoExporter.schema_version}'
+            f'GRPO export schema does not match {GrpoExporter.schema_version} '
+            'or a supported historical schema version'
+        )
+    expected_schema = GrpoExporter.arrow_schema(pa, schema_version=schema_version)
+    if not table.schema.equals(expected_schema):
+        raise DatasetValidationError(
+            f'GRPO export schema does not match {GrpoExporter.schema_version} '
+            'or a supported historical schema version'
         )
     rows = table.to_pylist()
     if not rows:
@@ -1272,17 +1284,12 @@ def validate_sample(
         failures.append('at least one evidence reference is required')
     if require_evidence and sample.evidence:
         for reference in sample.evidence:
-            if not _has_evidence_provenance(
-                kind=reference.kind,
-                document_id=reference.document_id,
-                page_start=reference.page_start,
-                page_end=reference.page_end,
-                field_path=reference.field_path,
-                locators=reference.source_locators,
-            ):
-                failures.append(
-                    'every evidence reference must identify a document page or scenario field'
+            try:
+                _validate_evidence_reference_payload(
+                    reference.model_dump(mode='json'), context='evidence'
                 )
+            except DatasetValidationError as error:
+                failures.append(str(error).removeprefix('evidence: '))
                 break
     if require_answer and not sample.answer.strip():
         failures.append('answer must not be empty')
@@ -1297,9 +1304,18 @@ def validate_sample(
             failures.append('completion_id values must be unique')
             break
         seen_completion_ids.add(completion.completion_id)
+    for field_name in PROVENANCE_REQUIRED_FIELDS:
+        if not _is_nonblank(getattr(sample.provenance, field_name)):
+            failures.append(f'provenance {field_name} must not be blank')
+            break
     if _has_non_finite_json_number(sample.metadata):
         failures.append('metadata must not contain non-finite JSON numbers (NaN or Infinity)')
     for stage_name, stage in sample.provenance.generation_stages.items():
+        if not _is_nonblank(stage.model_id) or not _is_nonblank(stage.prompt_version):
+            failures.append(
+                f'provenance generation stage {stage_name} requires model_id and prompt_version'
+            )
+            break
         if _has_non_finite_json_number(stage.parameters):
             failures.append(
                 f'provenance {stage_name} parameters must not contain '
@@ -1842,7 +1858,8 @@ class SftShareGptExporter:
 #
 # Peak working memory is therefore bounded by the rendered budget, one Arrow
 # table copy of those rows, and the capped output buffer. The single-row-group
-# writer is unchanged, so accepted exports keep their exact bytes.
+# writer is unchanged; only the typed locator struct gained the nullable DOCX
+# part columns in ``grpo.parquet.v8``.
 GRPO_MAX_RENDERED_BYTES = 128 * 1024 * 1024
 GRPO_MAX_ARTIFACT_BYTES = 64 * 1024 * 1024
 
@@ -1871,10 +1888,17 @@ class _BoundedByteSink:
 
 
 class GrpoExporter:
-    schema_version = 'grpo.parquet.v7'
+    schema_version = 'grpo.parquet.v8'
+    # Historical artifacts stay readable. v7 is the last schema written before
+    # the DOCX part descriptors became typed locator columns.
+    legacy_schema_versions = ('grpo.parquet.v7',)
+    readable_schema_versions = (schema_version, *legacy_schema_versions)
 
     @classmethod
-    def arrow_schema(cls, pa: Any) -> Any:
+    def arrow_schema(cls, pa: Any, *, schema_version: str | None = None) -> Any:
+        version = cls.schema_version if schema_version is None else schema_version
+        if version not in cls.readable_schema_versions:
+            raise ValueError(f'unsupported GRPO Parquet schema version: {version}')
         rubric_type = pa.struct(
             [
                 ('version', pa.string()),
@@ -1898,21 +1922,27 @@ class GrpoExporter:
                 ('reward', reward_type),
             ]
         )
-        locator_type = pa.struct(
-            [
-                ('kind', pa.string()),
-                ('block_start', pa.int64()),
-                ('block_end', pa.int64()),
-                ('char_start', pa.int64()),
-                ('char_end', pa.int64()),
-                ('page_start', pa.int64()),
-                ('page_end', pa.int64()),
-                ('section_path', pa.list_(pa.string())),
-                ('table_index', pa.int64()),
-                ('row_index', pa.int64()),
-                ('enrichment_model_ids', pa.list_(pa.string())),
-            ]
-        )
+        locator_fields = [
+            ('kind', pa.string()),
+            ('block_start', pa.int64()),
+            ('block_end', pa.int64()),
+            ('char_start', pa.int64()),
+            ('char_end', pa.int64()),
+            ('page_start', pa.int64()),
+            ('page_end', pa.int64()),
+            ('section_path', pa.list_(pa.string())),
+            ('table_index', pa.int64()),
+            ('row_index', pa.int64()),
+            ('enrichment_model_ids', pa.list_(pa.string())),
+        ]
+        if version not in cls.legacy_schema_versions:
+            locator_fields.extend(
+                [
+                    ('part_path', pa.string()),
+                    ('part_role', pa.string()),
+                ]
+            )
+        locator_type = pa.struct(locator_fields)
         evidence_type = pa.struct(
             [
                 ('kind', pa.string()),
@@ -1964,7 +1994,7 @@ class GrpoExporter:
                 ('status', pa.string()),
                 ('review_reason', pa.string()),
             ],
-            metadata={b'schema_version': cls.schema_version.encode('ascii')},
+            metadata={b'schema_version': version.encode('ascii')},
         )
 
     @classmethod
@@ -2110,8 +2140,8 @@ class GrpoExporter:
         ``max_rendered_bytes``) while they are rendered, and the Parquet sink is
         capped at ``GRPO_MAX_ARTIFACT_BYTES`` (or ``max_bytes``) while writing,
         so neither the Python rows nor the compressed buffer is unbounded. The
-        established single-row-group writer is kept, so bytes for an accepted
-        export are unchanged.
+        established single-row-group writer is kept; ``grpo.parquet.v8`` adds
+        nullable DOCX part columns to the typed locator struct.
         """
 
         try:

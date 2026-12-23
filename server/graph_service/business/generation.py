@@ -6,8 +6,9 @@ import math
 import re
 import unicodedata
 from collections import Counter
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from dataclasses import dataclass
+from decimal import ROUND_HALF_UP, Decimal
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -58,7 +59,11 @@ from graph_service.business.jobs import (
     SQLiteJobQueue,
 )
 from graph_service.business.models import DatasetTask, ScenarioSnapshot, TaskStatus, utc_now
-from graph_service.business.provenance import verified_episode_reference
+from graph_service.business.provenance import (
+    EVIDENCE_DECLARATION_FIELDS,
+    verified_episode_reference,
+    verified_stored_episode_reference_for_document,
+)
 from graph_service.business.provider_config import PROVIDER_CONFIG_FINGERPRINT_KEY
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.request_limits import (
@@ -86,10 +91,29 @@ LLMCall = Callable[[str], Awaitable[str]]
 JobCheck = Callable[[], None]
 JobProgress = Callable[[str, int, dict[str, Any] | None], None]
 QUESTION_PROMPT_VERSION = 'question.v1'
+QUESTION_REFILL_PROMPT_VERSION = 'question.refill.v1'
 STAGE_SOURCES_VERSION = 'stage-sources.v1'
 QUESTION_DUPLICATE_THRESHOLD = 0.92
 CORRECTION_DOCUMENT_IDS_METADATA_KEY = 'correction_document_ids'
+COVERAGE_ITERATION_VERSION = 'coverage-iteration.v1'
+COVERAGE_ITERATION_MAX_ROUNDS = 4
+COVERAGE_ITERATION_MAX_CANDIDATE_ATTEMPTS = 200
+COVERAGE_THRESHOLD_SCALE = 10_000
 _EPISODE_SOURCE_LOOKUP_BATCH_SIZE = 25
+_GRAPH_EDGE_SOURCE_FIELDS = (
+    'document_id',
+    'source_title',
+    *EVIDENCE_DECLARATION_FIELDS,
+    'page_start',
+    'page_end',
+    'source_locators',
+    'file_sha256',
+    'chunk_id',
+    'chunk_sha256',
+    'parser_version',
+    'chunking_strategy_version',
+    'enrichment_model_ids',
+)
 
 
 def _document_payload_text_sql(expression: str, field: str) -> str:
@@ -134,6 +158,13 @@ def _review_supports_fingerprint(
         and isinstance(reviewer, str)
         and bool(reviewer.strip())
         and review.get('evidence_sha256') == fingerprint
+    )
+
+
+def _graph_edge_matches_source(edge: EvidenceRef, source: EvidenceRef) -> bool:
+    """Compare a persisted relation reference with one verified source reference."""
+    return all(
+        getattr(edge, field) == getattr(source, field) for field in _GRAPH_EDGE_SOURCE_FIELDS
     )
 
 
@@ -271,6 +302,34 @@ class DatasetSamplePayloadTooLarge(ValueError):
     """Raised when a stored sample payload exceeds the supported resource bounds."""
 
 
+class CoverageIterationPolicy(BaseModel):
+    """Opt-in bounded coverage-gap iteration fixed in the queued request.
+
+    ``max_rounds_per_goal`` bounds question-generation provider calls per goal.
+    Each call asks for at most the goal's remaining admitted budget, so
+    ``question_count`` stays the final admitted-sample bound. Candidate attempts
+    are separately bounded by ``max_candidate_attempts`` when set, and otherwise
+    by ``question_count * max_rounds_per_goal``. ``coverage_threshold`` is the
+    required fraction of a goal's verified candidate graph units covered by
+    admitted samples; it is compared at basis-point precision with integer
+    arithmetic. Omitting the policy keeps the historical one-pass behavior.
+
+    Budgets apply to one service execution. A queued job that is retried after
+    a failure repeats the same bounded work, so the provider-call ceiling
+    multiplies by the worker's retry count; no cross-attempt charge ledger is
+    kept.
+    """
+
+    model_config = ConfigDict(extra='forbid', frozen=True)
+
+    version: Literal['coverage-iteration.v1'] = COVERAGE_ITERATION_VERSION
+    max_rounds_per_goal: int = Field(default=2, ge=1, le=COVERAGE_ITERATION_MAX_ROUNDS)
+    max_candidate_attempts: int | None = Field(
+        default=None, ge=1, le=COVERAGE_ITERATION_MAX_CANDIDATE_ATTEMPTS
+    )
+    coverage_threshold: float = Field(default=1.0, ge=0, le=1)
+
+
 class GenerationRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
@@ -278,6 +337,7 @@ class GenerationRequest(BaseModel):
     scenario_snapshot_version: int = Field(ge=1)
     question_count: int = Field(default=1, ge=1, le=50)
     coverage_goals: list[str] = Field(default_factory=list, max_length=MAX_COVERAGE_GOALS)
+    coverage_iteration: CoverageIterationPolicy | None = None
     think_template: str | None = Field(default=None, max_length=10_000)
     think_template_version: str | None = Field(default=None, max_length=100)
     answer_template: str = Field(min_length=1, max_length=10_000)
@@ -334,6 +394,21 @@ def validate_generation_request_limits(request: GenerationRequest) -> Generation
 BoundedGenerationRequest = Annotated[
     GenerationRequest, AfterValidator(validate_generation_request_limits)
 ]
+
+
+def generation_request_identity_payload(request: GenerationRequest) -> dict[str, Any]:
+    """Serialize the request exactly as the queue hashes it.
+
+    The coverage iteration policy is optional, and an omitted policy keeps the
+    historical one-pass request shape. Dropping the explicit ``null`` preserves
+    the stored hash and idempotent replay of requests accepted before the field
+    existed; a supplied policy is part of the request identity.
+    """
+
+    payload = request.model_dump(mode='json')
+    if request.coverage_iteration is None:
+        payload.pop('coverage_iteration', None)
+    return payload
 
 
 class SampleReview(BaseModel):
@@ -403,6 +478,9 @@ class CoverageResult(BaseModel):
     candidate_coverage_unit_ids: list[str] = Field(default_factory=list)
     covered_coverage_unit_ids: list[str] = Field(default_factory=list)
     uncovered_coverage_unit_ids: list[str] = Field(default_factory=list)
+    generation_rounds: int = 0
+    candidate_attempt_count: int = 0
+    coverage_threshold_met: bool = False
 
 
 class CoverageUnit(BaseModel):
@@ -413,6 +491,26 @@ class CoverageUnit(BaseModel):
     label: str
     evidence_source_ids: list[str] = Field(default_factory=list)
     evidence_ref_sha256: str
+
+
+class RelationTypeCoverage(BaseModel):
+    relation_type: str
+    candidate_unit_ids: list[str] = Field(default_factory=list)
+    covered_unit_ids: list[str] = Field(default_factory=list)
+    uncovered_unit_ids: list[str] = Field(default_factory=list)
+    candidate_unit_count: int = Field(default=0, ge=0)
+    covered_unit_count: int = Field(default=0, ge=0)
+    uncovered_unit_count: int = Field(default=0, ge=0)
+
+
+class SourceCoverage(BaseModel):
+    document_id: str
+    candidate_unit_ids: list[str] = Field(default_factory=list)
+    covered_unit_ids: list[str] = Field(default_factory=list)
+    uncovered_unit_ids: list[str] = Field(default_factory=list)
+    candidate_unit_count: int = Field(default=0, ge=0)
+    covered_unit_count: int = Field(default=0, ge=0)
+    uncovered_unit_count: int = Field(default=0, ge=0)
 
 
 class GenerationResult(BaseModel):
@@ -431,8 +529,14 @@ class GenerationResult(BaseModel):
     candidate_coverage_units: list[CoverageUnit] = Field(default_factory=list)
     covered_coverage_unit_ids: list[str] = Field(default_factory=list)
     uncovered_coverage_unit_ids: list[str] = Field(default_factory=list)
+    relation_type_coverage: list[RelationTypeCoverage] = Field(default_factory=list)
+    source_coverage: list[SourceCoverage] = Field(default_factory=list)
     coverage_scope: str = 'configured_goal_retrieval_results'
     coverage_exhaustive: Literal[False] = False
+    coverage_iteration: CoverageIterationPolicy | None = None
+    question_generation_call_count: int = 0
+    candidate_attempt_count: int = 0
+    candidate_attempt_limit: int = 0
 
 
 class StoredGenerationResultError(ValueError):
@@ -531,6 +635,8 @@ _GENERATION_REQUEST_PAYLOAD_FIELDS_WITH_PROVIDER = _GENERATION_REQUEST_PAYLOAD_F
     PROVIDER_CONFIG_FINGERPRINT_KEY
 }
 _GENERATION_REQUEST_FIELDS = frozenset(GenerationRequest.model_fields)
+# Requests queued before the optional coverage iteration policy existed omit it.
+_LEGACY_GENERATION_REQUEST_FIELDS = _GENERATION_REQUEST_FIELDS - {'coverage_iteration'}
 _GENERATION_PARAMETER_FIELDS = frozenset(GenerationModelParameters.model_fields)
 _GENERATION_SAMPLE_RECOVERY_STATUSES = frozenset(
     {
@@ -565,7 +671,10 @@ def _generation_job_identity_verifiable(job: Job) -> bool:
     request_payload = payload.get('request')
     if not isinstance(request_payload, dict):
         return False
-    if frozenset(request_payload) != _GENERATION_REQUEST_FIELDS:
+    if frozenset(request_payload) not in (
+        _GENERATION_REQUEST_FIELDS,
+        _LEGACY_GENERATION_REQUEST_FIELDS,
+    ):
         return False
     parameters = payload.get('generation_parameters')
     if not isinstance(parameters, dict):
@@ -573,6 +682,15 @@ def _generation_job_identity_verifiable(job: Job) -> bool:
     if frozenset(parameters) != _GENERATION_PARAMETER_FIELDS:
         return False
     keys = frozenset(payload)
+    if 'actor_user_id' in keys:
+        # The stable account id is execution authorization persisted beside the
+        # request identity, never part of the hashed request. It is recognized
+        # only in the non-empty string shape the account store issues; the
+        # worker resolves the account separately before any work starts.
+        actor_user_id = payload['actor_user_id']
+        if not isinstance(actor_user_id, str) or not actor_user_id:
+            return False
+        keys = keys - {'actor_user_id'}
     if PROVIDER_CONFIG_FINGERPRINT_KEY in keys:
         if keys != _GENERATION_REQUEST_PAYLOAD_FIELDS_WITH_PROVIDER:
             return False
@@ -1839,27 +1957,74 @@ class GenerationService:
                             f'relation {edge_id} no longer has a current supporting review'
                         )
             if self.document_store is not None:
-                source_document_ids = {
-                    reference.document_id
-                    for sample in samples
-                    for reference in sample.evidence
-                    if reference.document_id is not None
-                }
-                for document_id in sorted(source_document_ids):
+                references_by_document: dict[str, list[EvidenceRef]] = {}
+                for sample in samples:
+                    for reference in sample.evidence:
+                        if reference.document_id is not None:
+                            references_by_document.setdefault(reference.document_id, []).append(
+                                reference
+                            )
+                validated_references: set[EvidenceRef] = set()
+                for document_id in sorted(references_by_document):
                     document = self.document_store.get(document_id)
-                    if (
-                        document is None
-                        or getattr(document, 'group_id', None) != graph_scope
-                        or getattr(document, 'ingest_status', None) != 'completed'
-                        or not getattr(document, 'corpus_id', None)
-                        or (
-                            self.allowed_corpus_ids is not None
-                            and document.corpus_id not in self.allowed_corpus_ids
-                        )
-                    ):
-                        raise ValueError(
-                            'sample source document is no longer valid for generation scope'
-                        )
+                    try:
+                        if (
+                            document is None
+                            or getattr(document, 'group_id', None) != graph_scope
+                            or getattr(document, 'ingest_status', None) != 'completed'
+                            or not getattr(document, 'corpus_id', None)
+                            or (
+                                self.allowed_corpus_ids is not None
+                                and document.corpus_id not in self.allowed_corpus_ids
+                            )
+                        ):
+                            raise ValueError(
+                                'sample source document is no longer valid for generation scope'
+                            )
+                        for reference in references_by_document[document_id]:
+                            if (
+                                reference.kind not in {'episode', 'document_chunk'}
+                                or reference in validated_references
+                            ):
+                                continue
+                            if not verified_stored_episode_reference_for_document(
+                                reference,
+                                document,
+                                graph_scope=graph_scope,
+                                allowed_corpus_ids=self.allowed_corpus_ids,
+                                strict_locators=True,
+                            ):
+                                raise ValueError(
+                                    'sample source evidence is no longer valid for generation scope'
+                                )
+                            validated_references.add(reference)
+                    finally:
+                        document = None
+                for sample in samples:
+                    source_references = {
+                        reference.source_id: reference
+                        for reference in sample.evidence
+                        if reference.kind == 'episode' and reference in validated_references
+                    }
+                    for edge in sample.evidence:
+                        if edge.kind != 'graph_edge' or edge.document_id is None:
+                            continue
+                        linked_sources = [
+                            source_references.get(source_id)
+                            for source_id in edge.episode_source_ids
+                        ]
+                        if (
+                            not edge.episode_source_ids
+                            or any(source is None for source in linked_sources)
+                            or not any(
+                                _graph_edge_matches_source(edge, source)
+                                for source in linked_sources
+                                if source is not None
+                            )
+                        ):
+                            raise ValueError(
+                                'sample source evidence is no longer valid for generation scope'
+                            )
 
         return before_persist
 
@@ -1911,12 +2076,27 @@ class GenerationService:
             }
             covered_goals = [goal for goal in goals if goal_evidence[goal]]
             goal_questions: dict[str, list[str]] = {}
-            accepted_questions: list[str] = []
             evidence_count = 0
             duplicate_counts = dict.fromkeys(goals, 0)
             supported_counts = dict.fromkeys(goals, 0)
             unsupported_counts = dict.fromkeys(goals, 0)
             covered_units_by_goal = {goal: set() for goal in goals}
+            question_call_counts = dict.fromkeys(goals, 0)
+            attempt_counts_by_goal = dict.fromkeys(goals, 0)
+            candidate_attempt_count = 0
+            attempt_limit = _candidate_attempt_limit(request)
+            goal_stop_reasons: dict[str, set[str]] = {goal: set() for goal in covered_goals}
+            prepared: list[DatasetSample] = []
+
+            def record_goal_stop(goal: str, reason: str) -> None:
+                goal_stop_reasons[goal].add(reason)
+
+            def aggregate_iteration_stop() -> str | None:
+                reasons = set().union(*goal_stop_reasons.values())
+                return next(
+                    (reason for reason in _ITERATION_STOP_PRECEDENCE if reason in reasons),
+                    None,
+                )
 
             def finalize_result(
                 *,
@@ -1951,6 +2131,17 @@ class GenerationService:
                             if not supported_counts[goal]
                             else 'covered'
                         ),
+                        generation_rounds=question_call_counts[goal],
+                        candidate_attempt_count=attempt_counts_by_goal[goal],
+                        coverage_threshold_met=(
+                            bool(goal_evidence[goal])
+                            and request.coverage_iteration is not None
+                            and _coverage_meets_threshold(
+                                len(covered_units_by_goal[goal]),
+                                len(goal_units[goal]),
+                                request.coverage_iteration.coverage_threshold,
+                            )
+                        ),
                     )
                     for goal in goals
                 ]
@@ -1959,12 +2150,31 @@ class GenerationService:
                     set().union(*covered_units_by_goal.values()) if covered_units_by_goal else set()
                 )
                 uncovered_unit_ids = sorted(set(candidate_units_by_id).difference(covered_unit_ids))
+                relation_type_coverage, source_coverage = _coverage_dimension_inventories(
+                    goals,
+                    goal_evidence,
+                    candidate_units_by_id,
+                    set(covered_unit_ids),
+                )
                 candidate_units = [
                     candidate_units_by_id[unit_id] for unit_id in sorted(candidate_units_by_id)
                 ]
                 if failure is None:
                     if stop_reason is None:
-                        if uncovered_goals:
+                        iteration_stop = (
+                            aggregate_iteration_stop()
+                            if request.coverage_iteration is not None
+                            else None
+                        )
+                        if any(item.status == 'no_evidence' for item in coverage):
+                            stop_reason = 'coverage_goals_unresolved'
+                        elif request.coverage_iteration is not None and all(
+                            item.coverage_threshold_met for item in coverage if item.matched
+                        ):
+                            stop_reason = 'coverage_threshold_met'
+                        elif request.coverage_iteration is not None and iteration_stop is not None:
+                            stop_reason = iteration_stop
+                        elif uncovered_goals:
                             stop_reason = 'coverage_goals_unresolved'
                         elif len(sample_ids) >= request.question_count:
                             stop_reason = 'question_budget_exhausted'
@@ -1972,11 +2182,24 @@ class GenerationService:
                             stop_reason = 'evidence_or_quality_filters'
                         else:
                             stop_reason = 'model_returned_fewer_questions'
+                    iteration_note = (
+                        'Bounded coverage iteration: '
+                        f'{sum(question_call_counts.values())} question-generation calls, '
+                        f'{candidate_attempt_count}/{attempt_limit} candidate attempts. '
+                        if request.coverage_iteration is not None
+                        else ''
+                    )
                     coverage_note = (
                         'Coverage reports configured-goal retrieval, duplicate questions, and '
                         'questions without supporting evidence. Candidate relationship units are '
                         'limited to verified edges returned by configured-goal retrieval, and '
                         'covered units require edge evidence on a persisted sample. '
+                        f'{iteration_note}'
+                        'Relation-type and source inventories are derived only from these '
+                        'candidate units (verified edge relation names and primary verified '
+                        'document IDs), bounded by the configured-goal candidate set; units '
+                        'without those identities are omitted, and neither inventory is '
+                        'exhaustive. '
                         f'Relationship units: {len(covered_unit_ids)}/'
                         f'{len(candidate_units)} covered. '
                         f'Stop reason: {stop_reason}. '
@@ -1996,7 +2219,8 @@ class GenerationService:
                         f'{error} {summary} '
                         f'Stop reason: {stop_reason}. '
                         'This report covers configured goals only and does not assert '
-                        'exhaustive graph coverage.'
+                        'exhaustive graph coverage. Relation-type and source inventories are '
+                        'limited to configured-goal candidate units and are not exhaustive.'
                     )
                 return GenerationResult(
                     task_id=task_id,
@@ -2014,8 +2238,14 @@ class GenerationService:
                     candidate_coverage_units=candidate_units,
                     covered_coverage_unit_ids=covered_unit_ids,
                     uncovered_coverage_unit_ids=uncovered_unit_ids,
+                    relation_type_coverage=relation_type_coverage,
+                    source_coverage=source_coverage,
                     coverage_scope='configured_goal_retrieval_results',
                     coverage_exhaustive=False,
+                    coverage_iteration=request.coverage_iteration,
+                    question_generation_call_count=sum(question_call_counts.values()),
+                    candidate_attempt_count=candidate_attempt_count,
+                    candidate_attempt_limit=attempt_limit,
                 )
 
             def failed_result(stop_reason: str, error: str, summary: str) -> GenerationResult:
@@ -2036,41 +2266,228 @@ class GenerationService:
                     summary='No questions were generated and no samples were stored.',
                 )
             budgets = _allocate_question_budget(request.question_count, covered_goals)
-            for goal in covered_goals:
-                self._check_cancelled()
-                budget = budgets[goal]
-                question_prompt = _question_prompt(
-                    scenario_context,
-                    [goal],
-                    budget,
-                    goal_evidence[goal],
+            policy = request.coverage_iteration
+            max_rounds = policy.max_rounds_per_goal if policy is not None else 1
+            pending_questions: dict[str, list[_QueuedQuestion]] = {
+                goal: [] for goal in covered_goals
+            }
+
+            def goal_threshold_met(goal: str) -> bool:
+                return policy is not None and _coverage_meets_threshold(
+                    len(covered_units_by_goal[goal]),
+                    len(goal_units[goal]),
+                    policy.coverage_threshold,
                 )
-                questions = _parse_questions(await self.llm_call(question_prompt))
+
+            def uncovered_goal_evidence(
+                goal: str,
+            ) -> tuple[list[EvidenceRef], list[CoverageUnit]]:
+                """Return verified refs and units not yet covered by admitted samples.
+
+                Only uncovered relation units are targeted, but every target
+                edge keeps all of its verified source episodes. Sample access,
+                review, and export verify each edge against the episode
+                references carried by the sample, so an edge without them is
+                unusable even when its own relation reference is present.
+                References keep the canonical goal-retrieval order, and
+                unrelated references (covered edges and their episodes) are
+                omitted.
+                """
+
+                units = [
+                    unit
+                    for unit in goal_units[goal]
+                    if unit.unit_id not in covered_units_by_goal[goal]
+                ]
+                if not units:
+                    return [], []
+                uncovered_edge_ids = {unit.source_id for unit in units}
+                linked_episode_ids = {
+                    episode_id
+                    for reference in goal_evidence[goal]
+                    if reference.kind == 'graph_edge' and reference.source_id in uncovered_edge_ids
+                    for episode_id in reference.episode_source_ids
+                }
+                references = [
+                    reference
+                    for reference in goal_evidence[goal]
+                    if (
+                        reference.kind == 'graph_edge' and reference.source_id in uncovered_edge_ids
+                    )
+                    or (reference.kind == 'episode' and reference.source_id in linked_episode_ids)
+                ]
+                return references, units
+
+            async def fill_goal_questions(goal: str, *, attempt_cap: int | None = None) -> None:
+                """Make one bounded provider call and queue its admitted candidates.
+
+                The call asks for at most the goal's remaining admitted budget,
+                the remaining question budget, and the remaining candidate
+                attempt budget, so refills cannot exceed any of those bounds.
+
+                With a configured policy, every raw entry inside that request
+                bound is charged to the attempt budget before blank, invalid,
+                duplicate, or later support filtering, and entries beyond the
+                bound are neither charged nor remembered. Without a policy the
+                historical parser, near-duplicate transitions, and admitted
+                prefix memory are preserved.
+
+                The percentage tracks goals with a completed first call. The
+                worker counts completed provider calls so refills at the
+                same percentage still advance the idle deadline.
+                """
+
+                nonlocal candidate_attempt_count
                 self._check_cancelled()
-                unique_questions, duplicate_count = question_deduplicator.deduplicate(questions)
-                goal_questions[goal] = unique_questions[:budget]
-                accepted_questions.extend(goal_questions[goal])
-                question_deduplicator.remember(goal_questions[goal])
-                duplicate_counts[goal] = duplicate_count
+                remaining_goal = budgets[goal] - supported_counts[goal]
+                remaining_global = request.question_count - len(prepared)
+                attempt_room = attempt_limit - candidate_attempt_count
+                if attempt_cap is not None:
+                    attempt_room = min(attempt_room, attempt_cap)
+                if remaining_goal <= 0 or remaining_global <= 0 or attempt_room <= 0:
+                    return
+                ask = min(remaining_goal, remaining_global, attempt_room)
+                refill = policy is not None and question_call_counts[goal] > 0
+                if refill:
+                    uncovered_references, uncovered_units = uncovered_goal_evidence(goal)
+                    prompt_version = QUESTION_REFILL_PROMPT_VERSION
+                    question_evidence = uncovered_references or goal_evidence[goal]
+                    question_prompt = _question_refill_prompt(
+                        scenario_context,
+                        goal,
+                        ask,
+                        question_evidence,
+                        uncovered_units,
+                    )
+                else:
+                    prompt_version = QUESTION_PROMPT_VERSION
+                    question_evidence = goal_evidence[goal]
+                    question_prompt = _question_prompt(
+                        scenario_context,
+                        [goal],
+                        ask,
+                        question_evidence,
+                    )
+                response = await self.llm_call(question_prompt)
+                self._check_cancelled()
+                question_call_counts[goal] += 1
+                if policy is not None:
+                    inspected = _parse_question_entries(response)[:ask]
+                    attempt_counts_by_goal[goal] += len(inspected)
+                    candidate_attempt_count += len(inspected)
+                    text_entries = [
+                        entry.strip()
+                        for entry in inspected
+                        if isinstance(entry, str) and entry.strip()
+                    ]
+                    admitted, duplicate_count = question_deduplicator.deduplicate(text_entries)
+                    duplicate_counts[goal] += duplicate_count
+                    question_deduplicator.remember(admitted)
+                    candidate_budget = ask
+                else:
+                    questions = _parse_questions(response)
+                    unique_questions, duplicate_count = question_deduplicator.deduplicate(questions)
+                    duplicate_counts[goal] += duplicate_count
+                    admitted = unique_questions[:ask]
+                    question_deduplicator.remember(admitted)
+                    attempt_counts_by_goal[goal] += len(admitted)
+                    candidate_attempt_count += len(admitted)
+                    candidate_budget = budgets[goal]
+                queued = [
+                    _QueuedQuestion(
+                        question=question,
+                        evidence=question_evidence,
+                        prompt_version=prompt_version,
+                        budget=candidate_budget,
+                    )
+                    for question in admitted
+                ]
+                if queued:
+                    goal_questions[goal] = [
+                        *goal_questions.get(goal, []),
+                        *(item.question for item in queued),
+                    ]
+                    pending_questions[goal].extend(queued)
+                completed_goals = sum(count > 0 for count in question_call_counts.values())
                 self._progress(
                     'generating_questions',
-                    min(34, 10 + int(24 * len(goal_questions) / max(1, len(covered_goals)))),
-                    {'completed_goals': len(goal_questions), 'total_goals': len(covered_goals)},
+                    min(
+                        34,
+                        10 + int(24 * completed_goals / max(1, len(covered_goals))),
+                    ),
+                    {
+                        'completed_goals': completed_goals,
+                        'total_goals': len(covered_goals),
+                        'question_generation_calls': sum(question_call_counts.values()),
+                    },
                 )
-            if not accepted_questions:
-                return failed_result(
-                    stop_reason='no_usable_questions',
-                    error='No usable questions were generated for any matched coverage goal.',
-                    summary='No samples were stored.',
+
+            async def iter_goal_questions(goal: str) -> AsyncIterator[_QueuedQuestion]:
+                """Drain queued candidates and refill coverage gaps within bounds.
+
+                The first call for every goal is made before any sample is
+                admitted, preserving the historical one-pass provider order.
+                Later refills happen only for an opt-in policy, after the
+                previous candidates were checked against answer evidence.
+                """
+
+                while True:
+                    while pending_questions[goal]:
+                        yield pending_questions[goal].pop(0)
+                    if supported_counts[goal] >= budgets[goal]:
+                        if policy is not None:
+                            if not goal_threshold_met(goal) and any(
+                                unit.unit_id not in covered_units_by_goal[goal]
+                                for unit in goal_units[goal]
+                            ):
+                                record_goal_stop(goal, 'goal_question_budget_exhausted')
+                            if len(prepared) >= request.question_count:
+                                record_goal_stop(goal, 'question_budget_exhausted')
+                        return
+                    if len(prepared) >= request.question_count:
+                        if policy is not None:
+                            record_goal_stop(goal, 'question_budget_exhausted')
+                        return
+                    if goal_threshold_met(goal):
+                        return
+                    if question_call_counts[goal] >= max_rounds:
+                        if policy is not None:
+                            record_goal_stop(goal, 'retry_budget_exhausted')
+                        return
+                    if attempt_limit - candidate_attempt_count <= 0:
+                        if policy is not None:
+                            record_goal_stop(goal, 'candidate_attempt_budget_exhausted')
+                        return
+                    calls_before = question_call_counts[goal]
+                    await fill_goal_questions(goal)
+                    if question_call_counts[goal] == calls_before:
+                        return
+
+            # Spread the first attempts across matched goals instead of letting
+            # the first goal consume a narrow global attempt bound. Allocation
+            # is deterministic: when the bound is smaller than the goal count,
+            # the leading goals receive one attempt each and the rest none.
+            initial_attempt_shares = (
+                _allocate_question_budget(attempt_limit, covered_goals)
+                if policy is not None
+                else None
+            )
+            for goal in covered_goals:
+                self._check_cancelled()
+                await fill_goal_questions(
+                    goal,
+                    attempt_cap=(
+                        initial_attempt_shares[goal] if initial_attempt_shares is not None else None
+                    ),
                 )
             next_status = (
                 TaskStatus.THINK_GENERATION
                 if request.include_think
                 else TaskStatus.ANSWER_GENERATION
             )
-            self.business_repository.update_task(task.task_id, next_status, 35)
+            if any(goal_questions.values()):
+                self.business_repository.update_task(task.task_id, next_status, 35)
 
-            prepared: list[DatasetSample] = []
             stage_parameters = self.generation_parameters.model_dump(mode='json')
             think_template: str | None = None
             think_template_version: str | None = None
@@ -2082,9 +2499,10 @@ class GenerationService:
                 f'{request.answer_template_version}.{_content_digest(request.answer_template)}'
             )
             for goal in covered_goals:
-                for question in goal_questions[goal]:
+                async for queued_question in iter_goal_questions(goal):
                     self._check_cancelled()
-                    question_evidence = goal_evidence[goal]
+                    question = queued_question.question
+                    question_evidence = queued_question.evidence
                     answer_evidence = await self._retrieve(scope, question, limit=12)
                     if not answer_evidence:
                         unsupported_counts[goal] += 1
@@ -2135,22 +2553,22 @@ class GenerationService:
                     covered_units_by_goal[goal].update(
                         candidate_unit_ids.intersection(sample_unit_ids)
                     )
-                    prompt_version = f'{QUESTION_PROMPT_VERSION};'
+                    prompt_version = f'{queued_question.prompt_version};'
                     generation_stages: dict[
                         Literal['question', 'think', 'answer'], GenerationStageProvenance
                     ] = {
                         'question': GenerationStageProvenance(
                             model_id=self.model_id,
-                            prompt_version=QUESTION_PROMPT_VERSION,
+                            prompt_version=queued_question.prompt_version,
                             parameters=dict(stage_parameters),
                         )
                     }
                     stage_sources: dict[str, dict[str, Any]] = {
                         'question': _stage_source_record(
                             question_evidence,
-                            prompt_version=QUESTION_PROMPT_VERSION,
+                            prompt_version=queued_question.prompt_version,
                             goal=goal,
-                            budget=budgets[goal],
+                            budget=queued_question.budget,
                         )
                     }
                     if request.include_think:
@@ -2238,7 +2656,18 @@ class GenerationService:
                             'target_samples': request.question_count,
                         },
                     )
+                    # The configured threshold stops this goal's batch as soon
+                    # as admitted samples satisfy it; unprocessed queued
+                    # candidates are dropped instead of forcing more calls.
+                    if goal_threshold_met(goal):
+                        break
 
+            if not any(goal_questions.values()):
+                return failed_result(
+                    stop_reason='no_usable_questions',
+                    error='No usable questions were generated for any matched coverage goal.',
+                    summary='No samples were stored.',
+                )
             if not prepared:
                 return failed_result(
                     stop_reason='no_supported_samples',
@@ -2759,7 +3188,7 @@ def _iter_json_text(
                         True,
                     )
                 )
-            elif isinstance(item, (list, tuple)):
+            elif isinstance(item, list | tuple):
                 if not item:
                     yield '[]'
                     continue
@@ -2966,9 +3395,96 @@ def _question_prompt(
     )
 
 
+def _question_refill_prompt(
+    scenario: str,
+    coverage_goal: str,
+    question_count: int,
+    evidence: list[EvidenceRef],
+    uncovered_units: list[CoverageUnit],
+) -> str:
+    """Ask a bounded refill round to target uncovered verified relation units."""
+
+    return (
+        '仅依据提供的场景信息和图谱证据，为当前覆盖目标补充生成训练样本问题。不要给出计划答案。'
+        '将结果输出为 JSON 数组，每项为一个 question 字符串。问题必须可由证据解释。'
+        '这是有界补充轮次：只针对下列尚未覆盖的关系单元，生成与已覆盖内容不同的问题。\n'
+        f'目标数量：{question_count}\n'
+        f'覆盖目标：{json.dumps([coverage_goal], ensure_ascii=False)}\n'
+        f'未覆盖关系单元：'
+        f'{json.dumps([unit.label for unit in uncovered_units], ensure_ascii=False)}\n'
+        f'场景信息：{scenario}\n证据：{_evidence_context(evidence)}'
+    )
+
+
 def _allocate_question_budget(question_count: int, goals: list[str]) -> dict[str, int]:
     base, remainder = divmod(question_count, len(goals))
     return {goal: base + int(index < remainder) for index, goal in enumerate(goals)}
+
+
+# Fixed precedence for aggregate iteration stop reasons. A reached question
+# budget describes a completed run first, then the hard provider bounds, and
+# finally a goal allocation that ran out while relation units stayed
+# uncovered. Per-goal reasons are recorded in a set, so this order, not goal
+# processing order, decides the reported aggregate.
+_ITERATION_STOP_PRECEDENCE = (
+    'question_budget_exhausted',
+    'candidate_attempt_budget_exhausted',
+    'retry_budget_exhausted',
+    'goal_question_budget_exhausted',
+)
+
+
+def _candidate_attempt_limit(request: GenerationRequest) -> int:
+    """Return the explicit candidate attempt bound for one generation run.
+
+    A policy without ``max_candidate_attempts`` is still bounded: every goal
+    round asks for at most the remaining admitted budget, so
+    ``question_count * max_rounds_per_goal`` is the natural ceiling. One-pass
+    requests without a policy are bounded by ``question_count`` alone.
+    """
+
+    policy = request.coverage_iteration
+    rounds = policy.max_rounds_per_goal if policy is not None else 1
+    derived = request.question_count * rounds
+    configured = policy.max_candidate_attempts if policy is not None else None
+    return min(configured, derived) if configured is not None else derived
+
+
+def _coverage_threshold_basis_points(threshold: float) -> int:
+    # Thresholds are compared at 1/10000 precision with integer arithmetic, so a
+    # ratio exactly on the configured threshold counts as met without float slop.
+    # The decimal spelling of the configured value is rounded half up once.
+    return int(
+        (Decimal(str(threshold)) * COVERAGE_THRESHOLD_SCALE).quantize(
+            Decimal(1), rounding=ROUND_HALF_UP
+        )
+    )
+
+
+def _coverage_meets_threshold(covered: int, candidates: int, threshold: float) -> bool:
+    if covered < 0 or candidates < 0:
+        raise ValueError('coverage counts must be non-negative')
+    if candidates == 0:
+        return threshold <= 0
+    return covered * COVERAGE_THRESHOLD_SCALE >= (
+        _coverage_threshold_basis_points(threshold) * candidates
+    )
+
+
+@dataclass(frozen=True)
+class _QueuedQuestion:
+    """One admitted question bound to the provider call that produced it.
+
+    ``evidence`` is the exact question-stage evidence sent to the provider,
+    ``prompt_version`` is the prompt that produced the question, and ``budget``
+    is that call's request bound: the historical goal budget for one-pass
+    requests, and the actual ask for bounded iteration rounds.
+    """
+
+    question: str
+    evidence: list[EvidenceRef]
+    prompt_version: str
+    budget: int
 
 
 @dataclass(frozen=True)
@@ -3180,7 +3696,85 @@ def _coverage_units(graph_scope: str, evidence: list[EvidenceRef]) -> list[Cover
     return [units[unit_id] for unit_id in sorted(units)]
 
 
-def _parse_questions(response: str) -> list[str]:
+def _coverage_dimension_inventories(
+    goals: list[str],
+    goal_evidence: dict[str, list[EvidenceRef]],
+    candidate_units_by_id: dict[str, CoverageUnit],
+    covered_unit_ids: set[str],
+) -> tuple[list[RelationTypeCoverage], list[SourceCoverage]]:
+    """Summarize only the existing authorized configured-goal candidate units.
+
+    Relation types come from verified edge ``relation_name`` values and sources
+    come from the primary verified ``document_id`` already present on candidate
+    evidence. Missing identities are omitted rather than inferred, and both
+    inventories are bounded by the existing candidate unit set.
+    """
+
+    metadata: dict[str, tuple[str | None, str | None]] = {}
+    for goal in goals:
+        for reference in goal_evidence[goal]:
+            if reference.kind != 'graph_edge':
+                continue
+            unit_id = f'graph_edge:{reference.source_id}'
+            if unit_id not in candidate_units_by_id:
+                continue
+            metadata[unit_id] = (reference.relation_name, reference.document_id)
+
+    relation_buckets: dict[str, set[str]] = {}
+    source_buckets: dict[str, set[str]] = {}
+    for unit_id in sorted(candidate_units_by_id):
+        relation_name, document_id = metadata.get(unit_id, (None, None))
+        if isinstance(relation_name, str) and relation_name.strip():
+            relation_buckets.setdefault(relation_name, set()).add(unit_id)
+        if isinstance(document_id, str) and document_id.strip():
+            source_buckets.setdefault(document_id, set()).add(unit_id)
+
+    def build_entries(
+        buckets: dict[str, set[str]],
+    ) -> list[tuple[str, list[str], list[str], list[str]]]:
+        entries: list[tuple[str, list[str], list[str], list[str]]] = []
+        for key in sorted(buckets):
+            candidate_ids = sorted(buckets[key])
+            covered_ids = sorted(set(candidate_ids).intersection(covered_unit_ids))
+            uncovered_ids = sorted(set(candidate_ids).difference(covered_unit_ids))
+            entries.append((key, candidate_ids, covered_ids, uncovered_ids))
+        return entries
+
+    relation_type_coverage = [
+        RelationTypeCoverage(
+            relation_type=key,
+            candidate_unit_ids=candidate_ids,
+            covered_unit_ids=covered_ids,
+            uncovered_unit_ids=uncovered_ids,
+            candidate_unit_count=len(candidate_ids),
+            covered_unit_count=len(covered_ids),
+            uncovered_unit_count=len(uncovered_ids),
+        )
+        for key, candidate_ids, covered_ids, uncovered_ids in build_entries(relation_buckets)
+    ]
+    source_coverage = [
+        SourceCoverage(
+            document_id=key,
+            candidate_unit_ids=candidate_ids,
+            covered_unit_ids=covered_ids,
+            uncovered_unit_ids=uncovered_ids,
+            candidate_unit_count=len(candidate_ids),
+            covered_unit_count=len(covered_ids),
+            uncovered_unit_count=len(uncovered_ids),
+        )
+        for key, candidate_ids, covered_ids, uncovered_ids in build_entries(source_buckets)
+    ]
+    return relation_type_coverage, source_coverage
+
+
+def _parse_question_entries(response: str) -> list[Any]:
+    """Return raw question entries without type validation or blank filtering.
+
+    The bounded iteration path charges every inspected entry to its attempt
+    budget before filtering, so blanks and non-text entries must stay visible.
+    Malformed JSON and non-array replies remain provider errors.
+    """
+
     content = response.strip()
     content = re.sub(r'^```(?:json)?\s*|\s*```$', '', content, flags=re.IGNORECASE)
     try:
@@ -3191,8 +3785,12 @@ def _parse_questions(response: str) -> list[str]:
         parsed = parsed.get('questions')
     if not isinstance(parsed, list):
         raise ValueError('question-generation model must return a JSON array of questions')
+    return parsed
+
+
+def _parse_questions(response: str) -> list[str]:
     questions: list[str] = []
-    for value in parsed:
+    for value in _parse_question_entries(response):
         if not isinstance(value, str):
             raise ValueError('question-generation model questions must be text')
         question = value.strip()

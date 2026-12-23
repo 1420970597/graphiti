@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 
@@ -37,6 +38,7 @@ from graph_service.config import get_settings
 GRAPH_SCOPE = 'public-books-graph'
 CORPUS_ID = 'public-books'
 ADMIN = BusinessPrincipal(subject='synthetic-admin', roles={BusinessRole.SYSTEM_ADMIN})
+DATA_ADMIN = BusinessPrincipal(subject='synthetic-data-admin', roles={BusinessRole.DATA_ADMIN})
 REVIEWER = BusinessPrincipal(subject='synthetic-reviewer', roles={BusinessRole.REVIEWER})
 
 
@@ -282,9 +284,12 @@ async def test_page_enrichment_empty_selection_covers_all_pages_while_active(
 @pytest.mark.asyncio
 async def test_queue_depth_endpoint_is_operator_only_and_aggregate(harness) -> None:
     harness.replace_queue(active_limit=5, actor_active_limit=2)
+    past = datetime(2000, 1, 1, tzinfo=UTC)
     harness.queue.enqueue(
-        'document_ingest', {'document_id': 'doc-1'}, quota_actor='synthetic-admin'
+        'document_ingest', {'document_id': 'doc-1'}, quota_actor='synthetic-admin', now=past
     )
+    claimed = harness.queue.claim_next('worker-1', lease_seconds=1, now=past)
+    assert claimed is not None
 
     response = await harness.client.get('/api/v1/jobs/queue-depth')
 
@@ -295,25 +300,58 @@ async def test_queue_depth_endpoint_is_operator_only_and_aggregate(harness) -> N
         'queued',
         'running',
         'retry_wait',
+        'oldest_claimable_waiting_age_seconds',
+        'expired_running_leases',
+        'unreconciled_terminal',
         'actor_active',
         'active_limit',
         'actor_active_limit',
     }
     assert body == {
         'active': 1,
-        'queued': 1,
-        'running': 0,
+        'queued': 0,
+        'running': 1,
         'retry_wait': 0,
+        'oldest_claimable_waiting_age_seconds': None,
+        'expired_running_leases': 1,
+        'unreconciled_terminal': 0,
         'actor_active': 1,
         'active_limit': 5,
         'actor_active_limit': 2,
     }
     assert 'synthetic-admin' not in response.text
     assert 'doc-1' not in response.text
+    assert str(claimed.job_id) not in response.text
 
     harness.set_principal(REVIEWER)
     forbidden = await harness.client.get('/api/v1/jobs/queue-depth')
     assert forbidden.status_code == 403, forbidden.text
+
+    app.dependency_overrides.pop(get_business_principal)
+    anonymous = await harness.client.get('/api/v1/jobs/queue-depth')
+    assert anonymous.status_code == 401, anonymous.text
+
+
+@pytest.mark.asyncio
+async def test_queue_depth_endpoint_allows_data_admin(harness) -> None:
+    harness.set_principal(DATA_ADMIN)
+
+    response = await harness.client.get('/api/v1/jobs/queue-depth')
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {
+        'active': 0,
+        'queued': 0,
+        'running': 0,
+        'retry_wait': 0,
+        'oldest_claimable_waiting_age_seconds': None,
+        'expired_running_leases': 0,
+        'unreconciled_terminal': 0,
+        'actor_active': 0,
+        'active_limit': None,
+        'actor_active_limit': None,
+    }
+    assert DATA_ADMIN.subject not in response.text
 
 
 @pytest.mark.asyncio

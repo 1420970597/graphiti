@@ -56,6 +56,7 @@ from graph_service.business.jobs_router import (
 from graph_service.business.jobs_router import (
     router as jobs_router,
 )
+from graph_service.business.model_admission import content_digest
 from graph_service.business.models import ScenarioTemplateCreate, TemplateStatus
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.router import (
@@ -1353,6 +1354,76 @@ async def test_sample_counts_and_page_bound_in_sql_without_hydrating_payloads(
 
 
 @pytest.mark.asyncio
+async def test_sample_page_review_tokens_are_strong_and_bound_the_batch_flow(
+    synthetic_api: SyntheticApi,
+) -> None:
+    visible_document = _save_document(synthetic_api.documents, document_id='token-visible-document')
+    other_corpus_document = _save_document(
+        synthetic_api.documents,
+        document_id='token-other-corpus-document',
+        corpus_id=CORPUS_B,
+    )
+    samples = DatasetSampleRepository(synthetic_api.repository)
+    needs_review = _sample(
+        sample_id='sample-token-review',
+        documents=[visible_document],
+        graph_scope=GRAPH_A,
+    ).model_copy(update={'status': DatasetStatus.NEEDS_REVIEW})
+    approved = _sample(
+        sample_id='sample-token-approved',
+        documents=[visible_document],
+        graph_scope=GRAPH_A,
+    )
+    hidden = _sample(
+        sample_id='sample-token-hidden',
+        documents=[other_corpus_document],
+        graph_scope=GRAPH_A,
+    ).model_copy(update={'status': DatasetStatus.NEEDS_REVIEW})
+    samples.create_many([needs_review, approved, hidden])
+
+    synthetic_api.as_principal(_restricted_principal(roles={BusinessRole.REVIEWER}))
+    page_response = await synthetic_api.client.get('/api/v1/samples/page', params={'limit': 10})
+
+    assert page_response.status_code == 200, page_response.text
+    page = page_response.json()
+    assert {item['sample_id'] for item in page['items']} == {
+        'sample-token-review',
+        'sample-token-approved',
+    }
+    token = content_digest(needs_review.model_dump(mode='json'))
+    assert page['review_tokens'] == {'sample-token-review': token}
+
+    # A read-only caller still sees approved history but never batch tokens.
+    synthetic_api.as_principal(_restricted_principal(roles={BusinessRole.READ_ONLY}))
+    read_only_page = await synthetic_api.client.get('/api/v1/samples/page', params={'limit': 10})
+    assert read_only_page.status_code == 200
+    assert [item['sample_id'] for item in read_only_page.json()['items']] == [
+        'sample-token-approved'
+    ]
+    assert read_only_page.json()['review_tokens'] == {}
+
+    # The page token is a usable strong precondition for the single-row review.
+    synthetic_api.as_principal(_restricted_principal(roles={BusinessRole.REVIEWER}))
+    review_url = '/api/v1/samples/sample-token-review/review'
+    approved_response = await synthetic_api.client.patch(
+        review_url,
+        headers={'If-Match': f'"{token}"'},
+        json={'status': 'approved'},
+    )
+    assert approved_response.status_code == 200, approved_response.text
+    assert approved_response.json()['status'] == 'approved'
+
+    stale_response = await synthetic_api.client.patch(
+        review_url,
+        headers={'If-Match': f'"{token}"'},
+        json={'status': 'rejected', 'reason': '重复提交'},
+    )
+    assert stale_response.status_code == 412
+    assert stale_response.json() == {'detail': 'dataset sample changed; reload before reviewing'}
+    assert samples.get('sample-token-review').status is DatasetStatus.APPROVED
+
+
+@pytest.mark.asyncio
 async def test_sample_counts_apply_correction_document_and_legacy_visibility(
     synthetic_api: SyntheticApi, monkeypatch
 ) -> None:
@@ -1738,6 +1809,136 @@ async def test_template_list_filters_counts_and_pages_before_hydration(
     assert [item['template_id'] for item in searched.json()['items']] == [
         str(templates[0].template_id)
     ]
+
+
+@pytest.mark.asyncio
+async def test_template_search_matches_name_or_description_literally(
+    synthetic_api: SyntheticApi,
+) -> None:
+    repository = synthetic_api.repository
+    named = repository.create_template(ScenarioTemplateCreate(name='Alpha named'))
+    described = repository.create_template(
+        ScenarioTemplateCreate(name='Bravo', description='Alpha 说明 100% a_b')
+    )
+    other = repository.create_template(
+        ScenarioTemplateCreate(name='Charlie', description='Unrelated axb')
+    )
+    for template in (named, described, other):
+        _publish(repository, template)
+    _set_updated_at(
+        repository,
+        {
+            str(named.template_id): '2026-01-01T00:00:00+00:00',
+            str(described.template_id): '2026-01-02T00:00:00+00:00',
+            str(other.template_id): '2026-01-03T00:00:00+00:00',
+        },
+    )
+
+    synthetic_api.as_principal(_restricted_principal())
+    matched = await synthetic_api.client.get(
+        '/api/v1/scenarios/templates', params={'search': 'alpha'}
+    )
+    assert matched.status_code == 200, matched.text
+    assert matched.json()['total'] == 2
+    assert [item['template_id'] for item in matched.json()['items']] == [
+        str(described.template_id),
+        str(named.template_id),
+    ]
+
+    first = await synthetic_api.client.get(
+        '/api/v1/scenarios/templates', params={'search': 'alpha', 'limit': 1}
+    )
+    second = await synthetic_api.client.get(
+        '/api/v1/scenarios/templates', params={'search': 'alpha', 'limit': 1, 'offset': 1}
+    )
+    assert first.status_code == 200, first.text
+    assert second.status_code == 200, second.text
+    assert first.json()['total'] == second.json()['total'] == 2
+    assert [item['template_id'] for item in first.json()['items']] == [str(described.template_id)]
+    assert [item['template_id'] for item in second.json()['items']] == [str(named.template_id)]
+
+    chinese = await synthetic_api.client.get(
+        '/api/v1/scenarios/templates', params={'search': '说明'}
+    )
+    assert chinese.status_code == 200, chinese.text
+    assert [item['template_id'] for item in chinese.json()['items']] == [str(described.template_id)]
+
+    # SQL wildcard characters stay literal substrings, not LIKE patterns.
+    percent = await synthetic_api.client.get('/api/v1/scenarios/templates', params={'search': '%'})
+    underscore = await synthetic_api.client.get(
+        '/api/v1/scenarios/templates', params={'search': 'a_b'}
+    )
+    assert percent.status_code == 200, percent.text
+    assert underscore.status_code == 200, underscore.text
+    assert [item['template_id'] for item in percent.json()['items']] == [str(described.template_id)]
+    assert [item['template_id'] for item in underscore.json()['items']] == [
+        str(described.template_id)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_template_search_excludes_hidden_templates_and_returns_each_match_once(
+    synthetic_api: SyntheticApi,
+) -> None:
+    repository = synthetic_api.repository
+    published = repository.create_template(
+        ScenarioTemplateCreate(name='Shared keyword', description='Shared keyword evidence')
+    )
+    _publish(repository, published)
+    draft = repository.create_template(ScenarioTemplateCreate(name='Shared keyword draft'))
+    in_review = repository.create_template(
+        ScenarioTemplateCreate(name='Review template', description='Shared keyword review')
+    )
+    repository.submit_template_for_review(
+        in_review.template_id, in_review.version, actor='synthetic-admin'
+    )
+    _set_updated_at(
+        repository,
+        {
+            str(published.template_id): '2026-01-01T00:00:00+00:00',
+            str(draft.template_id): '2026-01-02T00:00:00+00:00',
+            str(in_review.template_id): '2026-01-03T00:00:00+00:00',
+        },
+    )
+
+    synthetic_api.as_principal(_restricted_principal())
+    preparer = await synthetic_api.client.get(
+        '/api/v1/scenarios/templates', params={'search': 'shared keyword'}
+    )
+    assert preparer.status_code == 200, preparer.text
+    assert preparer.json()['total'] == 1
+    assert [item['template_id'] for item in preparer.json()['items']] == [
+        str(published.template_id)
+    ]
+
+    hidden_status = await synthetic_api.client.get(
+        '/api/v1/scenarios/templates',
+        params={'search': 'shared keyword', 'status': 'draft'},
+    )
+    assert hidden_status.status_code == 200, hidden_status.text
+    assert hidden_status.json() == {'items': [], 'total': 0}
+
+    synthetic_api.as_principal(_restricted_principal(roles={BusinessRole.REVIEWER}))
+    reviewer = await synthetic_api.client.get(
+        '/api/v1/scenarios/templates',
+        params={'search': 'shared keyword', 'status': 'in_review'},
+    )
+    assert reviewer.status_code == 200, reviewer.text
+    assert reviewer.json()['total'] == 1
+    assert [item['template_id'] for item in reviewer.json()['items']] == [
+        str(in_review.template_id)
+    ]
+
+    synthetic_api.as_principal(
+        BusinessPrincipal(subject='synthetic-admin', roles={BusinessRole.SYSTEM_ADMIN})
+    )
+    draft_only = await synthetic_api.client.get(
+        '/api/v1/scenarios/templates',
+        params={'search': 'shared keyword', 'status': 'draft'},
+    )
+    assert draft_only.status_code == 200, draft_only.text
+    assert draft_only.json()['total'] == 1
+    assert [item['template_id'] for item in draft_only.json()['items']] == [str(draft.template_id)]
 
 
 @pytest.mark.asyncio

@@ -37,6 +37,12 @@ from graph_service.business.request_body_limit import BusinessRequestBodyLimitMi
 from graph_service.business.request_limits import BUSINESS_REQUEST_LIMIT_ERROR_TYPE
 from graph_service.business.router import get_business_repository
 from graph_service.business.router import router as business_router
+from graph_service.business.source_deletion import ensure_source_deletion_schema
+from graph_service.business.source_deletion_router import (
+    INVALID_DELETION_REQUEST_DETAIL,
+    is_document_deletion_request_path,
+)
+from graph_service.business.source_deletion_router import router as source_deletion_router
 from graph_service.business.source_policy import ensure_source_policy_schema
 from graph_service.business.source_policy import router as source_policy_router
 from graph_service.config import get_settings
@@ -84,6 +90,7 @@ async def lifespan(_: FastAPI):
     get_document_store()
     repository = get_business_repository()
     ensure_source_policy_schema(repository)
+    ensure_source_deletion_schema(repository)
     DatasetExportRepository(repository).purge_expired()
     await initialize_graphiti(get_settings())
     cleanup_task = asyncio.create_task(_export_expiry_cleanup_loop(repository))
@@ -110,6 +117,7 @@ app.include_router(generation_router)
 app.include_router(jobs_router)
 app.include_router(graph_router)
 app.include_router(source_policy_router)
+app.include_router(source_deletion_router)
 
 # The body limit is registered before the audit middleware so the audit (and
 # the framework's body parsing inside it) wraps it: an oversized body then
@@ -136,12 +144,20 @@ async def bounded_business_validation_error(
     Unicode, undecodable JSON) gets one fixed message. Pydantic's ``loc``,
     ``input`` and ``ctx`` are never read for it - a lone surrogate in ``input``
     would otherwise crash the default response encoder.
+
+    The document deletion intake POST is bounded the same way: its rejected
+    reason or body is never echoed, so one fixed detail is returned.
     """
 
     if request.method == 'POST' and request.url.path == PASSWORD_CHANGE_PATH:
         return JSONResponse(
             status_code=422,
             content={'detail': INVALID_PASSWORD_CHANGE_DETAIL},
+        )
+    if request.method == 'POST' and is_document_deletion_request_path(request.url.path):
+        return JSONResponse(
+            status_code=422,
+            content={'detail': INVALID_DELETION_REQUEST_DETAIL},
         )
     errors = exc.errors()
     if not any(error.get('type') == BUSINESS_REQUEST_LIMIT_ERROR_TYPE for error in errors):

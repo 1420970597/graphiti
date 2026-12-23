@@ -85,6 +85,7 @@ test('role capabilities exactly match document, scoring, review, and export rout
     exportPreview: false,
     exportDownload: false,
     exportRevoke: false,
+    deletionRequest: false,
     systemSettings: false,
   })
 
@@ -107,6 +108,7 @@ test('role capabilities exactly match document, scoring, review, and export rout
     assert.equal(capabilities.graphReview, false)
     assert.equal(capabilities.graphProfileWrites, false)
     assert.equal(capabilities.exportRevoke, false)
+    assert.equal(capabilities.deletionRequest, false)
     assert.equal(capabilities.systemSettings, false)
   }
 
@@ -117,6 +119,7 @@ test('role capabilities exactly match document, scoring, review, and export rout
     assert.equal(capabilities.exportPreview, true)
     assert.equal(capabilities.exportDownload, true)
     assert.equal(capabilities.exportRevoke, true)
+    assert.equal(capabilities.deletionRequest, true)
     assert.equal(capabilities.sampleReview, true)
     assert.equal(capabilities.graphReview, true)
     assert.equal(capabilities.graphProfileWrites, true)
@@ -145,6 +148,11 @@ test('approval defaults to no DPO pair and only submits an explicit distinct cho
 
   assert.deepEqual(buildSampleReviewUpdate({
     status: 'approved', reason: '', chosen: '', rejected: '', completions,
+  }), { status: 'approved' })
+  // A non-DPO approval ignores the reason server-side, so the client must not
+  // send one and imply an audit record that is never stored.
+  assert.deepEqual(buildSampleReviewUpdate({
+    status: 'approved', reason: 'not stored', chosen: '', rejected: '', completions,
   }), { status: 'approved' })
   assert.throws(() => buildSampleReviewUpdate({
     status: 'approved', reason: '', chosen: 'candidate-a', rejected: '', completions,
