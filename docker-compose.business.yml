@@ -180,7 +180,10 @@ services:
       context: frontend
       dockerfile: Dockerfile
     ports:
-      - "0.0.0.0:${BUSINESS_WEB_PORT:-8080}:8080"
+      # Host interface for the web UI. The default exposes every interface;
+      # set BUSINESS_WEB_BIND=127.0.0.1 to keep the plaintext HTTP port on the
+      # loopback address behind a same-host TLS reverse proxy.
+      - "${BUSINESS_WEB_BIND:-0.0.0.0}:${BUSINESS_WEB_PORT:-8080}:8080"
     depends_on:
       business-api:
         condition: service_healthy

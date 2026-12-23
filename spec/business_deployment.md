@@ -67,7 +67,7 @@ docker compose -p graphiti-business --env-file "$HOME/.config/graphiti/.env.busi
 - `GRAPHITI_NEO4J_FULLTEXT_CANDIDATE_LIMIT` 同时转发给 `business-api` 与 `business-worker`，限制 Neo4j 全文索引每次查询返回的候选命中数。留空（默认）不设索引级上限，保留精确的过滤后召回与排序；设置为 1–2,147,483,646 的整数可约束热词查询，但过滤器会淘汰高分候选，过小的上限可能隐藏本应返回的结果。建议至少取所服务的最大搜索 limit 的两倍；语义、基准与无效值告警见 `docs/neo4j-fulltext-candidate-limit.md`。
 - `BUSINESS_NEO4J_HEAP_SIZE`（默认 `2G`）、`BUSINESS_NEO4J_PAGE_CACHE_SIZE`（默认 `512M`）、`BUSINESS_NEO4J_GC_LOG_MAX_SIZE`（默认 `20M`）与 `BUSINESS_NEO4J_GC_LOG_KEEP_NUMBER`（默认 `5`）只由 `neo4j` 服务读取，分别映射到 JVM heap 初始/最大值、page cache 和 GC 日志轮转。内存默认值对应 4 GiB 限额的官方建议；覆盖时保持 heap + page cache 不超过 3G，并重建 `neo4j` 服务。日志保留与卷的运维契约见“运行身份、持久卷属主与资源上限”。
 - `LLM_BASE_URL`、`LLM_MODEL_ID`、`EMBEDDING_MODEL_ID`、`EMBEDDING_API_KEY`、`EMBEDDING_BASE_URL`、`EMBEDDING_DIM`（默认 4096）与 `GRAPHITI_EMBEDDING_MODEL` 用于选择模型端点和模型；`EMBEDDING_MODEL_ID` 留空时使用缓存于 `/data/models` 的本地 FastEmbed 模型，设置外部嵌入模型时必须同时提供 `EMBEDDING_API_KEY` 与 `EMBEDDING_BASE_URL`。
-- `BUSINESS_WEB_PORT`（默认 8080）仅改变宿主机到 web 容器 8080 监听端口的映射；`NEO4J_USER` 默认 `neo4j`；`VCS_REF` 为可选镜像构建元数据和回退值。
+- `BUSINESS_WEB_BIND`（未设置时默认 `0.0.0.0`）与 `BUSINESS_WEB_PORT`（默认 8080）分别选择宿主机映射到 web 容器 8080 监听端口的绑定地址和端口；`.env.business.example` 设为 `127.0.0.1` 仅供本机访问，应由同机 TLS 反向代理转发，只有在宿主机防火墙保护的授权网络中才应改为 `0.0.0.0` 或具体接口地址。`NEO4J_USER` 默认 `neo4j`；`VCS_REF` 为可选镜像构建元数据和回退值。
 
 Compose 固定 `/data` 业务数据库与文档路径、`GRAPHITI_TELEMETRY_ENABLED=false` 和 `BUSINESS_TRUST_PROXY_HEADERS=true`（只表示信任前端覆盖后的单一 `X-Real-IP`，不表示信任任意客户端转发头；外层代理信任另见“外层 TLS 代理与真实客户端地址”）；未由 `docker-compose.business.yml` 转发的设置（例如服务端会话 TTL）保持代码内置默认值。
 
@@ -89,7 +89,7 @@ Compose 固定 `/data` 业务数据库与文档路径、`GRAPHITI_TELEMETRY_ENAB
 
 新部署统一使用显式独立项目 `-p graphiti-business` 与上述仓库外受保护 env 文件。已有部署升级必须沿用其现有项目名和卷，不能盲目换名、重建或删卷，也不能与开发或参考栈共用项目名；旧部署若仍与开发或参考栈同名，应先备份并规划隔离迁移，不要直接切换项目名或删除数据卷。
 
-前端默认绑定 `0.0.0.0:8080`，可通过 Docker 主机地址访问。web 容器对 SPA、静态资源、API 与错误响应统一发送 CSP、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer` 与 Permissions-Policy；纯 HTTP 监听不发送 HSTS（浏览器在 HTTP 上会忽略），若部署在反向代理后面，应由外层 TLS 代理终止 HTTPS、补充 HSTS 并限制访问来源（真实客户端地址的可信传递见“外层 TLS 代理与真实客户端地址”）；也应通过宿主机防火墙限制未授权网络。API 不发布宿主机端口，Neo4j 只加入内部 `graph` 网络，业务 SQLite 文件和 PDF 文件保存在 `business_data` 卷中，Neo4j 持久数据保存在 `neo4j_data` 卷中，Neo4j 运行日志保存在独立的 `neo4j_logs` 卷中。
+前端宿主端口在 `BUSINESS_WEB_BIND` 未设置时默认绑定 `0.0.0.0:8080`，可通过 Docker 主机地址访问；`.env.business.example` 将 `BUSINESS_WEB_BIND` 设为 `127.0.0.1`，只监听回环地址。仅本机访问时应由同机 TLS 反向代理终止 HTTPS 并转发到 `127.0.0.1:8080`，不要把明文 HTTP 暴露到其他主机；需要从其他主机直接访问时，才显式设置 `0.0.0.0` 或具体接口地址，并用宿主机防火墙限制授权网络。web 容器对 SPA、静态资源、API 与错误响应统一发送 CSP、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer` 与 Permissions-Policy；纯 HTTP 监听不发送 HSTS（浏览器在 HTTP 上会忽略），若部署在反向代理后面，应由外层 TLS 代理终止 HTTPS、补充 HSTS 并限制访问来源（真实客户端地址的可信传递见“外层 TLS 代理与真实客户端地址”）；也应通过宿主机防火墙限制未授权网络。API 不发布宿主机端口，Neo4j 只加入内部 `graph` 网络，业务 SQLite 文件和 PDF 文件保存在 `business_data` 卷中，Neo4j 持久数据保存在 `neo4j_data` 卷中，Neo4j 运行日志保存在独立的 `neo4j_logs` 卷中。
 
 部署环境必须把 `BUSINESS_CODE_VERSION` 设置为本次实际发布版本或源码提交修订号，不要保留示例中的空值或填写 `unknown`。生产 `business-api` 与 `business-worker` 共享 `graphiti-business-backend:local` 镜像引用以及相同的显式 `build` 契约（仓库根目录 context、`server/Dockerfile.business`、相同的 `VCS_REF` 构建参数）。Compose 将部署环境中的 `VCS_REF` 仅作为构建参数传入；`Dockerfile.business` 将其写入镜像内置 `ENV VCS_REF` 以及 OCI 标签 `org.opencontainers.image.revision`。该标签只反映构建时提供的修订字符串，不是对镜像内源码或构建来源的已验证证明。运行时非空且非 `unknown` 的 `BUSINESS_CODE_VERSION` 优先；只有其未设置或为空时，应用才回退读取镜像内置的 `VCS_REF`（Compose 不把 `VCS_REF` 注入运行时环境）。缺失、空值或 `unknown` 不会阻止 API/worker 启动，导出预览（`POST /api/v1/datasets/export/preview`）仍可返回结果并在 `warnings` 中提示 `production code version must be explicitly configured and cannot be unknown`；但正式导出（`POST /api/v1/datasets/export`）会以 HTTP 422 拒绝，不会生成 manifest 或下载文件。只有设置为非空且非 `unknown` 的实际版本后，manifest 才会记录该代码版本并允许正式导出。开发 Compose 默认注入 `development` 仅用于本地开发，不能作为生产版本。
 
@@ -295,7 +295,7 @@ compose() {
    compose up --build -d --wait
    ```
    已有用户数据库在两项成对配置时忽略这两个值；空用户数据库仅在用户表为空时创建首个 `system_admin`。
-2. 通过 `http://<host-address>:${BUSINESS_WEB_PORT:-8080}/` 用该账号登录，确认能打开“系统设置 → 用户与角色”，或持 bearer 会话调用 `GET /api/v1/me` 与（仅 `system_admin`）`GET /api/v1/users` 核对角色和管理员记录。
+2. 通过 `http://<绑定地址>:${BUSINESS_WEB_PORT:-8080}/`（示例 env 为 `127.0.0.1`；经反向代理时使用其 HTTPS 地址）用该账号登录，确认能打开“系统设置 → 用户与角色”，或持 bearer 会话调用 `GET /api/v1/me` 与（仅 `system_admin`）`GET /api/v1/users` 核对角色和管理员记录。
 3. 确认管理员已创建并可登录后，编辑 `$BUSINESS_ENV`，同时清空 `BUSINESS_AUTH_BOOTSTRAP_USERNAME` 和 `BUSINESS_AUTH_BOOTSTRAP_PASSWORD`（不要只清空一个），然后重建 API 并检查：
    ```sh
    compose up -d --wait
