@@ -36,6 +36,7 @@ EMBEDDING_DIM=4096
 GRAPHITI_EMBEDDING_MODEL=ci-$$-embedding
 NEO4J_USER=neo4j
 NEO4J_PASSWORD='ci-$-neo4j # pass'
+GRAPHITI_NEO4J_FULLTEXT_CANDIDATE_LIMIT=5000
 BUSINESS_AUTH_BOOTSTRAP_USERNAME="ci-\$-admin # x"
 BUSINESS_AUTH_BOOTSTRAP_PASSWORD='ci-$-bootstrap # pass'
 BUSINESS_GRAPH_INGESTION_STATE_PATH=
@@ -76,6 +77,8 @@ count_config "$work/business.json" 1 '"BUSINESS_MODEL_CALL_ACTOR_WINDOW_SECONDS"
 count_config "$work/business.json" 1 '"BUSINESS_AUDIT_READ_SAMPLE_RATE": "1.0"'
 count_config "$work/business.json" 1 '"NEO4J_AUTH": "neo4j/ci-$$-neo4j # pass"'
 count_config "$work/business.json" 2 '"GRAPHITI_TELEMETRY_ENABLED": "false"'
+# The opt-in Neo4j fulltext cap reaches both API and worker; unset stays empty.
+count_config "$work/business.json" 2 '"GRAPHITI_NEO4J_FULLTEXT_CANDIDATE_LIMIT": "5000"'
 # API and worker keep sharing one backend image and one persistent /data volume.
 count_config "$work/business.json" 2 '"image": "graphiti-business-backend:local"'
 count_config "$work/business.json" 2 '"source": "business_data"'
@@ -109,11 +112,13 @@ count_config "$work/business.json" 1 '"pids": 2048'
 env -i PATH="$PATH" HOME="${HOME:-/tmp}" \
   LLM_API_KEY='shell$value # x' \
   NEO4J_PASSWORD='shell$$value # y' \
+  GRAPHITI_NEO4J_FULLTEXT_CANDIDATE_LIMIT=2500 \
   BUSINESS_AUDIT_READ_SAMPLE_RATE=0 \
   docker compose -p graphiti-business-shell-check --env-file "$work/business.env" \
     -f docker-compose.business.yml config --format json > "$work/shell.json"
 count_config "$work/shell.json" 2 '"LLM_API_KEY": "shell$$value # x"'
 count_config "$work/shell.json" 2 '"NEO4J_PASSWORD": "shell$$$$value # y"'
+count_config "$work/shell.json" 2 '"GRAPHITI_NEO4J_FULLTEXT_CANDIDATE_LIMIT": "2500"'
 # An explicit 0 skips eligible read audits on the API's allowlisted endpoint.
 # The unset default above keeps full audit coverage.
 count_config "$work/shell.json" 1 '"BUSINESS_AUDIT_READ_SAMPLE_RATE": "0"'
@@ -129,6 +134,7 @@ grep -q '^BUSINESS_GRAPH_INGESTION_WINDOW=4$' .env.business.example
 grep -q '^BUSINESS_GRAPH_INGESTION_STATE_PATH=$' .env.business.example
 grep -q '^BUSINESS_TRUSTED_PROXIES_FILE=$' .env.business.example
 grep -q '^NEO4J_PASSWORD=$' .env.business.example
+grep -q '^GRAPHITI_NEO4J_FULLTEXT_CANDIDATE_LIMIT=$' .env.business.example
 grep -q '^BUSINESS_AUTH_BOOTSTRAP_USERNAME=$' .env.business.example
 grep -q '^BUSINESS_AUTH_BOOTSTRAP_PASSWORD=$' .env.business.example
 if env -i PATH="$PATH" HOME="${HOME:-/tmp}" \

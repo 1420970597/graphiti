@@ -64,6 +64,7 @@ docker compose -p graphiti-business --env-file "$HOME/.config/graphiti/.env.busi
 - `BUSINESS_RETENTION_ARCHIVE_PATH` 是运维保留命令的归档目录，Compose 默认 `/data/business-retention-archive`。它必须位于持久卷并纳入备份，否则已清理的会话/任务事件/导出 manifest 无法恢复；`BUSINESS_*_RETENTION_DAYS` 与批大小见 `.env.business.example` 和决策记录 0.10。保留命令不由服务自动调度。
 - `BUSINESS_AUDIT_READ_SAMPLE_RATE`（0.0-1.0，默认 1.0）由 `business-api` 读取。默认完整请求审计；仅在运维显式调低时，已认证、成功（<400）、安全方法且精确命中非敏感元数据白名单（当前只有 `GET /api/v1/documents/formats`）的请求级审计才可能被采样跳过；写操作、失败读取、登录/会话、事务内审计与白名单外读取永不采样，设置读取失败时回退完整审计。
 - `BUSINESS_SCENARIO_REVIEW_SEPARATION`（默认 `false`）由 `business-api` 读取。设为 `true` 后，场景模板版本的提交人不能审核自己提交的同一版本（批准和拒绝都会被拒绝并返回可操作的错误），其他具备审核权限的账户仍按现有状态机审核；提交人身份取自服务端会话关联的稳定用户 ID，而不是客户端字段或用户名。发布、停用、复制和任务快照行为不变。升级前已处于待审核且没有可信提交人记录的历史版本，会提示由数据管理员重新送审以记录提交人，重新送审后可继续正常审核；已发布的历史模板不受影响。
+- `GRAPHITI_NEO4J_FULLTEXT_CANDIDATE_LIMIT` 同时转发给 `business-api` 与 `business-worker`，限制 Neo4j 全文索引每次查询返回的候选命中数。留空（默认）不设索引级上限，保留精确的过滤后召回与排序；设置为 1–2,147,483,646 的整数可约束热词查询，但过滤器会淘汰高分候选，过小的上限可能隐藏本应返回的结果。建议至少取所服务的最大搜索 limit 的两倍；语义、基准与无效值告警见 `docs/neo4j-fulltext-candidate-limit.md`。
 - `LLM_BASE_URL`、`LLM_MODEL_ID`、`EMBEDDING_MODEL_ID`、`EMBEDDING_API_KEY`、`EMBEDDING_BASE_URL`、`EMBEDDING_DIM`（默认 4096）与 `GRAPHITI_EMBEDDING_MODEL` 用于选择模型端点和模型；`EMBEDDING_MODEL_ID` 留空时使用缓存于 `/data/models` 的本地 FastEmbed 模型，设置外部嵌入模型时必须同时提供 `EMBEDDING_API_KEY` 与 `EMBEDDING_BASE_URL`。
 - `BUSINESS_WEB_PORT`（默认 8080）仅改变宿主机到 web 容器 8080 监听端口的映射；`NEO4J_USER` 默认 `neo4j`；`VCS_REF` 为可选镜像构建元数据和回退值。
 

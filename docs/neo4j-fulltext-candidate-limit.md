@@ -94,9 +94,10 @@ benchmark for your graph and filters, or leave it unset for exact semantics.
 a useful cap is at least twice the largest search limit you serve.
 
 Set the variable in the environment of each application process that runs
-Neo4j searches. With the business Compose deployment, pass it under
-`environment` for `business-api` and `business-worker` in a Compose override.
-The base Compose file does not forward this variable from `.env.business`.
+Neo4j searches. `docker-compose.business.yml` forwards it from `.env.business`
+to both `business-api` and `business-worker`, so no Compose override is needed
+for the business deployment. Other deployments must set it in each process
+environment.
 
 ## Synthetic benchmark
 

@@ -381,6 +381,10 @@ persistent defaults:
 - `BUSINESS_SCENARIO_REVIEW_SEPARATION` (default `false`) enables four-eyes scenario template review in
   `business-api`: the account that submitted a version cannot approve or reject it. Other authorized reviewers keep
   the existing state machine, and publish, deactivate, copy, and task snapshot behavior is unchanged.
+- `GRAPHITI_NEO4J_FULLTEXT_CANDIDATE_LIMIT` is forwarded to both `business-api` and `business-worker` and caps the
+  Neo4j fulltext index hits per query. Empty (the default) keeps exact post-filter recall and ordering; a positive
+  integer (1–2,147,483,646) bounds hot-term queries at the cost of possibly hiding valid filtered results. Keep it at
+  least twice the largest search limit you serve. See `docs/neo4j-fulltext-candidate-limit.md`.
 - `LLM_BASE_URL`, `LLM_MODEL_ID`, `EMBEDDING_MODEL_ID`, `EMBEDDING_API_KEY`, `EMBEDDING_BASE_URL`, `EMBEDDING_DIM`
   (default 4096), and `GRAPHITI_EMBEDDING_MODEL` select model endpoints and models. When `EMBEDDING_MODEL_ID` is empty,
   the cached local FastEmbed model is used; setting an external embedding model requires both `EMBEDDING_API_KEY` and
