@@ -2,8 +2,7 @@
 
 The documents router keeps transport concerns: request validation, provider
 binding, queue admission and the synchronous single-page enrichment route. This
-module owns the queued multi-page work so the worker does not import an HTTP
-router.
+module lets the worker run queued multi-page enrichment without the HTTP router.
 """
 
 from __future__ import annotations
