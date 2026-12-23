@@ -56,6 +56,7 @@ from graph_service.business.jobs_router import (
 from graph_service.business.jobs_router import (
     router as jobs_router,
 )
+from graph_service.business.model_admission import content_digest
 from graph_service.business.models import ScenarioTemplateCreate, TemplateStatus
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.router import (
@@ -1350,6 +1351,76 @@ async def test_sample_counts_and_page_bound_in_sql_without_hydrating_payloads(
     assert empty.status_code == 200
     assert empty.json() == {'total': 0, 'by_status': {}, 'by_task': {}}
     assert len(hydrated) == hydrated_by_pages
+
+
+@pytest.mark.asyncio
+async def test_sample_page_review_tokens_are_strong_and_bound_the_batch_flow(
+    synthetic_api: SyntheticApi,
+) -> None:
+    visible_document = _save_document(synthetic_api.documents, document_id='token-visible-document')
+    other_corpus_document = _save_document(
+        synthetic_api.documents,
+        document_id='token-other-corpus-document',
+        corpus_id=CORPUS_B,
+    )
+    samples = DatasetSampleRepository(synthetic_api.repository)
+    needs_review = _sample(
+        sample_id='sample-token-review',
+        documents=[visible_document],
+        graph_scope=GRAPH_A,
+    ).model_copy(update={'status': DatasetStatus.NEEDS_REVIEW})
+    approved = _sample(
+        sample_id='sample-token-approved',
+        documents=[visible_document],
+        graph_scope=GRAPH_A,
+    )
+    hidden = _sample(
+        sample_id='sample-token-hidden',
+        documents=[other_corpus_document],
+        graph_scope=GRAPH_A,
+    ).model_copy(update={'status': DatasetStatus.NEEDS_REVIEW})
+    samples.create_many([needs_review, approved, hidden])
+
+    synthetic_api.as_principal(_restricted_principal(roles={BusinessRole.REVIEWER}))
+    page_response = await synthetic_api.client.get('/api/v1/samples/page', params={'limit': 10})
+
+    assert page_response.status_code == 200, page_response.text
+    page = page_response.json()
+    assert {item['sample_id'] for item in page['items']} == {
+        'sample-token-review',
+        'sample-token-approved',
+    }
+    token = content_digest(needs_review.model_dump(mode='json'))
+    assert page['review_tokens'] == {'sample-token-review': token}
+
+    # A read-only caller still sees approved history but never batch tokens.
+    synthetic_api.as_principal(_restricted_principal(roles={BusinessRole.READ_ONLY}))
+    read_only_page = await synthetic_api.client.get('/api/v1/samples/page', params={'limit': 10})
+    assert read_only_page.status_code == 200
+    assert [item['sample_id'] for item in read_only_page.json()['items']] == [
+        'sample-token-approved'
+    ]
+    assert read_only_page.json()['review_tokens'] == {}
+
+    # The page token is a usable strong precondition for the single-row review.
+    synthetic_api.as_principal(_restricted_principal(roles={BusinessRole.REVIEWER}))
+    review_url = '/api/v1/samples/sample-token-review/review'
+    approved_response = await synthetic_api.client.patch(
+        review_url,
+        headers={'If-Match': f'"{token}"'},
+        json={'status': 'approved'},
+    )
+    assert approved_response.status_code == 200, approved_response.text
+    assert approved_response.json()['status'] == 'approved'
+
+    stale_response = await synthetic_api.client.patch(
+        review_url,
+        headers={'If-Match': f'"{token}"'},
+        json={'status': 'rejected', 'reason': '重复提交'},
+    )
+    assert stale_response.status_code == 412
+    assert stale_response.json() == {'detail': 'dataset sample changed; reload before reviewing'}
+    assert samples.get('sample-token-review').status is DatasetStatus.APPROVED
 
 
 @pytest.mark.asyncio

@@ -746,9 +746,11 @@ test('main document views keep compact source metadata without a deprecated loca
   const mainSource = readFileSync(new URL('../src/main.jsx', import.meta.url), 'utf8')
   // Absence contract: the compact metadata component replaced this old helper.
   assert.doesNotMatch(mainSource, /sourceLocatorLabel\(/)
-  // The sample-review evidence list is outside the graph evidence harness; its
-  // excerpt fallback stays a narrow content contract until a review fixture exists.
-  assert.ok(mainSource.includes("ref.excerpt || ref.field_path || '无摘录文本'"))
+  // The sample-review evidence list now renders the scenario field path and
+  // excerpt as separate readable lines; the Review app harness covers the
+  // rendered fixture, so this stays an absence check for the old either/or
+  // fallback.
+  assert.doesNotMatch(mainSource, /ref\.excerpt \|\| ref\.field_path/)
 })
 
 test('graph evidence source styles remain mobile-safe and keyboard-visible', () => {

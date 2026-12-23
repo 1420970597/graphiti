@@ -200,6 +200,72 @@ export function buildScenarioInstanceRequest({ template, graphScope, draft } = {
   }
 }
 
+// These are the exact roles accepted by POST
+// /scenarios/templates/{id}/versions/{version}/instantiate. Management or
+// review capability is not a substitute: data_preparer may instantiate without
+// managing templates, and reviewer may not instantiate at all.
+export const SCENARIO_INSTANTIATE_ROLES = ['data_admin', 'data_preparer', 'system_admin']
+
+export function canInstantiateScenario(roles = []) {
+  if (!Array.isArray(roles)) return false
+  return roles.some((role) => typeof role === 'string' && SCENARIO_INSTANTIATE_ROLES.includes(role))
+}
+
+export function isInstantiableScenario(template) {
+  return Boolean(
+    template
+    && typeof template.template_id === 'string'
+    && template.template_id
+    && Number.isInteger(template.version)
+    && template.version >= 1
+    && template.status === 'published',
+  )
+}
+
+export function createScenarioInstantiationTarget(template) {
+  if (!isInstantiableScenario(template)) return null
+  return {
+    templateKey: scenarioTemplateKey(template),
+    templateId: template.template_id,
+    version: template.version,
+    name: typeof template.name === 'string' ? template.name : '',
+    template,
+    graphScope: '',
+    draft: createEmptyScenarioInstanceDraft(),
+  }
+}
+
+export function validateScenarioInstantiationScope(scope, authorizedScopes = null) {
+  const value = String(scope ?? '').trim()
+  if (!value) return { valid: false, value: '', error: '请填写图谱范围。' }
+  // null means the identity can access every scope; an array is an exact
+  // allowlist mirroring the server's require_graph_scope check.
+  if (Array.isArray(authorizedScopes) && !authorizedScopes.includes(value)) {
+    return { valid: false, value, error: `图谱范围 ${value} 不在当前账号授权范围内。` }
+  }
+  return { valid: true, value, error: '' }
+}
+
+export function describeScenarioInstantiationResult(instance) {
+  if (!instance || typeof instance.scenario_id !== 'string' || !instance.scenario_id) return null
+  const templateVersion = Number.isInteger(instance.template_version)
+    ? instance.template_version
+    : null
+  const snapshotVersion = Number.isInteger(instance.snapshot_version)
+    ? instance.snapshot_version
+    : null
+  return {
+    scenarioId: instance.scenario_id,
+    graphScope: typeof instance.graph_scope === 'string' ? instance.graph_scope : '',
+    templateVersion,
+    snapshotVersion,
+    changes: Array.isArray(instance.diff) ? instance.diff : [],
+    summary: templateVersion === null || snapshotVersion === null
+      ? '服务端已创建场景快照。'
+      : `模板 v${templateVersion} 已固定 · 快照 v${snapshotVersion}`,
+  }
+}
+
 function formatJsonValue(value) {
   if (value === undefined) return 'null'
   return JSON.stringify(value)
