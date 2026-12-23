@@ -1027,6 +1027,8 @@ def read_dpo_jsonl(content: bytes | str, *, require_approved: bool = True) -> li
         system = record.get('system')
         if system is not None and not isinstance(system, str):
             raise DatasetValidationError(f'{context} system must be a string or null')
+        if isinstance(system, str) and not system.strip():
+            raise DatasetValidationError(f'{context} system must not be blank')
         if record['chosen'] == record['rejected']:
             raise DatasetValidationError(f'DPO record {index} chosen and rejected must differ')
         metadata = _require_schema_metadata(
@@ -1955,9 +1957,10 @@ def _render_dpo_fields(
     rejected: CandidateCompletion,
     include_think: bool,
 ) -> dict[str, str | None]:
-    system = sample.instruction or None
-    if system is not None:
-        _require_marker_free(system, context=sample.sample_id, field='instruction')
+    # ShareGPT omits a blank system turn. DPO keeps the field nullable, so a
+    # blank instruction (empty or whitespace-only) becomes null instead of an
+    # empty system string that a trainer would inject as a real turn.
+    system = _instruction_text(sample) or None
     return {
         'prompt': _join_input(sample),
         'chosen': _render_candidate(chosen, include_think, context=sample.sample_id),
@@ -2856,6 +2859,9 @@ def _reconstruct_llamafactory_v2_records(
             field: record[field] for field in training_fields if field != 'system'
         }
         if dpo:
+            # LLaMA-Factory keeps a string column, so '' is its no-system
+            # sentinel. Normalize only that exact value; the DPO reader
+            # rejects other blank system values as invalid.
             system = record['system']
             semantic['system'] = None if system == '' else system
         semantic['metadata'] = metadata
