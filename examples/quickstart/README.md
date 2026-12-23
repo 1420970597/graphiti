@@ -20,6 +20,9 @@ This example demonstrates the basic functionality of Graphiti, including:
 - **For FalkorDB**:
   - FalkorDB server running (see [FalkorDB documentation](https://docs.falkordb.com) for setup)
 
+The Neptune script in some versions, including v1.0.1, clears graph data and deletes OpenSearch
+Serverless indices on startup. Check the script from your exact version before using it. Use a
+disposable graph and a separate disposable collection for examples that perform that cleanup.
 
 ## Setup Instructions
 
@@ -84,10 +87,6 @@ uv run --frozen python examples/quickstart/quickstart_falkordb.py
 cd examples/quickstart
 python quickstart_neo4j.py
 ```
-
-The Neptune script in some versions, including v1.0.1, clears graph data and deletes OpenSearch
-Serverless indices on startup. Check the script from your exact version before using it. Use a
-disposable graph and a separate disposable collection for examples that perform that cleanup.
 
 ## What This Example Demonstrates
 
