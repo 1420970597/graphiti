@@ -19,7 +19,11 @@ export function scenarioActionKey(scenario = {}, action = '') {
 
 export function scenarioPrimaryAction(
   scenario = {},
-  { canManageScenarios = false, canReviewScenarios = false } = {},
+  {
+    canManageScenarios = false,
+    canReviewScenarios = false,
+    canInstantiateScenarios = false,
+  } = {},
 ) {
   const status = scenario?.status
   if (canManageScenarios && status === 'draft') {
@@ -30,6 +34,11 @@ export function scenarioPrimaryAction(
   }
   if (canManageScenarios && status === 'approved') {
     return { key: 'publish', label: '发布版本', loadingLabel: '发布中…' }
+  }
+  // Instantiation uses the API's exact roles and only applies to a published
+  // immutable version, independent of template management capability.
+  if (canInstantiateScenarios && status === 'published') {
+    return { key: 'instantiate', label: '实例化', loadingLabel: '' }
   }
   return null
 }
@@ -96,6 +105,7 @@ export function ScenarioRowActions({
   scenario,
   canManageScenarios = false,
   canReviewScenarios = false,
+  canInstantiateScenarios = false,
   scenarioAction = '',
   scenarioReviewSaving = false,
   scenarioDiffLoading = false,
@@ -105,6 +115,7 @@ export function ScenarioRowActions({
   onClone,
   onDeactivate,
   onViewDiff,
+  onInstantiate,
 }) {
   const triggerRef = useRef(null)
   const pendingActionRef = useRef(null)
@@ -113,7 +124,11 @@ export function ScenarioRowActions({
     window.clearTimeout(pendingActionRef.current)
     pendingActionRef.current = null
   }, [])
-  const primary = scenarioPrimaryAction(scenario, { canManageScenarios, canReviewScenarios })
+  const primary = scenarioPrimaryAction(scenario, {
+    canManageScenarios,
+    canReviewScenarios,
+    canInstantiateScenarios,
+  })
   const secondaryActions = scenarioSecondaryActions(scenario, {
     canManageScenarios,
     scenarioAction,
@@ -137,6 +152,8 @@ export function ScenarioRowActions({
       onReview?.(scenario)
     } else if (primary?.key === 'publish') {
       onPublish?.(scenario.template_id, scenario.version)
+    } else if (primary?.key === 'instantiate') {
+      onInstantiate?.(scenario)
     }
   }
 
