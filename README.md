@@ -396,8 +396,11 @@ persistent defaults:
 - `BUSINESS_WEB_PORT` (default 8080) changes only the host port mapped to the web container's 8080 listener, and
   `NEO4J_USER` defaults to `neo4j`. `VCS_REF` is optional image build metadata and fallback.
 - `BUSINESS_TRUSTED_PROXIES_FILE` optionally points the web container's read-only
-  `/etc/nginx/snippets/trusted-proxies.conf` mount at a deployment-owned snippet. Leave it unset to trust no
-  forwarded header; the tracked default is inert. Only list the actual outer TLS proxy address/CIDR in that file.
+  `/etc/nginx/snippets/trusted-proxies.conf` mount at a deployment-owned snippet. It must be an absolute path to an
+  existing readable regular file; Compose resolves relative paths against the Compose project directory and refuses
+  to create a missing host path. Leave it unset to trust no forwarded header; the tracked default is inert. Only list
+  the actual outer TLS proxy address/CIDR in that file. Run `bash scripts/check_business_trusted_proxies.sh` before
+  `up` to validate the path.
 
 Compose fixes the `/data` database/document paths, `GRAPHITI_TELEMETRY_ENABLED=false`, and
 `BUSINESS_TRUST_PROXY_HEADERS=true` (only the frontend's single resolved `X-Real-IP`, not arbitrary client
