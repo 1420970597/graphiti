@@ -4,6 +4,11 @@ import { after, before, test } from 'node:test'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { createServer } from 'vite'
+import {
+  createHookHarness,
+  findElement,
+  textOf,
+} from './helpers/hook-harness.js'
 import { buildGraphNeighborhoodModel } from '../src/graph-neighborhood-model.js'
 
 let vite
@@ -84,7 +89,7 @@ const relations = [
   },
 ]
 
-test('renders keyboard-selectable shared entities, canvas controls, and one prominent caveat notice', () => {
+test('renders keyboard-selectable entities, canvas controls, and one prominent caveat notice', () => {
   const markup = renderToStaticMarkup(React.createElement(GraphNeighborhood, {
     entities,
     relations,
@@ -92,7 +97,7 @@ test('renders keyboard-selectable shared entities, canvas controls, and one prom
     onSelectRelation: () => {},
   }))
 
-  assert.match(markup, /跨文档共享节点/)
+  assert.match(markup, /图中实体/)
   assert.match(markup, /Synthetic Alpha（11111111）/)
   assert.match(markup, /Synthetic Alpha（22222222）/)
   assert.match(markup, /aria-pressed="false"/)
@@ -308,6 +313,129 @@ test('does not claim shared nodes when the current result has none', () => {
 
   assert.match(markup, /当前检索结果中没有跨文档共享节点/)
   assert.doesNotMatch(markup, /Synthetic Gamma（/)
+})
+
+const singleDocumentEntities = [
+  { uuid: '44444444-dddd-4000-8000-000000000004', name: 'Synthetic Gamma', labels: ['Entity'], summary: '' },
+  { uuid: '55555555-eeee-4000-8000-000000000005', name: 'Synthetic Delta', labels: ['Entity'], summary: '' },
+]
+
+const singleDocumentRelations = [
+  {
+    uuid: 'relation-single',
+    name: 'MENTIONS',
+    fact: 'Single-document synthetic fact',
+    source_node_uuid: singleDocumentEntities[0].uuid,
+    source_name: singleDocumentEntities[0].name,
+    target_node_uuid: singleDocumentEntities[1].uuid,
+    target_name: singleDocumentEntities[1].name,
+    evidence: [{ document_id: 'doc-single', source_title: 'Synthetic Book Single', page_start: 2, page_end: 2 }],
+  },
+]
+
+test('renders non-shared entities as keyboard-focusable selection controls beside the canvas', () => {
+  const markup = renderToStaticMarkup(React.createElement(GraphNeighborhood, {
+    entities: singleDocumentEntities,
+    relations: singleDocumentRelations,
+    selectedRelationId: '',
+    onSelectRelation: () => {},
+  }))
+
+  assert.match(markup, /图中实体/)
+  assert.match(markup, /共享 0 个/)
+  assert.match(markup, /当前检索结果中没有跨文档共享节点/)
+  assert.match(markup, /role="img"/)
+  assert.doesNotMatch(markup, /graph-neighborhood-canvas[^>]*tabindex/)
+
+  const buttons = [...markup.matchAll(/<button\b[\s\S]*?<\/button>/g)].map((match) => match[0])
+  for (const entity of singleDocumentEntities) {
+    const control = buttons.find((button) => button.includes(`UUID ${entity.uuid}`))
+    assert.ok(control, `entity ${entity.uuid} should have a list control`)
+    const openingTag = control.match(/^<button\b[^>]*>/)[0]
+    assert.match(openingTag, /type="button"/)
+    assert.match(openingTag, /aria-pressed="false"/)
+    assert.match(openingTag, /class="[^"]*graph-neighborhood-entity-button[^"]*"/)
+  }
+  const gammaControl = buttons.find(
+    (button) => button.includes(`UUID ${singleDocumentEntities[0].uuid}`),
+  )
+  assert.match(gammaControl, /单文档 · UUID 44444444/)
+})
+
+function exerciseEntitySelectionDetailFlow({
+  entities: flowEntities,
+  relations: flowRelations,
+  entityUuid,
+  entityName,
+  documentTitle,
+  relationUuid,
+  relationName,
+}) {
+  const selectedRelations = []
+  const harness = createHookHarness(GraphNeighborhood, {
+    entities: flowEntities,
+    relations: flowRelations,
+    selectedRelationId: '',
+    onSelectRelation: (uuid) => selectedRelations.push(uuid),
+  }, { runEffects: false })
+
+  const entityButton = () => findElement(harness.tree, (element) => (
+    element.props?.['aria-pressed'] !== undefined
+    && typeof element.props?.onClick === 'function'
+    && String(element.props?.['aria-label'] ?? '').includes(`UUID ${entityUuid}`)
+  ))
+  const documentButton = () => findElement(harness.tree, (element) => (
+    typeof element.props?.onClick === 'function'
+    && String(element.props?.['aria-label'] ?? '').includes(documentTitle)
+  ))
+
+  const entityControl = entityButton()
+  assert.ok(entityControl, `entity ${entityUuid} should render a selection control`)
+  assert.equal(entityControl.props.type, 'button')
+  assert.equal(entityControl.props['aria-pressed'], false)
+
+  entityControl.props.onClick()
+
+  assert.deepEqual(selectedRelations, [relationUuid])
+  assert.equal(entityButton().props['aria-pressed'], true)
+  let text = textOf(harness.tree)
+  assert.ok(text.includes(`${entityName} 的来源文档`))
+  assert.ok(text.includes(documentTitle))
+  assert.ok(text.includes(relationName))
+
+  const bookControl = documentButton()
+  assert.ok(bookControl, `document ${documentTitle} should render a selection control`)
+  assert.equal(bookControl.props['aria-pressed'], false)
+  bookControl.props.onClick()
+
+  assert.equal(documentButton().props['aria-pressed'], true)
+  text = textOf(harness.tree)
+  assert.ok(text.includes('当前文档相关边'))
+
+  entityButton().props.onClick()
+  assert.equal(entityButton().props['aria-pressed'], false)
+  assert.ok(!textOf(harness.tree).includes(`${entityName} 的来源文档`))
+}
+
+test('shared and non-shared entity controls share the same selection detail flow', () => {
+  exerciseEntitySelectionDetailFlow({
+    entities: [entities[0], entities[2]],
+    relations: relations.slice(0, 2),
+    entityUuid: entities[0].uuid,
+    entityName: entities[0].name,
+    documentTitle: 'Synthetic Book One',
+    relationUuid: 'relation-one',
+    relationName: 'LINKS_TO',
+  })
+  exerciseEntitySelectionDetailFlow({
+    entities: singleDocumentEntities,
+    relations: singleDocumentRelations,
+    entityUuid: singleDocumentEntities[0].uuid,
+    entityName: singleDocumentEntities[0].name,
+    documentTitle: 'Synthetic Book Single',
+    relationUuid: 'relation-single',
+    relationName: 'MENTIONS',
+  })
 })
 
 test('renders one compact selected relation row next to the canvas with visible names only', () => {
