@@ -573,6 +573,15 @@ def _generation_job_identity_verifiable(job: Job) -> bool:
     if frozenset(parameters) != _GENERATION_PARAMETER_FIELDS:
         return False
     keys = frozenset(payload)
+    if 'actor_user_id' in keys:
+        # The stable account id is execution authorization persisted beside the
+        # request identity, never part of the hashed request. It is recognized
+        # only in the non-empty string shape the account store issues; the
+        # worker resolves the account separately before any work starts.
+        actor_user_id = payload['actor_user_id']
+        if not isinstance(actor_user_id, str) or not actor_user_id:
+            return False
+        keys = keys - {'actor_user_id'}
     if PROVIDER_CONFIG_FINGERPRINT_KEY in keys:
         if keys != _GENERATION_REQUEST_PAYLOAD_FIELDS_WITH_PROVIDER:
             return False

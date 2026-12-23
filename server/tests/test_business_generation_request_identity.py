@@ -2,17 +2,31 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from collections.abc import AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any, cast
 from uuid import uuid4
 
 import pytest
+import pytest_asyncio
 from business_core.datasets import DatasetSample, DatasetStatus, GenerationProvenance
 from business_core.documents import EvidenceRef
 from fastapi import HTTPException
+from httpx import ASGITransport, AsyncClient
 
+import graph_service.business.auth_router as auth_router_module
+import graph_service.business.router as business_router_module
+import graph_service.business_app as business_app_module
 from graph_service.business import worker as worker_module
-from graph_service.business.auth import BusinessPrincipal, BusinessRole
+from graph_service.business.auth import (
+    BusinessPrincipal,
+    BusinessRole,
+    get_business_user_store,
+)
+from graph_service.business.document_store import DocumentStore
+from graph_service.business.documents_router import get_document_store
 from graph_service.business.generation import (
     GENERATION_REQUEST_MISMATCH_ERROR,
     GENERATION_REQUEST_UNVERIFIABLE_ERROR,
@@ -23,7 +37,10 @@ from graph_service.business.generation import (
     GenerationResult,
 )
 from graph_service.business.generation_router import generate_task_samples
+from graph_service.business.identity import BusinessUserStore
+from graph_service.business.job_authorization import JOB_AUTHORIZATION_REVOKED_ERROR
 from graph_service.business.jobs import JobStatus, SQLiteJobQueue
+from graph_service.business.jobs_router import _get_document_store, get_job_queue
 from graph_service.business.models import (
     ScenarioInstanceCreate,
     ScenarioTemplateCreate,
@@ -33,7 +50,11 @@ from graph_service.business.models import (
 )
 from graph_service.business.provider_config import bind_provider_config
 from graph_service.business.repository import BusinessRepository
+from graph_service.business.router import get_business_repository
 from graph_service.business.worker import BusinessJobWorker
+from graph_service.business_app import app
+from graph_service.config import get_settings
+from graph_service.zep_graphiti import get_graphiti
 
 GRAPH_SCOPE = 'books-graph'
 CORPUS_ID = 'books'
@@ -71,10 +92,7 @@ def _principal() -> BusinessPrincipal:
     )
 
 
-def _setup(tmp_path):
-    database = str(tmp_path / 'business.db')
-    queue = SQLiteJobQueue(database)
-    repository = BusinessRepository(database)
+def _create_scenario_task(repository: BusinessRepository):
     template = repository.create_template(
         ScenarioTemplateCreate(
             name='Generation request identity scenario',
@@ -102,7 +120,11 @@ def _setup(tmp_path):
             graph_scope=GRAPH_SCOPE,
         )
     )
-    request = GenerationRequest(
+    return snapshot, task
+
+
+def _generation_request(snapshot) -> GenerationRequest:
+    return GenerationRequest(
         scenario_id=snapshot.scenario_id,
         scenario_snapshot_version=snapshot.snapshot_version,
         question_count=1,
@@ -113,6 +135,14 @@ def _setup(tmp_path):
         answer_template='Provide a structured training answer.',
         instruction='Use only the configured evidence.',
     )
+
+
+def _setup(tmp_path):
+    database = str(tmp_path / 'business.db')
+    queue = SQLiteJobQueue(database)
+    repository = BusinessRepository(database)
+    snapshot, task = _create_scenario_task(repository)
+    request = _generation_request(snapshot)
     return queue, repository, snapshot, task, request
 
 
@@ -272,9 +302,30 @@ async def _create_accepted_samples(
             legacy_payload,
             idempotency_key=idempotency_key,
         )
+    return _complete_claimed_generation(
+        queue,
+        repository,
+        snapshot,
+        task,
+        request,
+        expected_job_id=queued.job_id,
+    )
+
+
+def _complete_claimed_generation(
+    queue: SQLiteJobQueue,
+    repository: BusinessRepository,
+    snapshot,
+    task,
+    request: GenerationRequest,
+    *,
+    expected_job_id=None,
+):
+    """Persist the same atomic samples-and-result finalization the worker uses."""
     claimed = queue.claim_next('accepted-worker', lease_seconds=60)
     assert claimed is not None
-    assert claimed.job_id == queued.job_id
+    if expected_job_id is not None:
+        assert str(claimed.job_id) == str(expected_job_id)
     assert claimed.lease_token is not None
     samples = [_sample(task, snapshot, 'sample-a')]
     result = _generation_result(task, samples, request)
@@ -1021,3 +1072,446 @@ async def test_router_idempotent_replay_of_unverifiable_result_is_not_success(
     finally:
         queue.close()
         repository.close()
+
+
+SIGNED_IN_USERNAME = 'signed-in-preparer'
+SIGNED_IN_PASSWORD = 'signed-in-preparer-password'
+ROOT_USERNAME = 'signed-in-root-admin'
+ROOT_PASSWORD = 'signed-in-root-admin-password'
+
+
+@dataclass
+class SignedInGenerationApp:
+    client: AsyncClient
+    queue: SQLiteJobQueue
+    repository: BusinessRepository
+    users: BusinessUserStore
+    documents: DocumentStore
+    settings: Any
+
+
+def _signed_in_settings(database: str) -> SimpleNamespace:
+    return SimpleNamespace(
+        model_name='test-model',
+        openai_api_key='test-key',
+        openai_base_url='https://llm.example/v1',
+        business_worker_concurrency=1,
+        business_auth_token_ttl_seconds=43200,
+        business_trust_proxy_headers=False,
+        business_audit_read_sample_rate=1.0,
+        business_database_path=database,
+        business_scenario_review_separation=False,
+    )
+
+
+@pytest_asyncio.fixture
+async def signed_in_app(tmp_path, monkeypatch) -> AsyncIterator[SignedInGenerationApp]:
+    database = str(tmp_path / 'signed-in.db')
+    repository = BusinessRepository(database)
+    users = BusinessUserStore(
+        database,
+        bootstrap_username=ROOT_USERNAME,
+        bootstrap_password=ROOT_PASSWORD,
+        audit_repository=repository,
+    )
+    documents = DocumentStore(database, str(tmp_path / 'signed-in-documents'))
+    queue = SQLiteJobQueue(database)
+    settings = _signed_in_settings(database)
+    # The login route and the request-audit middleware call get_settings()
+    # directly rather than through dependency injection.
+    monkeypatch.setattr(auth_router_module, 'get_settings', lambda: settings)
+    monkeypatch.setattr(business_app_module, 'get_settings', lambda: settings)
+    monkeypatch.setattr(business_router_module, 'get_settings', lambda: settings)
+    overrides = {
+        get_business_user_store: lambda: users,
+        get_business_repository: lambda: repository,
+        get_document_store: lambda: documents,
+        _get_document_store: lambda: documents,
+        get_job_queue: lambda: queue,
+        get_settings: lambda: settings,
+        get_graphiti: lambda: None,
+    }
+    previous = {
+        key: app.dependency_overrides[key] for key in overrides if key in app.dependency_overrides
+    }
+    app.dependency_overrides.update(overrides)
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url='http://signed-in.test'
+        ) as client:
+            yield SignedInGenerationApp(client, queue, repository, users, documents, settings)
+    finally:
+        for key in overrides:
+            app.dependency_overrides.pop(key, None)
+        app.dependency_overrides.update(previous)
+        queue.close()
+        documents.close()
+        users.close()
+        repository.close()
+
+
+async def _login(client: AsyncClient, username: str, password: str) -> dict[str, str]:
+    response = await client.post(
+        '/api/v1/auth/login', json={'username': username, 'password': password}
+    )
+    assert response.status_code == 200, response.text
+    return {'Authorization': f'Bearer {response.json()["access_token"]}'}
+
+
+def _create_signed_in_user(users: BusinessUserStore) -> dict[str, Any]:
+    return users.create_user(
+        username=SIGNED_IN_USERNAME,
+        password=SIGNED_IN_PASSWORD,
+        roles=['data_preparer'],
+        corpus_ids={CORPUS_ID},
+        graph_scopes={GRAPH_SCOPE},
+    )
+
+
+async def _generate(
+    client: AsyncClient,
+    task_id,
+    request: GenerationRequest,
+    headers: dict[str, str],
+    *,
+    idempotency_key: str | None = None,
+):
+    request_headers = dict(headers)
+    if idempotency_key is not None:
+        request_headers['Idempotency-Key'] = idempotency_key
+    return await client.post(
+        f'/api/v1/tasks/{task_id}/generate',
+        json=request.model_dump(mode='json'),
+        headers=request_headers,
+    )
+
+
+def _unexpected_model_boundaries(monkeypatch) -> None:
+    def unexpected_graphiti(*_args, **_kwargs):
+        raise AssertionError('replay must not construct a graph client')
+
+    def unexpected_generator(**_kwargs):
+        raise AssertionError('replay must not construct a model generator')
+
+    monkeypatch.setattr(worker_module, '_create_graphiti_client', unexpected_graphiti)
+    monkeypatch.setattr(worker_module, 'OpenAICompatibleGenerator', unexpected_generator)
+
+
+@pytest.mark.asyncio
+async def test_signed_in_generation_replays_under_fresh_key_without_new_model_call(
+    signed_in_app: SignedInGenerationApp, monkeypatch
+):
+    user = _create_signed_in_user(signed_in_app.users)
+    headers = await _login(signed_in_app.client, SIGNED_IN_USERNAME, SIGNED_IN_PASSWORD)
+    snapshot, task = _create_scenario_task(signed_in_app.repository)
+    request = _generation_request(snapshot)
+
+    accepted_response = await _generate(
+        signed_in_app.client,
+        task.task_id,
+        request,
+        headers,
+        idempotency_key='signed-in-original-key',
+    )
+    assert accepted_response.status_code == 202, accepted_response.text
+    original_job_id = accepted_response.json()['job_id']
+    queued = signed_in_app.queue.get(original_job_id)
+    assert queued is not None
+    assert queued.payload['actor_user_id'] == user['user_id']
+
+    same_key = await _generate(
+        signed_in_app.client,
+        task.task_id,
+        request,
+        headers,
+        idempotency_key='signed-in-original-key',
+    )
+    assert same_key.status_code == 202
+    assert same_key.json()['job_id'] == original_job_id
+
+    completed, samples, original_result = _complete_claimed_generation(
+        signed_in_app.queue,
+        signed_in_app.repository,
+        snapshot,
+        task,
+        request,
+        expected_job_id=queued.job_id,
+    )
+    original_sample_payloads = [
+        sample.model_dump(mode='json')
+        for sample in DatasetSampleRepository(signed_in_app.repository).list(
+            task_id=str(task.task_id)
+        )
+    ]
+
+    changed_response = await _generate(
+        signed_in_app.client,
+        task.task_id,
+        request.model_copy(update={'question_count': 2}),
+        headers,
+        idempotency_key='signed-in-changed-key',
+    )
+    assert changed_response.status_code == 409
+    assert changed_response.json()['detail'] == GENERATION_REQUEST_MISMATCH_ERROR
+
+    replay_response = await _generate(
+        signed_in_app.client,
+        task.task_id,
+        request,
+        headers,
+        idempotency_key='signed-in-fresh-key',
+    )
+    assert replay_response.status_code == 202, replay_response.text
+    replay_job_id = replay_response.json()['job_id']
+    assert replay_job_id != original_job_id
+    replay_queued = signed_in_app.queue.get(replay_job_id)
+    assert replay_queued is not None
+    assert replay_queued.payload['actor_user_id'] == user['user_id']
+    # The persisted account id stays outside the request identity hash.
+    assert replay_queued.request_hash == queued.request_hash
+
+    _unexpected_model_boundaries(monkeypatch)
+    worker = BusinessJobWorker(
+        queue=signed_in_app.queue,
+        business_repository=signed_in_app.repository,
+        document_store=signed_in_app.documents,
+        settings=signed_in_app.settings,
+        worker_id='signed-in-replay-worker',
+        user_store=signed_in_app.users,
+    )
+    assert await worker.run_once() is True
+
+    replayed = signed_in_app.queue.get(replay_job_id)
+    assert replayed is not None
+    assert replayed.status is JobStatus.SUCCEEDED
+    assert replayed.result is not None
+    assert replayed.result == original_result
+    assert replayed.result['sample_ids'] == original_result['sample_ids']
+    original = signed_in_app.queue.get(original_job_id)
+    assert original is not None
+    assert original.status is JobStatus.SUCCEEDED
+    assert original.result == original_result
+    stored_samples = DatasetSampleRepository(signed_in_app.repository).list(
+        task_id=str(task.task_id)
+    )
+    assert [sample.model_dump(mode='json') for sample in stored_samples] == (
+        original_sample_payloads
+    )
+    assert len(stored_samples) == len(samples) == 1
+    jobs = signed_in_app.queue.list_jobs(job_type='dataset_generation')
+    assert len(jobs) == 2
+    assert {job.job_id for job in jobs} == {completed.job_id, replayed.job_id}
+    stored_task = signed_in_app.repository.get_task(task.task_id)
+    assert stored_task is not None
+    assert stored_task.status is TaskStatus.REVIEW
+    assert stored_task.progress == 90
+
+
+@pytest.mark.asyncio
+async def test_well_formed_actor_identity_without_provider_binding_replays(tmp_path):
+    queue, repository, snapshot, task, request = _setup(tmp_path)
+    try:
+        payload = _legacy_identity_payload(task, request)
+        payload['actor_user_id'] = str(uuid4())
+        queued = queue.enqueue(
+            'dataset_generation',
+            payload,
+            request_identity_payload={
+                key: value for key, value in payload.items() if key != 'actor_user_id'
+            },
+        )
+        accepted, samples, _ = _complete_claimed_generation(
+            queue,
+            repository,
+            snapshot,
+            task,
+            request,
+            expected_job_id=queued.job_id,
+        )
+
+        replay = await generate_task_samples(
+            task.task_id,
+            request,
+            repository,
+            _settings(),
+            _principal(),
+            queue,
+        )
+
+        assert replay.job_id != accepted.job_id
+        replayed_job = queue.get(replay.job_id)
+        assert replayed_job is not None
+        assert replayed_job.result is None
+        assert {job.job_id for job in queue.list_jobs(job_type='dataset_generation')} == {
+            accepted.job_id,
+            replay.job_id,
+        }
+        for sample in samples:
+            assert _require_sample_payload(repository, sample.sample_id) == (
+                sample.model_dump(mode='json')
+            )
+        _require_task_status(repository, task.task_id, TaskStatus.REVIEW)
+    finally:
+        queue.close()
+        repository.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('include_provider_fingerprint', [False, True])
+@pytest.mark.parametrize(
+    'actor_user_id',
+    ['', 0, False, [], {}, ['user-id'], {'user_id': 'user-id'}],
+    ids=['empty-string', 'zero', 'false', 'empty-list', 'empty-object', 'list', 'object'],
+)
+async def test_malformed_actor_identity_on_anchored_job_is_unverifiable(
+    tmp_path, actor_user_id, include_provider_fingerprint
+):
+    queue, repository, snapshot, task, request = _setup(tmp_path)
+    try:
+        payload = _legacy_identity_payload(
+            task, request, include_provider_fingerprint=include_provider_fingerprint
+        )
+        payload['actor_user_id'] = actor_user_id
+        accepted, samples, _ = await _create_accepted_samples(
+            queue, repository, snapshot, task, request, legacy_payload=payload
+        )
+
+        with pytest.raises(HTTPException) as error:
+            await generate_task_samples(
+                task.task_id,
+                request,
+                repository,
+                _settings(),
+                _principal(),
+                queue,
+            )
+
+        assert error.value.status_code == 409
+        assert error.value.detail == GENERATION_REQUEST_UNVERIFIABLE_ERROR
+        assert [job.job_id for job in queue.list_jobs(job_type='dataset_generation')] == [
+            accepted.job_id
+        ]
+        for sample in samples:
+            assert _require_sample_payload(repository, sample.sample_id) == (
+                sample.model_dump(mode='json')
+            )
+    finally:
+        queue.close()
+        repository.close()
+
+
+@pytest.mark.asyncio
+async def test_actor_identity_does_not_widen_the_exact_payload_schema(tmp_path):
+    queue, repository, snapshot, task, request = _setup(tmp_path)
+    try:
+        payload = _legacy_identity_payload(task, request)
+        payload['actor_user_id'] = str(uuid4())
+        payload['unexpected_field'] = 'unexpected-value'
+        accepted, samples, _ = await _create_accepted_samples(
+            queue, repository, snapshot, task, request, legacy_payload=payload
+        )
+
+        with pytest.raises(HTTPException) as error:
+            await generate_task_samples(
+                task.task_id,
+                request,
+                repository,
+                _settings(),
+                _principal(),
+                queue,
+            )
+
+        assert error.value.status_code == 409
+        assert error.value.detail == GENERATION_REQUEST_UNVERIFIABLE_ERROR
+        assert [job.job_id for job in queue.list_jobs(job_type='dataset_generation')] == [
+            accepted.job_id
+        ]
+        for sample in samples:
+            assert _require_sample_payload(repository, sample.sample_id) == (
+                sample.model_dump(mode='json')
+            )
+    finally:
+        queue.close()
+        repository.close()
+
+
+@pytest.mark.asyncio
+async def test_signed_in_fresh_key_replay_is_cancelled_after_authority_revoked(
+    signed_in_app: SignedInGenerationApp, monkeypatch
+):
+    user = _create_signed_in_user(signed_in_app.users)
+    headers = await _login(signed_in_app.client, SIGNED_IN_USERNAME, SIGNED_IN_PASSWORD)
+    snapshot, task = _create_scenario_task(signed_in_app.repository)
+    request = _generation_request(snapshot)
+
+    accepted_response = await _generate(
+        signed_in_app.client,
+        task.task_id,
+        request,
+        headers,
+        idempotency_key='revoked-original-key',
+    )
+    assert accepted_response.status_code == 202, accepted_response.text
+    original_job_id = accepted_response.json()['job_id']
+    _completed, samples, original_result = _complete_claimed_generation(
+        signed_in_app.queue,
+        signed_in_app.repository,
+        snapshot,
+        task,
+        request,
+        expected_job_id=original_job_id,
+    )
+    original_sample_payloads = [
+        sample.model_dump(mode='json')
+        for sample in DatasetSampleRepository(signed_in_app.repository).list(
+            task_id=str(task.task_id)
+        )
+    ]
+
+    replay_response = await _generate(
+        signed_in_app.client,
+        task.task_id,
+        request,
+        headers,
+        idempotency_key='revoked-replay-key',
+    )
+    assert replay_response.status_code == 202, replay_response.text
+    replay_job_id = replay_response.json()['job_id']
+    assert replay_job_id != original_job_id
+
+    updated = signed_in_app.users.update_user(user['user_id'], {'roles': ['read_only']})
+    assert updated is not None
+
+    _unexpected_model_boundaries(monkeypatch)
+    worker = BusinessJobWorker(
+        queue=signed_in_app.queue,
+        business_repository=signed_in_app.repository,
+        document_store=signed_in_app.documents,
+        settings=signed_in_app.settings,
+        worker_id='revoked-replay-worker',
+        user_store=signed_in_app.users,
+    )
+    assert await worker.run_once() is True
+
+    cancelled = signed_in_app.queue.get(replay_job_id)
+    assert cancelled is not None
+    assert cancelled.status is JobStatus.CANCELLED
+    assert cancelled.error == JOB_AUTHORIZATION_REVOKED_ERROR
+    assert signed_in_app.queue.list_events(replay_job_id)[-1].detail == {'reason': 'role_revoked'}
+    original = signed_in_app.queue.get(original_job_id)
+    assert original is not None
+    assert original.status is JobStatus.SUCCEEDED
+    assert original.result == original_result
+    stored_samples = DatasetSampleRepository(signed_in_app.repository).list(
+        task_id=str(task.task_id)
+    )
+    assert [sample.model_dump(mode='json') for sample in stored_samples] == (
+        original_sample_payloads
+    )
+    assert [sample.sample_id for sample in stored_samples] == [
+        sample.sample_id for sample in samples
+    ]
+    stored_task = signed_in_app.repository.get_task(task.task_id)
+    assert stored_task is not None
+    assert stored_task.status is TaskStatus.REVIEW
+    assert stored_task.progress == 90
