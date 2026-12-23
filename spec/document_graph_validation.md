@@ -17,6 +17,7 @@
 | 任务隔离与文档列表 | `b257998` | `output/playwright/job-session-1221/` 九份报告：API 60/60；文档列表 1440/390/320/760 各 81/81（首列 360/240/220/240px，长名 3/4/4/4 行、普通名均 1 行，表格内横滚 0/511/561/147px，页面无横溢）；取消 19/19、恢复双视口各 27/27、重提 23/23。浏览器仅登录 POST/GET，无 worker/模型；历史对照见第 5.7 节。 | 第 5.7 节 |
 | 全文索引排序与检索缓存 | `3150222`、`7b65142` | 同分排序/过滤与 150 个探测通过；历史定向检查，与第 2 节整仓单次全量分开。缓存 120 秒/最多 64 条；第 3 节 6 次实测均在 TTL 内，缓存过期和淘汰由 `server/tests/test_business_query_vectors.py` 单元回归覆盖。 | 第 3、8 节 |
 | 检索基线 | 旧 trace、`cross-book-final-1221` | 单查询或小规模结构基线，非准确率或人工批准。 | 第 7 节 |
+| 导出边界合成回归 | `5a5459e0` | 新边界模块 23 passed；导出组合 145 passed；core datasets 308 passed；同代码 server 全量 1718 passed/1 skipped，core 371 passed/1 skipped/4 deselected。 | 第 6 节 |
 
 实现提交见第 6 节，未验收事项见第 9 节。界面约定见 [业务工作台界面设计指引](business_ui.md)，待办见 [业务实现 TODO](business_implementation_todo.md)。各节固定版本互不覆盖，不覆盖后续提交或工作区改动，不构成正式环境、人工准确率或线上写操作验收。
 
@@ -184,6 +185,10 @@
 
 - **`876375c`、`ecc8737` 移动标题与列宽：** `876375c` 仅在移动文档列表取消首列 sticky、限制首列/标题宽度并允许换行，其他移动表格保留 sticky 首列，源码/CSS 断言通过但 5.7 显示 390px 下首列 56px、文字 11px，长名 78 行/1400px、普通名 13 行，不可读。`ecc8737` 为移动文档首列加 `min-width: clamp(220px, 68vw, 240px)`，标题 `width: min(220px, calc(68vw - 20px))` 并保持换行，补 320/390/760px 测试；前端 199 项通过且构建成功。
 - **`5ebf1fa`、`7e63c2e`、`b257998` 提示文案、标题宽度与四宽度列表：** `5ebf1fa` 将未完成 OCR/图像识别的入图确认与 toast 改为准确说明待识别页中已提取文字也会写入图谱、尚未识别内容不纳入（前端单测覆盖；本次两页输入无待识别页，未走该确认路径）。`7e63c2e` 为移动文档标题容器加 `flex: 1 1 0` 以占满可用宽度，容器完整前端 211 项通过且构建成功。`b257998` 在 1440/390/320/760 四宽度文档列表各 81/81（首列 360/240/220/240px，长名区域 312/196/173.6/196px，长名 3/4/4/4 行、普通名均 1 行，表格内横滚 0/511/561/147px，页面无横溢），前端 216 项通过且构建成功；`19a9c63` 仅加强未识别页入图确认取消提前返回测试。取消/恢复/重提与只读边界见 5.7；文档列表四宽度已覆盖，不等于文档详情/分块抽屉宽度验收（5.5 仅覆盖既有 1440/390/760/800/960 视口面板，不含 320 抽屉宽度）。
+
+**导出边界回归（TODO 8.12，`5a5459e0`）**
+
+- **合成夹具与容器验证：** `server/tests/test_business_export_boundaries.py`（23 项）覆盖空 approved 选择（预览 0/正式导出 422 无归档）、draft/needs_review/rejected 不进入导出、仅 approved 计入 `MAX_EXPORT_SAMPLES` 精确/超限批次（超限 413）、产物字节按 UTF-8 而非字符计数、六种格式中文/emoji 原文往返且 JSONL/ZIP 未转义、ShareGPT 单轮 human/gpt 与多轮/额外字段拒绝、六种格式 `include_think` 开/关、空/无定位/空白 source_id 证据及空白 provenance/生成阶段 provenance 在预检报告无效且正式导出 422。共享 `validate_sample` 现在在序列化前拒绝空白证据/来源字段和 provenance，避免落到最终产物校验 500；`tests/business_core/test_datasets.py` 增加对应 adapter/空 JSONL 读取回归。定向容器运行：新模块 23 passed，导出四模块合计 145 passed，`tests/business_core/test_datasets.py` 308 passed；同代码 `5a5459e0` 全量容器（`--network none`、无 Neo4j/FalkorDB/Neptune）server `tests -m "not integration"` 1718 passed/1 skipped，`tests/business_core`（除 datasets）371 passed/1 skipped/4 deselected；根 Ruff/Pyright（配置范围及 `business_core/datasets.py` 定向）与新测试/变更文件 Ruff/Pyright 通过，traceability 校验通过。仅合成夹具，不代表正式训练规模、真实大批次或外部目标框架验收；第 2 节固定快照记录不覆盖该提交。
 
 ## 7. 检索基线、旧 trace 与新 v2 结构 trace
 
