@@ -54,12 +54,17 @@ Requirements:
 - A graph database: Neo4j 5.26 (`bolt://127.0.0.1:7687`) or FalkorDB (`127.0.0.1:6379`).
 - An OpenAI-compatible API key.
 
-1. Install the dependencies:
+1. Install the dependencies and this checkout of `graphiti-core`:
 
    ```bash
    cd server
-   uv sync --extra dev   # Includes the FalkorDB driver. Neo4j-only users can run uv sync.
+   uv sync --extra dev  # Includes the FalkorDB driver. Neo4j-only users can run uv sync.
+   uv pip install -e "..[falkordb]"  # FalkorDB. Neo4j-only users: uv pip install -e ..
    ```
+
+   `uv.lock` pins a published `graphiti-core`, whose search API does not match the `graph_service`
+   code in this checkout. The `uv pip install -e` command replaces it with the local package (plus
+   the FalkorDB extra when needed). Re-run it after every `uv sync`.
 
 2. Create the environment file and edit it:
 
@@ -101,8 +106,11 @@ Requirements:
    unauthenticated reference server:
 
    ```bash
-   uv run uvicorn graph_service.main:app --host 127.0.0.1 --port 8000
+   uv run --no-sync uvicorn graph_service.main:app --host 127.0.0.1 --port 8000
    ```
+
+   `--no-sync` is required: without it, `uv run` re-syncs the environment and replaces the checkout
+   `graphiti-core` installed in step 1 with the locked PyPI release.
 
    To use a different port, change `--port`; setting `PORT` has no effect.
 
