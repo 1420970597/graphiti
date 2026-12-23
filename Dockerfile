@@ -55,17 +55,13 @@ WORKDIR /app
 COPY ./server/pyproject.toml ./server/README.md ./server/uv.lock ./
 COPY ./server/graph_service ./graph_service
 
-# The default local build installs this checkout instead of a PyPI graphiti-core.
-# Copy only what the graphiti-core wheel needs; a later RUN installs it non-editably,
-# so the running image does not import from this directory.
-COPY ./pyproject.toml ./README.md /src/
-COPY ./graphiti_core /src/graphiti_core
-
 # Sync the locked server dependencies, then replace graphiti-core with the requested version.
 # With GRAPHITI_VERSION set, install that published graphiti-core. Without it (the default
-# local Compose build), install the checkout copied to /src instead of a PyPI package. The
-# path install is non-editable, and the falkordb extra is required because the source needs
-# falkordb>=1.8 while the frozen server lock still resolves 1.6.1.
+# local Compose build), install this checkout instead of a PyPI package. The checkout is
+# mounted read-only for this RUN only, so no copy of the source tree persists in an image
+# layer; Dockerfile.dockerignore keeps everything but the required build inputs out of the
+# build context. The path install is non-editable, and the falkordb extra is required
+# because the source needs falkordb>=1.8 while the frozen server lock still resolves 1.6.1.
 # When socket_api_key is mounted (official releases), route through sfw;
 # otherwise install directly so public docker builds keep working.
 #
@@ -76,7 +72,10 @@ COPY ./graphiti_core /src/graphiti_core
 ARG INSTALL_FALKORDB=false
 ARG SOCKET_FIREWALL_ENABLED=false
 ARG SOCKET_SCAN_ID=
-RUN --mount=type=cache,target=/root/.cache/uv \
+RUN --mount=type=bind,source=pyproject.toml,target=/src/pyproject.toml,ro \
+    --mount=type=bind,source=README.md,target=/src/README.md,ro \
+    --mount=type=bind,source=graphiti_core,target=/src/graphiti_core,ro \
+    --mount=type=cache,target=/root/.cache/uv \
     --mount=type=secret,id=socket_api_key \
     set -eu; \
     export SFW_TELEMETRY_DISABLED=true; \
