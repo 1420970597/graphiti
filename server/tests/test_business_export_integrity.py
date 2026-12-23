@@ -849,6 +849,7 @@ def new_stage_sample(
     legacy_think_template_metadata: bool = True,
     with_grpo: bool = False,
     with_dpo: bool = False,
+    question_prompt_version: str = 'question.v1',
 ):
     sample = approved_sample(
         str(state.task.task_id),
@@ -868,13 +869,13 @@ def new_stage_sample(
     answer_template = '按训练公文结构生成答案。'
     think_prompt = f'think-v1.{hashlib.sha256(think_template.encode()).hexdigest()}'
     answer_prompt = f'answer-v1.{hashlib.sha256(answer_template.encode()).hexdigest()}'
-    prompt_version = 'question.v1;'
+    prompt_version = f'{question_prompt_version};'
     if include_think:
         prompt_version += f'think.{think_prompt};'
     prompt_version += f'answer.{answer_prompt}'
     stage_sources = {
         'question': {
-            'prompt_version': 'question.v1',
+            'prompt_version': question_prompt_version,
             'source_keys': list(source_keys),
             'source_sha256': source_sha256,
             'goal': '关系识别',
@@ -889,7 +890,7 @@ def new_stage_sample(
     generation_stages = {
         'question': {
             'model_id': 'test-model',
-            'prompt_version': 'question.v1',
+            'prompt_version': question_prompt_version,
             'parameters': {'temperature': 0.2},
         },
         'answer': {
@@ -1004,6 +1005,13 @@ def tampered_stage_sample(sample, tamper: str):
         raw['provenance']['prompt_version'] = 'question.v1;answer.other'
     elif tamper == 'template_snapshot_mismatch':
         metadata['answer_template_snapshot'] = '篡改后的模板。'
+    elif tamper == 'question_source_stage_version_mismatch':
+        raw['provenance']['generation_stages']['question']['prompt_version'] = 'question.refill.v1'
+        raw['provenance']['prompt_version'] = raw['provenance']['prompt_version'].replace(
+            'question.v1;', 'question.refill.v1;', 1
+        )
+    elif tamper == 'unknown_question_prompt_version':
+        stage_sources['question']['prompt_version'] = 'question.v9'
     elif tamper == 'graph_version_mismatch':
         raw['provenance']['graph_version'] = f'evidence-sha256:{"0" * 64}'
     elif tamper == 'goal_mismatch':
@@ -1086,6 +1094,23 @@ async def test_new_stage_source_samples_are_valid_for_preview_and_export(
     manifest = export_state.exports.list()[0]
     assert manifest.sample_ids == [sample.sample_id]
     assert manifest.validation['passed'] is True
+
+
+@pytest.mark.asyncio
+async def test_new_stage_source_samples_accept_question_refill_prompt_version(export_state):
+    sample = new_stage_sample(export_state, question_prompt_version='question.refill.v1')
+    save_supported_reviews_for_sample(export_state.repository, sample)
+    export_state.samples.create_many([sample])
+    request = export_request(export_state)
+
+    result = await preview(export_state, request)
+    response = await formal_export(export_state, request)
+
+    assert result.matching_approved_sample_count == 1
+    assert result.eligible_sample_count == 1
+    assert result.invalid_sample_count == 0
+    assert result.sample_issues == []
+    assert response.status_code == 200
 
 
 @pytest.mark.asyncio
@@ -1364,6 +1389,8 @@ async def test_new_stage_sources_reject_tampered_sources_and_digests(
     ('tamper', 'expected_error'),
     [
         ('stage_prompt_version_mismatch', 'prompt_version does not match metadata'),
+        ('question_source_stage_version_mismatch', 'does not match generation stage'),
+        ('unknown_question_prompt_version', 'prompt_version does not match metadata'),
         ('generation_stage_prompt_mismatch', 'generation stage prompt_version'),
         ('provenance_prompt_mismatch', 'sample prompt_version does not match'),
         ('template_snapshot_mismatch', 'prompt_version does not match metadata'),

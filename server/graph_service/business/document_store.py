@@ -21,6 +21,7 @@ from business_core.documents import (
     build_document_integrity_report,
     chunk_profile_preview_sha256,
     chunk_source_blocks,
+    sha256_bytes,
     source_blocks_from_pages,
     source_blocks_sha256,
 )
@@ -109,6 +110,14 @@ class DocumentScopeConflictError(ValueError):
     """Raised when a stored document's persisted scope identity conflicts with a request."""
 
 
+class StoredOriginalMissingError(ValueError):
+    """The stored original file is not available."""
+
+
+class StoredOriginalIntegrityError(ValueError):
+    """The stored original no longer matches its registered digest."""
+
+
 def require_matching_document_identity(
     document: StoredDocument,
     document_id: str,
@@ -125,6 +134,17 @@ def require_matching_document_identity(
         raise DocumentIdentityMismatchError(
             'stored document source blocks do not match the requested document'
         )
+
+
+def read_verified_original(store: DocumentStore, document: StoredDocument) -> bytes:
+    """Read the stored original and verify it still matches its registered digest."""
+    original = store.read_pdf(document.document_id)
+    if original is None:
+        raise StoredOriginalMissingError('stored PDF is missing')
+    expected_digest = getattr(document, 'file_sha256', None)
+    if not expected_digest or sha256_bytes(original) != expected_digest:
+        raise StoredOriginalIntegrityError('stored PDF does not match the registered source digest')
+    return original
 
 
 def _document_payload_text_sql(field: str) -> str:

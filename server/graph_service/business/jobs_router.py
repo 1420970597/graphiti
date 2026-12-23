@@ -87,6 +87,12 @@ class QueueDepthResponse(BaseModel):
     queued: int
     running: int
     retry_wait: int
+    # Seconds since the oldest currently claimable waiting job became available;
+    # null when nothing is waiting. Exact aggregate counts below never carry
+    # job, actor or scope identifiers.
+    oldest_claimable_waiting_age_seconds: float | None
+    expired_running_leases: int
+    unreconciled_terminal: int
     actor_active: int
     active_limit: int | None = None
     actor_active_limit: int | None = None
@@ -166,6 +172,9 @@ async def get_queue_depth(
         queued=depth.queued,
         running=depth.running,
         retry_wait=depth.retry_wait,
+        oldest_claimable_waiting_age_seconds=depth.oldest_claimable_waiting_age_seconds,
+        expired_running_leases=depth.expired_running_leases,
+        unreconciled_terminal=depth.unreconciled_terminal,
         actor_active=queue.active_job_count(actor_subject=principal.subject),
         active_limit=queue.active_limit,
         actor_active_limit=queue.actor_active_limit,
