@@ -9,6 +9,7 @@ from graphiti_core.utils.maintenance.graph_data_operations import clear_data  # 
 
 from graph_service.config import ZepEnvDep
 from graph_service.dto import AddEntityNodeRequest, AddMessagesRequest, Message, Result
+from graph_service.message_format import format_message
 from graph_service.zep_graphiti import ZepGraphitiDep, _create_graphiti_client
 
 logger = logging.getLogger(__name__)
@@ -66,7 +67,7 @@ async def add_messages(
                 uuid=m.uuid,
                 group_id=request.group_id,
                 name=m.name,
-                episode_body=f'{m.role or ""}({m.role_type}): {m.content}',
+                episode_body=format_message(m),
                 reference_time=m.timestamp,
                 source=EpisodeType.message,
                 source_description=m.source_description,
