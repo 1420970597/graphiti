@@ -42,6 +42,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from graph_service.business.credential_validation import is_published_placeholder
 from graph_service.business.repository import BusinessRepository
 
 USERNAME_MIN_LENGTH = 3
@@ -65,8 +66,7 @@ LOGIN_AUDIT_ANONYMOUS_ACTOR = 'anonymous'
 LOGIN_AUDIT_OUTCOME_SUCCESS = 'success'
 LOGIN_AUDIT_OUTCOME_INVALID_CREDENTIALS = 'invalid_credentials'
 LOGIN_AUDIT_OUTCOME_RATE_LIMITED = 'rate_limited'
-_LEGACY_EXAMPLE_BOOTSTRAP_PASSWORD = 'replace-with-a-unique-password-at-least-12-characters'
-_LEGACY_EXAMPLE_BOOTSTRAP_MESSAGE = (
+_PUBLISHED_BOOTSTRAP_PLACEHOLDER_MESSAGE = (
     'the example bootstrap password is a published placeholder; configure a unique '
     'BUSINESS_AUTH_BOOTSTRAP_PASSWORD before first start'
 )
@@ -625,11 +625,11 @@ class BusinessUserStore:
             raise ValueError('both bootstrap username and password must be configured')
         if not username or not password or self.has_users():
             return
-        # Older copies of the deployment template shipped this published value.
-        # Reject only that exact placeholder on an empty user table: ordinary
-        # secrets, existing users, and stored password hashes are never touched.
-        if password == _LEGACY_EXAMPLE_BOOTSTRAP_PASSWORD:
-            raise ValueError(_LEGACY_EXAMPLE_BOOTSTRAP_MESSAGE)
+        # Deployment templates ship published ``replace-with-...`` values.
+        # Reject them on an empty user table: ordinary secrets, existing users,
+        # and stored password hashes are never touched.
+        if is_published_placeholder(password):
+            raise ValueError(_PUBLISHED_BOOTSTRAP_PLACEHOLDER_MESSAGE)
         normalized_username = validate_new_username(username)
         if len(password) < 12 or len(password) > 1024:
             raise ValueError('password must be between 12 and 1024 characters')
@@ -681,6 +681,8 @@ class BusinessUserStore:
         validate_scope_assignment(graph_scopes, field_name='graph_scopes')
         if len(password) < 12 or len(password) > 1024:
             raise ValueError('password must be between 12 and 1024 characters')
+        if is_published_placeholder(password):
+            raise ValueError('password must not be a published example placeholder')
         if not roles:
             raise ValueError('at least one role is required')
         now = datetime.now(UTC).isoformat()
@@ -765,6 +767,8 @@ class BusinessUserStore:
             raise ValueError('at least one role is required')
         if 'password' in updates and not 12 <= len(updates['password']) <= 1024:
             raise ValueError('password must be between 12 and 1024 characters')
+        if 'password' in updates and is_published_placeholder(updates['password']):
+            raise ValueError('password must not be a published example placeholder')
         if 'corpus_ids' in updates:
             validate_scope_assignment(updates['corpus_ids'], field_name='corpus_ids')
         if 'graph_scopes' in updates:
@@ -872,6 +876,10 @@ class BusinessUserStore:
         ttl_seconds: int = 43200,
         audit_callback: Callable[[dict[str, Any]], None] | None = None,
     ) -> tuple[str, datetime] | None:
+        # A published template placeholder is not a secret and must never
+        # authenticate, even if a legacy database stored it as a password.
+        if is_published_placeholder(password):
+            return None
         with self._lock:
             row = self._find_login_user(username)
         dummy_hash = getattr(self, '_dummy_password_hash', None)
@@ -1387,6 +1395,10 @@ class BusinessUserStore:
 
         if not 12 <= len(new_password) <= 1024:
             raise BusinessPasswordPolicyError('password must be between 12 and 1024 characters')
+        if is_published_placeholder(new_password):
+            raise BusinessPasswordPolicyError(
+                'password must not be a published example placeholder'
+            )
         with self._lock:
             row = self._connection.execute(
                 'SELECT * FROM business_users WHERE user_id = ?', (user_id,)

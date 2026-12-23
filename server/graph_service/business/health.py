@@ -12,6 +12,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from graph_service.business.credential_validation import (
+    is_published_placeholder,
+    provider_placeholder_setting_names,
+)
+
 SQLITE_READINESS_TIMEOUT_SECONDS = 1.0
 NEO4J_READINESS_TIMEOUT_SECONDS = 2.0
 WORKER_HEARTBEAT_INTERVAL_SECONDS = 10.0
@@ -259,6 +264,8 @@ def _neo4j_connection_args(settings: Any) -> tuple[str, str, str] | None:
         return None
     if not isinstance(password, str) or not password:
         return None
+    if is_published_placeholder(password):
+        return None
     return uri, user, password
 
 
@@ -321,6 +328,31 @@ async def _neo4j_status(settings: Any) -> str:
     return CHECK_READY if await check_neo4j_readiness(settings) else CHECK_UNAVAILABLE
 
 
+def _llm_status(settings: Any) -> str:
+    api_key = getattr(settings, 'openai_api_key', None)
+    if not isinstance(api_key, str) or not api_key.strip():
+        return CHECK_UNAVAILABLE
+    if any(name.startswith('LLM_') for name in provider_placeholder_setting_names(settings)):
+        return CHECK_UNAVAILABLE
+    return CHECK_READY
+
+
+def _embedding_status(settings: Any) -> str:
+    model_id = getattr(settings, 'embedding_model_id', None)
+    if not isinstance(model_id, str) or not model_id.strip():
+        # No remote embedding model: the local FastEmbed model is used.
+        return CHECK_NOT_CONFIGURED
+    if any(name.startswith('EMBEDDING_') for name in provider_placeholder_setting_names(settings)):
+        return CHECK_UNAVAILABLE
+    api_key = getattr(settings, 'embedding_api_key', None)
+    base_url = getattr(settings, 'embedding_base_url', None)
+    if not isinstance(api_key, str) or not api_key.strip():
+        return CHECK_UNAVAILABLE
+    if not isinstance(base_url, str) or not base_url.strip():
+        return CHECK_UNAVAILABLE
+    return CHECK_READY
+
+
 async def check_readiness(
     settings: Any,
     *,
@@ -337,6 +369,8 @@ async def check_readiness(
     checks = {
         'sqlite': CHECK_READY if sqlite_ready else CHECK_UNAVAILABLE,
         'neo4j': neo4j_status,
+        'llm': _llm_status(settings),
+        'embedding': _embedding_status(settings),
     }
     if include_worker:
         checks['worker'] = (

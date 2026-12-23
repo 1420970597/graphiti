@@ -323,15 +323,18 @@ Edit `$BUSINESS_ENV` with deployment values before starting the services, includ
 initial administrator account. Record the actual release or source revision in `BUSINESS_CODE_VERSION` or in
 `VCS_REF` when building the shared backend image.
 
-The tracked example is intentionally incomplete: `NEO4J_PASSWORD`, `BUSINESS_AUTH_BOOTSTRAP_USERNAME`, and
-`BUSINESS_AUTH_BOOTSTRAP_PASSWORD` are empty, so a freshly copied, unedited file cannot start the business stack.
-Compose refuses to render while `NEO4J_PASSWORD` is empty, and the API refuses to start on an empty user database
-until an administrator exists. For the first start, set `NEO4J_PASSWORD` to a unique secret and set both bootstrap
-values together to a unique administrator username and password. Once the administrator exists, empty both bootstrap
-values again; existing user databases ignore them and restart without them. An older copy of the template that still
-contains the published example bootstrap password is rejected at first start with a fixed message and creates no
-account. Existing deployment env files and databases are preserved as they are: this template change never rotates
-secrets or migrates stored users.
+The tracked example is intentionally incomplete: `LLM_API_KEY`, `LLM_MODEL_ID`, `NEO4J_PASSWORD`,
+`BUSINESS_AUTH_BOOTSTRAP_USERNAME`, and `BUSINESS_AUTH_BOOTSTRAP_PASSWORD` are empty, so a freshly copied,
+unedited file cannot start the business stack. Compose refuses to render while `LLM_API_KEY` or
+`NEO4J_PASSWORD` is empty, and the API refuses to start on an empty user database until an administrator
+exists. For the first start, set `LLM_API_KEY` to a real provider key, `NEO4J_PASSWORD` to a unique secret,
+and set both bootstrap values together to a unique administrator username and password. Once the
+administrator exists, empty both bootstrap values again; existing user databases ignore them and restart
+without them. Published template placeholders (`replace-with-...`) are rejected: a placeholder database
+password aborts startup, and placeholder provider credentials keep `/readyz` unavailable. An older copy of
+the template that still contains the published example bootstrap password is rejected at first start with a
+fixed message and creates no account. Existing deployment env files and databases are preserved as they
+are: this template change never rotates secrets or migrates stored users.
 
 ### Environment values, quoting, and optional settings
 
@@ -343,8 +346,8 @@ inside double quotes); double quotes also interpret backslash escapes. Wrap valu
 quotes in single quotes instead:
 
 ```dotenv
-LLM_API_KEY='replace-with-$value # and spaces'
-NEO4J_PASSWORD='replace-with-$value # and spaces'
+LLM_API_KEY='provider$value # with spaces'
+NEO4J_PASSWORD='pa$word # with spaces'
 ```
 
 Inside single quotes every character is literal, including `$`, `#`, spaces, and double quotes. Do not also double `$`
@@ -360,7 +363,8 @@ The env file configures only values explicitly forwarded by `docker-compose.busi
 `NEO4J_PASSWORD` are required (Compose refuses to render the config when either is missing). On an empty database,
 `BUSINESS_AUTH_BOOTSTRAP_USERNAME` and `BUSINESS_AUTH_BOOTSTRAP_PASSWORD` must be set together for first startup and
 can be emptied after the first administrator exists; the tracked example leaves both empty. Setting only one of them
-fails startup, and the published example password is rejected even when a username is supplied. Formal export uses
+fails startup, and published `replace-with-...` placeholder passwords are rejected even when a username is
+supplied. Formal export uses
 `BUSINESS_CODE_VERSION`, falling back to the image's `VCS_REF` when the variable is unset or empty. If the resolved version is blank or `unknown`, startup and preview
 remain available. The remaining settings are optional because Compose supplies defaults or the application derives
 persistent defaults:

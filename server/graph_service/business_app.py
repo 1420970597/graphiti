@@ -21,6 +21,10 @@ from graph_service.business.auth_router import (
 from graph_service.business.auth_router import (
     router as auth_router,
 )
+from graph_service.business.credential_validation import (
+    provider_placeholder_setting_names,
+    raise_for_fatal_placeholder_settings,
+)
 from graph_service.business.documents_router import get_document_store
 from graph_service.business.documents_router import router as documents_router
 from graph_service.business.exports import DatasetExportRepository
@@ -82,6 +86,14 @@ async def _export_expiry_cleanup_loop(
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    settings = get_settings()
+    raise_for_fatal_placeholder_settings(settings)
+    for name in provider_placeholder_setting_names(settings):
+        logger.warning(
+            'published example placeholder detected in %s; readiness stays unavailable '
+            'until a real provider value is configured',
+            name,
+        )
     user_store = get_business_user_store()
     if not user_store.has_users():
         raise RuntimeError(
@@ -92,7 +104,7 @@ async def lifespan(_: FastAPI):
     ensure_source_policy_schema(repository)
     ensure_source_deletion_schema(repository)
     DatasetExportRepository(repository).purge_expired()
-    await initialize_graphiti(get_settings())
+    await initialize_graphiti(settings)
     cleanup_task = asyncio.create_task(_export_expiry_cleanup_loop(repository))
     try:
         yield
@@ -329,6 +341,8 @@ async def readiness() -> JSONResponse:
             checks={
                 'sqlite': CHECK_UNAVAILABLE,
                 'neo4j': CHECK_UNAVAILABLE,
+                'llm': CHECK_UNAVAILABLE,
+                'embedding': CHECK_UNAVAILABLE,
             }
         )
     return JSONResponse(content=report.as_dict(), status_code=report.status_code)
