@@ -37,6 +37,8 @@ from graph_service.business.request_body_limit import BusinessRequestBodyLimitMi
 from graph_service.business.request_limits import BUSINESS_REQUEST_LIMIT_ERROR_TYPE
 from graph_service.business.router import get_business_repository
 from graph_service.business.router import router as business_router
+from graph_service.business.source_deletion import ensure_source_deletion_schema
+from graph_service.business.source_deletion_router import router as source_deletion_router
 from graph_service.business.source_policy import ensure_source_policy_schema
 from graph_service.business.source_policy import router as source_policy_router
 from graph_service.config import get_settings
@@ -84,6 +86,7 @@ async def lifespan(_: FastAPI):
     get_document_store()
     repository = get_business_repository()
     ensure_source_policy_schema(repository)
+    ensure_source_deletion_schema(repository)
     DatasetExportRepository(repository).purge_expired()
     await initialize_graphiti(get_settings())
     cleanup_task = asyncio.create_task(_export_expiry_cleanup_loop(repository))
@@ -110,6 +113,7 @@ app.include_router(generation_router)
 app.include_router(jobs_router)
 app.include_router(graph_router)
 app.include_router(source_policy_router)
+app.include_router(source_deletion_router)
 
 # The body limit is registered before the audit middleware so the audit (and
 # the framework's body parsing inside it) wraps it: an oversized body then

@@ -1,0 +1,332 @@
+import assert from 'node:assert/strict'
+import { after, before, test } from 'node:test'
+import React from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { createServer } from 'vite'
+import { documentsApi } from '../src/api.js'
+import { createHookHarness, findElement, textOf } from './helpers/hook-harness.js'
+
+let vite
+let DocumentDeletionRequest
+let DELETION_REQUEST_SEMANTICS
+let buildDocumentDeletionRequestPayload
+let canRequestDocumentDeletion
+let describeDeletionRequestMatch
+let shortSourceSnapshot
+
+before(async () => {
+  vite = await createServer({
+    root: new URL('..', import.meta.url).pathname,
+    appType: 'custom',
+    logLevel: 'error',
+    server: { middlewareMode: true, watch: null },
+    ssr: { noExternal: ['@openuidev/react-ui'] },
+  })
+  ;({
+    DocumentDeletionRequest,
+    DELETION_REQUEST_SEMANTICS,
+    buildDocumentDeletionRequestPayload,
+    canRequestDocumentDeletion,
+    describeDeletionRequestMatch,
+    shortSourceSnapshot,
+  } = await vite.ssrLoadModule('/src/DocumentDeletionRequest.jsx'))
+})
+
+after(async () => {
+  await vite?.close()
+})
+
+const SNAPSHOT = 'a'.repeat(64)
+const DOCUMENT = {
+  document_id: 'doc-1',
+  title: 'Synthetic field manual',
+  pages: [{ page_number: 1 }, { page_number: 2 }],
+  source_blocks: [{ sequence: 0 }],
+  chunks: [{ sequence: 0 }, { sequence: 1 }, { sequence: 2 }],
+}
+
+function view({
+  request = null,
+  documentStatus = 'parsed',
+  ingestStatus = 'completed',
+  snapshot = SNAPSHOT,
+} = {}) {
+  return {
+    document_id: 'doc-1',
+    document_status: documentStatus,
+    ingest_status: ingestStatus,
+    current_source_snapshot_sha256: snapshot,
+    request,
+  }
+}
+
+function pendingRequest(overrides = {}) {
+  return {
+    request_id: 'request-1',
+    status: 'pending',
+    requested_at: '2026-12-22T12:00:00+00:00',
+    source_matches_current: true,
+    downstream_impact: 'unassessed',
+    ...overrides,
+  }
+}
+
+function flushPromises() {
+  return new Promise((resolve) => setImmediate(resolve))
+}
+
+test('validates the bounded reason and the immutable source version', () => {
+  assert.deepEqual(
+    buildDocumentDeletionRequestPayload({
+      sourceSnapshotSha256: SNAPSHOT,
+      reason: '  Rights holder request  ',
+    }),
+    { source_snapshot_sha256: SNAPSHOT, reason: 'Rights holder request' },
+  )
+  assert.throws(
+    () => buildDocumentDeletionRequestPayload({ sourceSnapshotSha256: SNAPSHOT, reason: '  ' }),
+    /原因/,
+  )
+  assert.throws(
+    () => buildDocumentDeletionRequestPayload({
+      sourceSnapshotSha256: SNAPSHOT,
+      reason: 'x'.repeat(2_001),
+    }),
+    /2000/,
+  )
+  assert.throws(
+    () => buildDocumentDeletionRequestPayload({ sourceSnapshotSha256: 'not-a-snapshot', reason: 'x' }),
+    /来源版本/,
+  )
+})
+
+test('only data and system admins can request deletion', () => {
+  assert.equal(canRequestDocumentDeletion(['data_admin']), true)
+  assert.equal(canRequestDocumentDeletion(['system_admin']), true)
+  assert.equal(canRequestDocumentDeletion(['data_preparer', 'reviewer', 'read_only']), false)
+  assert.equal(canRequestDocumentDeletion(null), false)
+})
+
+test('describes request match state without assuming an executable deletion', () => {
+  assert.equal(describeDeletionRequestMatch(null), 'none')
+  assert.equal(describeDeletionRequestMatch(pendingRequest()), 'pending')
+  assert.equal(
+    describeDeletionRequestMatch(pendingRequest({ source_matches_current: false })),
+    'mismatched',
+  )
+  assert.equal(shortSourceSnapshot(SNAPSHOT), 'aaaaaaaaaaaa…')
+  assert.equal(shortSourceSnapshot(''), '')
+})
+
+test('readers see the authorized pending status and its source match only', () => {
+  const html = renderToStaticMarkup(React.createElement(DocumentDeletionRequest, {
+    documentId: 'doc-1',
+    document: DOCUMENT,
+    initialView: view({ request: pendingRequest(), snapshot: null }),
+    canManage: false,
+  }))
+  assert.match(html, /处理副本删除请求/)
+  assert.match(html, /待审核意向/)
+  assert.match(html, /仅登记/)
+  assert.match(html, /不会删除原文件、页面、抽取文本、图谱、样本或导出/)
+  assert.match(html, /下游影响/)
+  assert.match(html, /未评估/)
+  assert.match(html, /待审核（尚未执行）/)
+  assert.match(html, /仅管理员可见/)
+  assert.doesNotMatch(html, /aaaaaaaaaaaa…/)
+  assert.doesNotMatch(html, /登记原因/)
+  assert.doesNotMatch(html, /登记待审核删除请求/)
+  assert.doesNotMatch(html, /request-1[^<]*Rights/)
+})
+
+test('a mismatched request keeps the preview clear and cannot be overwritten', () => {
+  const html = renderToStaticMarkup(React.createElement(DocumentDeletionRequest, {
+    documentId: 'doc-1',
+    document: DOCUMENT,
+    initialView: view({ request: pendingRequest({ source_matches_current: false }) }),
+    canManage: true,
+  }))
+  assert.match(html, /来源不一致/)
+  assert.match(html, /请求来源与当前文档不一致/)
+  assert.match(html, /历史请求会保留/)
+  assert.doesNotMatch(html, /登记原因/)
+  assert.doesNotMatch(html, /登记待审核删除请求/)
+})
+
+test('admins preview stored page, block and chunk counts before submitting', () => {
+  const html = renderToStaticMarkup(React.createElement(DocumentDeletionRequest, {
+    documentId: 'doc-1',
+    document: DOCUMENT,
+    initialView: view(),
+    canManage: true,
+  }))
+  assert.match(html, /尚无请求/)
+  assert.match(html, /2 页 · 1 个结构块 · 3 个片段/)
+  assert.match(html, /登记原因（必填）/)
+  assert.match(html, /登记待审核删除请求/)
+  assert.match(html, new RegExp(DELETION_REQUEST_SEMANTICS.slice(0, 12)))
+})
+
+test('document API reads and creates the deletion intake endpoint', async () => {
+  const previousSessionStorage = globalThis.sessionStorage
+  const previousFetch = globalThis.fetch
+  const calls = []
+  globalThis.sessionStorage = {
+    getItem: (key) => (key === 'graphitiBusinessToken' ? 'token-1' : null),
+  }
+  globalThis.fetch = async (url, options) => {
+    calls.push({ url, options })
+    return {
+      ok: true,
+      status: calls.length === 1 ? 200 : 201,
+      json: async () => ({ request_id: 'request-1', status: 'pending' }),
+    }
+  }
+  try {
+    const read = await documentsApi.getDeletionRequest('doc/1')
+    assert.equal(read.request_id, 'request-1')
+    await documentsApi.createDeletionRequest('doc/1', {
+      source_snapshot_sha256: SNAPSHOT,
+      reason: 'Rights holder request',
+    })
+    assert.equal(calls[0].url, '/api/v1/documents/doc%2F1/deletion-request')
+    assert.equal(calls[0].options.headers.Authorization, 'Bearer token-1')
+    assert.equal(calls[1].url, '/api/v1/documents/doc%2F1/deletion-request')
+    assert.equal(calls[1].options.method, 'POST')
+    assert.deepEqual(JSON.parse(calls[1].options.body), {
+      source_snapshot_sha256: SNAPSHOT,
+      reason: 'Rights holder request',
+    })
+  } finally {
+    globalThis.sessionStorage = previousSessionStorage
+    globalThis.fetch = previousFetch
+  }
+})
+
+test('a late document response cannot replace the current document view', async () => {
+  const loads = []
+  const api = {
+    getDeletionRequest(documentId) {
+      let resolve
+      const promise = new Promise((resolvePromise) => { resolve = resolvePromise })
+      loads.push({ documentId, resolve })
+      return promise
+    },
+    createDeletionRequest: async () => {
+      throw new Error('not used')
+    },
+  }
+  const harness = createHookHarness(DocumentDeletionRequest, {
+    documentId: 'doc-a',
+    document: {
+      ...DOCUMENT,
+      document_id: 'doc-a',
+      pages: [],
+      source_blocks: [],
+      chunks: [],
+    },
+    canManage: false,
+    api,
+  })
+  await flushPromises()
+  assert.deepEqual(loads.map((load) => load.documentId), ['doc-a'])
+
+  harness.update({
+    documentId: 'doc-b',
+    document: { ...DOCUMENT, document_id: 'doc-b' },
+    canManage: false,
+    api,
+  })
+  await flushPromises()
+  assert.deepEqual(loads.map((load) => load.documentId), ['doc-a', 'doc-b'])
+
+  loads[0].resolve(view({ documentStatus: 'late-document-a' }))
+  await flushPromises()
+  assert.doesNotMatch(textOf(harness.tree), /late-document-a/)
+
+  loads[1].resolve(view({ documentStatus: 'current-document-b' }))
+  await flushPromises()
+  assert.match(textOf(harness.tree), /current-document-b/)
+  assert.doesNotMatch(textOf(harness.tree), /late-document-a/)
+  harness.unmount()
+})
+
+test('duplicate submits collapse to one request and an unmounted result is ignored', async () => {
+  let resolveCreate
+  const createCalls = []
+  const api = {
+    getDeletionRequest: async () => view(),
+    createDeletionRequest: (documentId, payload) => {
+      createCalls.push({ documentId, payload })
+      return new Promise((resolve) => { resolveCreate = resolve })
+    },
+  }
+  const harness = createHookHarness(DocumentDeletionRequest, {
+    documentId: 'doc-1',
+    document: DOCUMENT,
+    canManage: true,
+    api,
+  })
+  await flushPromises()
+  findElement(
+    harness.tree,
+    (element) => typeof element.props?.onChange === 'function' && 'value' in element.props,
+  ).props.onChange({ target: { value: 'Rights holder request' } })
+  const form = findElement(harness.tree, (element) => element.type === 'form')
+  assert.ok(form)
+  form.props.onSubmit({ preventDefault() {} })
+  form.props.onSubmit({ preventDefault() {} })
+  assert.equal(createCalls.length, 1)
+
+  harness.unmount()
+  resolveCreate({
+    request_id: 'request-1',
+    document_id: 'doc-1',
+    status: 'pending',
+    requested_at: '2026-12-22T12:00:00+00:00',
+    requested_by_user_id: 'user-1',
+    source_snapshot_sha256: SNAPSHOT,
+    page_count: 2,
+    source_block_count: 1,
+    chunk_count: 3,
+    downstream_impact: 'unassessed',
+  })
+  await flushPromises()
+  assert.equal(harness.unmountedUpdates, 0)
+})
+
+test('a 409 clears the stale preview and reloads the authorized view', async () => {
+  const loadCalls = []
+  const api = {
+    getDeletionRequest(documentId) {
+      loadCalls.push(documentId)
+      if (loadCalls.length === 1) return Promise.resolve(view())
+      return new Promise(() => {})
+    },
+    createDeletionRequest: async () => {
+      const error = new Error('document source changed; reload the document before requesting deletion')
+      error.status = 409
+      throw error
+    },
+  }
+  const harness = createHookHarness(DocumentDeletionRequest, {
+    documentId: 'doc-1',
+    document: DOCUMENT,
+    canManage: true,
+    api,
+  })
+  await flushPromises()
+  findElement(
+    harness.tree,
+    (element) => typeof element.props?.onChange === 'function' && 'value' in element.props,
+  ).props.onChange({ target: { value: 'Rights holder request' } })
+  const form = findElement(harness.tree, (element) => element.type === 'form')
+  assert.ok(form)
+  form.props.onSubmit({ preventDefault() {} })
+  await flushPromises()
+  assert.equal(loadCalls.length, 2)
+  assert.doesNotMatch(textOf(harness.tree), /当前来源版本/)
+  assert.doesNotMatch(textOf(harness.tree), /已登记待审核请求/)
+  assert.match(textOf(harness.tree), /正在读取删除请求/)
+  harness.unmount()
+})

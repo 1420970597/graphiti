@@ -486,6 +486,21 @@ button:disabled { cursor: not-allowed; opacity: .56; }
 .document-export-policy-reason .openui-input { width: 100%; }
 .document-export-policy-hint { margin: 0; color: var(--amber); font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
 .document-export-policy-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.document-deletion-request { display: grid; min-width: 0; grid-template-columns: minmax(0, 1fr); gap: 8px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 5px; background: #fff; }
+.document-deletion-request-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; }
+.document-deletion-request-title { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
+.document-deletion-request-title h3 { margin: 0; font-size: 12px; font-weight: 650; }
+.document-deletion-request-meta { color: var(--muted); font-size: 11px; line-height: 1.45; overflow-wrap: anywhere; }
+.document-deletion-request-note { margin: 0; color: #526164; font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
+.document-deletion-request-summary, .document-deletion-request-record { display: flex; flex-wrap: wrap; gap: 3px 12px; color: #526164; font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
+.document-deletion-request-summary div, .document-deletion-request-record div { display: flex; min-width: 0; gap: 5px; }
+.document-deletion-request-summary strong, .document-deletion-request-record strong { color: var(--ink); font-weight: 600; white-space: nowrap; }
+.document-deletion-request-record.is-mismatched { color: var(--amber); }
+.document-deletion-request-form { display: grid; gap: 8px; }
+.document-deletion-request-reason { min-width: 0; }
+.document-deletion-request-reason .openui-input { width: 100%; }
+.document-deletion-request-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.document-deletion-request-receipt { display: flex; flex-wrap: wrap; gap: 3px 12px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 4px; background: var(--surface-subtle, #f7f9f9); color: #526164; font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
 .source-declaration-line { display: flex; flex-wrap: wrap; gap: 3px 10px; margin: 4px 0 0; color: #586669; font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
 .preference-summary p { margin: 0 0 4px; }
 .chunk-profile-toolbar { display: flex; min-width: 0; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 14px; margin: 0 0 12px; }
