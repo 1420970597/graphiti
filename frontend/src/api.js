@@ -1,4 +1,5 @@
 import { isVerifiedSessionIdentity } from './api-data.js'
+import { parseContentDispositionFileName } from './content-disposition.js'
 import { createSessionExpiryGuard, isSessionExpiryExemptPath } from './session-expiry.js'
 
 const API_ROOT = '/api/v1'
@@ -277,7 +278,7 @@ async function requestBlob(path, options = {}) {
       const disposition = response.headers.get('Content-Disposition') ?? ''
       return {
         blob: await response.blob(),
-        fileName: disposition.match(/filename="?([^";]+)"?/i)?.[1] ?? 'dataset.jsonl',
+        fileName: parseContentDispositionFileName(disposition, 'dataset.jsonl'),
         schemaVersion: response.headers.get('X-Dataset-Schema-Version') ?? '',
         exportId: response.headers.get('X-Dataset-Export-ID') ?? '',
       }
@@ -568,7 +569,7 @@ export const datasetsApi = {
         const extension = values.format === 'grpo'
           ? 'parquet'
           : ['llamafactory_sft', 'llamafactory_dpo'].includes(values.format) ? 'zip' : 'jsonl'
-        const fileName = disposition.match(/filename="?([^";]+)"?/i)?.[1] ?? `dataset.${extension}`
+        const fileName = parseContentDispositionFileName(disposition, `dataset.${extension}`)
         return {
           blob: await response.blob(),
           fileName,
