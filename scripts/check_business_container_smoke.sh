@@ -50,23 +50,15 @@ fail() {
 }
 
 # --- Static pins -----------------------------------------------------------
-for file in docker-compose.business.yml docker-compose.dev.yml; do
-  while IFS= read -r ref; do
-    case "$ref" in
-      graphiti-business-*:local | *@sha256:*) ;;
-      *) fail "unpinned image reference in $file: $ref" ;;
-    esac
-  done < <(sed -nE 's/^[[:space:]]+image:[[:space:]]+//p' "$file")
-done
-
-for file in Dockerfile.dev server/Dockerfile.business frontend/Dockerfile; do
-  while IFS= read -r ref; do
-    case "$ref" in
-      *@sha256:*) ;;
-      *) fail "unpinned FROM reference in $file: $ref" ;;
-    esac
-  done < <(sed -nE 's/^FROM[[:space:]]+([^[:space:]]+).*/\1/p' "$file")
-done
+# Cover every image-reference form the business build pulls: Compose image
+# entries plus Dockerfile FROM (with optional --platform) and COPY --from.
+# COPY --from may name an earlier stage alias or index; that is a build-local
+# name, not an image pull, so only external references need a digest.
+pinned_files=(
+  docker-compose.business.yml docker-compose.dev.yml
+  Dockerfile.dev server/Dockerfile.business frontend/Dockerfile
+)
+python3 scripts/check_business_image_pins.py "${pinned_files[@]}"
 
 # --- Fixed non-root business identity -------------------------------------
 app_uid="$(sed -nE 's/.*useradd .*--uid ([0-9]+).*/\1/p' server/Dockerfile.business)"
@@ -95,10 +87,7 @@ docker run --rm --network none \
 
 # --- Multi-arch manifests --------------------------------------------------
 mapfile -t pinned_refs < <(
-  {
-    sed -nE 's/^[[:space:]]+image:[[:space:]]+//p' docker-compose.business.yml docker-compose.dev.yml
-    sed -nE 's/^FROM[[:space:]]+([^[:space:]]+).*/\1/p' Dockerfile.dev server/Dockerfile.business frontend/Dockerfile
-  } | grep '@sha256:' | sort -u
+  python3 scripts/check_business_image_pins.py --list-pinned "${pinned_files[@]}"
 )
 [ "${#pinned_refs[@]}" -gt 0 ] || fail 'no digest-pinned references found'
 for ref in "${pinned_refs[@]}"; do
