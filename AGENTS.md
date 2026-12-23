@@ -32,14 +32,15 @@ Graphiti's core library lives under `graphiti_core/`, split into domain modules 
 
 ## Agent Roles and Model Selection
 
-For active business development on this fork, use the provider, model, and reasoning options selected for the current session.
+Use OpenCode Go SubQ Savant 1.4 Free (`opencode-go/subq-savant-1.4-free`) as the required default for implementation, container-based execution, and Git operations. Do not silently substitute another model. If it is unavailable, report the limitation before assigning or continuing implementation.
 
 - A planning and review agent handles planning, architecture, task instructions, review, and adjudication of review findings.
 - An implementation agent handles implementation, container-based execution, and Git operations.
 - The review agent reviews the implementation agent's changes and test evidence, then gives focused follow-up instructions when corrections are needed.
+- Keep implementation, review, and follow-up delegation inside the current T3 conversation as child agents/subagents that retain the parent task context. Do not create separate T3 conversations or standalone task threads.
 - The implementation agent must follow the Git safeguards above, stage explicit paths, inspect the staged diff, and verify `origin` before every push. The review agent must review the resulting branch and commit before the work is reported complete.
 
-Confirm the selected provider, model, and reasoning option on delegated work. If a requested provider or model is unavailable, report that limitation and do not claim it was used.
+Confirm the selected provider and model on delegated work. If the required provider or model is unavailable, report that limitation and do not claim it was used.
 
 ## Container Development and Deployment
 - Container use is mandatory for application debugging, tests, and deployment. Use `Dockerfile.dev` and `docker-compose.dev.yml` for local source-mounted development and tests.
