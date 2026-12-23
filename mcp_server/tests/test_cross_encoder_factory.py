@@ -4,6 +4,7 @@
 import builtins
 import logging
 import sys
+import types
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
@@ -18,6 +19,7 @@ from graphiti_core.cross_encoder.openai_reranker_client import OpenAIRerankerCli
 import graphiti_mcp_server
 from config.schema import (
     AnthropicProviderConfig,
+    AzureOpenAIProviderConfig,
     DatabaseConfig,
     EmbedderConfig,
     EmbedderProvidersConfig,
@@ -100,3 +102,245 @@ async def test_graphiti_service_does_not_swallow_reranker_configuration_error(mo
 
     with pytest.raises(ValueError, match='reranker setup failed'):
         await service.initialize()
+
+
+@pytest.fixture
+def reranker_spies(monkeypatch):
+    """Replace every reranker client with a recorder so nothing real is constructed."""
+    import graphiti_core.cross_encoder.gemini_reranker_client as gemini_module
+    import graphiti_core.cross_encoder.openai_reranker_client as openai_module
+
+    calls = {'openai': [], 'gemini': [], 'bge': []}
+
+    class FakeOpenAIRerankerClient:
+        def __init__(self, *args, **kwargs):
+            calls['openai'].append({'args': args, 'kwargs': kwargs})
+
+    class FakeGeminiRerankerClient:
+        def __init__(self, *args, **kwargs):
+            calls['gemini'].append({'args': args, 'kwargs': kwargs})
+
+    class FakeBGERerankerClient:
+        def __init__(self, *args, **kwargs):
+            calls['bge'].append({'args': args, 'kwargs': kwargs})
+
+    monkeypatch.setattr(openai_module, 'OpenAIRerankerClient', FakeOpenAIRerankerClient)
+    monkeypatch.setattr(gemini_module, 'GeminiRerankerClient', FakeGeminiRerankerClient)
+
+    # sentence-transformers is optional, so inject a stub module for the local fallback.
+    bge_module = types.ModuleType('graphiti_core.cross_encoder.bge_reranker_client')
+    monkeypatch.setattr(bge_module, 'BGERerankerClient', FakeBGERerankerClient, raising=False)
+    monkeypatch.setitem(sys.modules, 'graphiti_core.cross_encoder.bge_reranker_client', bge_module)
+
+    return calls
+
+
+class TestCrossEncoderFactoryFailFast:
+    """Invalid provider configuration must fail before any client or local model is built."""
+
+    def test_unknown_provider_raises_instead_of_bge(self, reranker_spies):
+        llm = LLMConfig(provider='opneai')
+        embedder = EmbedderConfig(provider='voygae')
+
+        with pytest.raises(ValueError, match='opneai'):
+            CrossEncoderFactory.create(llm, embedder)
+
+        assert reranker_spies == {'openai': [], 'gemini': [], 'bge': []}
+
+    def test_unknown_llm_provider_does_not_fall_through_to_embedder(self, reranker_spies):
+        llm = LLMConfig(provider='opneai')
+        embedder = EmbedderConfig(
+            provider='gemini',
+            providers=EmbedderProvidersConfig(gemini=GeminiProviderConfig(api_key='test-key')),
+        )
+
+        with pytest.raises(ValueError, match='opneai'):
+            CrossEncoderFactory.create(llm, embedder)
+
+        assert reranker_spies['gemini'] == []
+        assert reranker_spies['bge'] == []
+
+    def test_unknown_embedder_provider_raises_instead_of_bge(self, reranker_spies):
+        llm = LLMConfig(
+            provider='anthropic',
+            providers=LLMProvidersConfig(anthropic=AnthropicProviderConfig(api_key='test-key')),
+        )
+        embedder = EmbedderConfig(provider='voygae')
+
+        with pytest.raises(ValueError, match='voygae'):
+            CrossEncoderFactory.create(llm, embedder)
+
+        assert reranker_spies['bge'] == []
+
+    def test_missing_openai_key_raises_instead_of_bge(self, reranker_spies):
+        llm = LLMConfig(
+            provider='openai',
+            providers=LLMProvidersConfig(openai=OpenAIProviderConfig(api_key=None)),
+        )
+        embedder = EmbedderConfig(
+            provider='voyage',
+            providers=EmbedderProvidersConfig(voyage=VoyageProviderConfig(api_key='test-key')),
+        )
+
+        with pytest.raises(ValueError, match='OpenAI API key'):
+            CrossEncoderFactory.create(llm, embedder)
+
+        assert reranker_spies == {'openai': [], 'gemini': [], 'bge': []}
+
+    def test_missing_llm_key_does_not_fall_through_to_embedder(self, reranker_spies):
+        llm = LLMConfig(
+            provider='openai',
+            providers=LLMProvidersConfig(openai=OpenAIProviderConfig(api_key='')),
+        )
+        embedder = EmbedderConfig(
+            provider='gemini',
+            providers=EmbedderProvidersConfig(gemini=GeminiProviderConfig(api_key='test-key')),
+        )
+
+        with pytest.raises(ValueError, match='OpenAI API key'):
+            CrossEncoderFactory.create(llm, embedder)
+
+        assert reranker_spies['gemini'] == []
+        assert reranker_spies['bge'] == []
+
+    def test_missing_provider_config_raises_instead_of_bge(self, reranker_spies):
+        llm = LLMConfig(provider='openai')  # providers.openai is not configured
+        embedder = EmbedderConfig(
+            provider='voyage',
+            providers=EmbedderProvidersConfig(voyage=VoyageProviderConfig(api_key='test-key')),
+        )
+
+        with pytest.raises(ValueError, match='OpenAI provider configuration'):
+            CrossEncoderFactory.create(llm, embedder)
+
+        assert reranker_spies == {'openai': [], 'gemini': [], 'bge': []}
+
+    def test_missing_gemini_key_raises_instead_of_bge(self, reranker_spies):
+        llm = LLMConfig(
+            provider='anthropic',
+            providers=LLMProvidersConfig(anthropic=AnthropicProviderConfig(api_key='test-key')),
+        )
+        embedder = EmbedderConfig(
+            provider='gemini',
+            providers=EmbedderProvidersConfig(gemini=GeminiProviderConfig(api_key=None)),
+        )
+
+        with pytest.raises(ValueError, match='Gemini API key'):
+            CrossEncoderFactory.create(llm, embedder)
+
+        assert reranker_spies == {'openai': [], 'gemini': [], 'bge': []}
+
+    def test_missing_azure_key_raises_instead_of_bge(self, reranker_spies):
+        llm = LLMConfig(
+            provider='azure_openai',
+            providers=LLMProvidersConfig(
+                azure_openai=AzureOpenAIProviderConfig(
+                    api_url='https://example.openai.azure.com', api_key=None
+                )
+            ),
+        )
+
+        with pytest.raises(ValueError, match='Azure OpenAI API key'):
+            CrossEncoderFactory.create(llm, EmbedderConfig())
+
+        assert reranker_spies == {'openai': [], 'gemini': [], 'bge': []}
+
+    def test_azure_missing_url_raises_without_echoing_key(self, reranker_spies):
+        secret = 'sk-azure-secret-value'
+        llm = LLMConfig(
+            provider='azure_openai',
+            providers=LLMProvidersConfig(azure_openai=AzureOpenAIProviderConfig(api_key=secret)),
+        )
+
+        with pytest.raises(ValueError, match='Azure OpenAI API URL') as excinfo:
+            CrossEncoderFactory.create(llm, EmbedderConfig())
+
+        assert secret not in str(excinfo.value)
+        assert reranker_spies == {'openai': [], 'gemini': [], 'bge': []}
+
+    def test_valid_openai_uses_placeholder_key_with_local_endpoint(self, reranker_spies):
+        # OpenAI-compatible local servers (Ollama, LM Studio, vLLM) accept a placeholder key.
+        llm = LLMConfig(
+            provider='OpenAI',
+            providers=LLMProvidersConfig(
+                openai=OpenAIProviderConfig(api_key='ollama', api_url='http://localhost:11434/v1')
+            ),
+        )
+
+        CrossEncoderFactory.create(llm, EmbedderConfig())
+
+        assert reranker_spies['bge'] == []
+        assert len(reranker_spies['openai']) == 1
+        config = reranker_spies['openai'][0]['kwargs']['config']
+        assert config.api_key == 'ollama'
+        assert config.base_url == 'http://localhost:11434/v1'
+
+    def test_valid_gemini_from_llm_provider(self, reranker_spies):
+        llm = LLMConfig(
+            provider='gemini',
+            providers=LLMProvidersConfig(gemini=GeminiProviderConfig(api_key='test-key')),
+        )
+
+        CrossEncoderFactory.create(llm, EmbedderConfig())
+
+        assert reranker_spies['bge'] == []
+        assert len(reranker_spies['gemini']) == 1
+        assert reranker_spies['gemini'][0]['kwargs']['config'].api_key == 'test-key'
+
+    def test_valid_azure_uses_validated_key(self, reranker_spies, monkeypatch):
+        import openai
+
+        created_clients = []
+
+        class FakeAsyncOpenAI:
+            def __init__(self, **kwargs):
+                created_clients.append(kwargs)
+
+        monkeypatch.setattr(openai, 'AsyncOpenAI', FakeAsyncOpenAI)
+        llm = LLMConfig(
+            provider='azure_openai',
+            providers=LLMProvidersConfig(
+                azure_openai=AzureOpenAIProviderConfig(
+                    api_url='https://example.openai.azure.com', api_key='test-key'
+                )
+            ),
+        )
+
+        CrossEncoderFactory.create(llm, EmbedderConfig())
+
+        assert reranker_spies['bge'] == []
+        assert len(reranker_spies['openai']) == 1
+        assert created_clients == [
+            {'base_url': 'https://example.openai.azure.com/openai/v1/', 'api_key': 'test-key'}
+        ]
+
+    def test_llm_without_native_reranker_falls_through_to_embedder(self, reranker_spies):
+        llm = LLMConfig(
+            provider='anthropic',
+            providers=LLMProvidersConfig(anthropic=AnthropicProviderConfig(api_key='test-key')),
+        )
+        embedder = EmbedderConfig(
+            provider='gemini',
+            providers=EmbedderProvidersConfig(gemini=GeminiProviderConfig(api_key='test-key')),
+        )
+
+        CrossEncoderFactory.create(llm, embedder)
+
+        assert reranker_spies['gemini'] != []
+        assert reranker_spies['bge'] == []
+
+    def test_no_native_provider_still_uses_local_bge(self, reranker_spies):
+        llm = LLMConfig(
+            provider='anthropic',
+            providers=LLMProvidersConfig(anthropic=AnthropicProviderConfig(api_key='test-key')),
+        )
+        embedder = EmbedderConfig(
+            provider='voyage',
+            providers=EmbedderProvidersConfig(voyage=VoyageProviderConfig(api_key='test-key')),
+        )
+
+        CrossEncoderFactory.create(llm, embedder)
+
+        assert len(reranker_spies['bge']) == 1
+        assert reranker_spies['openai'] == []
+        assert reranker_spies['gemini'] == []
