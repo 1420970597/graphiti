@@ -90,6 +90,10 @@ async def client(document_store, repository, job_queue) -> AsyncIterator[AsyncCl
         'DOCX package contains encrypted content',
         'text cannot be decoded as utf-32-be',
         'text cannot be decoded as declared HTML charset cp1252',
+        'text cannot be decoded as declared HTML charset shift_jis',
+        'text cannot be decoded as declared HTML charset big5',
+        'unsupported declared HTML charset; re-save the document as UTF-8 '
+        'or declare a supported charset',
         'DOC extraction failed with exit code -9',
         'PDF content cannot be parsed as a text document',
     ],
