@@ -29,7 +29,9 @@ diagnostic when any selected example is not exhaustive. A retrieval query's
 been labeled. Without that flag, Recall@k reports coverage of known relevant items only.
 
 Evaluation requires `status='reviewed'`, review timestamps and reviewer identifiers.
-These fields preserve the claimed review record. They do not independently verify the
+A reviewed revision must also contain at least one entity, relation, or retrieval-query
+annotation; draft revisions may remain unannotated. These fields preserve the claimed
+review record. They do not independently verify the
 reviewer's identity or the semantic correctness of labels. Classification metrics are
 valid only when every selected example is exhaustive and at least one entity or relation
 classification item is present in the gold labels or predictions. An exhaustive negative

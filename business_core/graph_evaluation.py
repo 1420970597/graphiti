@@ -387,6 +387,14 @@ class GraphGoldSet(BaseModel):
             raise ValueError('draft gold sets cannot have review metadata')
         if self.reviewed_at is not None and self.reviewed_at < self.created_at:
             raise ValueError('reviewed_at cannot precede created_at')
+        if self.status == 'reviewed' and not any(
+            example.entities or example.relations or example.retrieval_queries
+            for example in self.examples
+        ):
+            raise ValueError(
+                'reviewed gold sets require at least one entity, relation, '
+                'or retrieval query annotation'
+            )
         has_retrieval_queries = any(example.retrieval_queries for example in self.examples)
         if has_retrieval_queries and not self.graph_snapshot_id:
             raise ValueError('retrieval labels must pin graph_snapshot_id')
