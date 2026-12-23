@@ -157,7 +157,7 @@ Neo4j 使用独立的 `neo4j_data` 卷，不能套用 10001 的属主修复：�
 
 ### 业务 SQLite 快照恢复与队列重放演练
 
-`scripts/business_recovery_drill.py` 提供可重复的隔离演练，只使用临时目录中的合成中性数据，不读取部署 env、凭据、真实文档或用户卷，也不会构造模型/图客户端或打开网络连接。演练按停写快照流程（关闭全部写者 → WAL checkpoint → `.partial` 归档、校验后改名）备份一份 `/data` 形状的源目录，再恢复到另一个空目录，并要求：
+`scripts/business_recovery_drill.py` 提供可重复的隔离演练，只使用临时目录中的合成中性数据。恢复 worker 无需部署凭据或数据卷，也不会构造模型或图客户端。演练按停写快照流程（关闭全部写者 → WAL checkpoint → `.partial` 归档、校验后改名）备份一份 `/data` 形状的源目录，再恢复到另一个空目录，并要求：
 
 - 每个 SQLite 文件通过 `PRAGMA integrity_check`，恢复文件清单与源目录 SHA-256 清单完全一致；
 - 归档在 `.partial` 阶段即按源清单校验成员类型与每个常规文件的数据哈希，只有通过后才改名发布；恢复只接受常规文件/目录，拒绝链接、设备、绝对路径和 `..` 成员，并向已校验的空目标逐个写成员（不调用 `extractall`），被拒绝的归档不会留下部分文件；
@@ -168,14 +168,16 @@ Neo4j 使用独立的 `neo4j_data` 卷，不能套用 10001 的属主修复：�
 - 文档原件、保留归档和持久摄取状态数据库的见证记录在恢复后可读且与源一致；
 - 演练结束后源目录逐字节不变。
 
-在开发容器中运行（`server/tests/test_business_recovery_drill.py` 是同一演练的 CI 包装）：
+从已提交的源码构建开发镜像，以免带入本地配置。演练容器不接入网络或挂载业务卷。CI 通过 `server/tests/test_business_recovery_drill.py` 运行同一演练。
 
 ```sh
-docker compose -f docker-compose.dev.yml run --rm app-dev \
-  /opt/server-venv/bin/python scripts/business_recovery_drill.py
+git archive HEAD | docker build -f Dockerfile.dev -t graphiti-recovery-drill -
+docker run --rm --network none -e GRAPHITI_TELEMETRY_ENABLED=false \
+  graphiti-recovery-drill /opt/server-venv/bin/python scripts/business_recovery_drill.py
 
-docker compose -f docker-compose.dev.yml run --rm app-dev \
-  /opt/server-venv/bin/python -m pytest server/tests/test_business_recovery_drill.py -q
+docker run --rm --network none -e GRAPHITI_TELEMETRY_ENABLED=false \
+  graphiti-recovery-drill /opt/server-venv/bin/python -m pytest \
+  server/tests/test_business_recovery_drill.py -q
 ```
 
 该演练证明单节点 SQLite 停写快照、恢复到空目录、生成终态恢复/队列重放与幂等性，不是生产备份恢复验收：它不覆盖 Neo4j `neo4j_data` 的配对恢复与图就绪、真实语料和卷属主、归档加密与异地保留、目标环境密钥注入，也不替代多副本验证或业务签字。Neo4j `/data` 的隔离快照/恢复仍需在可用的目标或隔离 Docker 环境中验证见证节点、重启和健康检查。

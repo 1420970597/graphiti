@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Repeatable isolated business SQLite recovery and queue replay drill.
 
-This rehearsal uses only generated, neutral data in a temporary directory. It
-does not read deployment environment files, credentials, real documents or user
-volumes, and it never starts a model, a Graphiti graph client or a network
-connection.
+This rehearsal uses generated, neutral data in a temporary directory and needs
+no deployment credentials or data volumes. The recovery worker never starts
+a model, a Graphiti graph client or a network connection.
 
 The drill:
 
@@ -124,13 +123,14 @@ def _tree_manifest(root: Path) -> dict[str, dict[str, Any]]:
     """Return a stable path -> hash/size manifest for every regular file."""
     manifest: dict[str, dict[str, Any]] = {}
     for path in sorted(root.rglob('*')):
-        if path.is_symlink():
-            raise DrillError(f'the drill tree must not contain symlinks: {path}')
-        if not path.is_file():
+        entry = path.lstat()
+        if stat.S_ISDIR(entry.st_mode):
             continue
+        _require(stat.S_ISREG(entry.st_mode), f'the drill tree requires regular files: {path}')
+        _require(entry.st_nlink == 1, f'the drill tree must not contain hard links: {path}')
         manifest[path.relative_to(root).as_posix()] = {
             'sha256': _sha256_file(path),
-            'size': path.stat().st_size,
+            'size': entry.st_size,
         }
     return manifest
 
@@ -463,7 +463,7 @@ def _archive_member_path(member: tarfile.TarInfo) -> PurePosixPath:
 
 
 def _inspect_archive(
-    archive_path: Path, *, expected_manifest: dict[str, dict[str, Any]] | None = None
+    archive: tarfile.TarFile, *, expected_manifest: dict[str, dict[str, Any]] | None = None
 ) -> dict[str, dict[str, Any]]:
     """Validate every archive member and hash the regular files it contains.
 
@@ -473,37 +473,34 @@ def _inspect_archive(
     archived data (not just the member names) with the source tree.
     """
     manifest: dict[str, dict[str, Any]] = {}
-    with tarfile.open(archive_path, 'r:gz') as archive:
-        members = archive.getmembers()
-        _require(bool(members), 'the drill snapshot is empty')
-        seen: set[str] = set()
-        for member in members:
-            path = _archive_member_path(member)
-            key = path.as_posix()
-            _require(key not in seen, f'duplicate archive member: {member.name}')
-            seen.add(key)
-            _require(
-                not (member.issym() or member.islnk()),
-                f'archive links are not accepted: {member.name}',
-            )
-            _require(
-                member.isdir() or member.isfile(),
-                f'unsupported archive member type: {member.name}',
-            )
-            if member.isdir():
-                continue
-            handle = archive.extractfile(member)
-            _require(handle is not None, f'archive file member is unreadable: {member.name}')
-            digest = hashlib.sha256()
-            size = 0
-            with handle:
-                while block := handle.read(1024 * 1024):
-                    digest.update(block)
-                    size += len(block)
-            _require(
-                size == member.size, f'archive member size changed while reading: {member.name}'
-            )
-            manifest[key] = {'sha256': digest.hexdigest(), 'size': size}
+    members = archive.getmembers()
+    _require(bool(members), 'the drill snapshot is empty')
+    seen: set[str] = set()
+    for member in members:
+        path = _archive_member_path(member)
+        key = path.as_posix()
+        _require(key not in seen, f'duplicate archive member: {member.name}')
+        seen.add(key)
+        _require(
+            not (member.issym() or member.islnk()),
+            f'archive links are not accepted: {member.name}',
+        )
+        _require(
+            member.isdir() or member.isfile(),
+            f'unsupported archive member type: {member.name}',
+        )
+        if member.isdir():
+            continue
+        handle = archive.extractfile(member)
+        _require(handle is not None, f'archive file member is unreadable: {member.name}')
+        digest = hashlib.sha256()
+        size = 0
+        with handle:
+            while block := handle.read(1024 * 1024):
+                digest.update(block)
+                size += len(block)
+        _require(size == member.size, f'archive member size changed while reading: {member.name}')
+        manifest[key] = {'sha256': digest.hexdigest(), 'size': size}
 
     file_keys = set(manifest)
     for key in seen:
@@ -535,7 +532,8 @@ def create_snapshot(source: Path, backup_dir: Path) -> Path:
     try:
         with tarfile.open(partial, 'w:gz') as archive:
             archive.add(source, arcname='.')
-        _inspect_archive(partial, expected_manifest=source_manifest)
+        with tarfile.open(partial, 'r:gz') as archive:
+            _inspect_archive(archive, expected_manifest=source_manifest)
         final = partial.with_suffix('')
         partial.rename(final)
     except Exception:
@@ -569,8 +567,8 @@ def restore_snapshot(
     if resolved_destination != destination:
         raise DrillError(f'restore destination must not traverse a symlink: {destination}')
 
-    manifest = _inspect_archive(archive_path, expected_manifest=expected_manifest)
     with tarfile.open(archive_path, 'r:gz') as archive:
+        manifest = _inspect_archive(archive, expected_manifest=expected_manifest)
         for member in archive.getmembers():
             relative = _archive_member_path(member)
             target = destination / relative
@@ -754,7 +752,10 @@ def _validate_recovery_workspace(restore_dir: Path, facts_path: Path, evidence_p
         not facts_path.is_symlink() and facts_path.is_file(),
         f'recovery facts are missing: {facts_path}',
     )
-    _require(not evidence_path.is_symlink(), 'recovery evidence must not be a symlink')
+    _require(
+        not evidence_path.exists() and not evidence_path.is_symlink(),
+        'the recovery evidence path must be unused',
+    )
     return workspace
 
 
@@ -1001,7 +1002,8 @@ def _recover(restore_dir: Path, facts_path: Path, evidence_path: Path) -> None:
         repository.close()
         queue.close()
 
-    evidence_path.write_text(json.dumps(evidence, indent=2, sort_keys=True) + '\n')
+    with evidence_path.open('x') as output:
+        output.write(json.dumps(evidence, indent=2, sort_keys=True) + '\n')
 
 
 def _recovery_environment() -> dict[str, str]:

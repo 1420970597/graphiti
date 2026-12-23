@@ -169,6 +169,18 @@ def test_recovery_rejects_invalid_workspace_before_writing(tmp_path: Path) -> No
     assert drill_database.read_bytes() == original
 
 
+def test_recovery_manifest_rejects_files_shared_with_another_tree(tmp_path: Path) -> None:
+    drill = _load_drill_module()
+    original = tmp_path / 'outside.db'
+    original.write_bytes(b'fixture bytes')
+    tree = tmp_path / 'restore'
+    tree.mkdir()
+    (tree / 'business.db').hardlink_to(original)
+
+    with pytest.raises(drill.DrillError, match='must not contain hard links'):
+        drill._tree_manifest(tree)
+
+
 @pytest.mark.parametrize(
     ('member', 'expected'),
     [
