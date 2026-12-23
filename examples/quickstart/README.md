@@ -69,6 +69,19 @@ python quickstart_falkordb.py
 python quickstart_neptune.py
 ```
 
+## Data Safety and Reruns
+
+The quickstart examples are non-destructive: they never clear graph data or delete existing
+indices. The Neptune quickstart only creates missing OpenSearch indices, writes its episodes to
+the dedicated `quickstart` group, and restricts its searches to that group, so graph data in
+other groups of the same database is neither read nor modified.
+
+Rerunning the Neptune quickstart is safe but not idempotent: each run appends new episodes, may
+create or merge entities in the `quickstart` group, and rebuilds that group's communities. If
+you intentionally want a clean slate, clear the group yourself with the Graphiti maintenance
+API (`clear_data(driver, group_ids=['quickstart'])`) or your database tooling; the example has
+no reset flag.
+
 ## What This Example Demonstrates
 
 - **Graph Initialization**: Setting up the Graphiti indices and constraints in Neo4j, Amazon Neptune, or FalkorDB
