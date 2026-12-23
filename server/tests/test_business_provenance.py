@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 from types import SimpleNamespace
 from typing import TypedDict
 from uuid import NAMESPACE_URL, uuid5
@@ -9,6 +10,7 @@ from uuid import NAMESPACE_URL, uuid5
 import pytest
 from business_core.documents import (
     CorpusScope,
+    DocumentChunk,
     DocumentManifest,
     EvidenceRef,
     PageContent,
@@ -733,3 +735,219 @@ def test_verified_episode_reference_keeps_historical_metadata_unchanged(
     assert episode.episode_metadata == metadata_before
     assert set(EVIDENCE_DECLARATION_FIELDS).isdisjoint(episode.episode_metadata)
     assert _stored_document_payload(store) == payload_before
+
+
+@pytest.fixture
+def persisted_docx_factory(tmp_path):
+    """Write a real DOCX document whose chunk carries an auxiliary part locator."""
+    stores = []
+    builds = 0
+
+    def build(*, part_locator: SourceLocator | None = None):
+        nonlocal builds
+        builds += 1
+        root = tmp_path / f'docx-{builds}'
+        store = DocumentStore(str(root / 'business.db'), str(root / 'documents'))
+        stores.append(store)
+        locator = part_locator or SourceLocator(
+            kind='paragraph',
+            block_start=0,
+            block_end=0,
+            char_start=0,
+            char_end=len(TEXT),
+            part_path='word/header1.xml',
+            part_role='header',
+        )
+        chunk = DocumentChunk(
+            chunk_id=CHUNK_ID,
+            document_id='document',
+            corpus_id='corpus',
+            group_id='graph',
+            text=TEXT,
+            source_locators=(locator,),
+            sequence=0,
+            text_sha256=TEXT_HASH,
+            parser_version='parser-v1',
+            chunking_strategy_version='recursive-boundaries-v2',
+        )
+        manifest = DocumentManifest(
+            document_id='document',
+            file_name='source.docx',
+            file_sha256=FILE_HASH,
+            title='Public document',
+            parser_version='parser-v1',
+            chunking_strategy_version='recursive-boundaries-v2',
+            page_count=0,
+            status='parsed',
+            source_format='docx',
+            content_type=(
+                'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+            ),
+        )
+        store.save(
+            StoredDocument(
+                **manifest.model_dump(),
+                corpus_id='corpus',
+                group_id='graph',
+                storage_key='document.docx',
+                pages=[],
+                chunks=[chunk],
+                ingest_status='completed',
+            )
+        )
+        document = store.get('document')
+        assert document is not None
+        return _episode_for_persisted_document(document), store, document
+
+    yield build
+    for store in stores:
+        store.close()
+
+
+def _rewrite_stored_chunks(
+    store: DocumentStore, chunks: list[DocumentChunk], *, document_id: str = 'document'
+) -> None:
+    """Apply stored chunk drift through a second SQLite connection."""
+    row = store._connection.execute(
+        'SELECT payload FROM business_documents WHERE document_id = ?', (document_id,)
+    ).fetchone()
+    assert row is not None
+    payload = json.loads(row['payload'])
+    payload['chunks'] = [chunk.model_dump(mode='json') for chunk in chunks]
+    connection = sqlite3.connect(store.database_path)
+    try:
+        connection.execute(
+            'UPDATE business_documents SET payload = ? WHERE document_id = ?',
+            (json.dumps(payload), document_id),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def test_strict_stored_reference_verification_rejects_pdf_locator_drift(
+    persisted_document_factory,
+):
+    episode, store, document = persisted_document_factory()
+    reference = verified_episode_reference(
+        episode,
+        document_store=store,
+        graph_scope='graph',
+        allowed_corpus_ids={'corpus'},
+    )
+    assert reference is not None
+    assert reference.source_locators
+    legacy = reference.model_copy(update={'source_locators': ()})
+
+    assert verified_stored_episode_reference(
+        reference,
+        document_store=store,
+        graph_scope='graph',
+        allowed_corpus_ids={'corpus'},
+        strict_locators=True,
+    )
+    assert verified_stored_episode_reference(
+        legacy, document_store=store, graph_scope='graph', allowed_corpus_ids={'corpus'}
+    )
+
+    chunk = document.chunks[0]
+    _rewrite_stored_chunks(
+        store,
+        [
+            chunk.model_copy(
+                update={
+                    'source_locators': chunk.source_locators
+                    + (
+                        SourceLocator(
+                            kind='pdf_page', block_start=1, block_end=1, page_start=1, page_end=1
+                        ),
+                    )
+                }
+            )
+        ],
+    )
+
+    assert not verified_stored_episode_reference(
+        legacy,
+        document_store=store,
+        graph_scope='graph',
+        allowed_corpus_ids={'corpus'},
+        strict_locators=True,
+    )
+    # The legacy read contract is unchanged for persisted references.
+    assert verified_stored_episode_reference(
+        legacy, document_store=store, graph_scope='graph', allowed_corpus_ids={'corpus'}
+    )
+
+
+def test_strict_stored_reference_verification_compares_docx_pages_and_parts(
+    persisted_docx_factory,
+):
+    episode, store, document = persisted_docx_factory()
+    reference = verified_episode_reference(
+        episode,
+        document_store=store,
+        graph_scope='graph',
+        allowed_corpus_ids={'corpus'},
+    )
+    assert reference is not None
+    assert reference.page_start is None
+    assert reference.source_locators
+
+    # A stable auxiliary part locator stays valid in strict mode.
+    assert verified_stored_episode_reference(
+        reference,
+        document_store=store,
+        graph_scope='graph',
+        allowed_corpus_ids={'corpus'},
+        strict_locators=True,
+    )
+
+    chunk = document.chunks[0]
+    _rewrite_stored_chunks(store, [chunk.model_copy(update={'page_start': 2, 'page_end': 2})])
+
+    # Legacy reads only check the nullable reference page, so page drift passes.
+    assert verified_stored_episode_reference(
+        reference, document_store=store, graph_scope='graph', allowed_corpus_ids={'corpus'}
+    )
+    assert not verified_stored_episode_reference(
+        reference,
+        document_store=store,
+        graph_scope='graph',
+        allowed_corpus_ids={'corpus'},
+        strict_locators=True,
+    )
+
+    _rewrite_stored_chunks(
+        store,
+        [
+            chunk.model_copy(
+                update={
+                    'page_start': None,
+                    'page_end': None,
+                    'source_locators': (
+                        SourceLocator(
+                            kind='paragraph',
+                            block_start=0,
+                            block_end=0,
+                            char_start=0,
+                            char_end=len(TEXT),
+                            part_path='word/footer1.xml',
+                            part_role='footer',
+                        ),
+                    ),
+                }
+            )
+        ],
+    )
+
+    assert not verified_stored_episode_reference(
+        reference, document_store=store, graph_scope='graph', allowed_corpus_ids={'corpus'}
+    )
+    assert not verified_stored_episode_reference(
+        reference,
+        document_store=store,
+        graph_scope='graph',
+        allowed_corpus_ids={'corpus'},
+        strict_locators=True,
+    )
