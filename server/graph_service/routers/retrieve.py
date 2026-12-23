@@ -10,6 +10,7 @@ from graph_service.dto import (
     SearchQuery,
     SearchResults,
 )
+from graph_service.message_format import format_message
 from graph_service.zep_graphiti import ZepGraphitiFactoryDep, get_fact_result_from_edge
 
 router = APIRouter()
@@ -62,7 +63,4 @@ async def get_memory(
 
 
 def compose_query_from_messages(messages: list[Message]):
-    combined_query = ''
-    for message in messages:
-        combined_query += f'{message.role_type or ""}({message.role or ""}): {message.content}\n'
-    return combined_query
+    return ''.join(f'{format_message(message)}\n' for message in messages)

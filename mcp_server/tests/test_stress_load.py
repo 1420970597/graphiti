@@ -12,7 +12,8 @@ from dataclasses import dataclass
 
 import psutil
 import pytest
-from test_fixtures import TestDataGenerator, fake, graphiti_test_client
+
+from tests.test_fixtures import TestDataGenerator, fake, graphiti_test_client, tool_result_error
 
 
 @dataclass
@@ -91,16 +92,25 @@ class LoadTester:
                     }
                 else:  # get_episodes
                     args = {
-                        'group_id': group_id,
+                        'group_ids': group_id,
                         'max_episodes': 10,
                     }
 
                 # Execute operation with timeout
-                await asyncio.wait_for(session.call_tool(operation, args), timeout=30.0)
+                result = await asyncio.wait_for(session.call_tool(operation, args), timeout=30.0)
 
                 duration = time.time() - operation_start
-                self.metrics.append((operation_start, duration, True))
-                stats['success'] += 1
+                error = tool_result_error(result)
+                if error is not None:
+                    # A tool-level error envelope is a failed operation even though
+                    # the transport call itself did not raise.
+                    self.metrics.append((operation_start, duration, False))
+                    error_key = f'{operation}: {error}'
+                    self.errors[error_key] = self.errors.get(error_key, 0) + 1
+                    stats['failure'] += 1
+                else:
+                    self.metrics.append((operation_start, duration, True))
+                    stats['success'] += 1
 
             except TimeoutError:
                 duration = time.time() - operation_start
@@ -248,8 +258,12 @@ class TestLoadScenarios:
             spike_results = await asyncio.gather(*spike_tasks, return_exceptions=True)
             spike_duration = time.time() - spike_start
 
-            # Analyze spike handling
-            spike_failures = sum(1 for r in spike_results if isinstance(r, Exception))
+            # Analyze spike handling: exceptions and tool error envelopes both fail.
+            spike_failures = sum(
+                1
+                for r in spike_results
+                if isinstance(r, Exception) or tool_result_error(r) is not None
+            )
             spike_success_rate = (len(spike_results) - spike_failures) / len(spike_results)
 
             print('\nSpike Load Test Results:')
@@ -331,16 +345,22 @@ class TestLoadScenarios:
                     asyncio.gather(*long_tasks, return_exceptions=True), timeout=60.0
                 )
 
-                # Count connection-related errors
+                # Count connection-related errors and tool error envelopes.
                 connection_errors = sum(
                     1
                     for r in results
                     if isinstance(r, Exception) and 'connection' in str(r).lower()
                 )
+                tool_errors = sum(
+                    1
+                    for r in results
+                    if not isinstance(r, Exception) and tool_result_error(r) is not None
+                )
 
                 print('\nConnection Pool Test:')
                 print(f'  Total requests: {len(long_tasks)}')
                 print(f'  Connection errors: {connection_errors}')
+                print(f'  Tool errors: {tool_errors}')
 
             except TimeoutError:
                 print('  Test timed out - possible deadlock or exhaustion')
@@ -374,8 +394,12 @@ class TestLoadScenarios:
                 level_results = await asyncio.gather(*tasks, return_exceptions=True)
                 level_duration = time.time() - level_start
 
-                # Calculate metrics
-                failures = sum(1 for r in level_results if isinstance(r, Exception))
+                # Calculate metrics: exceptions and tool error envelopes both fail.
+                failures = sum(
+                    1
+                    for r in level_results
+                    if isinstance(r, Exception) or tool_result_error(r) is not None
+                )
                 success_rate = (level - failures) / level * 100
                 throughput = level / level_duration
 
@@ -418,7 +442,7 @@ class TestResourceLimits:
 
                 start_time = time.time()
                 try:
-                    await asyncio.wait_for(
+                    result = await asyncio.wait_for(
                         session.call_tool(
                             'add_memory',
                             {
@@ -432,7 +456,8 @@ class TestResourceLimits:
                         timeout=30.0,
                     )
                     duration = time.time() - start_time
-                    status = '✅ Success'
+                    error = tool_result_error(result)
+                    status = '✅ Success' if error is None else f'❌ Tool error: {error}'
 
                 except TimeoutError:
                     duration = 30.0
@@ -466,18 +491,25 @@ class TestResourceLimits:
             # Execute without delays
             results = await asyncio.gather(*rapid_tasks, return_exceptions=True)
 
-            # Count rate limit errors
+            # Count rate limit errors, other exceptions, and tool error envelopes.
             rate_limit_errors = sum(
                 1
                 for r in results
                 if isinstance(r, Exception) and ('rate' in str(r).lower() or '429' in str(r))
             )
+            other_errors = sum(
+                1
+                for r in results
+                if (isinstance(r, Exception) and not ('rate' in str(r).lower() or '429' in str(r)))
+                or (not isinstance(r, Exception) and tool_result_error(r) is not None)
+            )
 
             print('\nRate Limit Test:')
             print(f'  Total requests: {len(rapid_tasks)}')
             print(f'  Rate limit errors: {rate_limit_errors}')
+            print(f'  Other errors: {other_errors}')
             print(
-                f'  Success rate: {(len(rapid_tasks) - rate_limit_errors) / len(rapid_tasks) * 100:.1f}%'
+                f'  Success rate: {(len(rapid_tasks) - rate_limit_errors - other_errors) / len(rapid_tasks) * 100:.1f}%'
             )
 
 

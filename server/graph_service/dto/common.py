@@ -20,6 +20,7 @@ class Message(BaseModel):
         ..., description='The role type of the message (user, assistant or system)'
     )
     role: str | None = Field(
+        default=None,
         description='The custom role of the message to be used alongside role_type (user name, bot name, etc.)',
     )
     timestamp: datetime = Field(default_factory=utc_now, description='The timestamp of the message')

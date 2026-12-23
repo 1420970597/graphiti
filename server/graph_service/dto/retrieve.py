@@ -41,7 +41,7 @@ class GetMemoryRequest(BaseModel):
     group_id: GroupId
     max_facts: int = Field(default=10, description='The maximum number of facts to retrieve')
     center_node_uuid: str | None = Field(
-        ..., description='The uuid of the node to center the retrieval on'
+        default=None, description='The uuid of the node to center the retrieval on'
     )
     messages: list[Message] = Field(
         ..., description='The messages to build the retrieval query from '

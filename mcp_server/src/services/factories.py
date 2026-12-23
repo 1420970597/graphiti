@@ -9,7 +9,13 @@ from graphiti_core.llm_client import LLMClient, OpenAIClient
 from graphiti_core.llm_client.config import LLMConfig as GraphitiLLMConfig
 from graphiti_core.llm_client.openai_generic_client import OpenAIGenericClient
 
-from config.schema import DatabaseConfig, EmbedderConfig, LLMConfig
+from config.schema import (
+    DatabaseConfig,
+    EmbedderConfig,
+    EmbedderProvidersConfig,
+    LLMConfig,
+    LLMProvidersConfig,
+)
 
 if TYPE_CHECKING:
     from openai import AsyncOpenAI
@@ -402,7 +408,14 @@ class CrossEncoderFactory:
 
     Graphiti defaults the cross_encoder to OpenAIRerankerClient, which needs an OpenAI API key.
     To keep the server usable on non-OpenAI setups, pick a reranker from the LLM provider, then
-    the embedder provider, and fall back to the local BGE reranker.
+    the embedder provider, and fall back to the local BGE reranker only when no provider has a
+    native reranker.
+
+    A provider with a native reranker that is missing its required configuration raises
+    instead of silently falling back to the local model, and an unknown provider name raises
+    instead of being mistaken for "no native reranker". Both provider settings are validated
+    against their own role before any reranker is created, so a valid LLM reranker cannot hide
+    a mistyped embedder provider.
     """
 
     @staticmethod
@@ -411,6 +424,12 @@ class CrossEncoderFactory:
         import logging
 
         logger = logging.getLogger(__name__)
+
+        # Validate both provider names against their own role before creating any client.
+        # A name that is valid for one role is not necessarily valid for the other, and a
+        # valid LLM reranker must not hide a mistyped embedder provider.
+        CrossEncoderFactory._validate_provider('LLM', llm_config)
+        CrossEncoderFactory._validate_provider('embedder', embedder_config)
 
         # Try the LLM provider first, then the embedder, before falling back to a local model.
         for source, config in (('LLM', llm_config), ('embedder', embedder_config)):
@@ -439,16 +458,44 @@ class CrossEncoderFactory:
         return BGERerankerClient()
 
     @staticmethod
+    def _providers_for(config: LLMConfig | EmbedderConfig) -> frozenset[str]:
+        """Provider names declared by this role's configuration schema."""
+        if isinstance(config, LLMConfig):
+            return frozenset(LLMProvidersConfig.model_fields)
+        return frozenset(EmbedderProvidersConfig.model_fields)
+
+    @staticmethod
+    def _validate_provider(source: str, config: LLMConfig | EmbedderConfig) -> None:
+        """Raise when the provider name is not valid for this role's configuration."""
+        provider = config.provider.lower()
+        supported = CrossEncoderFactory._providers_for(config)
+        if provider not in supported:
+            supported_names = ', '.join(sorted(supported))
+            raise ValueError(
+                f"Unsupported cross-encoder provider: '{provider}' is not a valid {source} "
+                f'provider. Supported {source} providers: {supported_names}. Providers '
+                'without a native reranker fall back to the local BGE reranker.'
+            )
+
+    @staticmethod
     def _reranker_for_provider(
         source: str, config: LLMConfig | EmbedderConfig, logger
     ) -> CrossEncoderClient | None:
-        """Return a reranker for this provider, or None if it has no native one."""
+        """Return a reranker for this provider.
+
+        Returns None when the provider is known but has no native reranker, so the caller can
+        try the next provider or the local BGE fallback. Raises when a native reranker's
+        required configuration is missing.
+        """
         provider = config.provider.lower()
 
         match provider:
             case 'openai':
-                if not config.providers.openai:
-                    return None
+                openai_config = config.providers.openai
+                if not openai_config:
+                    raise ValueError('OpenAI provider configuration not found')
+                api_key = _validate_api_key('OpenAI', openai_config.api_key, logger)
+
                 from graphiti_core.cross_encoder.openai_reranker_client import (
                     OpenAIRerankerClient,
                 )
@@ -456,15 +503,19 @@ class CrossEncoderFactory:
                 logger.info(f'Using OpenAIRerankerClient from {source} provider')
                 return OpenAIRerankerClient(
                     config=GraphitiLLMConfig(
-                        api_key=config.providers.openai.api_key,
-                        base_url=config.providers.openai.api_url,
+                        api_key=api_key,
+                        base_url=openai_config.api_url,
                     )
                 )
 
             case 'azure_openai':
                 azure_config = config.providers.azure_openai
-                if not azure_config or not azure_config.api_url:
-                    return None
+                if not azure_config:
+                    raise ValueError('Azure OpenAI provider configuration not found')
+                if not azure_config.api_url:
+                    raise ValueError('Azure OpenAI API URL is required')
+                api_key = _validate_api_key('Azure OpenAI', azure_config.api_key, logger)
+
                 from openai import AsyncOpenAI
 
                 base_url = azure_config.api_url
@@ -477,24 +528,24 @@ class CrossEncoderFactory:
                 )
 
                 logger.info(f'Using OpenAIRerankerClient (Azure) from {source} provider')
-                return OpenAIRerankerClient(
-                    client=AsyncOpenAI(base_url=base_url, api_key=azure_config.api_key)
-                )
+                return OpenAIRerankerClient(client=AsyncOpenAI(base_url=base_url, api_key=api_key))
 
             case 'gemini':
-                if not config.providers.gemini:
-                    return None
+                gemini_config = config.providers.gemini
+                if not gemini_config:
+                    raise ValueError('Gemini provider configuration not found')
+                api_key = _validate_api_key('Gemini', gemini_config.api_key, logger)
+
                 from graphiti_core.cross_encoder.gemini_reranker_client import (
                     GeminiRerankerClient,
                 )
 
                 logger.info(f'Using GeminiRerankerClient from {source} provider')
-                return GeminiRerankerClient(
-                    config=GraphitiLLMConfig(api_key=config.providers.gemini.api_key)
-                )
+                return GeminiRerankerClient(config=GraphitiLLMConfig(api_key=api_key))
 
             case _:
-                # anthropic, groq, voyage etc. have no native reranker in graphiti-core.
+                # Known providers without a native reranker in graphiti-core (anthropic,
+                # groq, voyage, ...): let the caller try the next provider or local BGE.
                 return None
 
 
