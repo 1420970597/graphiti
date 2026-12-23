@@ -3,6 +3,9 @@ import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import {
   GRAPH_RETRIEVAL_NOTICE,
+  GRAPH_SEARCH_DEFAULT_LIMIT,
+  GRAPH_SEARCH_LIMIT_OPTIONS,
+  GRAPH_SEARCH_MAX_LIMIT,
   activeGraphFilterLabels,
   canViewGraphRetrievalScore,
   deriveGraphScopeOptions,
@@ -17,15 +20,18 @@ import {
   graphScopeOptionLabel,
   graphSearchFilterDraft,
   graphSearchFilterKey,
+  graphSearchResultTruncated,
   graphSearchSnapshot,
   graphSearchSnapshotKey,
   isCurrentGraphSearchRequest,
   normalizeGraphEntity,
   normalizeGraphRelation,
   normalizeGraphSearchFilters,
+  normalizeGraphSearchLimit,
   normalizeGraphSearchResult,
   selectGraphScope,
   withGraphSearchFilters,
+  withGraphSearchLimit,
 } from '../src/graph-search-state.js'
 
 const mainSource = readFileSync(new URL('../src/main.jsx', import.meta.url), 'utf8')
@@ -319,6 +325,35 @@ test('graph search filter snapshots are exact, optional and reopen into the form
       filter_key: graphSearchFilterKey({ relation_type: 'CONNECTED_TO' }),
     },
   )
+})
+
+test('graph search page size stays inside the API contract and records truncation', () => {
+  assert.equal(GRAPH_SEARCH_DEFAULT_LIMIT, 10)
+  assert.equal(GRAPH_SEARCH_MAX_LIMIT, 25)
+  assert.deepEqual(
+    GRAPH_SEARCH_LIMIT_OPTIONS.map((option) => option.value),
+    ['10', '20', '25'],
+  )
+  assert.ok(GRAPH_SEARCH_LIMIT_OPTIONS.every((option) => (
+    normalizeGraphSearchLimit(option.value) === Number(option.value)
+  )))
+
+  assert.equal(normalizeGraphSearchLimit(undefined), GRAPH_SEARCH_DEFAULT_LIMIT)
+  assert.equal(normalizeGraphSearchLimit('20'), 20)
+  assert.equal(normalizeGraphSearchLimit(0), GRAPH_SEARCH_DEFAULT_LIMIT)
+  assert.equal(normalizeGraphSearchLimit('not-a-number'), GRAPH_SEARCH_DEFAULT_LIMIT)
+  assert.equal(normalizeGraphSearchLimit(100), GRAPH_SEARCH_MAX_LIMIT)
+
+  assert.deepEqual(withGraphSearchLimit({ relations: [] }, 25), {
+    relations: [],
+    search_limit: 25,
+  })
+  assert.equal(withGraphSearchLimit({}, 25).search_limit, 25)
+
+  assert.equal(graphSearchResultTruncated({ relations: Array(9).fill({}), search_limit: 10 }), false)
+  assert.equal(graphSearchResultTruncated({ relations: Array(10).fill({}), search_limit: 10 }), true)
+  assert.equal(graphSearchResultTruncated({ relations: Array(25).fill({}), search_limit: 25 }), true)
+  assert.equal(graphSearchResultTruncated(null), false)
 })
 
 test('filter choices come only from the returned visible graph objects', () => {

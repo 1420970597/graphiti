@@ -14,7 +14,7 @@ import { CHUNK_STRATEGY_OPTIONS } from '../chunkProfileState.js'
 import { formatDisplayDateTime } from '../date-format.js'
 import { formatDocumentFileSize } from '../document-formats.js'
 import { getExtractionProfileError, getExtractionProfileSave, resolveExtractionProfileView } from '../graph-extraction-profile.js'
-import { GRAPH_RETRIEVAL_NOTICE, activeGraphFilterLabels, graphRelationRetrievalMeta, graphRelationSourceSummary, graphScopeOptionLabel } from '../graph-search-state.js'
+import { GRAPH_RETRIEVAL_NOTICE, GRAPH_SEARCH_LIMIT_OPTIONS, activeGraphFilterLabels, graphRelationRetrievalMeta, graphRelationSourceSummary, graphScopeOptionLabel, graphSearchResultTruncated } from '../graph-search-state.js'
 import { CorrectionStatusTag, GraphEndpointCorrection, canCorrectGraphEndpoints, isRelationCorrectionStale, relationCorrectionState } from '../GraphEndpointCorrection.jsx'
 import { GraphEvidenceExcerpt, GraphEvidenceSourceMeta } from '../GraphEvidenceSource.jsx'
 import { GraphNeighborhood } from '../GraphNeighborhood.jsx'
@@ -26,6 +26,7 @@ export default function renderDocumentsPage(app) {
     cancelDocumentUpload,
     cancelJob,
     changeGraphScope,
+    changeGraphSearchLimit,
     closeDocumentDetails,
     closeGraphReview,
     createExtractionProfile,
@@ -75,6 +76,7 @@ export default function renderDocumentsPage(app) {
     graphScope,
     graphScopeOptions,
     graphSearchEpoch,
+    graphSearchLimit,
     graphState,
     handleDocumentCorpusIdChange,
     handleDocumentFileChange,
@@ -230,6 +232,7 @@ export default function renderDocumentsPage(app) {
               <Field label="图谱范围"><Input value={graphScope} onChange={(event) => changeGraphScope(event.target.value)} list={GRAPH_SCOPE_OPTIONS_ID} placeholder="选择或输入已授权范围" required maxLength={200} /></Field>
               <Field label="实体、关系或主题"><Input value={graphQuery} onChange={(event) => setGraphQuery(event.target.value)} required minLength={2} maxLength={2000} placeholder="输入检索主题" /></Field>
               <Button variant="primary" iconLeft={<Search size={15} />} type="submit" disabled={graphState.loading}>{graphState.loading ? '检索中…' : '检索图谱'}</Button>
+              <DropdownField label="每页条数" value={String(graphSearchLimit)} onValueChange={(value) => changeGraphSearchLimit(Number(value))} options={GRAPH_SEARCH_LIMIT_OPTIONS} disabled={graphState.loading} />
               <datalist id={GRAPH_SCOPE_OPTIONS_ID}>
                 {graphScopeOptions.map((option) => <option key={option.value} value={option.value} label={graphScopeOptionLabel(option)}>{graphScopeOptionLabel(option)}</option>)}
               </datalist>
@@ -268,9 +271,10 @@ export default function renderDocumentsPage(app) {
                   <div className="metric"><span>关联来源片段</span><strong>{graphResults.evidence_count}</strong><small>含 episode 来源记录</small></div>
                   <div className="metric"><span>图谱范围</span><strong>{graphResults.graph_scope}</strong><small>单范围检索</small></div>
                 </div>
-                {(graphResults.candidate_limit_reached || graphResults.unverified_source_count > 0) && <div className="graph-result-notices">
+                {(graphResults.candidate_limit_reached || graphResults.unverified_source_count > 0 || graphSearchResultTruncated(graphResults)) && <div className="graph-result-notices">
                   {graphResults.candidate_limit_reached && <Callout variant="warning" title="检索候选达到上限" description={`已扩展至 ${graphResults.candidate_limit} 个候选，仍有来源校验失败或授权过滤后的结果不足。请缩小图谱范围或调整查询后重试。`} />}
                   {graphResults.unverified_source_count > 0 && <Callout variant="warning" title="部分来源未通过校验" description={`有 ${graphResults.unverified_source_count} 条来源缺少文档记录，或所属图谱/语料范围不匹配，已从结果中省略。`} />}
+                  {graphSearchResultTruncated(graphResults) && <Callout variant="info" title="结果达到本次上限" description={`本次最多返回 ${graphResults.search_limit} 条关系，可能还有更多结果未显示。可调大每页条数（最多 25），或缩小图谱范围、实体/关系筛选后重新检索。`} />}
                 </div>}
                 <div className="graph-query-caption">检索主题：{graphResults.query}</div>
                 {activeGraphFilterLabels(graphResults.filters).length > 0 && <div className="graph-applied-filters" role="status">

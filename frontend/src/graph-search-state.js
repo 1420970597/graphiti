@@ -222,6 +222,35 @@ export function isCurrentGraphSearchRequest({
   return searchKey === activeSearchKey
 }
 
+// The business graph search API accepts limit 1..25 (default 10); the UI only
+// offers bounded choices so a request can never exceed the documented contract.
+export const GRAPH_SEARCH_DEFAULT_LIMIT = 10
+export const GRAPH_SEARCH_MAX_LIMIT = 25
+export const GRAPH_SEARCH_LIMIT_OPTIONS = [
+  { value: '10', label: '每页 10 条（默认）' },
+  { value: '20', label: '每页 20 条' },
+  { value: '25', label: '每页 25 条（上限）' },
+]
+
+export function normalizeGraphSearchLimit(value) {
+  const numeric = Number(value)
+  if (!Number.isInteger(numeric) || numeric < 1) return GRAPH_SEARCH_DEFAULT_LIMIT
+  return Math.min(numeric, GRAPH_SEARCH_MAX_LIMIT)
+}
+
+export function withGraphSearchLimit(result = {}, limit = GRAPH_SEARCH_DEFAULT_LIMIT) {
+  return {
+    ...(isRecord(result) ? result : {}),
+    search_limit: normalizeGraphSearchLimit(limit),
+  }
+}
+
+export function graphSearchResultTruncated(result = {}) {
+  const source = isRecord(result) ? result : {}
+  const relationCount = Array.isArray(source.relations) ? source.relations.length : 0
+  return relationCount >= normalizeGraphSearchLimit(source.search_limit)
+}
+
 const GRAPH_FILTER_SHORT_ID_LENGTH = 8
 
 function shortGraphLabel(value) {
