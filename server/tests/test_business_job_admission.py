@@ -597,19 +597,20 @@ def test_queue_depth_counts_unreconciled_terminal_rows_without_decoding_payloads
         queue.close()
 
 
-def _query_plan(queue: SQLiteJobQueue, sql: str, parameters: tuple[Any, ...]) -> str:
-    rows = queue._connection.execute(f'EXPLAIN QUERY PLAN {sql}', parameters).fetchall()
-    return ' '.join(row['detail'] for row in rows)
-
-
 def test_queue_depth_reads_use_active_scope_and_unreconciled_index(tmp_path) -> None:
     queue = SQLiteJobQueue(str(tmp_path / 'jobs.db'))
     start = datetime(2100, 1, 1, tzinfo=UTC)
     try:
+        _insert_raw_terminal_job(queue, job_id='bad-payload')
+        for index in range(200):
+            _insert_raw_terminal_job(
+                queue, job_id=f'history-{index}', status='succeeded', domain_reconciled=1
+            )
+        queue._connection.execute('ANALYZE')
         statements: list[str] = []
         queue._connection.set_trace_callback(statements.append)
         try:
-            queue.queue_depth(now=start)
+            assert queue.queue_depth(now=start).unreconciled_terminal == 1
         finally:
             queue._connection.set_trace_callback(None)
 
@@ -621,24 +622,11 @@ def test_queue_depth_reads_use_active_scope_and_unreconciled_index(tmp_path) -> 
         )
         assert 'payload' not in signals_sql
 
-        current = '2100-01-01T00:00:00.000000+00:00'
-        assert 'business_jobs_ready' in _query_plan(
-            queue,
-            'SELECT MIN(available_at) FROM business_jobs '
-            'WHERE status IN (?, ?) AND available_at <= ?',
-            ('queued', 'retry_wait', current),
-        )
-        assert 'business_jobs_expired_lease' in _query_plan(
-            queue,
-            'SELECT COUNT(*) FROM business_jobs WHERE status = ? AND lease_expires_at <= ?',
-            ('running', current),
-        )
-        assert 'business_jobs_unreconciled' in _query_plan(
-            queue,
-            'SELECT COUNT(*) FROM business_jobs '
-            'WHERE domain_reconciled = 0 AND status IN (?, ?, ?)',
-            ('succeeded', 'failed', 'cancelled'),
-        )
+        rows = queue._connection.execute(f'EXPLAIN QUERY PLAN {signals_sql}').fetchall()
+        plan = ' '.join(row['detail'] for row in rows)
+        assert 'business_jobs_ready' in plan
+        assert 'business_jobs_expired_lease' in plan
+        assert 'business_jobs_unreconciled' in plan
     finally:
         queue.close()
 

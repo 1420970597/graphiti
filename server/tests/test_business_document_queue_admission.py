@@ -327,6 +327,10 @@ async def test_queue_depth_endpoint_is_operator_only_and_aggregate(harness) -> N
     forbidden = await harness.client.get('/api/v1/jobs/queue-depth')
     assert forbidden.status_code == 403, forbidden.text
 
+    app.dependency_overrides.pop(get_business_principal)
+    anonymous = await harness.client.get('/api/v1/jobs/queue-depth')
+    assert anonymous.status_code == 401, anonymous.text
+
 
 @pytest.mark.asyncio
 async def test_queue_depth_endpoint_allows_data_admin(harness) -> None:
