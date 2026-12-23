@@ -7,17 +7,16 @@ import os
 import re
 import sqlite3
 import tempfile
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path
-from typing import Annotated, Any, BinaryIO, Literal, TypeVar
+from typing import Annotated, Any, BinaryIO, Literal
 from uuid import uuid4
 from weakref import WeakKeyDictionary
 
-import anyio
 from business_core.document_formats import (
     DocumentParseError,
     parse_text_document_file,
@@ -38,7 +37,6 @@ from business_core.documents import (
     chunk_profile_preview_sha256,
     chunk_source_blocks,
     effective_chunk_overlap,
-    sha256_bytes,
     source_blocks_from_pages,
     source_blocks_sha256,
 )
@@ -96,7 +94,9 @@ from graph_service.business.document_store import (
     DocumentScopeConflictError,
     DocumentStore,
     StoredDocument,
-    page_needs_enrichment,
+    StoredOriginalIntegrityError,
+    StoredOriginalMissingError,
+    read_verified_original,
     require_matching_document_identity,
     resolve_chunking_strategy_version,
 )
@@ -158,6 +158,7 @@ from graph_service.business.model_admission import (
     content_digest,
     model_request_hash,
 )
+from graph_service.business.owned_work import await_owned_work as _await_owned_work
 from graph_service.business.page_enrichment import OpenAICompatiblePageEnricher
 from graph_service.business.provider_config import (
     PROVIDER_CONFIG_INVALID_ERROR,
@@ -189,8 +190,6 @@ PAGE_ENRICHMENT_OVERLAP_DETAIL = (
 )
 UPLOAD_STAGING_CHUNK_BYTES = 1024 * 1024
 MAX_CONCURRENT_DOCUMENT_REGISTRATIONS = 2
-MAX_PAGE_ENRICHMENT_CONCURRENCY = 4
-PAGE_ENRICHMENT_PERSIST_BATCH_SIZE = 25
 PDF_PARSING_UNAVAILABLE_DETAIL = 'PDF parsing temporarily unavailable'
 PDF_PARSE_FAILED_DETAIL = 'PDF could not be parsed; the PDF may be corrupt or unsupported'
 DOCUMENT_PARSING_UNAVAILABLE_DETAIL = 'document parsing temporarily unavailable'
@@ -204,7 +203,6 @@ _PDF_PARSER_ERROR_RESPONSES: tuple[tuple[type[BaseException], int, str], ...] = 
     (RuntimeError, 503, PDF_PARSING_UNAVAILABLE_DETAIL),
 )
 _SAFE_ERROR_TYPE_NAME = re.compile(r'^[A-Za-z_][A-Za-z0-9_]{0,80}$')
-_WorkResult = TypeVar('_WorkResult')
 
 # FastAPI/Starlette parses multipart requests before this route runs and spools uploads larger
 # than 1 MiB into the process temporary directory (the production API image mounts /tmp as a
@@ -239,35 +237,6 @@ def _registration_semaphore() -> asyncio.Semaphore:
 def _write_staging_chunk(stream: BinaryIO, chunk: bytes) -> None:
     if stream.write(chunk) != len(chunk):
         raise OSError('failed to write staged document upload')
-
-
-async def _await_owned_work(work: Coroutine[Any, Any, _WorkResult]) -> _WorkResult:
-    """Keep owning thread-pool work until completion even if the request is cancelled.
-
-    A direct asyncio task cancellation can finish an awaited Starlette/AnyIO
-    run_in_threadpool call while its worker thread is still running. Waiting for the
-    owned worker before re-raising cancellation prevents releasing registration capacity or
-    deleting/closing a staging file while that worker is still using it.
-    """
-    worker = asyncio.create_task(work)
-    try:
-        return await asyncio.shield(worker)
-    except asyncio.CancelledError:
-        # Starlette middleware runs requests inside AnyIO cancel scopes, which keep
-        # re-delivering cancellation at every await until their scope exits. Shield the
-        # drain with AnyIO's cancel scope so waiting for the owned worker does not spin,
-        # and suppress late worker failures so request cancellation remains authoritative.
-        with anyio.CancelScope(shield=True):
-            while not worker.done():
-                try:
-                    await asyncio.shield(worker)
-                except asyncio.CancelledError:
-                    continue
-                except Exception:
-                    break
-            with suppress(Exception, asyncio.CancelledError):
-                worker.result()
-        raise
 
 
 def _stores_share_database(repository: DocumentStore, admission: ModelCallAdmission) -> bool:
@@ -730,14 +699,6 @@ def get_model_call_admission(
 ModelCallAdmissionDep = Annotated[ModelCallAdmission, Depends(get_model_call_admission)]
 
 
-class _StoredPdfMissingError(ValueError):
-    """The stored original PDF is not available."""
-
-
-class _StoredPdfIntegrityError(ValueError):
-    """The stored original PDF no longer matches its registered digest."""
-
-
 class IngestionWorkError(HTTPException):
     """An HTTP error carrying the sanitized ingestion diagnostic for worker/UI consumers."""
 
@@ -801,23 +762,12 @@ def _ensure_matching_document_id(
         raise HTTPException(status_code=409, detail=str(error)) from error
 
 
-def _read_verified_pdf_bytes(repository: DocumentStore, document: StoredDocument) -> bytes:
-    """Read the stored original and verify it still matches its registered digest."""
-    pdf_bytes = repository.read_pdf(document.document_id)
-    if pdf_bytes is None:
-        raise _StoredPdfMissingError('stored PDF is missing')
-    expected_digest = getattr(document, 'file_sha256', None)
-    if not expected_digest or sha256_bytes(pdf_bytes) != expected_digest:
-        raise _StoredPdfIntegrityError('stored PDF does not match the registered source digest')
-    return pdf_bytes
-
-
 async def _read_verified_pdf(repository: DocumentStore, document: StoredDocument) -> bytes:
     try:
-        return await run_in_threadpool(_read_verified_pdf_bytes, repository, document)
-    except _StoredPdfMissingError as error:
+        return await run_in_threadpool(read_verified_original, repository, document)
+    except StoredOriginalMissingError as error:
         raise HTTPException(status_code=410, detail=str(error)) from error
-    except _StoredPdfIntegrityError as error:
+    except StoredOriginalIntegrityError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
 
 
@@ -1537,219 +1487,6 @@ async def create_page_enrichment_job(
     except ActorQuotaExceededError as error:
         raise HTTPException(status_code=429, detail=str(error)) from error
     return job_response(job, document_id=document.document_id)
-
-
-@dataclass
-class _PageEnrichmentOutcome:
-    page_number: int
-    state: Literal['completed', 'failed', 'skipped']
-    expected_page: PageContent | None = None
-    page: PageContent | None = None
-
-
-async def enrich_document_pages_work(
-    document_id: str,
-    page_numbers: list[int],
-    repository: DocumentStore,
-    *,
-    model_id: str,
-    api_key: str,
-    base_url: str | None,
-    job_id: str,
-    lease_token: str,
-    page_concurrency: int = 2,
-    check_cancelled: Callable[[], None],
-    on_progress: Callable[[str, int, dict[str, Any] | None], None],
-) -> dict[str, Any]:
-    if (
-        isinstance(page_concurrency, bool)
-        or not isinstance(page_concurrency, int)
-        or not 1 <= page_concurrency <= MAX_PAGE_ENRICHMENT_CONCURRENCY
-    ):
-        raise ValueError(
-            f'page_concurrency must be between 1 and {MAX_PAGE_ENRICHMENT_CONCURRENCY}'
-        )
-    document = repository.get(document_id)
-    if document is None:
-        raise ValueError('document not found')
-    _require_matching_document_id(document, document_id)
-    if document.ingest_status != 'not_started':
-        raise ValueError('page enrichment is only allowed before graph ingestion starts')
-    selected_pages = page_numbers or [
-        page.page_number for page in document.pages if page_needs_enrichment(page)
-    ]
-    if any(page_number < 1 or page_number > document.page_count for page_number in selected_pages):
-        raise ValueError('page number is outside the document range')
-
-    try:
-        pdf_bytes = await _await_owned_work(
-            run_in_threadpool(_read_verified_pdf_bytes, repository, document)
-        )
-    except (_StoredPdfMissingError, _StoredPdfIntegrityError) as error:
-        raise ValueError(str(error)) from error
-    parser = PyMuPdfPageParser()
-    enricher = OpenAICompatiblePageEnricher(
-        api_key=api_key,
-        base_url=base_url,
-        model_id=model_id,
-    )
-    total = len(selected_pages)
-
-    async def process_page(page_number: int) -> _PageEnrichmentOutcome:
-        check_cancelled()
-        current_document = repository.get(document_id)
-        if current_document is None or current_document.ingest_status != 'not_started':
-            raise ValueError('document is unavailable for page enrichment')
-        _require_matching_document_id(current_document, document_id)
-        previous_page = current_document.pages[page_number - 1]
-        if not page_needs_enrichment(previous_page):
-            return _PageEnrichmentOutcome(page_number=page_number, state='skipped')
-
-        try:
-            extracted_text, page_png, has_embedded_images = await _await_owned_work(
-                run_in_threadpool(parser.render_page, pdf_bytes, page_number)
-            )
-            check_cancelled()
-            result = await _await_owned_work(
-                run_in_threadpool(
-                    enricher.enrich,
-                    document_id=document_id,
-                    page_number=page_number,
-                    extracted_text=extracted_text,
-                    page_png=page_png,
-                    has_embedded_images=has_embedded_images or not extracted_text.strip(),
-                )
-            )
-            if result.document_id != document_id or result.page_number != page_number:
-                raise ValueError('vision result does not match the requested document page')
-            if result.enrichment_model_id != model_id:
-                raise ValueError('vision result is missing configured model provenance')
-            check_cancelled()
-        except (JobCancelledError, LeaseLostError):
-            raise
-        except Exception:
-            check_cancelled()
-            failed_page = previous_page.model_copy(
-                update={
-                    'ocr_status': (
-                        'failed' if not previous_page.text.strip() else previous_page.ocr_status
-                    ),
-                    'image_status': (
-                        'failed'
-                        if previous_page.image_status in {'unresolved', 'failed'}
-                        else previous_page.image_status
-                    ),
-                }
-            )
-            return _PageEnrichmentOutcome(
-                page_number=page_number,
-                state='failed',
-                expected_page=previous_page,
-                page=failed_page,
-            )
-        return _PageEnrichmentOutcome(
-            page_number=page_number,
-            state='completed',
-            expected_page=previous_page,
-            page=result,
-        )
-
-    results: list[tuple[int, str]] = []
-    completed_count = 0
-
-    for batch_start in range(0, total, PAGE_ENRICHMENT_PERSIST_BATCH_SIZE):
-        batch_pages = selected_pages[batch_start : batch_start + PAGE_ENRICHMENT_PERSIST_BATCH_SIZE]
-        batch_results: list[_PageEnrichmentOutcome] = []
-        next_page_index = 0
-
-        async def process_batch_pages(
-            pages: list[int], outcomes: list[_PageEnrichmentOutcome]
-        ) -> None:
-            nonlocal next_page_index
-            while next_page_index < len(pages):
-                page_number = pages[next_page_index]
-                next_page_index += 1
-                outcomes.append(await process_page(page_number))
-
-        tasks = [
-            asyncio.create_task(process_batch_pages(batch_pages, batch_results))
-            for _ in range(min(page_concurrency, len(batch_pages)))
-        ]
-        try:
-            if tasks:
-                await asyncio.gather(*tasks)
-        except BaseException:
-            for task in tasks:
-                task.cancel()
-            # Each page task owns its thread-pool calls through _await_owned_work, so
-            # cancelling it waits for an already-running native render or SDK call
-            # instead of releasing the coroutine while the thread still runs. This local
-            # drain is intentionally unbounded; the worker's bounded supervisor drain
-            # retains the whole task subtree when it cannot stop in time.
-            await asyncio.gather(*tasks, return_exceptions=True)
-            raise
-
-        updates = [
-            (outcome.expected_page, outcome.page)
-            for outcome in batch_results
-            if outcome.state in {'completed', 'failed'}
-            and outcome.expected_page is not None
-            and outcome.page is not None
-        ]
-        if updates:
-            check_cancelled()
-            _, persisted_page_numbers = repository.update_pages_for_job(
-                document_id=document_id,
-                updates=updates,
-                job_id=job_id,
-                lease_token=lease_token,
-            )
-            persisted = set(persisted_page_numbers)
-            for outcome in batch_results:
-                if (
-                    outcome.state in {'completed', 'failed'}
-                    and outcome.page_number not in persisted
-                ):
-                    outcome.state = 'skipped'
-
-        for outcome in batch_results:
-            results.append((outcome.page_number, outcome.state))
-            completed_count += 1
-            on_progress(
-                'page_enrichment',
-                max(1, completed_count * 99 // max(total, 1)),
-                {
-                    'page_number': outcome.page_number,
-                    'page_index': completed_count,
-                    'page_count': total,
-                    'page_status': outcome.state,
-                },
-            )
-
-    processed = sorted(page for page, state in results if state == 'completed')
-    skipped = sorted(page for page, state in results if state == 'skipped')
-    failed = sorted(page for page, state in results if state == 'failed')
-
-    if failed:
-        failed_text = ','.join(str(page_number) for page_number in failed)
-        raise RuntimeError(f'page enrichment failed for pages {failed_text}')
-    check_cancelled()
-    on_progress(
-        'completed',
-        99,
-        {
-            'processed_pages': len(processed),
-            'skipped_pages': len(skipped),
-            'page_count': total,
-            'count_scope': 'current_attempt',
-        },
-    )
-    return {
-        'processed_pages': processed,
-        'skipped_pages': skipped,
-        'failed_pages': failed,
-        'count_scope': 'current_attempt',
-    }
 
 
 @router.post(
