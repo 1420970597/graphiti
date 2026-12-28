@@ -1,6 +1,6 @@
-# 阶段 0 业务技术决策记录（0.2–0.11）
+# 阶段 0 业务与技术决策记录（0.2–0.14）
 
-本记录汇总当前工作区可核对的做法与待决事项，对应 [阶段 TODO](business_implementation_todo.md) 的 0.2–0.11。依据包括 [需求规格](llm_training_data_preparation_requirements.md)、[部署基线](business_deployment.md)、现有代码与 Compose，以及 [文档与图谱验证记录](document_graph_validation.md)。
+本记录汇总当前工作区可核对的做法与待决事项，对应 [阶段 TODO](business_implementation_todo.md) 的 0.2–0.14。依据包括 [需求规格](llm_training_data_preparation_requirements.md)、[部署基线](business_deployment.md)、现有代码与 Compose，以及 [文档与图谱验证记录](document_graph_validation.md)。
 
 除明确引用的实际记录外，以下内容均未完成正式业务评审或批准，不代表阶段 0 或需求验收通过。测量统计、测试计数与验证边界统一以 [文档与图谱验证记录](document_graph_validation.md) 为准，本文不重复易过期的临时计数。
 
@@ -62,7 +62,7 @@
 
 **状态**：支持 PDF、DOC、DOCX、TXT、Markdown、HTML、HTM，由扩展名注册表驱动，未知格式显式拒绝，不按来源、授权或数据类型设置准入门槛。保存 title、author、source_url、authorization_note、usage_note、language 等声明，旧记录空值不回填。解析器、分块策略、OCR/视觉模型版本及页面或结构 locator 进入 chunk、episode、证据与导出。当前单文件上传代码上限为 512 MiB，不是业务确认规模。
 
-**验证边界**：真实 PDF 初次文本层测量、两页视觉复看、非 PDF 定位核验、旧扫描书历史运行、合成金标、单查询 trace、离线分块策略对比、容器/前端记录与实现核对见 [文档与图谱验证记录](document_graph_validation.md) 的对应主题记录。`1ef441c` 的双书各 2 页端到端与双视口只读浏览器核验仅覆盖两书 2×2 页小样本（3 个分块/episode、24 实体、40 关系）及该快照的图谱页只读流程，无人工复核/批准，不覆盖后续 UI/接口改动或完整登录工作流。这些结果只支持结构或哈希自洽、局部流程观察，不构成全量 OCR、视觉增强、入图、事实准确率、语料级评测或人工复核验收。当前没有经领域人员复核的金标，不能推出语料级准确率或证据蕴含结论；多轮生成与综合质量评测属后续阶段。
+**验证边界**：真实 PDF 初次文本层测量、两页视觉复看、非 PDF 定位核验、旧扫描书历史运行、合成金标、单查询 trace、离线分块策略对比、容器/前端记录与实现核对见 [文档与图谱验证记录](document_graph_validation.md) 的对应主题记录。`1ef441c` 的双书各 2 页端到端与双视口只读浏览器核验仅覆盖两书 2×2 页小样本（3 个分块/episode、24 实体、40 关系）及该快照的图谱页只读流程，无人工复核/批准，不覆盖后续 UI/接口改动或完整登录工作流。这些结果只支持结构或哈希自洽、局部流程观察，不构成全量 OCR、视觉增强、入图、事实准确率、语料级评测或人工复核验收。当前没有经领域人员复核的金标，不能推出语料级准确率或证据蕴含结论；多轮生成已纳入正式需求但尚未实现，综合质量评测仍属于后续阶段。
 
 **待确认**：业务负责人确认语言、扫描件比例、单文件与总语料规模、OCR/视觉精度目标及图表和区域来源范围。数据管理员确认多格式真实原件验收样本。
 
@@ -108,7 +108,9 @@
 
 **场景字段证据**：`snapshot-fields.v2` 是当前生成标记：按排序键深度优先迭代遍历，字段路径按 `~0`/`~1` 转义并以 `scenario-field:{scenario_id}:{snapshot_version}:{path_sha256}` 标识；根值使用 JSON Pointer URI fragment `#`，空键子字段则是 `/`，两者不混淆。超过 64 层或下一字段路径超过 500 字符时停止下钻，在仍合法的精确路径上为剩余子树生成一条引用；excerpt 上限 2,000 字符并带 `…[truncated]` 标记，普通短值保持原 JSON 序列化。历史 `snapshot-fields.v1` 与无标记样本仍按原契约校验：完整、无界 excerpt、根路径 `/`；v1 要求引用全集，无标记样本保留历史子集兼容，未知标记版本明确拒绝。旧路径超限等不可验证情形返回校验错误而不是泄漏异常。生成、样本读取/审核、预览和导出共用同一套按版本分派的实现。
 
-**待确认**：业务与审核负责人确认覆盖单元分类、停止条件与预算、rubric 维度/权重/合格阈值、think/答案模板及人工审核门槛，并明确教师评分不替代人工审核。
+**新增需求边界**：已实现 DecisionChain 契约与 SQLite append-only/versioned 持久化（稳定链路身份/版本、图谱范围、有序步骤、步骤关系/前置条件、实体/边 UUID、证据 locator、抽取配置版本/哈希、审核状态、修正依赖、范围隔离与 schema migration），见 `server/graph_service/business/decision_chains.py`、repository 与 `server/tests/test_business_decision_chains.py`；但链路抽取、人工审核闭环、金标指标、回归与链路到场景的 m×n 组合仍未实现。现有流程仍无多轮会话/轮次 schema、工具调用消息或澄清回合开关。现有 rubric 是任务方配置后由教师模型评分，不是由图谱决策链自动归纳出的准则。除已实现的 DecisionChain 契约与持久化外，其余均为本次补充的待实施能力，不得从现有单轮或通用评分测试推断已完成。
+
+**待确认**：业务与审核负责人确认覆盖单元分类、停止条件与预算、rubric 维度/权重/合格阈值、think/答案模板及人工审核门槛，并明确教师评分不替代人工审核。链路起止/步骤定义、链路人工复核门槛、m×n 上限与部分失败口径另见 0.12；多轮/工具/澄清策略见 0.13；链路派生 rubric 和 teacher calibration 见 0.14。
 
 **核对**：[models.py](../server/graph_service/business/models.py)、[repository.py](../server/graph_service/business/repository.py)、[router.py](../server/graph_service/business/router.py)、[test_business_api.py](../server/tests/test_business_api.py)、[test_business_generation_api.py](../server/tests/test_business_generation_api.py)、[test_business_generation_evidence_race.py](../server/tests/test_business_generation_evidence_race.py)。
 
@@ -137,3 +139,27 @@
 **待确认**：架构负责人确认首期模块化单体加 worker 的边界、依赖方向、私有数据与共享契约归属、API/事件兼容策略，并决定是否仅为明确扩展或隔离需求拆分服务。
 
 **核对**：[business_app.py](../server/graph_service/business_app.py)、[router.py](../server/graph_service/business/router.py)、[graph_router.py](../server/graph_service/business/graph_router.py)、[jobs.py](../server/graph_service/business/jobs.py)、[docker-compose.business.yml](../docker-compose.business.yml)、[business_module_contracts.md](business_module_contracts.md)、[test_business_module_contracts.py](../server/tests/test_business_module_contracts.py)、[test_business_jobs.py](../server/tests/test_business_jobs.py)、[check_business_traceability.py](../scripts/check_business_traceability.py)、[追踪矩阵](business_requirements_traceability.md)。
+
+## 0.12 决策链结构与 m×n 组合预算
+
+**当前状态**：图谱具备实体、关系、episode 和文档来源定位，部分关系有人工复核指纹；已实现 DecisionChain 契约与 SQLite append-only/versioned 持久化（稳定链路身份/版本、图谱范围、有序步骤、步骤关系/前置条件、实体/边 UUID、证据 locator、抽取配置版本/哈希、审核状态、修正依赖、范围隔离与 schema migration），见 `server/graph_service/business/decision_chains.py`、repository 与 `server/tests/test_business_decision_chains.py`。链路抽取、人工审核闭环、金标指标、回归与链路到场景的 m×n 组合仍未实现。现有生成以场景快照和配置目标检索为主，未创建 `m` 条链路与 `n` 个场景的笛卡尔组合，也没有组合级进度与失败原因。
+
+**待决策**：定义链路起止条件、步骤类型、边/前置条件语义、跨章节和跨文档连接准则、推断/显式关系区分、缺失/冲突步骤表达、版本失效策略及人工审核门槛。确认 m×n 的最大规模、批次/并发和预算上限、何时记录为失败或跳过、是否允许部分组合导出，以及覆盖报告的统计口径。预计规模应在任务启动前可见，预算截断必须留下记录。
+
+**验收边界**：链路每一步需能关联图谱事实和文档 locator；结构 trace、来源完整性和 LLM 自评不能单独作为链路语义准确率。只有指定金标和领域复核结果才能支撑准确性声明。
+
+## 0.13 多轮步骤、工具交互与澄清开关
+
+**当前状态**：现有数据模型和导出 schema 仅覆盖单轮样本。没有会话/轮次版本化模板、工具目录/结构化 tool messages、工具响应来源标注或澄清开关。
+
+**待决策**：确认最大轮数、上下文/token 预算与截断规则、历史继承和重检索策略、场景快照是否允许轮间更新、工具名称及 schema、错误/重试/终止状态、工具结果来源及验证方式、澄清开关默认值和触发规则。澄清响应需明确区分实际用户输入、用户提供的合成样例、场景字段取值和模型模拟内容。若目标框架不支持相应角色/工具消息，须由数据负责人选择拒绝导出或版本化转换。
+
+**安全与数据边界**：项目只制备和校验训练对话，不实际执行外部业务工具。所有工具响应都要标明来源，不得将模拟返回写成真实系统交互。
+
+## 0.14 决策链路驱动的 GRPO rubric
+
+**当前状态**：已有版本化 rubric schema、外部 LLM 多候选评分、逐维分数/理由校验和评分摘要；现有评分使用任务配置的通用 rubric，没有决策链到准则的生成映射、会话级 completion 定义、reward 校准结果或具名人工抽样比例。
+
+**待决策**：确认如何把链路步骤/依赖映射为可判定评分维度，教师模型可观察的证据输入，尺度/权重/合格阈值、同 prompt 候选组大小、完整多轮 trajectory 的评分粒度，以及缺失/格式异常/教师超时的处理方式。确定教师模型与评分 prompt 版本策略、人工抽样和校准指标；reward 是否只用于训练或也参与候选筛选，须明确区分。教师高分不能单独绕过事实证据与人工审核门禁。
+
+**验收边界**：每个有效 reward 要与问题、链路/场景组合、具体候选 completion、rubric 和教师输入证据逐一关联。统计校准/偏差评测属于后续综合质量评测，不等于基本评分字段已保存。

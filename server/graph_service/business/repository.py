@@ -591,6 +591,37 @@ class BusinessRepository:
                     (utc_now().isoformat(),),
                 )
                 self._connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS decision_chains (
+                        chain_id TEXT NOT NULL,
+                        version INTEGER NOT NULL CHECK (version >= 1),
+                        graph_scope TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        payload TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        PRIMARY KEY (chain_id, version)
+                    )
+                    """
+                )
+                self._connection.execute(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS immutable_decision_chains_update
+                    BEFORE UPDATE ON decision_chains BEGIN
+                        SELECT RAISE(ABORT, 'decision chain versions are immutable');
+                    END
+                    """
+                )
+                self._connection.execute(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS immutable_decision_chains_delete
+                    BEFORE DELETE ON decision_chains BEGIN
+                        SELECT RAISE(ABORT, 'decision chain versions are immutable');
+                    END
+                    """
+                )
+                self._connection.execute(
+
                     'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (8, ?)',
                     (utc_now().isoformat(),),
                 )
