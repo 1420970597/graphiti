@@ -10,8 +10,17 @@ import pytest
 from business_core.documents import SourceLocator
 from business_core.graph_evaluation import (
     MAX_GRAPH_GOLD_SET_BYTES,
+    ChainExamplePrediction,
+    ChainGoldExample,
+    ChainGoldSet,
+    ChainPrediction,
+    ChainStepPrediction,
+    ChainStepRelationPrediction,
     EntityPrediction,
     EvidenceLocator,
+    GoldChainAnnotation,
+    GoldChainStepAnnotation,
+    GoldChainStepRelation,
     GoldEntityAnnotation,
     GoldRelationAnnotation,
     GoldRetrievalQuery,
@@ -21,6 +30,7 @@ from business_core.graph_evaluation import (
     GraphGoldSet,
     RelationTriple,
     RetrievalCase,
+    evaluate_chain_gold_set,
     evaluate_graph,
     evaluate_graph_gold_set,
     graph_evaluation_report_to_dict,
@@ -2724,3 +2734,304 @@ def test_multi_file_source_metrics_aggregate_per_example_and_serialize_null_deno
         'multi_file_exact_hits': 0,
         'multi_file_exact_hit_rate': None,
     }
+
+
+def _chain_source_document() -> GoldSourceDocument:
+    return GoldSourceDocument(
+        document_id='doc-a',
+        title='Synthetic source',
+        file_sha256=FILE_A,
+        source_format='pdf',
+    )
+
+
+def _chain_gold_set(
+    *,
+    example_ids: tuple[str, ...] = ('example-a',),
+    chain_id: str = 'chain-1',
+    step_id: str = 'step-1',
+    chain_evidence: tuple[EvidenceLocator, ...] = (),
+    step_evidence: tuple[EvidenceLocator, ...] = (_locator(),),
+    prerequisite_step_ids: tuple[str, ...] = (),
+    step_relations: tuple[GoldChainStepRelation, ...] = (),
+) -> ChainGoldSet:
+    step = GoldChainStepAnnotation(
+        step_id=step_id,
+        order_index=0,
+        evidence=step_evidence,
+        prerequisite_step_ids=prerequisite_step_ids,
+    )
+    chain = GoldChainAnnotation(
+        chain_id=chain_id,
+        title='Chain',
+        steps=(step,),
+        step_relations=step_relations,
+        evidence=chain_evidence,
+    )
+    examples = tuple(
+        ChainGoldExample(
+            example_id=example_id,
+            split='test',
+            modality='pdf_text',
+            scope='single_chunk',
+            document_ids=('doc-a',),
+            chains=(chain,),
+        )
+        for example_id in example_ids
+    )
+    return ChainGoldSet(
+        dataset_id='unit-chain-gold-set',
+        revision=1,
+        title='Synthetic chain-evaluation fixture',
+        annotation_protocol_version='protocol-1',
+        status='draft',
+        created_at=datetime(2026, 1, 1, tzinfo=UTC),
+        graph_scope='test-scope',
+        source_documents=(_chain_source_document(),),
+        examples=examples,
+    )
+
+
+def test_chain_evaluation_namespaces_repeated_ids_by_example() -> None:
+    gold_set = _chain_gold_set(example_ids=('example-a', 'example-b'))
+    prediction = ChainExamplePrediction(
+        chains=(
+            ChainPrediction(
+                chain_id='chain-1',
+                steps=(
+                    ChainStepPrediction(
+                        step_id='step-1',
+                        order_index=0,
+                        evidence=(_locator(),),
+                    ),
+                ),
+            ),
+        )
+    )
+
+    report = evaluate_chain_gold_set(
+        gold_set,
+        predictions_by_example={'example-a': prediction},
+    )
+
+    assert report.metrics.chains.true_positive == 1
+    assert report.metrics.chains.gold == 2
+    assert report.metrics.chains.predicted == 1
+    assert report.metrics.steps.true_positive == 1
+    assert report.metrics.steps.gold == 2
+    assert report.metrics.steps.predicted == 1
+
+
+def test_chain_evidence_skips_empty_chain_evidence_and_handles_repeated_ids() -> None:
+    step_a = GoldChainStepAnnotation(
+        step_id='step-1',
+        order_index=0,
+        evidence=(_locator(),),
+    )
+    step_b = GoldChainStepAnnotation(
+        step_id='step-1',
+        order_index=0,
+        evidence=(_locator(page_start=6, page_end=6),),
+    )
+    chain_a = GoldChainAnnotation(chain_id='chain-1', title='Chain', steps=(step_a,), evidence=())
+    chain_b = GoldChainAnnotation(
+        chain_id='chain-1',
+        title='Chain',
+        steps=(step_b,),
+        evidence=(_locator(page_start=6, page_end=6),),
+    )
+    gold_set = ChainGoldSet(
+        dataset_id='unit-chain-gold-set',
+        revision=1,
+        title='Synthetic chain-evaluation fixture',
+        annotation_protocol_version='protocol-1',
+        status='draft',
+        created_at=datetime(2026, 1, 1, tzinfo=UTC),
+        graph_scope='test-scope',
+        source_documents=(_chain_source_document(),),
+        examples=(
+            ChainGoldExample(
+                example_id='example-a',
+                split='test',
+                modality='pdf_text',
+                scope='single_chunk',
+                document_ids=('doc-a',),
+                chains=(chain_a,),
+            ),
+            ChainGoldExample(
+                example_id='example-b',
+                split='test',
+                modality='pdf_text',
+                scope='single_chunk',
+                document_ids=('doc-a',),
+                chains=(chain_b,),
+            ),
+        ),
+    )
+
+    report = evaluate_chain_gold_set(
+        gold_set,
+        predictions_by_example={
+            'example-a': ChainExamplePrediction(
+                chains=(
+                    ChainPrediction(
+                        chain_id='chain-1',
+                        steps=(
+                            ChainStepPrediction(
+                                step_id='step-1', order_index=0, evidence=(_locator(),)
+                            ),
+                        ),
+                        evidence=(_locator(),),
+                    ),
+                )
+            ),
+            'example-b': ChainExamplePrediction(
+                chains=(
+                    ChainPrediction(
+                        chain_id='chain-1',
+                        steps=(
+                            ChainStepPrediction(
+                                step_id='step-1',
+                                order_index=0,
+                                evidence=(_locator(page_start=6, page_end=6),),
+                            ),
+                        ),
+                        evidence=(_locator(page_start=6, page_end=6),),
+                    ),
+                )
+            ),
+        },
+    )
+
+    assert report.metrics.chain_evidence_locators.evaluated_items == 1
+    assert report.metrics.chain_evidence_locators.hits == 1
+    assert report.metrics.chain_evidence_locator_sources.evaluated_items == 1
+    assert report.metrics.step_evidence_locators.evaluated_items == 2
+    assert report.metrics.step_evidence_locators.hits == 2
+
+
+def test_chain_prerequisites_normalize_types_dedup_and_required() -> None:
+    step_s0 = GoldChainStepAnnotation(step_id='s0', order_index=0, evidence=(_locator(),))
+    step_s1 = GoldChainStepAnnotation(
+        step_id='step-1',
+        order_index=1,
+        evidence=(_locator(),),
+        prerequisite_step_ids=('s0',),
+    )
+    chain = GoldChainAnnotation(
+        chain_id='chain-1',
+        title='Chain',
+        steps=(step_s0, step_s1),
+        step_relations=(
+            GoldChainStepRelation(
+                source_step_id='s0',
+                target_step_id='step-1',
+                relation_type='prerequisite',
+                required=True,
+            ),
+            GoldChainStepRelation(
+                source_step_id='s0',
+                target_step_id='step-1',
+                relation_type='supports',
+                required=True,
+            ),
+        ),
+    )
+    gold_set = ChainGoldSet(
+        dataset_id='unit-chain-gold-set',
+        revision=1,
+        title='Synthetic chain-evaluation fixture',
+        annotation_protocol_version='protocol-1',
+        status='draft',
+        created_at=datetime(2026, 1, 1, tzinfo=UTC),
+        graph_scope='test-scope',
+        source_documents=(_chain_source_document(),),
+        examples=(
+            ChainGoldExample(
+                example_id='example-a',
+                split='test',
+                modality='pdf_text',
+                scope='single_chunk',
+                document_ids=('doc-a',),
+                chains=(chain,),
+            ),
+        ),
+    )
+
+    prediction = ChainExamplePrediction(
+        chains=(
+            ChainPrediction(
+                chain_id='chain-1',
+                steps=(
+                    ChainStepPrediction(step_id='s0', order_index=0, evidence=(_locator(),)),
+                    ChainStepPrediction(
+                        step_id='step-1',
+                        order_index=1,
+                        prerequisite_step_ids=(),
+                        evidence=(_locator(),),
+                    ),
+                ),
+                step_relations=(
+                    ChainStepRelationPrediction(
+                        source_step_id='s0',
+                        target_step_id='step-1',
+                        relation_type='supports',
+                        required=True,
+                    ),
+                    ChainStepRelationPrediction(
+                        source_step_id='s0',
+                        target_step_id='step-1',
+                        relation_type='prerequisite',
+                        required=False,
+                    ),
+                ),
+            ),
+        )
+    )
+
+    report = evaluate_chain_gold_set(
+        gold_set,
+        predictions_by_example={'example-a': prediction},
+    )
+
+    assert report.metrics.prerequisites.gold == 1
+    assert report.metrics.prerequisites.predicted == 1
+    assert report.metrics.prerequisites.true_positive == 0
+
+
+def test_chain_gold_set_rejects_forward_prerequisite_relation() -> None:
+    step_a = GoldChainStepAnnotation(step_id='a', order_index=0, evidence=(_locator(),))
+    step_b = GoldChainStepAnnotation(step_id='b', order_index=1, evidence=(_locator(),))
+    chain = GoldChainAnnotation(
+        chain_id='chain-1',
+        title='Chain',
+        steps=(step_a, step_b),
+        step_relations=(
+            GoldChainStepRelation(
+                source_step_id='b',
+                target_step_id='a',
+                relation_type='prerequisite',
+            ),
+        ),
+    )
+    with pytest.raises(ValueError, match='prerequisite relations must point'):
+        ChainGoldSet(
+            dataset_id='unit-chain-gold-set',
+            revision=1,
+            title='Synthetic chain-evaluation fixture',
+            annotation_protocol_version='protocol-1',
+            status='draft',
+            created_at=datetime(2026, 1, 1, tzinfo=UTC),
+            graph_scope='test-scope',
+            source_documents=(_chain_source_document(),),
+            examples=(
+                ChainGoldExample(
+                    example_id='example-a',
+                    split='test',
+                    modality='pdf_text',
+                    scope='single_chunk',
+                    document_ids=('doc-a',),
+                    chains=(chain,),
+                ),
+            ),
+        )
