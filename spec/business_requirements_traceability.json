@@ -204,7 +204,7 @@
         "frontend/tests/generation-results-state.test.js",
         "frontend/tests/recent-job-display.test.js"
       ],
-      "gaps": "已有目标覆盖诊断、重复/无证据统计、停止原因、证据检索扩展及零样本失败处理；覆盖仅限配置目标且非穷尽。仍缺全图覆盖矩阵、按缺口迭代与问题编辑锁定。"
+      "gaps": "已有目标覆盖诊断、重复/无证据统计、停止原因、证据检索扩展及零样本失败处理；覆盖仅限配置目标且非穷尽。仍缺决策链输入、m×n 链路—场景组合、组合级成功/失败原因、按缺口迭代与问题编辑锁定。"
     },
     {
       "id": "FR-07",
@@ -224,7 +224,7 @@
         "tests/business_core/test_datasets.py",
         "tests/business_core/test_llamafactory_int.py"
       ],
-      "gaps": "已有显式 think 开关、条件模板校验、分阶段参数与版本化阶段来源摘要，关闭时不泄漏；仍缺步骤模板版本审核与逐结论证据校验增强，需模板负责人确认验收口径。"
+      "gaps": "已有显式 think 开关、条件模板校验、分阶段参数与版本化阶段来源摘要，关闭时不泄漏；仍缺版本化步骤模板审核、每轮 think 生成、逐结论证据校验以及 conversation/turn provenance，需模板负责人确认验收口径。"
     },
     {
       "id": "FR-08",
@@ -241,7 +241,7 @@
         "server/tests/test_business_provenance.py",
         "server/tests/test_business_export_integrity.py"
       ],
-      "gaps": "已有公文模板提示、独立答案阶段、版本化阶段来源与证据引用落库；仍缺模板结构校验、引用完整性及无依据断言检查，需模板负责人确认校验规则后验收。"
+      "gaps": "已有公文模板提示、独立答案阶段、版本化阶段来源与证据引用落库；仍缺模板结构校验、引用完整性、无依据断言检查，以及多轮上下文/工具交互/澄清回合的生成与校验，需模板负责人确认规则后验收。"
     },
     {
       "id": "FR-09",
@@ -261,7 +261,7 @@
         "tests/business_core/test_datasets.py",
         "tests/business_core/test_llamafactory_int.py"
       ],
-      "gaps": "已有 rubric 多候选评分、teacher_scoring 摘要与人工 DPO 偏好选择校验；仍缺独立奖励模型路由、评分校准与人工复核比例，需业务负责人确认评分方案和抽样比例。"
+      "gaps": "已有 rubric 多候选评分、teacher_scoring 摘要与人工 DPO 偏好选择校验；rubric 尚未由隐式决策链路生成，也未覆盖会话级 completion；仍缺独立奖励模型路由、评分校准与人工复核比例，需业务负责人确认维度映射、评分对象和抽样比例。"
     },
     {
       "id": "FR-10",
@@ -440,6 +440,81 @@
       "gaps": "有独立业务 API、RBAC/范围、凭据脱敏、三套 Compose 与 AST 校验；缺私有表/跨模块连接/锁/SQL 禁止、worker/router 解耦与混合模块拆分、跨模块事务/outbox、jobs 外契约与版本协商测试，及正式环境部署/镜像/恢复演练。"
     },
     {
+      "id": "FR-15",
+      "type": "functional",
+      "title": "图谱决策链路",
+      "status": "partial",
+      "implementation": [
+        "business_core/graph_evaluation.py",
+        "server/graph_service/business/decision_chains.py",
+        "server/graph_service/business/graph_ingestion.py",
+        "server/graph_service/business/graph_router.py"
+      ],
+      "tests": [
+        "server/tests/test_business_decision_chains.py",
+        "server/tests/test_business_graph_api.py",
+        "server/tests/test_business_graph_ingestion.py",
+        "tests/business_core/test_graph_evaluation.py"
+      ],
+      "gaps": "已实现 DecisionChain 领域契约与 SQLite 版本化持久化（链路 ID/版本、图谱范围、有序步骤、步骤关系/前置条件、实体/边 UUID、证据 locator、抽取配置版本、审核状态、修订依赖、版本不可变与范围隔离）；链路抽取、链路级审核闭环、金标与 m×n 组合仍待 4.13–4.16/5.9。"
+    },
+    {
+      "id": "FR-16",
+      "type": "functional",
+      "title": "链路—场景组合问题生成",
+      "status": "planned",
+      "implementation": [
+        "server/graph_service/business/generation.py",
+        "server/graph_service/business/generation_router.py",
+        "server/graph_service/business/worker.py",
+        "frontend/src/main.jsx"
+      ],
+      "tests": [
+        "server/tests/test_business_generation_api.py",
+        "server/tests/test_business_generation_recovery.py",
+        "server/tests/test_business_generation_finalization.py",
+        "frontend/tests/generation-results-state.test.js"
+      ],
+      "gaps": "当前单轮任务固定场景快照与配置覆盖目标，但没有 m×n DecisionChain/ScenarioSnapshot 组合清单、pair ID、组合级恢复/失败状态或自然语言需求加场景的双重校验。"
+    },
+    {
+      "id": "FR-17",
+      "type": "functional",
+      "title": "多轮对话与工具交互样本",
+      "status": "planned",
+      "implementation": [
+        "server/graph_service/business/generation.py",
+        "server/graph_service/business/generation_router.py",
+        "server/graph_service/business/exports.py",
+        "frontend/src/main.jsx"
+      ],
+      "tests": [
+        "server/tests/test_business_generation_api.py",
+        "server/tests/test_business_export_integrity.py",
+        "tests/business_core/test_datasets.py",
+        "frontend/tests/generation-results-state.test.js"
+      ],
+      "gaps": "当前内部样本和导出均为单轮。尚无 conversation/turn schema、多轮步骤模板、工具目录/schema/配对响应、上下文编排或需求澄清开关与 user-turn provenance；外部业务工具执行不在需求范围内。"
+    },
+    {
+      "id": "FR-18",
+      "type": "functional",
+      "title": "决策链路驱动的 GRPO 奖励数据",
+      "status": "planned",
+      "implementation": [
+        "server/graph_service/business/generation.py",
+        "server/graph_service/business/generation_router.py",
+        "server/graph_service/business/exports.py",
+        "business_core/datasets.py"
+      ],
+      "tests": [
+        "server/tests/test_business_generation_api.py",
+        "server/tests/test_business_export_integrity.py",
+        "tests/business_core/test_datasets.py"
+      ],
+      "gaps": "当前有通用 rubric 与多候选 teacher scoring，但没有从隐式决策链路派生可判定准则、会话级 completion 评分对象或 GRPO 链路/rubric/reward 配对 schema；人工校准仍需计划。"
+    },
+    {
       "id": "AC-01",
       "type": "acceptance",
       "title": "PDF 文本与 OCR 页码可定位",
@@ -586,7 +661,7 @@
         "frontend/tests/generation-results-state.test.js",
         "frontend/tests/recent-job-display.test.js"
       ],
-      "gaps": "已有固定场景快照覆盖诊断、重复/无证据统计、停止原因、证据扩展及零样本失败处理；覆盖仅限配置目标且非穷尽。仍缺全图覆盖矩阵与按缺口迭代，需业务确认覆盖口径后验收。"
+      "gaps": "已有固定场景快照覆盖诊断、重复/无证据统计、停止原因、证据扩展及零样本失败处理；覆盖仅限配置目标且非穷尽。仍缺决策链输入、m×n 组合级矩阵/失败原因、全图覆盖矩阵与按缺口迭代，需业务确认覆盖口径后验收。"
     },
     {
       "id": "AC-06",
@@ -696,7 +771,7 @@
         "server/tests/test_business_export_integrity.py",
         "frontend/tests/review-sample-selection.test.js"
       ],
-      "gaps": "已有问题/think/答案分阶段来源、条件 think 模板、版本化阶段来源摘要及同屏证据审核队列；仍缺步骤/公文模板校验与逐结论证据展示，需模板负责人确认规则后验收。"
+      "gaps": "已有单轮问题/think/答案分阶段来源、条件 think 模板、版本化阶段来源摘要及同屏证据审核队列；仍缺多轮逐回合生成、工具和澄清回合、步骤/公文模板校验与逐结论/逐轮证据展示，需模板负责人确认规则后验收。"
     },
     {
       "id": "AC-10",
@@ -715,13 +790,13 @@
         "tests/business_core/test_datasets.py",
         "tests/business_core/test_llamafactory_int.py"
       ],
-      "gaps": "已有 Alpaca/ShareGPT/GRPO Parquet v7/DPO 导出、LLaMA-Factory SFT/DPO v2 ZIP 包装与内置读取校验；项目读取器兼容旧 `data.json` 包，v2 仅含 `data.jsonl` 与 `dataset_info.json` 且以 `metadata_json` 保存完整追溯列、不进入训练/预处理；独立离线容器以合成夹具经 LLaMA-Factory 0.9.5 官方 `get_dataset_list`/`_get_merged_dataset`/`get_dataset` 实读分词 SFT/DPO 与 think 开/关四组通过（v1 异构同键元数据在官方加载 Arrow 转换失败），开发镜像未安装框架/模型；仍缺正式训练规模、真实已审批样本、其他目标训练框架读取器与大批次边界验收，需目标框架负责人确认读取器与字段约定。"
+      "gaps": "已有 Alpaca/ShareGPT/GRPO Parquet v7/DPO 导出、LLaMA-Factory SFT/DPO v2 ZIP 包装与内置读取校验；当前外部 reader 仅验证单轮 SFT/DPO 与 think 开关，未覆盖多轮/tool/澄清消息或链路驱动 GRPO 字段。仍缺新 schema、正式训练规模、真实已审批样本、其他目标框架读取器与大批次边界验收，需目标框架负责人确认读取器与字段约定。"
     },
     {
       "id": "AC-11",
       "type": "acceptance",
-      "title": "首期仅导出单轮样本",
-      "status": "done",
+      "title": "单轮与多轮样本导出",
+      "status": "partial",
       "implementation": [
         "business_core/datasets.py",
         "server/graph_service/business/generation.py",
@@ -734,7 +809,7 @@
         "server/tests/test_business_export_integrity.py",
         "tests/business_core/test_datasets.py"
       ],
-      "gaps": ""
+      "gaps": "单轮 user/assistant 导出已有实现；新增要求的多轮 conversation/turn、工具调用及响应、可选澄清 user 回合和目标 reader round-trip 尚未实现。"
     },
     {
       "id": "AC-12",
@@ -883,6 +958,78 @@
         "frontend/tests/document-list-row.test.js"
       ],
       "gaps": "已有服务端 RBAC/范围校验、会话撤销与前端权限状态，但浏览器验收仍缺完整角色矩阵、跨范围登录态写入/采用与导出全流程、读屏/辅助技术及多设备实测；页面权限与 API 权限一致性也缺所有角色和操作的整站验收。"
+    },
+    {
+      "id": "AC-16",
+      "type": "acceptance",
+      "title": "决策链与 m×n 链路—场景问题组合可追溯",
+      "status": "planned",
+      "implementation": [
+        "server/graph_service/business/graph_ingestion.py",
+        "server/graph_service/business/generation.py",
+        "server/graph_service/business/generation_router.py",
+        "frontend/src/main.jsx"
+      ],
+      "tests": [
+        "server/tests/test_business_graph_ingestion.py",
+        "server/tests/test_business_generation_api.py",
+        "server/tests/test_business_generation_recovery.py",
+        "frontend/tests/generation-results-state.test.js"
+      ],
+      "gaps": "当前没有 DecisionChain 对象或 m×n pair 清单。待实现逐步来源、稳定 pair ID、成功/失败/跳过状态、自然语言需求和场景字段校验，以及预算截断和部分失败报告。"
+    },
+    {
+      "id": "AC-17",
+      "type": "acceptance",
+      "title": "多轮 assistant/tool 轨迹可生成、复核和读取",
+      "status": "planned",
+      "implementation": [
+        "server/graph_service/business/generation.py",
+        "server/graph_service/business/exports.py",
+        "frontend/src/main.jsx",
+        "business_core/datasets.py"
+      ],
+      "tests": [
+        "server/tests/test_business_generation_api.py",
+        "server/tests/test_business_export_integrity.py",
+        "tests/business_core/test_datasets.py",
+        "tests/business_core/test_llamafactory_int.py"
+      ],
+      "gaps": "现有样本和 reader 只覆盖单轮。待实现初始 user、assistant 中间回合、版本化工具调用/响应及最终 assistant 回答的顺序、来源、证据和目标框架 reader 验证。"
+    },
+    {
+      "id": "AC-18",
+      "type": "acceptance",
+      "title": "澄清与需求确认 user 回合开关",
+      "status": "planned",
+      "implementation": [
+        "server/graph_service/business/generation.py",
+        "server/graph_service/business/generation_router.py",
+        "frontend/src/main.jsx"
+      ],
+      "tests": [
+        "server/tests/test_business_generation_api.py",
+        "frontend/tests/generation-results-state.test.js",
+        "server/tests/test_business_export_integrity.py"
+      ],
+      "gaps": "当前没有额外 user 回合或控制开关。待实现关闭时的严格禁止、开启后的触发/配对/上下文变更校验，以及真实用户、场景字段和合成模拟响应的 provenance 区分。"
+    },
+    {
+      "id": "AC-19",
+      "type": "acceptance",
+      "title": "GRPO reward 与隐式决策链 rubric 及候选绑定",
+      "status": "planned",
+      "implementation": [
+        "server/graph_service/business/generation.py",
+        "server/graph_service/business/exports.py",
+        "business_core/datasets.py"
+      ],
+      "tests": [
+        "server/tests/test_business_generation_api.py",
+        "server/tests/test_business_export_integrity.py",
+        "tests/business_core/test_datasets.py"
+      ],
+      "gaps": "当前通用 rubric 评分没有链路派生规则或 conversation-level GRPO completion。待实现 rubric 版本、逐维可判定准则/理由、教师版本、证据绑定、无效评分处理和目标 Parquet reader 验证。"
     }
   ]
 }
