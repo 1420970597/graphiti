@@ -621,8 +621,70 @@ class BusinessRepository:
                     """
                 )
                 self._connection.execute(
-
                     'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (8, ?)',
+                    (utc_now().isoformat(),),
+                )
+                self._connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS combination_plans (
+                        plan_id TEXT NOT NULL PRIMARY KEY,
+                        graph_scope TEXT NOT NULL,
+                        payload TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    )
+                    """
+                )
+                self._connection.execute(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS immutable_combination_plans_update
+                    BEFORE UPDATE ON combination_plans BEGIN
+                        SELECT RAISE(ABORT, 'combination plans are immutable');
+                    END
+                    """
+                )
+                self._connection.execute(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS immutable_combination_plans_delete
+                    BEFORE DELETE ON combination_plans BEGIN
+                        SELECT RAISE(ABORT, 'combination plans are immutable');
+                    END
+                    """
+                )
+                self._connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS scenario_chain_pairs (
+                        pair_id TEXT NOT NULL PRIMARY KEY,
+                        plan_id TEXT NOT NULL,
+                        graph_scope TEXT NOT NULL,
+                        chain_id TEXT NOT NULL,
+                        chain_version INTEGER NOT NULL,
+                        scenario_id TEXT NOT NULL,
+                        scenario_snapshot_version INTEGER NOT NULL,
+                        payload TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        FOREIGN KEY (plan_id) REFERENCES combination_plans (plan_id)
+                    )
+                    """
+                )
+                self._connection.execute(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS immutable_scenario_chain_pairs_update
+                    BEFORE UPDATE ON scenario_chain_pairs BEGIN
+                        SELECT RAISE(ABORT, 'scenario chain pairs are immutable');
+                    END
+                    """
+                )
+                self._connection.execute(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS immutable_scenario_chain_pairs_delete
+                    BEFORE DELETE ON scenario_chain_pairs BEGIN
+                        SELECT RAISE(ABORT, 'scenario chain pairs are immutable');
+                    END
+                    """
+                )
+                self._connection.execute(
+                    'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (9, ?)',
                     (utc_now().isoformat(),),
                 )
                 self._connection.commit()
