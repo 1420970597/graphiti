@@ -208,12 +208,38 @@ def _parse_chain(row: sqlite3.Row) -> DecisionChain:
     return DecisionChain.model_validate(payload)
 
 
+def _normalize_decision_chain_create_request(
+    request: DecisionChainCreate, *, allow_review_state: bool
+) -> DecisionChainCreate:
+    if request.status in (DecisionChainStatus.ACCEPTED, DecisionChainStatus.REJECTED):
+        if not allow_review_state:
+            raise ValueError('decision chain review state cannot be created directly')
+        return request
+    if (
+        request.reviewer is not None
+        or request.reviewed_at is not None
+        or request.reviewed_evidence_sha256 is not None
+    ):
+        return request.model_copy(
+            update={
+                'reviewer': None,
+                'reviewed_at': None,
+                'reviewed_evidence_sha256': None,
+            }
+        )
+    return request
+
+
 def create_decision_chain(
     repository: BusinessRepository,
     request: DecisionChainCreate,
     *,
     actor: str = 'system',
+    allow_review_state: bool = False,
 ) -> DecisionChain:
+    request = _normalize_decision_chain_create_request(
+        request, allow_review_state=allow_review_state
+    )
     chain_id = request.chain_id or uuid4()
     now = utc_now()
     chain = DecisionChain(
@@ -233,9 +259,13 @@ def create_decision_chain_version(
     *,
     expected_version: int | None = None,
     actor: str = 'system',
+    allow_review_state: bool = False,
 ) -> DecisionChain:
     if request.chain_id is not None and request.chain_id != chain_id:
         raise ValueError('chain_id cannot be changed when creating a decision chain version')
+    request = _normalize_decision_chain_create_request(
+        request, allow_review_state=allow_review_state
+    )
 
     with repository._lock:
         repository._connection.execute('BEGIN IMMEDIATE')
@@ -566,6 +596,7 @@ def invalidate_decision_chain_review(
     *,
     reason: str,
     actor: str = 'system',
+    expected_version: int | None = None,
 ) -> DecisionChain:
     request = DecisionChainCreate(
         **chain.model_dump(
@@ -588,8 +619,9 @@ def invalidate_decision_chain_review(
         reviewed_evidence_sha256=None,
         review_note=reason,
     )
+    ev = chain.version if expected_version is None else expected_version
     return create_decision_chain_version(
-        repository, chain.chain_id, request, expected_version=chain.version, actor=actor
+        repository, chain.chain_id, request, expected_version=ev, actor=actor
     )
 
 
@@ -666,7 +698,7 @@ def _decision_chain_review_request(chain, *, status, reviewer, note, reviewed_at
         reviewer=str(reviewer).strip(),
         reviewed_at=reviewed_at,
         reviewed_evidence_sha256=fingerprint,
-        review_note=str(note or ''),
+        review_note=str(note or '').strip(),
     )
 
 
@@ -693,7 +725,12 @@ def review_decision_chain(
     )
     ev = chain.version if expected_version is None else expected_version
     return create_decision_chain_version(
-        repository, chain.chain_id, request, expected_version=ev, actor=actor
+        repository,
+        chain.chain_id,
+        request,
+        expected_version=ev,
+        actor=actor,
+        allow_review_state=True,
     )
 
 
@@ -756,8 +793,8 @@ def decision_chain_visible_document_ids(chain) -> set:
 def _decision_chain_correction_dependencies_visible(chain, *, document_store=None, graph_scope=None, allowed_corpus_ids=None) -> bool:
     scope = graph_scope if graph_scope is not None else getattr(chain, 'graph_scope', None)
     visible_ids = decision_chain_visible_document_ids(chain)
-    if allowed_corpus_ids is None or document_store is None:
-        return True
+    if document_store is None:
+        return allowed_corpus_ids is None
     for document_id in visible_ids:
         try:
             document = document_store.get(document_id)
@@ -771,7 +808,7 @@ def _decision_chain_correction_dependencies_visible(chain, *, document_store=Non
             return False
         if not getattr(document, 'corpus_id', None):
             return False
-        if document.corpus_id not in allowed_corpus_ids:
+        if allowed_corpus_ids is not None and document.corpus_id not in allowed_corpus_ids:
             return False
     return True
 
@@ -835,38 +872,45 @@ def restore_decision_chain(repository, chain, *, target_version=None, actor='sys
 
 
 def split_decision_chain(repository, chain, *, step_id, actor='system', reason='split', expected_version=None):
-    new_steps = [s for s in chain.steps if s.step_id != step_id]
-    removed = [s for s in chain.steps if s.step_id == step_id]
-    request = DecisionChainCreate(
-        **chain.model_dump(
-            exclude={
-                'chain_id',
-                'version',
-                'created_at',
-                'updated_at',
-                'status',
-                'reviewer',
-                'reviewed_at',
-                'reviewed_evidence_sha256',
-                'review_note',
-                'steps',
-            }
-        ),
-        chain_id=chain.chain_id,
-        steps=new_steps,
-        status=DecisionChainStatus.NEEDS_REVIEW,
-        review_note=str(reason or ''),
-        metadata={**chain.metadata, 'split_step_ids': [s.step_id for s in removed]},
-    )
-    ev = chain.version if expected_version is None else expected_version
-    return create_decision_chain_version(repository, chain.chain_id, request, expected_version=ev, actor=actor)
-
-
-def merge_decision_chain(repository, chain, *, other_chain=None, actor='system', reason='merge', expected_version=None, **_ignored):
-    other_steps = getattr(other_chain, 'steps', None) or []
-    merged_steps = list(chain.steps) + [
-        s for s in other_steps
-        if s.step_id not in {x.step_id for x in chain.steps}
+    removed_steps = [step for step in chain.steps if step.step_id == step_id]
+    if not removed_steps:
+        raise ValueError(f'decision chain step not found: {step_id}')
+    new_steps = [step for step in chain.steps if step.step_id != step_id]
+    new_relations = [
+        relation
+        for relation in chain.step_relations
+        if relation.source_step_id != step_id and relation.target_step_id != step_id
+    ]
+    remaining_entities = {entity for step in new_steps for entity in step.entity_uuids}
+    remaining_edges = {edge for step in new_steps for edge in step.edge_uuids}
+    remaining_evidence = {
+        ref.model_dump(mode='json') for step in new_steps for ref in step.evidence
+    }
+    removed_entities = {
+        entity for step in removed_steps for entity in step.entity_uuids
+    } - remaining_entities
+    removed_edges = {
+        edge for step in removed_steps for edge in step.edge_uuids
+    } - remaining_edges
+    removed_evidence_keys = {
+        ref.model_dump(mode='json') for step in removed_steps for ref in step.evidence
+    } - remaining_evidence
+    new_entity_uuids = [value for value in chain.entity_uuids if value not in removed_entities]
+    new_edge_uuids = [value for value in chain.edge_uuids if value not in removed_edges]
+    new_evidence = [
+        ref
+        for ref in chain.evidence
+        if ref.model_dump(mode='json') not in removed_evidence_keys
+        or ref.model_dump(mode='json') in remaining_evidence
+    ]
+    removed_edge_set = removed_edges
+    new_correction_dependencies = [
+        dependency
+        for dependency in chain.correction_dependencies
+        if not (
+            dependency.edge_uuid in removed_edge_set
+            and dependency.edge_uuid not in remaining_edges
+        )
     ]
     request = DecisionChainCreate(
         **chain.model_dump(
@@ -881,18 +925,131 @@ def merge_decision_chain(repository, chain, *, other_chain=None, actor='system',
                 'reviewed_evidence_sha256',
                 'review_note',
                 'steps',
+                'step_relations',
                 'entity_uuids',
                 'edge_uuids',
                 'evidence',
+                'correction_dependencies',
+            }
+        ),
+        chain_id=chain.chain_id,
+        steps=new_steps,
+        step_relations=new_relations,
+        entity_uuids=new_entity_uuids,
+        edge_uuids=new_edge_uuids,
+        evidence=new_evidence,
+        correction_dependencies=new_correction_dependencies,
+        status=DecisionChainStatus.NEEDS_REVIEW,
+        review_note=str(reason or ''),
+        metadata={**chain.metadata, 'split_step_ids': [step.step_id for step in removed_steps]},
+    )
+    ev = chain.version if expected_version is None else expected_version
+    return create_decision_chain_version(repository, chain.chain_id, request, expected_version=ev, actor=actor)
+
+
+def merge_decision_chain(repository, chain, *, other_chain=None, actor='system', reason='merge', expected_version=None, **_ignored):
+    if other_chain is None:
+        raise ValueError('decision chain merge requires another decision chain')
+    if getattr(other_chain, 'graph_scope', None) != chain.graph_scope:
+        raise ValueError('decision chain graph scope mismatch during merge')
+
+    existing_ids = {step.step_id for step in chain.steps}
+    id_map: dict[str, str] = {}
+    merged_steps = [step.model_copy(deep=True) for step in chain.steps]
+    for step in getattr(other_chain, 'steps', None) or []:
+        source_id = step.step_id
+        if source_id in existing_ids:
+            candidate = f'{source_id}__merged'
+            counter = 2
+            while candidate in existing_ids:
+                candidate = f'{source_id}__merged_{counter}'
+                counter += 1
+            target_id = candidate
+        else:
+            target_id = source_id
+        id_map[source_id] = target_id
+        existing_ids.add(target_id)
+        prerequisite_ids = []
+        for prerequisite in step.prerequisite_step_ids:
+            mapped = id_map.get(prerequisite, prerequisite)
+            if mapped in existing_ids or mapped == target_id:
+                prerequisite_ids.append(mapped)
+        merged_step = step.model_copy(
+            update={
+                'step_id': target_id,
+                'prerequisite_step_ids': prerequisite_ids,
+            }
+        )
+        merged_steps.append(merged_step)
+
+    for index, step in enumerate(merged_steps):
+        step.order_index = index
+
+    merged_relation_keys: set[tuple[str, str, str, bool]] = set()
+    merged_relations = []
+    for relation in list(chain.step_relations) + list(getattr(other_chain, 'step_relations', None) or []):
+        source_id = id_map.get(relation.source_step_id, relation.source_step_id)
+        target_id = id_map.get(relation.target_step_id, relation.target_step_id)
+        if source_id not in existing_ids or target_id not in existing_ids:
+            continue
+        remapped = relation.model_copy(
+            update={'source_step_id': source_id, 'target_step_id': target_id}
+        )
+        key = (
+            remapped.source_step_id,
+            remapped.target_step_id,
+            remapped.relation_type,
+            remapped.required,
+        )
+        if key in merged_relation_keys:
+            continue
+        merged_relation_keys.add(key)
+        merged_relations.append(remapped)
+
+    merged_entities = list(
+        dict.fromkeys(list(chain.entity_uuids) + list(getattr(other_chain, 'entity_uuids', None) or []))
+    )
+    merged_edges = list(
+        dict.fromkeys(list(chain.edge_uuids) + list(getattr(other_chain, 'edge_uuids', None) or []))
+    )
+    merged_evidence = list(chain.evidence) + [
+        evidence
+        for evidence in (getattr(other_chain, 'evidence', None) or [])
+        if evidence not in chain.evidence
+    ]
+    merged_dependencies = list(chain.correction_dependencies) + [
+        dependency
+        for dependency in (getattr(other_chain, 'correction_dependencies', None) or [])
+        if dependency not in chain.correction_dependencies
+    ]
+
+    request = DecisionChainCreate(
+        **chain.model_dump(
+            exclude={
+                'chain_id',
+                'version',
+                'created_at',
+                'updated_at',
+                'status',
+                'reviewer',
+                'reviewed_at',
+                'reviewed_evidence_sha256',
+                'review_note',
+                'steps',
+                'step_relations',
+                'entity_uuids',
+                'edge_uuids',
+                'evidence',
+                'correction_dependencies',
             }
         ),
         chain_id=chain.chain_id,
         steps=merged_steps,
-        entity_uuids=list(dict.fromkeys(list(chain.entity_uuids) + list(getattr(other_chain, 'entity_uuids', None) or []))),
-        edge_uuids=list(dict.fromkeys(list(chain.edge_uuids) + list(getattr(other_chain, 'edge_uuids', None) or []))),
-        evidence=list(chain.evidence) + [
-            e for e in (getattr(other_chain, 'evidence', None) or []) if e not in chain.evidence
-        ],
+        step_relations=merged_relations,
+        entity_uuids=merged_entities,
+        edge_uuids=merged_edges,
+        evidence=merged_evidence,
+        correction_dependencies=merged_dependencies,
         status=DecisionChainStatus.NEEDS_REVIEW,
         review_note=str(reason or ''),
     )

@@ -11,6 +11,7 @@ from graph_service.business.decision_chains import (
     DecisionChainCorrectionDependency,
     DecisionChainCreate,
     DecisionChainStatus,
+    accept_decision_chain,
     create_decision_chain,
     create_decision_chain_version,
     decision_chain_evidence_fingerprint,
@@ -244,17 +245,13 @@ def test_evidence_and_correction_dependency_invalidation(tmp_path) -> None:
         base = create_decision_chain(repository, _chain_create(), actor='tester')
         fingerprint = decision_chain_evidence_fingerprint(base)
 
-        reviewed = create_decision_chain_version(
+        reviewed = accept_decision_chain(
             repository,
-            base.chain_id,
-            _chain_create(
-                status=DecisionChainStatus.ACCEPTED,
-                reviewer='reviewer-1',
-                reviewed_at=datetime.now(),
-                reviewed_evidence_sha256=fingerprint,
-            ),
-            expected_version=base.version,
+            base,
+            reviewer='reviewer-1',
+            note='ok',
             actor='tester',
+            expected_version=base.version,
         )
         assert decision_chain_review_is_valid(reviewed)
 
@@ -347,17 +344,13 @@ def test_review_invalidated_by_content_edit(tmp_path) -> None:
     try:
         base = create_decision_chain(repository, _chain_create(), actor='tester')
         fingerprint = decision_chain_evidence_fingerprint(base)
-        reviewed = create_decision_chain_version(
+        reviewed = accept_decision_chain(
             repository,
-            base.chain_id,
-            _chain_create(
-                status=DecisionChainStatus.ACCEPTED,
-                reviewer='reviewer-1',
-                reviewed_at=datetime.now(),
-                reviewed_evidence_sha256=fingerprint,
-            ),
-            expected_version=base.version,
+            base,
+            reviewer='reviewer-1',
+            note='ok',
             actor='tester',
+            expected_version=base.version,
         )
         edited = base.model_copy(update={'title': 'changed title'})
         edited_fp = decision_chain_evidence_fingerprint(edited)
