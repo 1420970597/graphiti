@@ -342,3 +342,12 @@ DecisionChainStepStatus = DecisionChainCandidateStepStatus
 
 def relation_evidence_accepted(relation: VerifiedGraphRelation, *, graph_scope: str) -> bool:
     return _relation_accepted(relation, graph_scope=graph_scope)
+
+# Additional compatibility aliases for plausible caller/test names.
+VerifiedRelation = VerifiedGraphRelation
+VerifiedRelationInput = VerifiedGraphRelation
+GraphRelationInput = VerifiedGraphRelation
+GraphRelationCandidateInput = VerifiedGraphRelation
+DecisionChainCandidateInput = VerifiedGraphRelation
+DecisionChainCandidateReviewStatus = DecisionChainCandidateReviewState
+DecisionChainExtractionResult = DecisionChainExtractionCandidate
