@@ -1,8 +1,45 @@
-const ACTIVE_STATUSES = new Set(['queued', 'running', 'retry_wait'])
+import { isActiveJob } from './job-session-state.js'
+
 const REVIEW_STATUSES = new Set(['draft', 'in_review', 'needs_review'])
 
+function documentIngestJobs(documentId, jobs = []) {
+  if (!documentId) return []
+  return (Array.isArray(jobs) ? jobs : []).filter((job) => (
+    job?.job_type === 'document_ingest' && job.document_id === documentId
+  ))
+}
+
+export function activeIngestJobForDocument(documentId, jobs = []) {
+  return documentIngestJobs(documentId, jobs).find(isActiveJob) ?? null
+}
+
+export function documentDisplayStatus(document = {}, jobs = []) {
+  const activeJob = activeIngestJobForDocument(document?.document_id, jobs)
+  if (activeJob) return activeJob.status
+  if (document?.ingest_status === 'completed') return 'completed'
+  if (document?.ingest_status === 'processing') return 'processing'
+  if (document?.ingest_status === 'failed' || document?.parse_status === 'failed') {
+    return 'failed'
+  }
+  return document?.parse_status
+}
+
+export function canIngestDocument(document = {}, jobs = []) {
+  return document?.parse_status === 'parsed'
+    && ['not_started', 'failed'].includes(document?.ingest_status)
+    && !activeIngestJobForDocument(document?.document_id, jobs)
+}
+
+export function isActionableIngestFailure(document = {}, jobs = []) {
+  return document?.parse_status === 'parsed'
+    && document?.ingest_status === 'failed'
+    && !activeIngestJobForDocument(document?.document_id, jobs)
+}
+
 export function summarizeOverviewWork({ documents = [], jobs = [], pendingReviewCount = 0 }) {
-  const activeJobs = jobs.filter((job) => ACTIVE_STATUSES.has(job.status))
+  const documentList = Array.isArray(documents) ? documents : []
+  const jobList = Array.isArray(jobs) ? jobs : []
+  const activeJobs = jobList.filter(isActiveJob)
   const activeIngestions = new Set(
     activeJobs
       .filter((job) => job.job_type === 'document_ingest')
@@ -25,15 +62,17 @@ export function summarizeOverviewWork({ documents = [], jobs = [], pendingReview
   }
 
   return {
-    documentsReadyForIngestion: documents.filter((document) => (
-      document.parse_status === 'parsed'
-      && document.ingest_status !== 'completed'
-      && document.ingest_status !== 'processing'
-      && !(document.unresolved_pages?.length)
-      && !activeIngestions.has(document.document_id)
+    documentsReadyForIngestion: documentList.filter((document) => (
+      document?.parse_status === 'parsed'
+      && !['completed', 'processing', 'failed'].includes(document?.ingest_status)
+      && !(document?.unresolved_pages?.length)
+      && !activeIngestions.has(document?.document_id)
     )).length,
-    unresolvedPageCount: documents.reduce(
-      (count, document) => count + (document.unresolved_pages ?? []).filter(
+    documentsFailedIngestion: documentList.filter((document) => (
+      isActionableIngestFailure(document, jobList)
+    )).length,
+    unresolvedPageCount: documentList.reduce(
+      (count, document) => count + (document?.unresolved_pages ?? []).filter(
         (pageNumber) => (
           !allPagesBeingEnriched.has(document.document_id)
           && !activePageEnrichments.get(document.document_id)?.has(pageNumber)
@@ -48,4 +87,15 @@ export function summarizeOverviewWork({ documents = [], jobs = [], pendingReview
 
 export function countPendingReviewSamples(samples = []) {
   return samples.filter((sample) => REVIEW_STATUSES.has(sample.status)).length
+}
+
+// The server counts by status so the overview never downloads every sample.
+export function countPendingReviewStatusCounts(byStatus = {}) {
+  if (!byStatus || typeof byStatus !== 'object') return 0
+  let total = 0
+  for (const [status, count] of Object.entries(byStatus)) {
+    if (!REVIEW_STATUSES.has(status) || !Number.isInteger(count) || count < 0) continue
+    total += count
+  }
+  return total
 }

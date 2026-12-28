@@ -1,9 +1,23 @@
+# Bounded Docker log retention for every long-running business service; the
+# default json-file driver is otherwise unbounded. Keep values as strings.
+# Required credentials use Compose's :? interpolation. The business app also
+# rejects published template placeholders (replace-with-...): a placeholder
+# database password aborts startup and placeholder provider credentials keep
+# /readyz unavailable, so the stack cannot look healthy with unusable auth.
+x-bounded-logging: &bounded-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   business-api:
-    image: graphiti-business-api:local
+    image: graphiti-business-backend:local
     build:
       context: .
       dockerfile: server/Dockerfile.business
+      args:
+        VCS_REF: ${VCS_REF:-}
     environment:
       GRAPHITI_TELEMETRY_ENABLED: "false"
       LLM_API_KEY: ${LLM_API_KEY:?provide LLM_API_KEY through the deployment secret manager}
@@ -19,6 +33,11 @@ services:
       NEO4J_URI: bolt://neo4j:7687
       NEO4J_USER: ${NEO4J_USER:-neo4j}
       NEO4J_PASSWORD: ${NEO4J_PASSWORD:?provide NEO4J_PASSWORD through the deployment secret manager}
+      # Optional Neo4j fulltext index-hit cap shared by search paths in the API.
+      # Unset keeps exact post-filter recall; a smaller cap bounds hot-term
+      # queries but can hide valid results rejected by filters. See
+      # docs/neo4j-fulltext-candidate-limit.md.
+      GRAPHITI_NEO4J_FULLTEXT_CANDIDATE_LIMIT: ${GRAPHITI_NEO4J_FULLTEXT_CANDIDATE_LIMIT:-}
       BUSINESS_AUTH_BOOTSTRAP_USERNAME: ${BUSINESS_AUTH_BOOTSTRAP_USERNAME:-}
       BUSINESS_AUTH_BOOTSTRAP_PASSWORD: ${BUSINESS_AUTH_BOOTSTRAP_PASSWORD:-}
       BUSINESS_DATABASE_PATH: /data/business.db
@@ -26,19 +45,48 @@ services:
       BUSINESS_GRAPH_INGESTION_WINDOW: ${BUSINESS_GRAPH_INGESTION_WINDOW:-4}
       BUSINESS_STORAGE_PATH: /data/documents
       BUSINESS_CODE_VERSION: ${BUSINESS_CODE_VERSION:-}
+      BUSINESS_SCENARIO_REVIEW_SEPARATION: ${BUSINESS_SCENARIO_REVIEW_SEPARATION:-false}
       BUSINESS_TRUST_PROXY_HEADERS: "true"
+      # 1.0 keeps full request audit; lower values may sample only successful,
+      # non-sensitive metadata reads from the exact allowlist in business_app.py.
+      BUSINESS_AUDIT_READ_SAMPLE_RATE: ${BUSINESS_AUDIT_READ_SAMPLE_RATE:-1.0}
+      BUSINESS_JOB_ACTIVE_LIMIT: ${BUSINESS_JOB_ACTIVE_LIMIT:-200}
+      BUSINESS_JOB_ACTOR_ACTIVE_LIMIT: ${BUSINESS_JOB_ACTOR_ACTIVE_LIMIT:-50}
+      BUSINESS_MODEL_CALL_CONCURRENCY: ${BUSINESS_MODEL_CALL_CONCURRENCY:-4}
+      BUSINESS_MODEL_CALL_ACTOR_CONCURRENCY: ${BUSINESS_MODEL_CALL_ACTOR_CONCURRENCY:-1}
+      BUSINESS_MODEL_CALL_ACTOR_WINDOW_LIMIT: ${BUSINESS_MODEL_CALL_ACTOR_WINDOW_LIMIT:-30}
+      BUSINESS_MODEL_CALL_ACTOR_WINDOW_SECONDS: ${BUSINESS_MODEL_CALL_ACTOR_WINDOW_SECONDS:-900}
+      # Operator retention CLI (`python -m graph_service.business.retention`).
+      # Archive files stay on the persistent business_data volume for restore.
+      BUSINESS_RETENTION_ARCHIVE_PATH: ${BUSINESS_RETENTION_ARCHIVE_PATH:-/data/business-retention-archive}
+      BUSINESS_SESSION_RETENTION_DAYS: ${BUSINESS_SESSION_RETENTION_DAYS:-30}
+      BUSINESS_JOB_EVENT_RETENTION_DAYS: ${BUSINESS_JOB_EVENT_RETENTION_DAYS:-90}
+      BUSINESS_EXPORT_MANIFEST_RETENTION_DAYS: ${BUSINESS_EXPORT_MANIFEST_RETENTION_DAYS:-365}
+      BUSINESS_RETENTION_BATCH_SIZE: ${BUSINESS_RETENTION_BATCH_SIZE:-200}
+      BUSINESS_RETENTION_MAX_BATCHES: ${BUSINESS_RETENTION_MAX_BATCHES:-5}
     volumes:
       - business_data:/data
     depends_on:
       neo4j:
         condition: service_healthy
     restart: unless-stopped
+    logging: *bounded-logging
+    # uvicorn drains in-flight requests after SIGTERM; large uploads, parsing,
+    # scoring and export requests can be slow, so allow up to two minutes before
+    # Docker escalates to SIGKILL. SQLite writes stay transactional either way.
+    stop_grace_period: 120s
     read_only: true
     tmpfs:
       - /tmp:size=600m,noexec,nosuid
     networks:
       - application
       - graph
+    healthcheck:
+      test: ["CMD", "python", "-m", "graph_service.business.health_probe", "--url", "http://127.0.0.1:8000/readyz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -48,12 +96,17 @@ services:
         limits:
           cpus: "2.0"
           memory: 2G
+          # Headroom over one uvicorn process, its request thread pool, and the
+          # bounded PDF parsing threads; the pids cgroup counts threads too.
+          pids: 512
 
   business-worker:
-    image: graphiti-business-worker:local
+    image: graphiti-business-backend:local
     build:
       context: .
       dockerfile: server/Dockerfile.business
+      args:
+        VCS_REF: ${VCS_REF:-}
     environment:
       GRAPHITI_TELEMETRY_ENABLED: "false"
       LLM_API_KEY: ${LLM_API_KEY:?provide LLM_API_KEY through the deployment secret manager}
@@ -69,6 +122,11 @@ services:
       NEO4J_URI: bolt://neo4j:7687
       NEO4J_USER: ${NEO4J_USER:-neo4j}
       NEO4J_PASSWORD: ${NEO4J_PASSWORD:?provide NEO4J_PASSWORD through the deployment secret manager}
+      # Optional Neo4j fulltext index-hit cap shared by worker search paths.
+      # Unset keeps exact post-filter recall; a smaller cap bounds hot-term
+      # queries but can hide valid results rejected by filters. See
+      # docs/neo4j-fulltext-candidate-limit.md.
+      GRAPHITI_NEO4J_FULLTEXT_CANDIDATE_LIMIT: ${GRAPHITI_NEO4J_FULLTEXT_CANDIDATE_LIMIT:-}
       BUSINESS_DATABASE_PATH: /data/business.db
       BUSINESS_GRAPH_INGESTION_STATE_PATH: ${BUSINESS_GRAPH_INGESTION_STATE_PATH:-}
       BUSINESS_GRAPH_INGESTION_WINDOW: ${BUSINESS_GRAPH_INGESTION_WINDOW:-4}
@@ -85,6 +143,11 @@ services:
         condition: service_healthy
     command: ["python", "-m", "graph_service.business.worker"]
     restart: unless-stopped
+    logging: *bounded-logging
+    # SIGTERM stops new claims; running jobs keep their 180s lease (renewed every
+    # 60s) and get two minutes to finish. After SIGKILL, lease expiry lets a peer
+    # reclaim the job instead of leaving it stuck.
+    stop_grace_period: 120s
     read_only: true
     tmpfs:
       - /tmp:size=600m,noexec,nosuid
@@ -96,15 +159,20 @@ services:
     cap_drop:
       - ALL
     healthcheck:
-      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8081), timeout=3).close()"]
+      test: ["CMD", "python", "-m", "graph_service.business.health_probe", "--url", "http://127.0.0.1:8081/readyz"]
       interval: 30s
       timeout: 5s
       retries: 3
+      start_period: 20s
     deploy:
       resources:
         limits:
           cpus: "2.0"
           memory: 2G
+          # BUSINESS_WORKER_CONCURRENCY can reach 16 jobs, each with
+          # page-enrichment threads and ONNX embedding threads, so the worker
+          # gets more pids than the API.
+          pids: 1024
 
   web:
     image: graphiti-business-ui:local
@@ -112,12 +180,31 @@ services:
       context: frontend
       dockerfile: Dockerfile
     ports:
-      - "0.0.0.0:${BUSINESS_WEB_PORT:-8080}:8080"
+      # Host interface for the web UI. The default exposes every interface;
+      # set BUSINESS_WEB_BIND=127.0.0.1 to keep the plaintext HTTP port on the
+      # loopback address behind a same-host TLS reverse proxy.
+      - "${BUSINESS_WEB_BIND:-0.0.0.0}:${BUSINESS_WEB_PORT:-8080}:8080"
     depends_on:
       business-api:
         condition: service_healthy
     restart: unless-stopped
+    logging: *bounded-logging
+    # The image declares STOPSIGNAL SIGQUIT, so nginx drains in-flight
+    # static/proxy responses gracefully; 30s bounds that wait.
+    stop_grace_period: 30s
     read_only: true
+    volumes:
+      # Inert tracked default; point BUSINESS_TRUSTED_PROXIES_FILE at a
+      # deployment-owned snippet to trust an outer TLS proxy. The source must
+      # already be a readable regular file: create_host_path=false makes `up`
+      # report the missing path instead of letting Docker create a same-named
+      # directory that nginx cannot include.
+      - type: bind
+        source: ${BUSINESS_TRUSTED_PROXIES_FILE:-./frontend/trusted-proxies.conf}
+        target: /etc/nginx/snippets/trusted-proxies.conf
+        read_only: true
+        bind:
+          create_host_path: false
     tmpfs:
       - /tmp:size=600m,noexec,nosuid
     networks:
@@ -131,16 +218,40 @@ services:
         limits:
           cpus: "1.0"
           memory: 768M
+          pids: 256
 
   neo4j:
-    image: neo4j:5.26-community
+    image: neo4j:5.26-community@sha256:1d8d184679210c332c1ce719bc6b4d17dbed03ee80c419d0c10296fe6ecf3fd5
     environment:
       NEO4J_AUTH: ${NEO4J_USER:-neo4j}/${NEO4J_PASSWORD:?provide NEO4J_PASSWORD through the deployment secret manager}
       NEO4J_server_default__listen__address: 0.0.0.0
       NEO4J_server_bolt_listen__address: 0.0.0.0:7687
+      # Keep the JVM inside the 4G cgroup below. Defaults follow
+      # `neo4j-admin server memory-recommendation --memory=4g`: 2G heap,
+      # 512M page cache, and the rest for JVM native memory and the OS.
+      # Overrides must keep heap + page cache within the same budget; see
+      # spec/business_deployment.md.
+      NEO4J_server_memory_heap_initial__size: ${BUSINESS_NEO4J_HEAP_SIZE:-2G}
+      NEO4J_server_memory_heap_max__size: ${BUSINESS_NEO4J_HEAP_SIZE:-2G}
+      NEO4J_server_memory_pagecache_size: ${BUSINESS_NEO4J_PAGE_CACHE_SIZE:-512M}
+      # GC logs share the persisted neo4j_logs volume. The image log4j config
+      # bounds the other appenders; these two settings bound the JVM GC log.
+      NEO4J_server_logs_gc_rotation_size: ${BUSINESS_NEO4J_GC_LOG_MAX_SIZE:-20M}
+      NEO4J_server_logs_gc_rotation_keep__number: ${BUSINESS_NEO4J_GC_LOG_KEEP_NUMBER:-5}
     volumes:
       - neo4j_data:/data
+      # /logs holds operational logs (debug, http, query, security, neo4j,
+      # gc), not business data. A named volume keeps them across container
+      # recreation and lets operators prune or archive them deliberately.
+      - neo4j_logs:/logs
     restart: unless-stopped
+    # The pinned image starts as root, prepares /data and /logs, then drops to
+    # uid 7474 via su-exec, so cap_drop/read_only are not applied without an
+    # isolated startup smoke. The JVM used 66 threads when observed; 2048 leaves
+    # wide headroom for query and network pools.
+    logging: *bounded-logging
+    # Clean store shutdown and checkpointing before Docker escalates to SIGKILL.
+    stop_grace_period: 120s
     healthcheck:
       test:
         - CMD-SHELL
@@ -172,6 +283,7 @@ services:
         limits:
           cpus: "2.0"
           memory: 4G
+          pids: 2048
 
 networks:
   application:
@@ -183,3 +295,6 @@ networks:
 volumes:
   business_data:
   neo4j_data:
+  # Operational Neo4j logs only: separate from business data, bounded by the
+  # image log4j configuration, and excluded from the business backup set.
+  neo4j_logs:

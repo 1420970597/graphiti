@@ -282,3 +282,75 @@ def test_record_audit_commit_false_failure_does_not_roll_back_caller_transaction
         assert connection.execute('SELECT COUNT(*) FROM audit_events').fetchone()[0] == 0
     finally:
         repository.close()
+
+
+def _sampling_request(
+    *, method: str = 'GET', path: str = '/api/v1/documents/formats', status: int = 200
+):
+    from types import SimpleNamespace
+
+    return (
+        SimpleNamespace(method=method, url=SimpleNamespace(path=path)),
+        SimpleNamespace(status_code=status),
+    )
+
+
+def _set_sampling_rate(monkeypatch, rate: float) -> None:
+    from types import SimpleNamespace
+
+    import graph_service.business_app as business_app_module
+
+    monkeypatch.setattr(
+        business_app_module,
+        'get_settings',
+        lambda: SimpleNamespace(business_audit_read_sample_rate=rate),
+    )
+
+
+def test_read_audit_sampling_defaults_to_full_audit() -> None:
+    import graph_service.business_app as business_app_module
+
+    request, response = _sampling_request()
+    assert business_app_module._skip_sampled_read_audit(request, response) is False
+
+
+def test_read_audit_sampling_is_limited_to_the_exact_metadata_allowlist(monkeypatch) -> None:
+    import graph_service.business_app as business_app_module
+
+    assert (
+        frozenset({'/api/v1/documents/formats'}) == business_app_module._SAMPLEABLE_READ_AUDIT_PATHS
+    )
+    _set_sampling_rate(monkeypatch, 0.0)
+
+    assert business_app_module._skip_sampled_read_audit(*_sampling_request()) is True
+    # Everything outside the exact allowlist keeps its unconditional audit.
+    assert (
+        business_app_module._skip_sampled_read_audit(*_sampling_request(path='/api/v1/me')) is False
+    )
+    assert (
+        business_app_module._skip_sampled_read_audit(*_sampling_request(path='/api/v1/documents'))
+        is False
+    )
+    assert business_app_module._skip_sampled_read_audit(*_sampling_request(method='POST')) is False
+    # Failed reads are never sampled.
+    assert business_app_module._skip_sampled_read_audit(*_sampling_request(status=404)) is False
+    assert business_app_module._skip_sampled_read_audit(*_sampling_request(status=500)) is False
+
+
+def test_read_audit_sampling_falls_back_to_full_audit_on_settings_error(
+    monkeypatch,
+) -> None:
+    import graph_service.business_app as business_app_module
+
+    def broken_settings():
+        raise RuntimeError('synthetic settings failure')
+
+    monkeypatch.setattr(business_app_module, 'get_settings', broken_settings)
+    request, response = _sampling_request()
+    assert business_app_module._skip_sampled_read_audit(request, response) is False
+
+
+def test_settings_default_keeps_full_read_audit() -> None:
+    from graph_service.config import Settings
+
+    assert Settings.model_fields['business_audit_read_sample_rate'].default == 1.0

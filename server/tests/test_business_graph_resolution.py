@@ -555,7 +555,7 @@ async def test_both_graphite_backends_install_resolution_before_commit_hook(
     monkeypatch.setattr(zep_graphiti, 'OpenAICompatibleEmbedder', lambda **_kwargs: object())
     monkeypatch.setattr(zep_graphiti, 'Neo4jDriver', lambda **_kwargs: object())
     monkeypatch.setattr(zep_graphiti, 'OpenAIRerankerClient', lambda **_kwargs: object())
-    monkeypatch.setattr(zep_graphiti, '_create_llm_runtime', lambda _settings: object())
+    monkeypatch.setattr(zep_graphiti, '_create_llm_runtime', lambda _settings, **_kwargs: object())
     monkeypatch.setattr(zep_graphiti, 'ZepGraphiti', CapturingGraphiti)
 
     client = zep_graphiti._create_graphiti_client(_make_settings(tmp_path, backend))

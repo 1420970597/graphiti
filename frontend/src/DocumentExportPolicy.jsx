@@ -6,6 +6,7 @@ import { Input } from '@openuidev/react-ui/Input'
 import { Label } from '@openuidev/react-ui/Label'
 import { Tag } from '@openuidev/react-ui/Tag'
 import { documentsApi } from './api.js'
+import { formatDisplayDateTime } from './date-format.js'
 
 export const EXPORT_POLICY_ADMIN_ROLES = ['data_admin', 'system_admin']
 export const EXPORT_POLICY_MAX_REASON_LENGTH = 2_000
@@ -39,9 +40,7 @@ export function needsExportRevocationWarning(policy, exportEnabled) {
 }
 
 function formatPolicyTimestamp(value) {
-  if (!value) return ''
-  const date = new Date(value)
-  return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString('zh-CN')
+  return formatDisplayDateTime(value)
 }
 
 export function DocumentExportPolicy({

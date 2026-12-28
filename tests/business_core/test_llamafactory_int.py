@@ -49,27 +49,21 @@ def test_llamafactory_reader_and_tokenization(
     from llamafactory.data.parser import get_dataset_list
     from llamafactory.hparams.data_args import DataArguments
     from llamafactory.hparams.model_args import ModelArguments
-    from test_datasets import _dpo_sample, _sample
+    from test_datasets import _llamafactory_reader_samples
     from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
     from transformers import PreTrainedTokenizerFast, Seq2SeqTrainingArguments
 
     import business_core.datasets as core
 
-    sentinels = [f'META_{kind}_{include_think}_{i}' for i in (1, 2)]
-    mixed_values = ('00042', 424242)
+    samples, mixed_values, sentinels, unexported = _llamafactory_reader_samples(kind, include_think)
+    canaries = [*sentinels, *unexported]
     ignored = {'metadata', 'metadata_json'}
-    dpo_metadata = _dpo_sample().metadata if kind == 'dpo' else {}
-    sample_ids = [f'{kind}-{include_think}-{i}' for i in (0, 1)]
-
-    def meta(i: int) -> dict[str, object]:
-        return {**dpo_metadata, 'mixed': mixed_values[i], 'meta_only': sentinels[i]}
 
     if kind == 'sft':
         rows = (
             ('编号 0007？', '思考 001。', '答 0042。', '指令 0007。', '态势 42。'),
             ('编号 009？', '思考 002。', '答 0099。', '', ''),
         )
-        samples = [_sample(sample_id=ids, metadata=meta(i)) for i, ids in enumerate(sample_ids)]
         for sample, (q, t, a, inst, ctx) in zip(samples, rows, strict=True):
             sample.question, sample.think, sample.answer = q, t, a
             sample.instruction, sample.scenario_context = inst, ctx
@@ -79,7 +73,6 @@ def test_llamafactory_reader_and_tokenization(
         training_fields = ['instruction', 'input', 'output']
     else:
         rows = (('系统 0007。', '编号 0007？', '态势 42。'), ('', '编号 009？', ''))
-        samples = [_dpo_sample(sample_id=ids, metadata=meta(i)) for i, ids in enumerate(sample_ids)]
         for sample, (inst, q, ctx) in zip(samples, rows, strict=True):
             sample.instruction, sample.question, sample.scenario_context = inst, q, ctx
         exporter, logical_exporter = core.LlamaFactoryDpoExporter, core.DpoExporter
@@ -100,10 +93,15 @@ def test_llamafactory_reader_and_tokenization(
 
     read_back = reader(exported)
     assert read_back == logical
-    mixed = [record['metadata']['mixed'] for record in read_back]
-    assert mixed == list(mixed_values) and isinstance(mixed[0], str) and isinstance(mixed[1], int)
-    assert not isinstance(mixed[1], bool)
-    assert [record['metadata']['meta_only'] for record in read_back] == sentinels
+    for record, raw, mixed, sentinel, unknown in zip(
+        read_back, raw_records, mixed_values, sentinels, unexported, strict=True
+    ):
+        parameters = record['metadata']['provenance']['generation_stages']['question']['parameters']
+        assert parameters['mixed'] == mixed and type(parameters['mixed']) is type(mixed)
+        assert not isinstance(parameters['mixed'], bool)
+        assert parameters['meta_only'] == sentinel
+        assert 'unexported_canary' not in record['metadata']
+        assert unknown not in raw['metadata_json']
 
     model_args = ModelArguments(model_name_or_path='synthetic/no-model-loaded')
     dataset_dir_str = str(dataset_dir)
@@ -125,7 +123,7 @@ def test_llamafactory_reader_and_tokenization(
     )
     assert len(aligned) == 2 and not ignored & set(aligned.column_names)
     for row, raw in zip(aligned, raw_records, strict=True):
-        assert all(s not in json.dumps(dict(row), ensure_ascii=False) for s in sentinels)
+        assert all(s not in json.dumps(dict(row), ensure_ascii=False) for s in canaries)
         if kind == 'sft':
             prompt = f'{raw["instruction"]}\n{raw["input"]}'
             assert row['_prompt'] == [{'role': 'user', 'content': prompt}]
@@ -176,7 +174,7 @@ def test_llamafactory_reader_and_tokenization(
             assert template.default_system in input_text and raw['output'] in label_text
             assert ('<think>' in input_text) is include_think
             assert ('<think>' in label_text) is include_think
-            assert all(s not in input_text and s not in label_text for s in sentinels)
+            assert all(s not in input_text and s not in label_text for s in canaries)
     else:
         for row, raw in zip(train_dataset, raw_records, strict=True):
             chosen_in = tokenizer.decode(row['chosen_input_ids'], skip_special_tokens=False)
@@ -191,7 +189,7 @@ def test_llamafactory_reader_and_tokenization(
             assert raw['rejected'] not in chosen_in and raw['chosen'] not in rejected_in
             assert raw['rejected'] not in chosen_labels and raw['chosen'] not in rejected_labels
             assert all(('<think>' in text) is include_think for text in texts)
-            assert all(s not in text for text in texts for s in sentinels)
+            assert all(s not in text for text in texts for s in canaries)
 
     assert file_name == 'data.jsonl'
     expected_keys = {*training_fields, 'metadata_json'} | ({'system'} if kind == 'dpo' else set())

@@ -63,30 +63,42 @@ def _suffix_prefix_overlap_candidates(first: str, second: str) -> list[int]:
     return candidates
 
 
-def _overlap_preserves_boundaries(
-    extracted: str,
-    extracted_positions: list[int],
-    ocr: str,
-    ocr_positions: list[int],
-    overlap: int,
-) -> bool:
-    extracted_start_normalized = len(extracted_positions) - overlap
-    if extracted_start_normalized < 0 or extracted_start_normalized >= len(extracted_positions):
+def _is_match_boundary(text: str, positions: list[int], index: int) -> bool:
+    if index == 0 or index == len(positions):
+        return True
+    left, right = positions[index - 1], positions[index]
+    if left == right:
+        return False  # A single character expanded when lowercased.
+    if right - left > 1:
+        return True  # The normalization removed intervening whitespace.
+    before, after = text[left], text[right]
+    if _is_word_character(before) and _is_word_character(after):
         return False
-    extracted_start = extracted_positions[extracted_start_normalized]
-    ocr_end = ocr_positions[overlap - 1]
-
-    if extracted_start > 0:
-        previous_character = extracted[extracted_start - 1]
-        matched_character = extracted[extracted_start]
-        if _is_word_character(previous_character) and _is_word_character(matched_character):
+    if after.isdecimal() and before in '.,，．+-＋－−':
+        return False
+    if before.isdecimal():
+        if after in '%％‰':
             return False
-    if ocr_end + 1 < len(ocr):
-        matched_character = ocr[ocr_end]
-        next_character = ocr[ocr_end + 1]
-        if _is_word_character(matched_character) and _is_word_character(next_character):
+        if after in '.,，．' and text[right + 1 : right + 2].isdecimal():
             return False
     return True
+
+
+def _boundary_preserving_occurrence(
+    container_text: str,
+    container: str,
+    container_positions: list[int],
+    needle: str,
+) -> tuple[int, int] | None:
+    start = container.find(needle)
+    while start != -1:
+        end = start + len(needle)
+        if _is_match_boundary(container_text, container_positions, start) and _is_match_boundary(
+            container_text, container_positions, end
+        ):
+            return start, end
+        start = container.find(needle, start + 1)
+    return None
 
 
 def _merge_page_text(extracted_text: str, ocr_text: str) -> str:
@@ -105,11 +117,18 @@ def _merge_page_text(extracted_text: str, ocr_text: str) -> str:
         return ocr
     if not ocr_normalized:
         return extracted
-    if ocr_normalized in extracted_normalized:
+    if _boundary_preserving_occurrence(
+        extracted, extracted_normalized, extracted_positions, ocr_normalized
+    ):
         return extracted
-    if extracted_normalized in ocr_normalized:
-        occurrence_start = ocr_normalized.index(extracted_normalized)
-        occurrence_end = occurrence_start + len(extracted_normalized)
+    extracted_occurrence = _boundary_preserving_occurrence(
+        ocr,
+        ocr_normalized,
+        ocr_positions,
+        extracted_normalized,
+    )
+    if extracted_occurrence is not None:
+        occurrence_start, occurrence_end = extracted_occurrence
         before = ocr[: ocr_positions[occurrence_start]].strip() if occurrence_start > 0 else ''
         after = (
             ocr[ocr_positions[occurrence_end - 1] + 1 :].strip()
@@ -122,12 +141,10 @@ def _merge_page_text(extracted_text: str, ocr_text: str) -> str:
         return f'{extracted}\n{extras}' if extras else extracted
 
     for overlap in _suffix_prefix_overlap_candidates(extracted_normalized, ocr_normalized):
-        if not _overlap_preserves_boundaries(
-            extracted,
-            extracted_positions,
-            ocr,
-            ocr_positions,
-            overlap,
+        extracted_start = len(extracted_positions) - overlap
+        if not (
+            _is_match_boundary(extracted, extracted_positions, extracted_start)
+            and _is_match_boundary(ocr, ocr_positions, overlap)
         ):
             continue
         if overlap >= len(ocr_positions):

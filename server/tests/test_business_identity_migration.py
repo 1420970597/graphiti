@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from graph_service.business.identity import BusinessUserStore
+from graph_service.business.identity import BusinessLoginThrottled, BusinessUserStore
 
 
 def _create_legacy_login_attempts(
@@ -72,6 +72,7 @@ def test_concurrent_initializers_serialize_clean_database_setup(tmp_path: Path) 
             'window_started_at',
             'failed_attempts',
             'pending_attempts',
+            'cooldown_until',
         ]
         assert connection.execute('SELECT COUNT(*) FROM business_users').fetchone()[0] == 1
         assert (
@@ -88,7 +89,7 @@ def test_concurrent_initializers_preserve_legacy_login_attempts(tmp_path: Path) 
     other_bucket = BusinessUserStore._login_bucket_hash('address', '192.0.2.4')
     _create_legacy_login_attempts(
         database_path,
-        ((locked_bucket, BusinessUserStore._LOGIN_USER_IP_LIMIT), (other_bucket, 4)),
+        ((locked_bucket, BusinessUserStore._LOGIN_ACCOUNT_SOURCE_LIMIT), (other_bucket, 4)),
     )
     worker_count = 8
     barrier = threading.Barrier(worker_count)
@@ -108,7 +109,7 @@ def test_concurrent_initializers_preserve_legacy_login_attempts(tmp_path: Path) 
     with ThreadPoolExecutor(max_workers=worker_count) as executor:
         results = list(executor.map(initialize, range(worker_count)))
 
-    expected = (2, BusinessUserStore._LOGIN_USER_IP_LIMIT + 4, 0)
+    expected = (2, BusinessUserStore._LOGIN_ACCOUNT_SOURCE_LIMIT + 4, 0)
     assert results == [expected] * worker_count
 
     connection = sqlite3.connect(database_path)
@@ -121,6 +122,7 @@ def test_concurrent_initializers_preserve_legacy_login_attempts(tmp_path: Path) 
             'window_started_at',
             'failed_attempts',
             'pending_attempts',
+            'cooldown_until',
         ]
         tables = {
             row[0]
@@ -143,7 +145,7 @@ def test_concurrent_initializers_preserve_legacy_login_attempts(tmp_path: Path) 
             ).fetchall()
         }
         assert rows == {
-            locked_bucket: (BusinessUserStore._LOGIN_USER_IP_LIMIT, 0),
+            locked_bucket: (BusinessUserStore._LOGIN_ACCOUNT_SOURCE_LIMIT, 0),
             other_bucket: (4, 0),
         }
     finally:
@@ -151,7 +153,8 @@ def test_concurrent_initializers_preserve_legacy_login_attempts(tmp_path: Path) 
 
     reopened = BusinessUserStore(str(database_path))
     try:
-        assert reopened.begin_login_attempt('legacy-user', '192.0.2.3') is None
+        with pytest.raises(BusinessLoginThrottled):
+            reopened.begin_login_attempt('legacy-user', '192.0.2.3')
     finally:
         reopened.close()
 

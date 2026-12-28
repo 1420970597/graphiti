@@ -88,6 +88,38 @@ test('non-admin users see scoped policy details without mutation controls', () =
   assert.doesNotMatch(html, /修改原因/)
 })
 
+test('policy metadata uses the shared full local timestamp and keeps invalid values visible', () => {
+  const updatedAt = new Date(2026, 11, 22, 14, 5, 9).toISOString()
+  const html = renderToStaticMarkup(React.createElement(DocumentExportPolicy, {
+    documentId: 'doc-1',
+    document: { title: 'Field manual' },
+    initialPolicy: {
+      document_id: 'doc-1',
+      export_enabled: true,
+      reason: 'exports enabled by default',
+      updated_by: 'admin-1',
+      updated_at: updatedAt,
+    },
+    canManage: false,
+  }))
+  assert.match(html, /更新人 admin-1 · 2026年12月22日 14:05:09/)
+
+  const invalidHtml = renderToStaticMarkup(React.createElement(DocumentExportPolicy, {
+    documentId: 'doc-1',
+    document: { title: 'Field manual' },
+    initialPolicy: {
+      document_id: 'doc-1',
+      export_enabled: true,
+      reason: 'exports enabled by default',
+      updated_by: 'admin-1',
+      updated_at: 'not-a-date',
+    },
+    canManage: false,
+  }))
+  assert.match(invalidHtml, /not-a-date/)
+  assert.doesNotMatch(invalidHtml, /Invalid Date/)
+})
+
 test('admins see compact reason, enablement, and revocation warning controls', () => {
   const html = renderToStaticMarkup(React.createElement(DocumentExportPolicy, {
     documentId: 'doc-1',

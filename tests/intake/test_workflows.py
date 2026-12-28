@@ -7,10 +7,13 @@ import pytest
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+WORKFLOWS_DIR = REPO_ROOT / '.github' / 'workflows'
+BUSINESS_BASE_BRANCH = 'codex/business-container-guidance'
 WORKFLOWS = (
-    REPO_ROOT / '.github' / 'workflows' / 'issue-intake.yml',
-    REPO_ROOT / '.github' / 'workflows' / 'pr-intake.yml',
+    WORKFLOWS_DIR / 'issue-intake.yml',
+    WORKFLOWS_DIR / 'business-pr-intake.yml',
 )
+BUSINESS_CLA_WORKFLOW = WORKFLOWS_DIR / 'business-cla.yml'
 
 
 @pytest.mark.parametrize('path', WORKFLOWS)
@@ -81,6 +84,82 @@ def test_pr_intake_permissions():
     }
 
 
+def test_business_pull_request_workflows_replace_shared_main_paths():
+    # Repo-level pull_request_target policies can match only exact workflow
+    # paths, and the old paths are shared with main, so the business branch
+    # must use distinct paths instead of keeping the shared ones.
+    assert not (WORKFLOWS_DIR / 'pr-intake.yml').exists()
+    assert not (WORKFLOWS_DIR / 'cla.yml').exists()
+    assert WORKFLOWS[1].is_file()
+    assert BUSINESS_CLA_WORKFLOW.is_file()
+
+
+@pytest.mark.parametrize('path', [WORKFLOWS[1], BUSINESS_CLA_WORKFLOW])
+def test_business_pull_request_workflows_only_target_business_base(path: Path):
+    document = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
+
+    assert set(document['on']) == {'pull_request_target'}
+    assert document['on']['pull_request_target']['branches'] == [BUSINESS_BASE_BRANCH]
+    assert 'pull_request' not in document['on']
+    assert 'issue_comment' not in document['on']
+
+
+def test_business_cla_workflow_has_no_pr_code_and_skips_unconfigured_app():
+    text = BUSINESS_CLA_WORKFLOW.read_text()
+    document = yaml.load(text, Loader=yaml.BaseLoader)
+
+    assert set(document['on']['pull_request_target']['types']) == {
+        'opened',
+        'closed',
+        'synchronize',
+    }
+    assert document['permissions'] == {
+        'actions': 'write',
+        'contents': 'write',
+        'pull-requests': 'write',
+        'statuses': 'write',
+    }
+
+    job = document['jobs']['CLAAssistant']
+    assert job['if'] == "vars.CLA_APP_ID != ''"
+    assert all('run' not in step for step in job['steps'])
+    assert all(not step.get('uses', '').startswith('actions/checkout@') for step in job['steps'])
+    assert 'github.event.pull_request.head' not in text
+    assert 'github.head_ref' not in text
+    assert 'head.repo.full_name' not in text
+    assert text.count('secrets.') == 1
+    assert '${{ secrets.CLA_APP_PRIVATE_KEY }}' in text
+
+    action_uses = re.findall(r'^\s*uses:\s*([^#\s]+)', text, flags=re.MULTILINE)
+    assert action_uses
+    assert all(re.fullmatch(r'[^@]+@[0-9a-f]{40}', action) for action in action_uses)
+
+    token_step = next(
+        step
+        for step in job['steps']
+        if step.get('uses', '').startswith('actions/create-github-app-token@')
+    )
+    assert token_step['with'] == {
+        'app-id': '${{ vars.CLA_APP_ID }}',
+        'private-key': '${{ secrets.CLA_APP_PRIVATE_KEY }}',
+    }
+
+    assistant_step = next(
+        step
+        for step in job['steps']
+        if step.get('uses', '').startswith('SiliconLabsSoftware/action-cla-assistant@')
+    )
+    assert assistant_step['with']['path-to-signatures'] == 'signatures/version1/cla.json'
+    assert assistant_step['with']['path-to-document'] == (
+        'https://github.com/getzep/graphiti/blob/main/Zep-CLA.md'
+    )
+    assert assistant_step['with']['branch'] == 'main'
+    assert assistant_step['with']['allowlist'] == (
+        'paul-paliychuk,prasmussen15,danielchalef,pevans,dependabot[bot],'
+        'ellipsis-dev,Claude[bot],claude[bot],devin-ai-integration[bot]'
+    )
+
+
 def test_stale_workflow_covers_every_promised_close_clock_label():
     # CONTRIBUTING.md and templates/pr_needs_rework.md promise a 14-day close
     # clock for every needs-* flag; the stale workflow must enforce all of them.
@@ -109,6 +188,14 @@ def test_pr_intake_runs_for_fork_pull_requests_without_touching_their_code():
     document = yaml.load(text, Loader=yaml.BaseLoader)
 
     assert 'pull_request_target' in document['on']
+    assert document['on']['pull_request_target']['branches'] == [BUSINESS_BASE_BRANCH]
+    assert set(document['on']['pull_request_target']['types']) == {
+        'opened',
+        'synchronize',
+        'reopened',
+        'ready_for_review',
+        'edited',
+    }
     assert 'pull_request' not in document['on']
     assert 'head.repo.full_name' not in text
     assert 'github.event.pull_request.head' not in text

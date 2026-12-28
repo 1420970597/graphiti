@@ -1032,6 +1032,8 @@ test('history markup shows changes, timestamps, actors, and reasons for every ac
 
   assert.equal(formatCorrectionTime(''), '')
   assert.equal(formatCorrectionTime('not-a-date'), 'not-a-date')
+  const localTimestamp = new Date(2026, 11, 22, 10, 0, 0).toISOString()
+  assert.equal(formatCorrectionTime(localTimestamp), '2026年12月22日 10:00:00')
   const emptyHtml = renderToStaticMarkup(React.createElement(GraphCorrectionHistory, {
     history: [],
     revision: 0,

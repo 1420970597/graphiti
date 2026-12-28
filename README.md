@@ -13,27 +13,35 @@ reference REST/MCP notes are retained below and are separate from this authentic
 ## Quick start (development)
 
 Application services and checks run in Docker containers. If `.llm_config` already exists, leave it unchanged: it is
-gitignored and may contain real provider credentials. Create it from the sample only when absent, then edit it with
-your provider credentials and model identifiers:
+gitignored and may contain real provider credentials. Create it from the sample only when absent, restrict it to the
+owner, then edit it with your provider credentials and model identifiers:
 
 ```sh
 if [ ! -e .llm_config ]; then
   cp .llm_config.example .llm_config
+  chmod 600 .llm_config
 fi
 ```
 
+Compose delivers `.llm_config` through `env_file` and parses it with its dotenv parser, not as a shell script.
+Single-quote values containing `$`, `#`, spaces, or quotes (see
+[Environment values, quoting, and optional settings](#environment-values-quoting-and-optional-settings)).
+
 Set `BUSINESS_AUTH_BOOTSTRAP_USERNAME` and `BUSINESS_AUTH_BOOTSTRAP_PASSWORD` in an untracked root `.env` file or the
-environment before starting a new development database. Use a unique password of at least 12 characters. These values
-are used only while the user database is empty; manage later accounts in the application. Development Compose keeps
-its existing default project name (`graphiti` in this checkout); do not use that project name for the business
-deployment.
+environment before starting a new development database. Use a unique password of at least 12 characters. Compose parses
+the root `.env` as dotenv too, so single-quote values containing `$`, `#`, spaces, or quotes (see
+[Environment values, quoting, and optional settings](#environment-values-quoting-and-optional-settings)). These values
+are used only while the user database is empty; manage later accounts in the application. Development Compose keeps its
+existing default project name (`graphiti` in this checkout); do not use that project name for the business deployment.
 
 ```sh
 docker compose -f docker-compose.dev.yml --profile integration up --build -d \
   neo4j business-api business-worker web-dev
 ```
 
-Open `http://localhost:5173/` (or `http://<host-address>:5173/`); the development API binds `127.0.0.1:8010`. The
+Open `http://localhost:5173/` (or `http://<host-address>:5173/` for authorized hosts/networks). The Vite proxy also
+forwards login, bearer sessions, and all authenticated `/api` traffic, so restrict 5173 to trusted networks with a
+host firewall; the development API's direct port stays loopback-only at `127.0.0.1:8010`. The
 root `docker-compose.yml`, reference `server/` REST API, and `mcp_server/` are not part of this authenticated
 application's runtime or deployment topology.
 
@@ -41,15 +49,36 @@ application's runtime or deployment topology.
 
 The application is a modular monolith with document/dataset core modules, versioned FastAPI `/api/v1` routes, a
 React/OpenUI frontend, a SQLite-backed job queue and worker, and Neo4j, deployed as separate web, API, worker, and Neo4j
-containers. Worker concurrency defaults to 4 jobs (1–16 via `BUSINESS_WORKER_CONCURRENCY`); batch page enrichment
-defaults to 2 concurrent pages (1–4 via `BUSINESS_PAGE_ENRICHMENT_CONCURRENCY`). Direct single-page enrichment
+containers. Graph ingestion concurrency per graph defaults to 4 units (1–64 via
+`BUSINESS_GRAPH_INGESTION_WINDOW`); worker concurrency defaults to 4 jobs (1–16 via `BUSINESS_WORKER_CONCURRENCY`);
+batch page enrichment defaults to 2 concurrent pages (1–4 via `BUSINESS_PAGE_ENRICHMENT_CONCURRENCY`). Direct
+single-page enrichment
 (`POST /api/v1/documents/{document_id}/pages/{page_number}/enrich`), document registration/parsing, teacher scoring,
-and dataset export preview/export run synchronously in API requests. Queued page-enrichment jobs submitted from the UI
+and dataset export preview/export run synchronously in API requests. Document registration bounds its own per-process
+staging, parsing, chunking, and synchronous metadata persistence to two concurrent requests, stages bounded chunks into
+`BUSINESS_STORAGE_PATH` with incremental SHA-256, atomically publishes the exact staged file, and saves the document
+manifest and chunks to SQLite before responding; PDF, DOCX, and DOC use file-backed parsers, while TXT, HTML, Markdown,
+and byte-only custom adapters still materialize document bytes inside the bounded worker (up to the 512 MiB upload
+limit). The web proxy admits the whole multipart registration request, including framing and metadata, with a 513 MiB
+cap on that route and streams it to the API without buffering it in the web container; every other API route keeps the
+512 MiB whole-request cap. FastAPI/Starlette parses multipart uploads before the route runs and spools uploads over
+1 MiB into the process temporary directory (`/tmp`, a 600 MiB tmpfs in production), outside that route-level bound:
+one maximum-size upload fits, but two concurrent maximum-size uploads exceed it because the two-request registration
+bound applies only after multipart parsing. No new operator-facing setting is required. Queued page-enrichment jobs
+submitted from the UI
 for one or more selected pages, document ingestion, and single-turn generation run asynchronously through the SQLite
 queue and worker.
 
+`POST /api/v1/documents` accepts the file and registration metadata as multipart form fields, including the
+required `corpus_id` and `group_id`. Existing clients can still send metadata in the query string. If a field
+is present in both places with different values, the API returns 422. `GET /api/v1/documents/formats` returns
+`extensions` and the per-file limit `max_file_bytes`. The web app checks that limit before sending the file
+and shows upload and server processing progress. After cancelling, refresh the document list to check whether
+registration completed on the server.
+
 - **Documents and provenance:** ingest PDF, DOC, DOCX, TXT, Markdown, and HTML/HTM with structure-aware parsing,
-  selectable `recursive-boundaries-v2` (newline-first) or `recursive-sentence-first-v1` (sentence-first) chunks, page
+  selectable `recursive-boundaries-v3` (newline-first) or `recursive-sentence-first-v2` (sentence-first) chunks
+  (earlier `recursive-boundaries-v2`/`recursive-sentence-first-v1` remain accepted for replay), page
   or structure locators, page OCR/visual enrichment, integrity reports, and preserved source declarations. Legacy
   episodes with no declaration keys keep historical compatibility by resolving declarations from the registered
   document; once any declaration key is recorded, `author`, `source_url`, `authorization_note`, and `usage_note` must
@@ -64,17 +93,55 @@ queue and worker.
 - **Single-turn datasets:** versioned scenario templates and immutable snapshots feed single-turn question, optional
   `think`, and answer generation, teacher scoring, human review, DPO preference selection, and approved-only
   Alpaca/ShareGPT/GRPO/DPO exports plus LLaMA-Factory SFT/DPO ZIP packages (`llamafactory.sft.zip.v2`,
-  `llamafactory.dpo.zip.v2`). LLaMA-Factory packages contain only `data.jsonl` and `dataset_info.json` using the
-  documented custom-dataset column mappings; each JSONL record keeps the full trace metadata in a `metadata_json`
-  string column that is not a training field and is absent after official preprocessing. Project readers still
+  `llamafactory.dpo.zip.v2`). Alpaca and LLaMA-Factory SFT keep each sample's instruction and never
+  inject a language-specific default: an unset instruction stays empty (the reader accepts that while
+  `input` carries the task), and an export request can set one explicit instruction override that is
+  recorded in the manifest. LLaMA-Factory packages contain only `data.jsonl` and `dataset_info.json` using the
+  documented custom-dataset column mappings; each JSONL record keeps the documented export metadata allowlist in a
+  `metadata_json` string column that is not a training field and is absent after official preprocessing.
+  The same sample instruction reaches a different role per format: SFT maps it to `instruction` (the
+  `prompt` column, rendered as user content by LLaMA-Factory's default SFT template, with no system
+  column), ShareGPT uses an optional system message, and DPO/LLaMA-Factory DPO map it to `system`.
+  A blank instruction is omitted from ShareGPT and written as a null DPO system, never as an empty
+  turn; the current DPO schema rejects blank `system` strings, while historical v3/v4 records
+  normalize them to null. LLaMA-Factory v2 also normalizes its `''` no-system column sentinel.
+  These are established versioned mappings, not interchangeable field conventions. Stored
+  samples and the business API keep their complete metadata; unlisted keys are not exported, and an omit-think
+  export also drops the free-form think template snapshot. New scenario-field evidence is written as
+  `snapshot-fields.v2` with excerpts bounded to 2,000 characters and a truncation mark, the root value
+  identified by `#` (an empty-key child stays `/`), and deep or over-long scenario paths collapsed to one
+  reference at the deepest exact path. Historical `snapshot-fields.v1` and unmarked samples keep their
+  original exact, unbounded references and remain readable and exportable. Project readers still
   accept legacy `data.json` packages. In an isolated offline container with synthetic fixtures, LLaMA-Factory 0.9.5
   officially read and tokenized all four v2 cases (SFT/DPO with think on/off) through `get_dataset_list`,
   `_get_merged_dataset`, and `get_dataset`; v1 `data.json` with heterogeneous same-key metadata failed official
   Arrow conversion. Formal training scale, model weights/training, and real approved samples remain unaccepted; the
   development image does not install LLaMA-Factory. Reproduce with `tests/business_core/test_llamafactory_int.py` in
   a one-off `graphiti-app-dev:latest` container (`network_mode: none`, `--pull never`) that read-only mounts an
-  external LLaMA-Factory 0.9.5 venv at `/opt/lf-venv` and appends `/opt/venv` site-packages for pytest; report at
-  `output/verification/llamafactory-reader-v2-1222.json`. Exports revalidate schema, approval, evidence, reviews,
+  external LLaMA-Factory 0.9.5 venv at `/opt/lf-venv` and appends `/opt/venv` site-packages for pytest. The test
+  asserts the canonical readback, official aligned records and tokenized training fields for all four cases.
+  Built-in LLaMA-Factory SFT/DPO readers and writers share
+  format-specific bounds: ZIP input at most 128 MiB, `dataset_info.json` at most 1 MiB, `data.jsonl`/`data.json` at
+  most 64 MiB, and combined declared member sizes at most 65 MiB. Readers accept only `ZIP_STORED` and `ZIP_DEFLATED`
+  members (the writers emit `ZIP_DEFLATED`) and check declared sizes and compression methods before decompressing
+  member content, then stream each member in 64 KiB chunks with CRC-32 validation. These member-read bounds apply
+  after `ZipFile` parses the ZIP container metadata, which itself is capped by the 128 MiB input bound. Writers
+  reject oversize packages before returning bytes. No compression-ratio threshold is applied, so valid repetitive
+  exports remain readable.
+  To get a separate trainer-only copy without the unmapped `metadata_json` column, either opt in on the
+  dataset export page/API (`trainer_only: true` on a LLaMA-Factory SFT or DPO export request) or run
+  `docker compose -f docker-compose.dev.yml run --rm app-dev uv run python scripts/project_llamafactory_trainer.py /workspace/export/canonical-sft.zip --format llamafactory_sft --output /workspace/export/trainer-only-sft.zip`
+  (or `--format llamafactory_dpo`). The API option is explicit and defaults to off: the server always
+  builds, validates, and retains the canonical metadata-rich package in export history, and the response
+  carries the derived copy with its own `llamafactory.trainer-only.zip.v1` label and source hash headers;
+  the manifest records both hashes. The script output path must be new: the copy is staged in a sibling temporary
+  file and published atomically without replacing an existing file, hardlink, or symlink, and a failure
+  leaves no partial output. Unpack it and point LLaMA-Factory at the extracted directory, for example
+  `dataset_dir: /workspace/export/trainer-only-sft` with `dataset: graphiti_sft` (or `graphiti_dpo`) in the
+  training config; `dataset_info.json` keeps its column mapping. Removing `metadata_json` does not redact
+  training text, and the canonical ZIP stays authoritative because the project readers still require
+  `metadata_json`.
+  Exports revalidate schema, approval, evidence, reviews,
   dependencies, and source policy; archive downloads check manifest visibility, disabled sources, revocation,
   expiry, and file SHA-256 without re-running sample validation. When generation produces no supported samples, the
   `dataset_generation` job still ends
@@ -85,14 +152,28 @@ queue and worker.
 
 ### Chunking and document integrity
 
-- **Chunk strategies and defaults:** the default `recursive-boundaries-v2` is newline-first (paragraph → line break →
-  sentence); `recursive-sentence-first-v1` is sentence-first (paragraph → sentence → line break) for text with soft line
-  breaks. The selected strategy version is stored on the document, chunks, graph episodes, and evidence. The UI upload
+- **Chunk strategies and defaults:** the default `recursive-boundaries-v3` is newline-first (paragraph → line break →
+  sentence); `recursive-sentence-first-v2` is sentence-first (paragraph → sentence → line break) for text with soft line
+  breaks. The earlier `recursive-boundaries-v2` and `recursive-sentence-first-v1` identifiers keep their historical
+  top-level-only section prefixes so existing records replay unchanged, while the current versions render the deepest
+  fitting section-path suffix. The selected strategy version is stored on the document, chunks, graph episodes, and evidence. The UI upload
   form defaults to minimum/maximum/overlap `800/4000/400`, while the API defaults to `0/4000/400` (validation requires
   `min + overlap < max`). The document page loads the stored values and strategy. Use
   `POST /api/v1/documents/{document_id}/chunk-preview` before graph ingestion starts to preview a proposed profile, then
   `PUT /api/v1/documents/{document_id}/chunk-profile` to apply it; parameter, strategy, or source changes and ingestion
   start invalidate previews.
+- **Overlap budget and boundary alignment:** the effective profile overlap target is capped at
+  `(chunk_max_characters - 1) // 3`, so a full core keeps at least twice as many new characters as repeated ones; section
+  prefixes, synthetic table headers, and short source fragments may reduce a chunk's measured
+  `overlap_characters` further. Chunk diagnostics and previews keep the configured `overlap_characters` target alongside
+  `effective_overlap_characters`, and the UI labels configured target, effective cap, measured range, and impact
+  separately. Saved profiles keep their configured values and remain readable and replayable. A saved result that
+  predates `effective_overlap_characters` does not get a newly derived cap: the UI shows only a recorded value, while a
+  fresh preview, report, or explicitly marked re-cut prediction may show the current rule's cap. Source splitting and
+  overlap truncation use the Unicode extended-grapheme-cluster rules (UAX #29) from the `regex` package, declared as a
+  direct dependency with the locked `>=2025.11.3,<2026` range (currently resolved to 2025.11.3), and prefer legal word
+  boundaries before clusters; when one word or cluster cannot fit the hard maximum, a deterministic code-point
+  fallback still preserves bounded non-empty chunks, exact source locators, and hashes.
 - **Ingestion snapshot and resubmission:** queueing `POST /api/v1/documents/{document_id}/ingest` pins
   `source_snapshot_sha256` (plus the embedding and extraction profiles). While the document remains `not_started`
   (queued but not yet claimed), changing a chunk profile or enriching pages is still allowed, but it invalidates that
@@ -122,7 +203,17 @@ queue and worker.
   reconciliations of failed documents, changed source snapshots, and out-of-scope documents are preserved. If a
   `document_ingest` job ends `failed` (including final-attempt lease expiry), worker reconciliation releases only the
   matching `processing` document still owned by that job, marks it `failed`, preserves stored pages, source blocks, and
-  chunks, allows a new ingestion submission, and does not auto-retry.
+  chunks, allows a new ingestion submission, and does not auto-retry. Malformed stored terminal rows (for example,
+  invalid payload JSON, job identifiers, timestamps, or model fields, including SQLite's permitted NULL
+  `TEXT PRIMARY KEY` values) are isolated per row during reconciliation. Raw pagination uses NULL-normalized sort keys
+  plus the SQLite rowid as a stable total-order tie-break, preserving `updated_at`/`job_id` chronology for valid jobs
+  without letting malformed rows make the cursor skip healthy jobs at the same timestamp. The worker emits only a
+  rate-limited sanitized summary of skipped-row count, error classes, and rowid span (never payloads, job identifiers,
+  or credentials), leaves
+  `domain_reconciled=0` for operator repair instead of marking the row reconciled, and continues scanning past batch
+  limits so healthy terminal jobs still progress. This isolation does not repair stored rows; malformed queued or
+  running rows and malformed jobs read through the API still follow the normal strict claim, dispatch, and validation
+  paths.
 
 ## Roles and API
 
@@ -143,8 +234,10 @@ Roles are `data_admin`, `data_preparer`, `reviewer`, `read_only`, and `system_ad
 - Export listing is visible to all roles within visible scopes; archive download is restricted as above.
 
 All business routes are under `/api/v1` and require a bearer session except `POST /api/v1/auth/login`.
-`GET /healthcheck` is unauthenticated process liveness; `GET /api/v1/health` checks database readiness and requires a
-bearer session.
+`GET /healthcheck` is unauthenticated process liveness; `GET /readyz` is unauthenticated bounded readiness for SQLite
+and configured Neo4j (the worker additionally requires fresh worker-loop heartbeats and exposes the same readiness
+check on its loopback health port); `GET /api/v1/health` checks business database readiness and requires a bearer
+session.
 
 - **Auth/users:** `POST /auth/login`, `POST /auth/logout`, `GET/POST /users`, `PATCH /users/{user_id}`.
 - **Documents/diagnostics:** `POST/GET /documents`, `GET /documents/{document_id}`, `GET /documents/formats`, chunk
@@ -152,8 +245,11 @@ bearer session.
   `POST /documents/{document_id}/ingest`, and `GET/PUT /documents/{document_id}/export-policy`.
 - **Scenarios/tasks/jobs:** `/scenarios/templates` create/list/get, version create/diff, submit/review/publish/
   deactivate, instantiate; `/scenarios/instances` snapshot creation/read and instantiation reads; `/tasks` create/
-  list/get and `PATCH /tasks/{task_id}`; `/jobs`, `/jobs/{job_id}`, `/jobs/{job_id}/events`, and
-  `POST /jobs/{job_id}/cancel`.
+  list/get; `/jobs`, `/jobs/{job_id}`, `/jobs/{job_id}/events`, and `POST /jobs/{job_id}/cancel`.
+  The worker and job-cancellation reconciliation manage task `status`, `progress`, and `error`.
+  `PATCH /tasks/{task_id}` returns 405. To cancel queued or running generation, call
+  `POST /jobs/{job_id}/cancel`. To retry failed or cancelled generation, create a new task and submit
+  `POST /tasks/{task_id}/generate` for that task. Existing tasks remain readable through the list/get endpoints.
 - **Graph:** `GET/POST /graph/extraction-profile`, `GET /graph/search`, `GET /graph/episodes/{episode_uuid}/resolution`,
   `GET/PUT /graph/relations/{edge_uuid}/corrections`, and `PUT /graph/relations/{edge_uuid}/review`.
 - **Generation/review/export:** `POST /tasks/{task_id}/generate`, `/samples` list/get, score, and review,
@@ -240,9 +336,103 @@ if [ ! -e "$BUSINESS_ENV" ]; then
 fi
 ```
 
-Edit `$BUSINESS_ENV` with deployment values before starting the services, including LLM and Neo4j credentials, the
-initial administrator account, and `BUSINESS_CODE_VERSION` (the actual release or source revision; formal export
-rejects missing or `unknown`).
+Edit `$BUSINESS_ENV` with deployment values before starting the services, including LLM and Neo4j credentials and the
+initial administrator account. Record the actual release or source revision in `BUSINESS_CODE_VERSION` or in
+`VCS_REF` when building the shared backend image.
+
+The tracked example is intentionally incomplete: `LLM_API_KEY`, `LLM_MODEL_ID`, `NEO4J_PASSWORD`,
+`BUSINESS_AUTH_BOOTSTRAP_USERNAME`, and `BUSINESS_AUTH_BOOTSTRAP_PASSWORD` are empty, so a freshly copied,
+unedited file cannot start the business stack. Compose refuses to render while `LLM_API_KEY` or
+`NEO4J_PASSWORD` is empty, and the API refuses to start on an empty user database until an administrator
+exists. For the first start, set `LLM_API_KEY` to a real provider key, `NEO4J_PASSWORD` to a unique secret,
+and set both bootstrap values together to a unique administrator username and password. Once the
+administrator exists, empty both bootstrap values again; existing user databases ignore them and restart
+without them. Published template placeholders (`replace-with-...`) are rejected: a placeholder database
+password aborts startup, and placeholder provider credentials keep `/readyz` unavailable. An older copy of
+the template that still contains the published example bootstrap password is rejected at first start with a
+fixed message and creates no account. Existing deployment env files and databases are preserved as they
+are: this template change never rotates secrets or migrates stored users.
+
+### Environment values, quoting, and optional settings
+
+Compose reads `$BUSINESS_ENV` through `--env-file` with its dotenv parser, not as a shell script. In unquoted or
+double-quoted dotenv values, Compose expands `$NAME`/`${NAME}` (an unset name warns and becomes empty), treats a `#`
+preceded by whitespace as a comment in unquoted values, strips leading/trailing whitespace from unquoted values, and
+otherwise preserves internal spaces. A literal `$` in unquoted or double-quoted values must be written `$$` (or `\$`
+inside double quotes); double quotes also interpret backslash escapes. Wrap values containing `$`, `#`, spaces, or
+quotes in single quotes instead:
+
+```dotenv
+LLM_API_KEY='provider$value # with spaces'
+NEO4J_PASSWORD='pa$word # with spaces'
+```
+
+Inside single quotes every character is literal, including `$`, `#`, spaces, and double quotes. Do not also double `$`
+to `$$` inside single quotes: that would put two literal dollar signs in the value. If a value contains a single quote,
+use double quotes with escapes, for example
+`BUSINESS_AUTH_BOOTSTRAP_PASSWORD="it's a \$ecret # 1"` (escape `\` as `\\` and `"` as `\"`). Do not `source` dotenv
+files as shell scripts; the same dotenv quoting rules apply to the development root `.env` and `.llm_config`. Shell
+environment variables override `--env-file` values, and Compose substitutes those values without dotenv re-parsing;
+quote them with shell rules instead (`export NEO4J_PASSWORD='pa$word # with spaces'`). In a shell, double quotes still
+expand `$` and `$$` is the process ID, so do not copy `$$` escaping into shell assignments.
+
+The env file configures only values explicitly forwarded by `docker-compose.business.yml`. `LLM_API_KEY` and
+`NEO4J_PASSWORD` are required (Compose refuses to render the config when either is missing). On an empty database,
+`BUSINESS_AUTH_BOOTSTRAP_USERNAME` and `BUSINESS_AUTH_BOOTSTRAP_PASSWORD` must be set together for first startup and
+can be emptied after the first administrator exists; the tracked example leaves both empty. Setting only one of them
+fails startup, and published `replace-with-...` placeholder passwords are rejected even when a username is
+supplied. Formal export uses
+`BUSINESS_CODE_VERSION`, falling back to the image's `VCS_REF` when the variable is unset or empty. If the resolved version is blank or `unknown`, startup and preview
+remain available. The remaining settings are optional because Compose supplies defaults or the application derives
+persistent defaults:
+
+- `BUSINESS_WORKER_CONCURRENCY` (1–16, default 4) and `BUSINESS_PAGE_ENRICHMENT_CONCURRENCY` (1–4, default 2) apply
+  to `business-worker` jobs and batch page enrichment. Each job attempt also has monotonic total/no-progress
+  deadlines (generation 1 h/5 min, document ingestion 4 h/15 min, page enrichment 2 h/15 min). The watchdog
+  follows the current attempt's stage, percentage and completed work count. Lease renewal does not reset the idle
+  deadline. A timed-out attempt is cancelled first. A drained attempt can retry within its retry budget, and an
+  undrained attempt fails terminally. Native threads (PDF rendering, synchronous SDK calls) cannot be force-killed.
+  The job lease fences business writes. Both normal and retained undrained attempts count toward
+  `BUSINESS_WORKER_CONCURRENCY`, and new claims pause while that capacity is occupied.
+- `BUSINESS_GRAPH_INGESTION_WINDOW` (1–64, default 4) bounds concurrent ingestion units per graph in each API/worker
+  process.
+- `BUSINESS_GRAPH_INGESTION_STATE_PATH` left empty derives `/data/business.db.graphiti-ingestion.sqlite3` next to
+  `/data/business.db` on the persistent `business_data` volume; if set, it must be a persistent SQLite path separate
+  from `/data/business.db`.
+- `BUSINESS_SCENARIO_REVIEW_SEPARATION` (default `false`) enables four-eyes scenario template review in
+  `business-api`: the account that submitted a version cannot approve or reject it. Other authorized reviewers keep
+  the existing state machine, and publish, deactivate, copy, and task snapshot behavior is unchanged.
+- `GRAPHITI_NEO4J_FULLTEXT_CANDIDATE_LIMIT` is forwarded to both `business-api` and `business-worker` and caps the
+  Neo4j fulltext index hits per query. Empty (the default) keeps exact post-filter recall and ordering; a positive
+  integer (1–2,147,483,646) bounds hot-term queries at the cost of possibly hiding valid filtered results. Keep it at
+  least twice the largest search limit you serve. See `docs/neo4j-fulltext-candidate-limit.md`.
+- `BUSINESS_NEO4J_HEAP_SIZE` (default `2G`), `BUSINESS_NEO4J_PAGE_CACHE_SIZE` (default `512M`),
+  `BUSINESS_NEO4J_GC_LOG_MAX_SIZE` (default `20M`), and `BUSINESS_NEO4J_GC_LOG_KEEP_NUMBER` (default `5`) configure
+  the Neo4j JVM inside its 4G container limit and its GC log rotation. The memory defaults follow
+  `neo4j-admin server memory-recommendation --memory=4g`. Keep heap + page cache at or below 3G, and recreate the
+  Neo4j service after changing them. `/logs` persists on the separate `neo4j_logs` volume with bounded rotation;
+  see `spec/business_deployment.md` for the retention contract.
+- `LLM_BASE_URL`, `LLM_MODEL_ID`, `EMBEDDING_MODEL_ID`, `EMBEDDING_API_KEY`, `EMBEDDING_BASE_URL`, `EMBEDDING_DIM`
+  (default 4096), and `GRAPHITI_EMBEDDING_MODEL` select model endpoints and models. When `EMBEDDING_MODEL_ID` is empty,
+  the cached local FastEmbed model is used; setting an external embedding model requires both `EMBEDDING_API_KEY` and
+  `EMBEDDING_BASE_URL`.
+- `BUSINESS_WEB_BIND` (default `0.0.0.0` when unset) and `BUSINESS_WEB_PORT` (default 8080) select the host interface
+  and port mapped to the web container's 8080 listener. `.env.business.example` sets `127.0.0.1` for loopback-only
+  access; pair that with a same-host TLS reverse proxy, and use `0.0.0.0` or a specific interface only for authorized
+  networks behind a host firewall. `NEO4J_USER` defaults to `neo4j`. `VCS_REF` is optional image build metadata and
+  fallback.
+- `BUSINESS_TRUSTED_PROXIES_FILE` optionally points the web container's read-only
+  `/etc/nginx/snippets/trusted-proxies.conf` mount at a deployment-owned snippet. It must be an absolute path to an
+  existing readable regular file; Compose resolves relative paths against the Compose project directory and refuses
+  to create a missing host path. Leave it unset to trust no forwarded header; the tracked default is inert. Only list
+  the actual outer TLS proxy address/CIDR in that file. Before `up`, pass the configured path explicitly to
+  `bash scripts/check_business_trusted_proxies.sh /etc/graphiti/trusted-proxies.conf`; Compose env files are not
+  automatically loaded by the shell script.
+
+Compose fixes the `/data` database/document paths, `GRAPHITI_TELEMETRY_ENABLED=false`, and
+`BUSINESS_TRUST_PROXY_HEADERS=true` (only the frontend's single resolved `X-Real-IP`, not arbitrary client
+forwarding headers); settings not forwarded by `docker-compose.business.yml`, such as the server's session TTL,
+keep their built-in defaults.
 
 New deployments use the explicit isolated project `-p graphiti-business` and this protected env file outside the
 repository. Business deployments must not share a project name with the development (`graphiti`) or reference stack.
@@ -256,12 +446,42 @@ docker compose -p graphiti-business --env-file "$HOME/.config/graphiti/.env.busi
   -f docker-compose.business.yml up --build -d
 ```
 
-The web container listens on `0.0.0.0:8080` by default (`BUSINESS_WEB_PORT`). The web, API, and worker services run
-non-root with read-only root filesystems and declared writable storage/tmpfs; Neo4j is not included in the read-only
-root scope. Web, API, worker, and Neo4j run as separate containers with health checks and persistent volumes; API
-publishes no host port, and Neo4j is only on the internal `graph` network. Put the web service behind a
-TLS-terminating proxy and restrict network access at the host firewall. Credential and deployment details are in
-[spec/business_deployment.md](spec/business_deployment.md).
+Production `business-api` and `business-worker` share the `graphiti-business-backend:local` image reference and the
+same explicit build contract (repository root context, `server/Dockerfile.business`, and the same `VCS_REF` build
+argument). Compose passes `VCS_REF` from the deployment env file only as a build argument; the Dockerfile bakes it
+into the image's built-in `VCS_REF` environment fallback and its `org.opencontainers.image.revision` label. That
+label reflects the supplied revision string and is not a verified attestation of the built source. At runtime a
+nonempty `BUSINESS_CODE_VERSION` takes precedence; only when it is unset or empty does the app fall back to the
+image's `VCS_REF`. Missing, empty, or `unknown` values still reject formal export with HTTP 422 while preview
+reports a warning.
+
+Changing `VCS_REF` is a build-time change: rebuild the shared backend image and recreate both `business-api` and
+`business-worker` together. Building alone does not replace running containers, and rebuilding or recreating only
+one service can leave API and worker on different revisions. The `up --build -d` command above rebuilds the shared
+image and recreates both services. Changing only runtime settings such as `BUSINESS_CODE_VERSION` does not require
+a rebuild, but recreate both services together so they load the same value.
+
+The web port is published on `0.0.0.0:8080` by default when `BUSINESS_WEB_BIND` is unset (`BUSINESS_WEB_PORT`
+changes the host port; `.env.business.example` sets `BUSINESS_WEB_BIND=127.0.0.1` for local-only access). For
+loopback-only deployments, run a TLS-terminating reverse proxy on the same host and forward to `127.0.0.1:8080`;
+do not expose the plaintext HTTP port to other hosts. The web, API, and worker services run
+non-root with read-only root filesystems and declared writable storage/tmpfs; the shared backend image gives API and
+worker the same fixed `10001:10001` identity, and production Compose bounds each service's pids and Docker log
+retention. Neo4j is not included in the read-only root scope. Neo4j data and operational logs use separate named
+volumes (`neo4j_data` and `neo4j_logs`); the log volume is bounded by Neo4j's log configuration and is not part of the
+business backup set. Existing `business_data` volumes, restored backups, and
+bind mounts must be checked and repaired offline when their owner differs; never add recursive chown to startup. Web,
+API, worker, and Neo4j run as separate containers with health checks and persistent volumes; API publishes no host
+port, and Neo4j is only on the internal `graph` network. Put the web service behind a TLS-terminating proxy and
+restrict network access at the host firewall. Real client addresses behind that proxy are opt-in: by default nginx
+trusts no forwarded header and all proxied clients share one login rate-limit address. Set
+`BUSINESS_TRUSTED_PROXIES_FILE` to a snippet that lists only the actual outer proxy address/CIDR; the trust boundary,
+Docker NAT caveat, and the unconfigured degradation are documented in [spec/business_deployment.md](spec/business_deployment.md).
+
+Shutdown is explicit and bounded: `stop_grace_period` is 120s for the API, worker, and Neo4j and 30s for web, so
+in-flight requests, running jobs, and database shutdown get more than Docker's 10s default without letting a stop
+hang. The worker stops claiming new jobs on SIGTERM and leaves unfinished jobs to lease recovery. Values and
+rationale are documented in [spec/business_deployment.md](spec/business_deployment.md).
 
 ## Limits and validation status
 
@@ -274,7 +494,11 @@ or accuracy acceptance, and none supplies human approval, verified gold labels, 
 Multi-turn Q&A generation and aggregate dataset quality evaluation are future-phase work, not first-phase acceptance
 failures.
 
-- **Parsing and enrichment:** DOC conversion depends on `antiword`; DOCX omits images, headers, footers, and footnotes;
+- **Parsing and enrichment:** DOC conversion depends on `antiword`; DOCX extracts body text plus canonical
+  `word/headerN.xml`, `word/footerN.xml`, `word/footnotes.xml`, `word/endnotes.xml` and `word/comments.xml`
+  paragraph/table text with explicit `part_path`/`part_role` metadata (images, drawing/shape modeling, tracked
+  changes, equations, block-level content controls, non-canonical or external targets, embedded `altChunk` content
+  (rejected explicitly), and section-to-page header/footer mapping remain unsupported);
   complex PDF layouts remain partial; real-file DOC/DOCX/HTML and chunk-boundary acceptance are incomplete. The offline
   comparison of the two chunk strategies measures structural boundaries, lengths, and coverage only, not semantic
   quality or strategy preference. Full-corpus OCR/visual enrichment and graph ingestion are not complete; many scanned
@@ -633,6 +857,16 @@ Please see the [server README](server/README.md) for more information.
 In addition to the Neo4j and OpenAi-compatible credentials, Graphiti also has a few optional environment variables.
 If you are using one of our supported models, such as Anthropic or Voyage models, the necessary environment variables
 must be set.
+
+### Neo4j fulltext candidate limit
+
+`GRAPHITI_NEO4J_FULLTEXT_CANDIDATE_LIMIT` optionally caps how many hits Neo4j's
+fulltext index returns per search before Graphiti applies search filters,
+ordering and the final limit. It is unset by default, which keeps exact recall.
+Use it to bound hot-term queries on large graphs, accepting that filtered-out
+top hits can hide valid lower-ranked results. See
+[docs/neo4j-fulltext-candidate-limit.md](docs/neo4j-fulltext-candidate-limit.md)
+for semantics, the Neo4j 5.26 analysis and the synthetic benchmark.
 
 ### Database Configuration
 

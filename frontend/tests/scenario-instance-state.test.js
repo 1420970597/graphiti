@@ -2,16 +2,22 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   buildScenarioInstanceRequest,
+  canInstantiateScenario,
   createEmptyScenarioInstanceDraft,
   createScenarioInstanceFormState,
+  createScenarioInstantiationTarget,
+  describeScenarioInstantiationResult,
   diffScenarioInstance,
   formatScenarioInstanceChange,
+  isInstantiableScenario,
   parseScenarioInstanceDraft,
   parseScenarioInstanceOverrides,
   parseScenarioInstanceParameters,
+  SCENARIO_INSTANTIATE_ROLES,
   scenarioTemplateKey,
   syncScenarioInstanceFormState,
   updateScenarioInstanceFormDraft,
+  validateScenarioInstantiationScope,
 } from '../src/scenario-instance-state.js'
 
 const template = {
@@ -187,4 +193,104 @@ test('builds the scenario snapshot request from validated instance inputs', () =
     graphScope: 'public-books',
     draft: { parametersJson: '[]', overridesJson: '{}' },
   }), /JSON 对象/)
+})
+
+const libraryInventoryTemplate = {
+  template_id: 'library-inventory',
+  version: 3,
+  name: '馆藏清点',
+  description: '季度馆藏清点基线',
+  initial_situation: { branch: 'reading-room', shelves: ['A1'] },
+  forces: [{ id: 'team-a', units: [{ id: 'cart-1' }] }],
+  objectives: ['核对在架图书'],
+  constraints: ['闭馆前完成'],
+  parameters: { shift: 'morning', staff: 2 },
+  status: 'published',
+}
+
+test('instantiate entry requires the exact API roles instead of broad management', () => {
+  assert.deepEqual(SCENARIO_INSTANTIATE_ROLES, ['data_admin', 'data_preparer', 'system_admin'])
+  for (const role of SCENARIO_INSTANTIATE_ROLES) {
+    assert.equal(canInstantiateScenario([role]), true, role)
+  }
+  for (const role of ['reviewer', 'read_only', 'data_preparer_admin']) {
+    assert.equal(canInstantiateScenario([role]), false, role)
+  }
+  assert.equal(canInstantiateScenario('data_preparer'), false)
+  assert.equal(canInstantiateScenario([42, null, { role: 'data_admin' }]), false)
+  assert.equal(canInstantiateScenario([]), false)
+})
+
+test('instantiation target only exists for a published immutable version', () => {
+  assert.equal(isInstantiableScenario(libraryInventoryTemplate), true)
+  for (const status of ['draft', 'in_review', 'approved', 'inactive', 'rejected']) {
+    const template = { ...libraryInventoryTemplate, status }
+    assert.equal(isInstantiableScenario(template), false, status)
+    assert.equal(createScenarioInstantiationTarget(template), null, status)
+  }
+  assert.equal(createScenarioInstantiationTarget({ ...libraryInventoryTemplate, version: '3' }), null)
+  assert.equal(createScenarioInstantiationTarget({ ...libraryInventoryTemplate, template_id: '' }), null)
+
+  const target = createScenarioInstantiationTarget(libraryInventoryTemplate)
+  assert.equal(target.templateKey, 'library-inventory:3')
+  assert.equal(target.templateId, 'library-inventory')
+  assert.equal(target.version, 3)
+  assert.equal(target.name, '馆藏清点')
+  assert.equal(target.graphScope, '')
+  assert.deepEqual(target.draft, createEmptyScenarioInstanceDraft())
+  assert.equal(target.template, libraryInventoryTemplate)
+})
+
+test('graph scope must be present and inside the exact authorized allowlist', () => {
+  assert.deepEqual(validateScenarioInstantiationScope(' public-books '), {
+    valid: true,
+    value: 'public-books',
+    error: '',
+  })
+  assert.deepEqual(validateScenarioInstantiationScope('scope-a', ['scope-a', 'scope-b']), {
+    valid: true,
+    value: 'scope-a',
+    error: '',
+  })
+  assert.equal(validateScenarioInstantiationScope('   ').valid, false)
+  assert.match(validateScenarioInstantiationScope('').error, /请填写图谱范围/)
+  const denied = validateScenarioInstantiationScope('scope-c', ['scope-a'])
+  assert.equal(denied.valid, false)
+  assert.match(denied.error, /scope-c 不在当前账号授权范围内/)
+  assert.equal(validateScenarioInstantiationScope('scope-c', null).valid, true)
+})
+
+test('server-returned frozen template version and changes are described without inventing values', () => {
+  const changes = [{
+    path: '/parameters/staff',
+    before: 2,
+    after: 3,
+    before_present: true,
+    after_present: true,
+  }]
+  const result = describeScenarioInstantiationResult({
+    scenario_id: 'scenario-synthetic-1',
+    template_id: 'library-inventory',
+    template_version: 3,
+    snapshot_version: 2,
+    graph_scope: 'library-scope',
+    diff: changes,
+  })
+  assert.equal(result.summary, '模板 v3 已固定 · 快照 v2')
+  assert.equal(result.scenarioId, 'scenario-synthetic-1')
+  assert.equal(result.graphScope, 'library-scope')
+  assert.deepEqual(result.changes, changes)
+
+  assert.equal(describeScenarioInstantiationResult(null), null)
+  assert.equal(describeScenarioInstantiationResult({ template_version: 3 }), null)
+  assert.equal(describeScenarioInstantiationResult({
+    scenario_id: 'scenario-synthetic-2',
+    template_version: '3',
+    snapshot_version: 1,
+  }).summary, '服务端已创建场景快照。')
+  assert.deepEqual(describeScenarioInstantiationResult({
+    scenario_id: 'scenario-synthetic-3',
+    template_version: 1,
+    snapshot_version: 1,
+  }).changes, [])
 })

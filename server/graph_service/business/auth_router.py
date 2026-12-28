@@ -1,25 +1,45 @@
 from __future__ import annotations
 
 import ipaddress
-from contextlib import suppress
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Path, Request, status
 from fastapi.concurrency import run_in_threadpool
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationInfo, field_validator
 
 from graph_service.business.auth import (
+    BusinessPrincipal,
     BusinessPrincipalDep,
     BusinessRole,
     get_business_user_store,
     require_roles,
 )
-from graph_service.business.identity import BusinessUserStore
+from graph_service.business.identity import (
+    LOGIN_AUDIT_ANONYMOUS_ACTOR,
+    LOGIN_AUDIT_OUTCOME_INVALID_CREDENTIALS,
+    LOGIN_AUDIT_OUTCOME_RATE_LIMITED,
+    LOGIN_AUDIT_OUTCOME_SUCCESS,
+    USERNAME_MAX_LENGTH,
+    USERNAME_MIN_LENGTH,
+    BusinessAuditPersistenceError,
+    BusinessLoginThrottled,
+    BusinessPasswordPolicyError,
+    BusinessSessionInvalidError,
+    BusinessUserStore,
+    validate_new_username,
+    validate_scope_assignment,
+)
+from graph_service.business.request_limits import request_limit_error
 from graph_service.config import get_settings
 
 router = APIRouter(prefix='/api/v1', tags=['authentication'])
 UserStoreDep = Annotated[BusinessUserStore, Depends(get_business_user_store)]
+
+# The password-change body carries credentials, so every rejected shape is
+# answered with this one fixed message by the app's validation handler.
+PASSWORD_CHANGE_PATH = f'{router.prefix}/auth/password'
+INVALID_PASSWORD_CHANGE_DETAIL = 'invalid password change request'
 
 
 class LoginRequest(BaseModel):
@@ -33,22 +53,63 @@ class LoginResponse(BaseModel):
     expires_at: datetime
 
 
+class PasswordChangeRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    current_password: str = Field(min_length=1, max_length=1024)
+    new_password: str = Field(min_length=12, max_length=1024)
+
+
+class SessionSummary(BaseModel):
+    session_id: str
+    created_at: datetime
+    expires_at: datetime
+    current: bool
+
+
+class SessionListResponse(BaseModel):
+    sessions: list[SessionSummary]
+    total: int
+
+
+class RevokeOtherSessionsResponse(BaseModel):
+    revoked: int
+
+
+def _validate_user_scope_input(value: Any, info: ValidationInfo) -> Any:
+    if isinstance(value, list | tuple | set | frozenset):
+        try:
+            validate_scope_assignment(value, field_name=info.field_name or 'scope')
+        except ValueError as error:
+            raise request_limit_error(str(error)) from error
+    return value
+
+
+UserScopeAssignment = Annotated[set[str], BeforeValidator(_validate_user_scope_input)]
+
+
 class UserCreateRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
-    username: str = Field(min_length=3, max_length=64)
+    username: str = Field(min_length=USERNAME_MIN_LENGTH, max_length=USERNAME_MAX_LENGTH)
     password: str = Field(min_length=12, max_length=1024)
     roles: set[BusinessRole] = Field(min_length=1)
-    corpus_ids: set[str] | None = None
-    graph_scopes: set[str] | None = None
+    corpus_ids: UserScopeAssignment | None = None
+    graph_scopes: UserScopeAssignment | None = None
 
-    @field_validator('username')
+    @field_validator('username', mode='before')
     @classmethod
-    def normalize_username(cls, value: str) -> str:
-        normalized = value.strip()
-        if len(normalized) < 3:
-            raise ValueError('username must be at least 3 characters')
-        return normalized
+    def validate_username(cls, value: Any) -> Any:
+        if not isinstance(value, str):
+            return value
+        if not USERNAME_MIN_LENGTH <= len(value) <= USERNAME_MAX_LENGTH:
+            raise request_limit_error(
+                f'username must be between {USERNAME_MIN_LENGTH} and {USERNAME_MAX_LENGTH} characters'
+            )
+        try:
+            return validate_new_username(value)
+        except ValueError as error:
+            raise request_limit_error(str(error)) from error
 
 
 class UserUpdateRequest(BaseModel):
@@ -56,8 +117,8 @@ class UserUpdateRequest(BaseModel):
 
     password: str | None = Field(default=None, min_length=12, max_length=1024)
     roles: set[BusinessRole] | None = Field(default=None, min_length=1)
-    corpus_ids: set[str] | None = None
-    graph_scopes: set[str] | None = None
+    corpus_ids: UserScopeAssignment | None = None
+    graph_scopes: UserScopeAssignment | None = None
     is_active: bool | None = None
 
 
@@ -72,34 +133,117 @@ class UserSummary(BaseModel):
     updated_at: datetime
 
 
+def _invalid_credentials_error() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail='username or password is invalid',
+        headers={'WWW-Authenticate': 'Bearer'},
+    )
+
+
+def _login_throttled_error(retry_after_seconds: int) -> HTTPException:
+    """The fixed 429 shared by every throttled login, known account or not."""
+
+    return HTTPException(
+        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        detail='too many login attempts',
+        headers={'Retry-After': str(retry_after_seconds)},
+    )
+
+
+def _login_source_address(http_request: Request) -> str:
+    """Resolve the client identity only at the configured proxy boundary.
+
+    The direct peer is the source by default. When the operator declares that
+    this API is reached through the fronting proxy, that proxy overwrites
+    ``X-Real-IP`` with the client address, so this single validated value is
+    used instead. No other forwarding header is read, and a malformed value
+    (including a list, a non-address, or an IPv6 zone id) falls back to the peer
+    rather than being trusted. The store then normalizes the value: mapped
+    IPv6 collapses to IPv4, IPv6 text is compressed, and every client behind
+    one NAT or proxy shares that source bucket.
+    """
+
+    peer_address = http_request.client.host if http_request.client is not None else 'unknown'
+    if not get_settings().business_trust_proxy_headers:
+        return peer_address
+    forwarded_address = http_request.headers.get('x-real-ip')
+    if not forwarded_address:
+        return peer_address
+    try:
+        address = ipaddress.ip_address(forwarded_address.strip())
+    except ValueError:
+        return peer_address
+    if getattr(address, 'scope_id', None) is not None:
+        return peer_address
+    return str(address)
+
+
+def _audit_persistence_error() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail='business audit record could not be persisted',
+    )
+
+
+async def _record_login_audit(
+    user_store: BusinessUserStore,
+    *,
+    actor: str,
+    outcome: str,
+    status_code: int,
+) -> None:
+    try:
+        await run_in_threadpool(
+            user_store.record_login_audit,
+            actor=actor,
+            outcome=outcome,
+            status_code=status_code,
+        )
+    except BusinessAuditPersistenceError:
+        raise _audit_persistence_error() from None
+
+
 @router.post('/auth/login', response_model=LoginResponse)
 async def login(
     request: LoginRequest, user_store: UserStoreDep, http_request: Request
 ) -> LoginResponse:
-    remote_address = http_request.client.host if http_request.client is not None else 'unknown'
-    forwarded_address = http_request.headers.get('x-real-ip')
-    if get_settings().business_trust_proxy_headers and forwarded_address:
-        with suppress(ValueError):
-            remote_address = str(ipaddress.ip_address(forwarded_address.strip()))
-    reservation = await run_in_threadpool(
-        user_store.begin_login_attempt, request.username, remote_address
-    )
-    if reservation is None:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail='username or password is invalid',
-            headers={'WWW-Authenticate': 'Bearer'},
+    source_address = _login_source_address(http_request)
+    try:
+        reservation = await run_in_threadpool(
+            user_store.begin_login_attempt, request.username, source_address
         )
+    except BusinessLoginThrottled as throttled:
+        await _record_login_audit(
+            user_store,
+            actor=LOGIN_AUDIT_ANONYMOUS_ACTOR,
+            outcome=LOGIN_AUDIT_OUTCOME_RATE_LIMITED,
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        )
+        raise _login_throttled_error(throttled.retry_after_seconds) from None
     session = None
     attempt_succeeded: bool | None = None
-    try:
-        session = await run_in_threadpool(
-            user_store.create_session,
-            request.username,
-            request.password,
-            ttl_seconds=get_settings().business_auth_token_ttl_seconds,
+
+    def record_issued_session_audit(user: dict[str, Any]) -> None:
+        user_store.record_login_audit(
+            actor=user['user_id'],
+            outcome=LOGIN_AUDIT_OUTCOME_SUCCESS,
+            status_code=status.HTTP_200_OK,
+            commit=False,
         )
-        attempt_succeeded = session is not None
+
+    try:
+        try:
+            session = await run_in_threadpool(
+                user_store.create_session,
+                request.username,
+                request.password,
+                ttl_seconds=get_settings().business_auth_token_ttl_seconds,
+                audit_callback=record_issued_session_audit,
+            )
+            attempt_succeeded = session is not None
+        except BusinessAuditPersistenceError:
+            raise _audit_persistence_error() from None
     finally:
         await run_in_threadpool(
             user_store.finish_login_attempt,
@@ -107,11 +251,13 @@ async def login(
             succeeded=attempt_succeeded,
         )
     if session is None:
-        raise HTTPException(
+        await _record_login_audit(
+            user_store,
+            actor=LOGIN_AUDIT_ANONYMOUS_ACTOR,
+            outcome=LOGIN_AUDIT_OUTCOME_INVALID_CREDENTIALS,
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail='username or password is invalid',
-            headers={'WWW-Authenticate': 'Bearer'},
         )
+        raise _invalid_credentials_error()
     token, expires_at = session
     return LoginResponse(access_token=token, expires_at=expires_at)
 
@@ -121,6 +267,163 @@ async def logout(request: Request, principal: BusinessPrincipalDep, user_store: 
     token = getattr(request.state, 'business_session_token', None)
     if token is not None:
         user_store.revoke_session(token)
+
+
+def _session_invalid_error() -> HTTPException:
+    """The fixed 401 shared by the dependency and the in-transaction re-check."""
+
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail='business session is invalid or expired',
+        headers={'WWW-Authenticate': 'Bearer'},
+    )
+
+
+def _principal_user_id(principal: BusinessPrincipal) -> str:
+    if not principal.user_id:
+        raise _session_invalid_error()
+    return principal.user_id
+
+
+def _require_current_session_token(request: Request) -> str:
+    token = getattr(request.state, 'business_session_token', None)
+    if not isinstance(token, str) or not token:
+        raise _session_invalid_error()
+    return token
+
+
+@router.get('/auth/sessions', response_model=SessionListResponse)
+async def list_own_sessions(
+    request: Request,
+    principal: BusinessPrincipalDep,
+    user_store: UserStoreDep,
+) -> SessionListResponse:
+    sessions = await run_in_threadpool(
+        user_store.list_own_sessions,
+        _principal_user_id(principal),
+        current_token=_require_current_session_token(request),
+    )
+    return SessionListResponse(
+        sessions=[SessionSummary.model_validate(session) for session in sessions],
+        total=len(sessions),
+    )
+
+
+@router.delete('/auth/sessions/{session_id}', status_code=status.HTTP_204_NO_CONTENT)
+async def revoke_own_session(
+    session_id: Annotated[str, Path(min_length=1, max_length=64)],
+    request: Request,
+    principal: BusinessPrincipalDep,
+    user_store: UserStoreDep,
+) -> None:
+    user_id = _principal_user_id(principal)
+
+    def record_revocation_audit(revoked: dict[str, Any]) -> None:
+        user_store.record_audit(
+            actor=principal.subject,
+            action='business_session_revoked',
+            object_ref=f'business-session:{revoked["session_id"]}',
+            method='DELETE',
+            status_code=204,
+            details={'current_session': revoked['current']},
+        )
+
+    try:
+        revoked = await run_in_threadpool(
+            user_store.revoke_own_session,
+            user_id,
+            session_id,
+            current_token=_require_current_session_token(request),
+            audit_callback=record_revocation_audit,
+        )
+    except BusinessSessionInvalidError:
+        raise _session_invalid_error() from None
+    except BusinessAuditPersistenceError:
+        raise _audit_persistence_error() from None
+    if revoked is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='session not found')
+
+
+@router.post(
+    '/auth/sessions/revoke-others',
+    response_model=RevokeOtherSessionsResponse,
+)
+async def revoke_other_sessions(
+    request: Request,
+    principal: BusinessPrincipalDep,
+    user_store: UserStoreDep,
+) -> RevokeOtherSessionsResponse:
+    user_id = _principal_user_id(principal)
+    token = _require_current_session_token(request)
+
+    def record_revocation_audit(result: dict[str, Any]) -> None:
+        user_store.record_audit(
+            actor=principal.subject,
+            action='business_sessions_revoked',
+            object_ref='/api/v1/auth/sessions/revoke-others',
+            method='POST',
+            status_code=200,
+            details={'operation': 'revoke_other_sessions', 'revoked_count': result['revoked']},
+        )
+
+    try:
+        revoked = await run_in_threadpool(
+            user_store.revoke_other_sessions,
+            user_id,
+            current_token=token,
+            audit_callback=record_revocation_audit,
+        )
+    except BusinessSessionInvalidError:
+        raise _session_invalid_error() from None
+    except BusinessAuditPersistenceError:
+        raise _audit_persistence_error() from None
+    return RevokeOtherSessionsResponse(revoked=revoked)
+
+
+@router.post('/auth/password', status_code=status.HTTP_204_NO_CONTENT)
+async def change_own_password(
+    request: PasswordChangeRequest,
+    http_request: Request,
+    principal: BusinessPrincipalDep,
+    user_store: UserStoreDep,
+) -> None:
+    user_id = _principal_user_id(principal)
+    token = _require_current_session_token(http_request)
+
+    def record_password_audit(_user: dict[str, Any]) -> None:
+        user_store.record_audit(
+            actor=principal.subject,
+            action='business_password_changed',
+            object_ref=f'business-user:{user_id}',
+            method='POST',
+            status_code=204,
+            details={'operation': 'self_service_password_change'},
+        )
+
+    try:
+        changed = await run_in_threadpool(
+            user_store.change_own_password,
+            user_id,
+            current_password=request.current_password,
+            new_password=request.new_password,
+            current_token=token,
+            audit_callback=record_password_audit,
+        )
+    except BusinessSessionInvalidError:
+        raise _session_invalid_error() from None
+    except BusinessAuditPersistenceError:
+        raise _audit_persistence_error() from None
+    except BusinessPasswordPolicyError as error:
+        # Only fixed policy text, never a raw codec/ValueError message.
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(error),
+        ) from error
+    if not changed:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail='current password is invalid',
+        )
 
 
 @router.get(

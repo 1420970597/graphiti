@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  SCENARIO_NAME_MAX_LENGTH,
+  SCENARIO_NAME_REQUIRED_ERROR,
+  SCENARIO_NAME_TOO_LONG_ERROR,
   jsonValueType,
   parseScenarioNumberDraft,
   parseScenarioEditorJson,
@@ -9,6 +12,7 @@ import {
   renameObjectField,
   replaceArrayItem,
   replaceObjectField,
+  validateScenarioName,
 } from '../src/scenario-editor-state.js'
 
 test('structured editor accepts existing nested scenario values without flattening them', () => {
@@ -62,4 +66,24 @@ test('numeric editor preserves signed and decimal input while validating complet
   assert.deepEqual(parseScenarioNumberDraft('.25'), { valid: true, value: 0.25, error: '' })
   assert.equal(parseScenarioNumberDraft('1e3').value, 1000)
   assert.equal(parseScenarioNumberDraft('Infinity').valid, false)
+})
+
+test('scenario draft names require visible text and reject blank or overlong values', () => {
+  assert.deepEqual(validateScenarioName('  Synthetic scenario  '), {
+    valid: true,
+    value: 'Synthetic scenario',
+    error: '',
+  })
+  for (const blank of ['', ' ', '\t\n  ', null, undefined]) {
+    assert.deepEqual(validateScenarioName(blank), {
+      valid: false,
+      value: '',
+      error: SCENARIO_NAME_REQUIRED_ERROR,
+    })
+  }
+  assert.deepEqual(validateScenarioName('S'.repeat(SCENARIO_NAME_MAX_LENGTH + 1)), {
+    valid: false,
+    value: '',
+    error: SCENARIO_NAME_TOO_LONG_ERROR,
+  })
 })

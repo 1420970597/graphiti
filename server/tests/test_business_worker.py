@@ -13,17 +13,41 @@ import pytest
 from business_core.datasets import DatasetSample, DatasetStatus, GenerationProvenance
 from business_core.documents import EvidenceRef, SourceLocator
 from fastapi import HTTPException
+from httpx import HTTPStatusError, Request, Response
 
 from graph_service.business import worker as worker_module
-from graph_service.business.generation import DatasetSampleRepository, GenerationRequest
+from graph_service.business.generation import (
+    GENERATION_REQUEST_MISMATCH_ERROR,
+    GENERATION_REQUEST_UNVERIFIABLE_ERROR,
+    GENERATION_TASK_NOT_READY_ERROR,
+    DatasetSampleRepository,
+    GenerationRequest,
+    GenerationRequestConflictError,
+)
+from graph_service.business.generation_diagnostics import (
+    GEN_INTERNAL_FAILED,
+    GEN_JOB_TIMEOUT,
+    GEN_NO_SUPPORTED_SAMPLES,
+    GEN_NO_USABLE_QUESTIONS,
+    STAGE_ANSWER_GENERATION,
+    STAGE_QUESTION_GENERATION,
+    STAGE_UNKNOWN,
+    make_generation_diagnostic,
+    public_generation_message,
+)
 from graph_service.business.graph_review import relation_evidence_hash
 from graph_service.business.jobs import JobStatus, LeaseLostError, SQLiteJobQueue
+from graph_service.business.jobs_router import job_response
 from graph_service.business.models import (
     ScenarioInstanceCreate,
     ScenarioTemplateCreate,
     TaskCreate,
     TaskStatus,
     TemplateStatus,
+)
+from graph_service.business.provider_config import (
+    PROVIDER_CONFIG_INVALID_ERROR,
+    ProviderConfigInvalidError,
 )
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.worker import BusinessJobWorker
@@ -120,6 +144,7 @@ class FakeDocumentStore:
             file_name='book.pdf',
             source_format='pdf',
             ingest_status='completed',
+            page_count=8,
             chunks=[chunk],
         )
 
@@ -237,6 +262,55 @@ def setup_job(
 
 
 @pytest.mark.asyncio
+async def test_generation_progress_extends_worker_idle_deadline(tmp_path, monkeypatch):
+    queue, repository, samples, task, job, worker, graph = setup_job(tmp_path)
+    monkeypatch.setitem(
+        worker_module.JOB_TIME_LIMITS,
+        'dataset_generation',
+        worker_module.JobTimeLimit(total_seconds=2.0, idle_seconds=0.1),
+    )
+    monkeypatch.setattr(worker_module, '_create_graphiti_client', lambda *_args, **_kwargs: graph)
+    monkeypatch.setattr(worker_module, 'OpenAICompatibleGenerator', lambda **_: object())
+
+    class ProgressingGenerationService:
+        def __init__(self, **kwargs):
+            self._progress = kwargs['on_progress']
+
+        async def generate(self, task_id, _request):
+            for index in range(8):
+                await asyncio.sleep(0.02)
+                self._progress('generating_questions', index + 1, {})
+            return SimpleNamespace(
+                model_dump=lambda mode: {
+                    'task_id': task_id,
+                    'sample_ids': [],
+                    'status': TaskStatus.REVIEW.value,
+                    'question_count': 0,
+                    'retrieved_evidence_count': 0,
+                    'duplicate_question_count': 0,
+                    'unsupported_question_count': 0,
+                    'coverage_goals': [],
+                    'coverage': [],
+                    'uncovered_goals': [],
+                    'stop_reason': 'test',
+                    'coverage_exhaustive': False,
+                    'candidate_coverage_units': [],
+                    'covered_coverage_unit_ids': [],
+                    'uncovered_coverage_unit_ids': [],
+                }
+            )
+
+    monkeypatch.setattr(worker_module, 'GenerationService', ProgressingGenerationService)
+
+    assert await asyncio.wait_for(worker.run_once(), timeout=5) is True
+    completed = queue.get(job.job_id)
+    assert completed.status is JobStatus.SUCCEEDED
+    assert samples.list(task_id=str(task.task_id)) == []
+    queue.close()
+    repository.close()
+
+
+@pytest.mark.asyncio
 async def test_worker_completes_generation_and_persists_result(tmp_path, monkeypatch):
     queue, repository, samples, task, job, worker, graph = setup_job(tmp_path)
     answers = iter(
@@ -251,7 +325,9 @@ async def test_worker_completes_generation_and_persists_result(tmp_path, monkeyp
         async def __call__(self, prompt):
             return next(answers)
 
-    monkeypatch.setattr(worker_module, '_create_graphiti_client', lambda _: graph)
+    monkeypatch.setattr(
+        worker_module, '_create_graphiti_client', lambda _settings, **_kwargs: graph
+    )
     monkeypatch.setattr(worker_module, 'OpenAICompatibleGenerator', lambda **_: FakeGenerator())
 
     assert await worker.run_once() is True
@@ -304,6 +380,72 @@ async def test_worker_starts_only_configured_number_of_concurrent_slots(tmp_path
         repository.close()
 
 
+@pytest.mark.asyncio
+async def test_worker_stop_request_finishes_in_flight_job_without_claiming_more(
+    tmp_path, monkeypatch
+):
+    queue, repository, _, _, _, worker, _ = setup_job(tmp_path, worker_concurrency=1)
+    claimed = []
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def initialize(_settings):
+        return None
+
+    async def run_once(*, worker_id=None):
+        claimed.append(worker_id)
+        started.set()
+        await release.wait()
+        return True
+
+    monkeypatch.setattr(worker_module, 'initialize_graphiti', initialize)
+    monkeypatch.setattr(worker, 'run_once', run_once)
+    run_task = asyncio.create_task(worker.run_forever())
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        worker.request_stop()
+        release.set()
+        await asyncio.wait_for(run_task, timeout=2)
+    finally:
+        if not run_task.done():
+            run_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await run_task
+        queue.close()
+        repository.close()
+
+    assert claimed == ['worker-test-1']
+
+
+@pytest.mark.asyncio
+async def test_worker_stop_request_wakes_poll_sleep(tmp_path, monkeypatch):
+    queue, repository, _, _, _, worker, _ = setup_job(tmp_path, worker_concurrency=1)
+    polled = asyncio.Event()
+
+    async def initialize(_settings):
+        return None
+
+    async def run_once(*, worker_id=None):
+        polled.set()
+        return False
+
+    monkeypatch.setattr(worker_module, 'initialize_graphiti', initialize)
+    monkeypatch.setattr(worker, 'run_once', run_once)
+    monkeypatch.setattr(worker_module, 'POLL_SECONDS', 30)
+    run_task = asyncio.create_task(worker.run_forever())
+    try:
+        await asyncio.wait_for(polled.wait(), timeout=2)
+        worker.request_stop()
+        await asyncio.wait_for(run_task, timeout=2)
+    finally:
+        if not run_task.done():
+            run_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await run_task
+        queue.close()
+        repository.close()
+
+
 @pytest.mark.parametrize('failure_point', ['reconcile', 'claim'])
 @pytest.mark.asyncio
 async def test_worker_pool_recovers_from_transient_sqlite_errors(
@@ -317,7 +459,7 @@ async def test_worker_pool_recovers_from_transient_sqlite_errors(
     async def initialize(_settings):
         return None
 
-    async def dispatch(_job, _cancelled):
+    async def dispatch(_job, _cancelled, _watch):
         return {'ok': True}
 
     monkeypatch.setattr(worker_module, 'initialize_graphiti', initialize)
@@ -467,7 +609,9 @@ async def test_document_ingest_retry_keeps_progress_monotonic_and_chunk_details(
         return SimpleNamespace(model_dump=lambda mode: {'document_id': 'book-1'})
 
     monkeypatch.setattr(queue, 'fail', retry_immediately)
-    monkeypatch.setattr(worker_module, '_create_graphiti_client', lambda _settings: graph)
+    monkeypatch.setattr(
+        worker_module, '_create_graphiti_client', lambda _settings, **_kwargs: graph
+    )
     monkeypatch.setattr(worker_module, 'ingest_document_work', ingest_with_retry)
 
     try:
@@ -496,7 +640,9 @@ async def test_worker_completes_no_evidence_diagnostic_and_fails_generation_task
     tmp_path, monkeypatch
 ):
     queue, repository, samples, task, job, worker, graph = setup_job(tmp_path, with_evidence=False)
-    monkeypatch.setattr(worker_module, '_create_graphiti_client', lambda _: graph)
+    monkeypatch.setattr(
+        worker_module, '_create_graphiti_client', lambda _settings, **_kwargs: graph
+    )
 
     assert await worker.run_once() is True
 
@@ -526,7 +672,9 @@ async def test_worker_completes_no_usable_questions_diagnostic_and_fails_generat
             prompts.append(prompt)
             return '[]'
 
-    monkeypatch.setattr(worker_module, '_create_graphiti_client', lambda _: graph)
+    monkeypatch.setattr(
+        worker_module, '_create_graphiti_client', lambda _settings, **_kwargs: graph
+    )
     monkeypatch.setattr(worker_module, 'OpenAICompatibleGenerator', lambda **_: FakeGenerator())
 
     assert await worker.run_once() is True
@@ -577,7 +725,14 @@ async def test_worker_completes_no_usable_questions_diagnostic_and_fails_generat
     failed_task = repository.get_task(task.task_id)
     assert failed_task is not None
     assert failed_task.status is TaskStatus.FAILED
-    assert failed_task.error == 'No usable questions were generated for any matched coverage goal.'
+    assert (
+        failed_task.error
+        == make_generation_diagnostic(
+            GEN_NO_USABLE_QUESTIONS,
+            stage=STAGE_QUESTION_GENERATION,
+            task_id=str(task.task_id),
+        ).public_message()
+    )
     assert failed_task.progress >= 10
     assert samples.list(task_id=str(task.task_id)) == []
     progress_events = [
@@ -610,7 +765,9 @@ async def test_worker_completes_no_supported_samples_diagnostic_and_fails_genera
                 return '["What relationship is documented?"]'
             raise AssertionError('think and answer stages must not be called without evidence')
 
-    monkeypatch.setattr(worker_module, '_create_graphiti_client', lambda _: graph)
+    monkeypatch.setattr(
+        worker_module, '_create_graphiti_client', lambda _settings, **_kwargs: graph
+    )
     monkeypatch.setattr(worker_module, 'OpenAICompatibleGenerator', lambda **_: FakeGenerator())
 
     assert await worker.run_once() is True
@@ -664,8 +821,13 @@ async def test_worker_completes_no_supported_samples_diagnostic_and_fails_genera
     failed_task = repository.get_task(task.task_id)
     assert failed_task is not None
     assert failed_task.status is TaskStatus.FAILED
-    assert failed_task.error == (
-        'No generated question had retrievable evidence for answer generation.'
+    assert (
+        failed_task.error
+        == make_generation_diagnostic(
+            GEN_NO_SUPPORTED_SAMPLES,
+            stage=STAGE_ANSWER_GENERATION,
+            task_id=str(task.task_id),
+        ).public_message()
     )
     assert failed_task.progress == 35
     assert samples.list(task_id=str(task.task_id)) == []
@@ -675,6 +837,77 @@ async def test_worker_completes_no_supported_samples_diagnostic_and_fails_genera
     assert all(event.stage != 'review' for event in progress_events)
     queue.close()
     repository.close()
+
+
+@pytest.mark.asyncio
+async def test_worker_persists_structured_generation_diagnostic_for_model_failure(
+    tmp_path, monkeypatch
+):
+    queue, repository, samples, task, job, worker, graph = setup_job(tmp_path, max_attempts=1)
+    prompts: list[str] = []
+    marker = 'RAW_PROVIDER_MARKER at /private/synthetic/model.bin'
+
+    class FailingGenerator:
+        async def __call__(self, prompt):
+            prompts.append(prompt)
+            if len(prompts) == 1:
+                return '["What relationship is documented?"]'
+            raise RuntimeError(marker)
+
+    monkeypatch.setattr(
+        worker_module, '_create_graphiti_client', lambda _settings, **_kwargs: graph
+    )
+    monkeypatch.setattr(worker_module, 'OpenAICompatibleGenerator', lambda **_: FailingGenerator())
+
+    assert await worker.run_once() is True
+
+    stored = queue.get(job.job_id)
+    assert stored.status is JobStatus.FAILED
+    assert stored.error is not None
+    assert stored.error.startswith('Graphiti generation failed [')
+    assert 'stage=' in stored.error
+    assert f'task={task.task_id}' in stored.error
+    assert marker not in stored.error
+    assert public_generation_message(stored.error) == stored.error
+    failed_task = repository.get_task(task.task_id)
+    assert failed_task is not None
+    assert failed_task.status is TaskStatus.FAILED
+    assert failed_task.error == stored.error
+    assert samples.list(task_id=str(task.task_id)) == []
+    queue.close()
+    repository.close()
+
+
+@pytest.mark.asyncio
+async def test_worker_projects_legacy_generation_job_error_to_catalog(tmp_path):
+    queue, repository, _samples, task, job, worker, _graph = setup_job(tmp_path)
+    try:
+        claimed = queue.claim_next('legacy-worker')
+        assert claimed is not None and claimed.lease_token is not None
+        queue.update_progress(
+            claimed.job_id,
+            claimed.lease_token,
+            stage='generating_answers',
+            progress=68,
+            detail=None,
+        )
+        queue.fail(
+            claimed.job_id,
+            claimed.lease_token,
+            'Task failed while calling the configured graph or model service',
+            retryable=False,
+        )
+        worker._sync_failed_job(queue.get(job.job_id))
+
+        failed_task = repository.get_task(task.task_id)
+        assert failed_task is not None
+        assert failed_task.error is not None
+        assert failed_task.error.startswith('Graphiti generation failed [GEN_INTERNAL_FAILED] (')
+        assert 'stage=answer_generation' in failed_task.error
+        assert public_generation_message(failed_task.error) == failed_task.error
+    finally:
+        repository.close()
+        queue.close()
 
 
 @pytest.mark.asyncio
@@ -706,7 +939,9 @@ async def test_worker_cancellation_precedes_empty_question_diagnostic(tmp_path, 
         return updated
 
     monkeypatch.setattr(queue, 'update_progress', update_progress_then_cancel)
-    monkeypatch.setattr(worker_module, '_create_graphiti_client', lambda _: graph)
+    monkeypatch.setattr(
+        worker_module, '_create_graphiti_client', lambda _settings, **_kwargs: graph
+    )
     monkeypatch.setattr(worker_module, 'OpenAICompatibleGenerator', lambda **_: FakeGenerator())
 
     assert await worker.run_once() is True
@@ -736,7 +971,9 @@ async def test_worker_checks_cancellation_after_graph_retrieval(tmp_path, monkey
         tmp_path, on_search=cancel_current_job
     )
     captured.update(queue=queue, job_id=job.job_id)
-    monkeypatch.setattr(worker_module, '_create_graphiti_client', lambda _: graph)
+    monkeypatch.setattr(
+        worker_module, '_create_graphiti_client', lambda _settings, **_kwargs: graph
+    )
 
     assert await worker.run_once() is True
 
@@ -880,7 +1117,9 @@ async def test_worker_preserves_completed_samples_after_late_cancel_request(tmp_
         queue.request_cancel(job.job_id)
 
     monkeypatch.setattr(DatasetSampleRepository, 'create_many', persist_then_cancel)
-    monkeypatch.setattr(worker_module, '_create_graphiti_client', lambda _: graph)
+    monkeypatch.setattr(
+        worker_module, '_create_graphiti_client', lambda _settings, **_kwargs: graph
+    )
     monkeypatch.setattr(worker_module, 'OpenAICompatibleGenerator', lambda **_: FakeGenerator())
 
     assert await worker.run_once() is True
@@ -917,7 +1156,9 @@ async def test_worker_finalizes_cancellation_before_sample_persistence(tmp_path,
         return original_create_many(sample_repository, generated, **kwargs)
 
     monkeypatch.setattr(DatasetSampleRepository, 'create_many', cancel_before_persist)
-    monkeypatch.setattr(worker_module, '_create_graphiti_client', lambda _: graph)
+    monkeypatch.setattr(
+        worker_module, '_create_graphiti_client', lambda _settings, **_kwargs: graph
+    )
     monkeypatch.setattr(worker_module, 'OpenAICompatibleGenerator', lambda **_: FakeGenerator())
 
     assert await worker.run_once() is True
@@ -930,3 +1171,188 @@ async def test_worker_finalizes_cancellation_before_sample_persistence(tmp_path,
     assert samples.list(task_id=str(task.task_id)) == []
     queue.close()
     repository.close()
+
+
+def _mapping_worker(tmp_path):
+    database = str(tmp_path / 'business.db')
+    queue = SQLiteJobQueue(database)
+    repository = BusinessRepository(database)
+    worker = BusinessJobWorker(
+        queue=queue,
+        business_repository=repository,
+        document_store=SimpleNamespace(),  # type: ignore[arg-type]
+        settings=FakeSettings(),
+        worker_id='mapping-worker',
+    )
+    return queue, repository, worker
+
+
+async def _fail_dispatched_job(worker, queue, error, *, job_type='page_enrichment'):
+    async def fail(_job, _cancelled, _watch):
+        raise error
+
+    worker._dispatch = fail  # type: ignore[method-assign]
+    payload = (
+        {'task_id': str(uuid5(NAMESPACE_URL, 'mapping-task')), 'graph_scope': 'books-graph'}
+        if job_type == 'dataset_generation'
+        else {'document_id': 'book-1', 'corpus_id': 'books', 'graph_scope': 'books-graph'}
+    )
+    job = queue.enqueue(job_type, payload, max_attempts=1)
+    assert await worker.run_once() is True
+    stored = queue.get(job.job_id)
+    return stored, job_response(stored)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('error', 'expected_error'),
+    [
+        (
+            ValueError('provider echoed synthetic-marker at /private/synthetic/model.bin'),
+            'Task failed while calling the configured graph or model service',
+        ),
+        (
+            RuntimeError('provider echoed synthetic-marker at /private/synthetic/model.bin'),
+            'Task failed while calling the configured graph or model service',
+        ),
+        (
+            KeyError('synthetic-marker'),
+            'Task failed while calling the configured graph or model service',
+        ),
+        (
+            HTTPException(
+                status_code=502, detail='upstream synthetic-marker /private/synthetic/model.bin'
+            ),
+            'Task failed while calling the configured graph or model service',
+        ),
+        (
+            HTTPException(status_code=429, detail='synthetic-marker'),
+            'The model provider rate-limited the request; wait for the retry delay '
+            'or check the provider quota',
+        ),
+        (
+            HTTPException(status_code=401, detail='synthetic-marker'),
+            'The model provider rejected the request credentials; verify the model settings',
+        ),
+        (
+            HTTPException(status_code=400, detail='synthetic-marker'),
+            'The task request was rejected; verify the job configuration and retry',
+        ),
+        (
+            HTTPStatusError(
+                'provider failed',
+                request=Request('POST', 'https://provider.invalid/v1'),
+                response=Response(503, text='synthetic-marker provider body'),
+            ),
+            'external provider returned HTTP 503',
+        ),
+    ],
+)
+async def test_worker_maps_untrusted_job_errors_to_fixed_public_messages(
+    tmp_path, caplog, error, expected_error
+):
+    queue, repository, worker = _mapping_worker(tmp_path)
+    try:
+        with caplog.at_level('WARNING'):
+            stored, response = await _fail_dispatched_job(worker, queue, error)
+
+        assert stored.status is JobStatus.FAILED
+        assert stored.domain_reconciled is True
+        assert response.error == expected_error
+        assert 'synthetic-marker' not in (response.error or '')
+        assert '/private/synthetic' not in caplog.text
+        assert 'synthetic-marker' not in caplog.text
+        assert 'error_type=' in caplog.text
+        assert f'error_type={type(error).__name__}' in caplog.text
+    finally:
+        repository.close()
+        queue.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('stored_error', 'expected_code'),
+    [
+        ('synthetic-marker at /private/synthetic/model.bin', GEN_INTERNAL_FAILED),
+        ('job timed out after exceeding its total time limit', GEN_JOB_TIMEOUT),
+        (
+            'Job authorization is no longer valid; submit a new request',
+            'Job authorization is no longer valid; submit a new request',
+        ),
+    ],
+)
+async def test_task_failure_reconciliation_projects_stored_error(
+    tmp_path, monkeypatch, stored_error, expected_code
+):
+    queue, repository, samples, task, job, worker, graph = setup_job(tmp_path, with_evidence=False)
+    try:
+        claimed = queue.claim_next('crashed-worker')
+        assert claimed is not None and claimed.lease_token is not None
+        queue.fail(claimed.job_id, claimed.lease_token, stored_error, retryable=False)
+        captured: dict[str, object] = {}
+
+        def capture(task_id, **kwargs):
+            captured['task_id'] = task_id
+            captured.update(kwargs)
+            return None
+
+        monkeypatch.setattr(repository, 'reconcile_generation_task', capture)
+        worker._sync_failed_job(queue.get(job.job_id))
+
+        expected_error = (
+            expected_code
+            if expected_code == stored_error
+            else make_generation_diagnostic(
+                expected_code,
+                stage=STAGE_UNKNOWN,
+                task_id=str(task.task_id),
+            ).public_message()
+        )
+        assert captured['error'] == expected_error
+        assert 'synthetic-marker' not in str(captured['error'])
+    finally:
+        repository.close()
+        queue.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('error', 'expected_error'),
+    [
+        (
+            GenerationRequestConflictError(GENERATION_REQUEST_MISMATCH_ERROR),
+            GENERATION_REQUEST_MISMATCH_ERROR,
+        ),
+        (
+            GenerationRequestConflictError(GENERATION_REQUEST_UNVERIFIABLE_ERROR),
+            GENERATION_REQUEST_UNVERIFIABLE_ERROR,
+        ),
+        (
+            GenerationRequestConflictError(GENERATION_TASK_NOT_READY_ERROR),
+            GENERATION_TASK_NOT_READY_ERROR,
+        ),
+        (
+            ProviderConfigInvalidError(PROVIDER_CONFIG_INVALID_ERROR),
+            PROVIDER_CONFIG_INVALID_ERROR,
+        ),
+    ],
+)
+async def test_worker_keeps_exact_trusted_job_error_messages(tmp_path, error, expected_error):
+    queue, repository, worker = _mapping_worker(tmp_path)
+    try:
+        stored, response = await _fail_dispatched_job(
+            worker,
+            queue,
+            error,
+            job_type=(
+                'dataset_generation'
+                if isinstance(error, GenerationRequestConflictError)
+                else 'page_enrichment'
+            ),
+        )
+
+        assert stored.status is JobStatus.FAILED
+        assert response.error == expected_error
+    finally:
+        repository.close()
+        queue.close()

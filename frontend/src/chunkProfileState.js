@@ -1,12 +1,16 @@
 export const LEGACY_CHUNK_STRATEGY_VERSION = 'unversioned-legacy'
-export const DEFAULT_CHUNK_STRATEGY_VERSION = 'recursive-boundaries-v2'
+export const DEFAULT_CHUNK_STRATEGY_VERSION = 'recursive-boundaries-v3'
 export const CHUNK_STRATEGY_VERSIONS = [
   DEFAULT_CHUNK_STRATEGY_VERSION,
+  'recursive-sentence-first-v2',
+  'recursive-boundaries-v2',
   'recursive-sentence-first-v1',
 ]
 export const CHUNK_STRATEGY_OPTIONS = [
   { value: DEFAULT_CHUNK_STRATEGY_VERSION, label: '换行优先（段落 → 换行 → 句末）' },
-  { value: 'recursive-sentence-first-v1', label: '句末优先（段落 → 句末 → 换行）' },
+  { value: 'recursive-sentence-first-v2', label: '句末优先（段落 → 句末 → 换行）' },
+  { value: 'recursive-boundaries-v2', label: '换行优先（段落 → 换行 → 句末，旧版）' },
+  { value: 'recursive-sentence-first-v1', label: '句末优先（段落 → 句末 → 换行，旧版）' },
 ]
 export const CHUNK_PROFILE_NUMERIC_FIELDS = [
   'chunk_min_characters',

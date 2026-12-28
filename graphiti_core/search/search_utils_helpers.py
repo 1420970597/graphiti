@@ -14,14 +14,59 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
+import logging
+import os
+
 import numpy as np
 
 from graphiti_core.driver.driver import GraphDriver, GraphProvider
 from graphiti_core.helpers import lucene_sanitize, validate_group_ids
 
+logger = logging.getLogger(__name__)
+
 RELEVANT_SCHEMA_LIMIT = 10
 DEFAULT_MIN_SCORE = 0.6
 MAX_QUERY_LENGTH = 128
+
+# Opt-in cap on the number of fulltext index hits Neo4j materializes per query.
+# Unset (the default) keeps the exact post-filter semantics; see
+# docs/neo4j-fulltext-candidate-limit.md for the tradeoff.
+NEO4J_FULLTEXT_CANDIDATE_LIMIT_ENV = 'GRAPHITI_NEO4J_FULLTEXT_CANDIDATE_LIMIT'
+# Neo4j 5.26 only uses bounded collection when skip + limit < Integer.MAX_VALUE.
+_NEO4J_FULLTEXT_MAX_CANDIDATE_LIMIT = 2_147_483_646
+
+_warned_invalid_candidate_limit = False
+
+
+def neo4j_fulltext_candidate_limit() -> int | None:
+    """Return the configured Neo4j fulltext candidate cap, or None when unset.
+
+    The cap bounds how many top-scoring hits the fulltext index returns before
+    Cypher applies scope/search filters, ordering and the final LIMIT. It is an
+    explicit opt-in: an unset or invalid value keeps the default of no index
+    limit, which preserves recall and ordering for filtered results.
+    """
+    global _warned_invalid_candidate_limit
+
+    raw = os.environ.get(NEO4J_FULLTEXT_CANDIDATE_LIMIT_ENV)
+    if raw is None or not raw.strip():
+        return None
+    try:
+        parsed = int(raw)
+    except ValueError:
+        parsed = 0
+    if 1 <= parsed <= _NEO4J_FULLTEXT_MAX_CANDIDATE_LIMIT:
+        return parsed
+
+    if not _warned_invalid_candidate_limit:
+        _warned_invalid_candidate_limit = True
+        logger.warning(
+            'Ignoring invalid %s; expected an integer from 1 to %d. '
+            'Using the default of no index-level limit.',
+            NEO4J_FULLTEXT_CANDIDATE_LIMIT_ENV,
+            _NEO4J_FULLTEXT_MAX_CANDIDATE_LIMIT,
+        )
+    return None
 
 
 def calculate_cosine_similarity(vector1: list[float], vector2: list[float]) -> float:

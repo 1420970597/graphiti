@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import openai
 import pytest
 from pydantic import BaseModel
+from tenacity import wait_none
 
 from graphiti_core.llm_client.config import LLMConfig
 from graphiti_core.llm_client.errors import EmptyResponseError, RateLimitError, RefusalError
@@ -235,6 +236,23 @@ async def test_non_retryable_error_is_not_retried():
         await client.generate_response(_messages(), response_model=ResponseModel)
 
     assert len(completions.create_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_malformed_json_default_client_retry_remains_bounded(monkeypatch):
+    retrying = OpenAIGenericClient._generate_response_with_retry.retry  # type: ignore[attr-defined]
+
+    async def no_sleep(_seconds):
+        return None
+
+    monkeypatch.setattr(retrying, 'wait', wait_none())
+    monkeypatch.setattr(retrying, 'sleep', no_sleep)
+    client, completions = _make_client(content='not-json')
+
+    with pytest.raises(json.JSONDecodeError):
+        await client.generate_response(_messages(), response_model=ResponseModel)
+
+    assert len(completions.create_calls) == 4
 
 
 @pytest.mark.asyncio

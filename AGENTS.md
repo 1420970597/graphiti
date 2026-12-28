@@ -22,11 +22,14 @@ Graphiti's core library lives under `graphiti_core/`, split into domain modules 
 - Run `git diff --check` and inspect `git status --short` before handing work back.
 
 ## Agent Roles and Model Selection
-- Use Codex with `gpt-6.3-astra` and `reasoningEffort=xhigh` for planning, architecture, task instructions, review, and adjudicating review findings.
-- Use OpenCode Go DeepSeek V4.1 Flash 1214 (model id `opencode-go/deepseek-v4.1-flash`, `variant=max`) for implementation, container-based execution, and Git operations.
-- Codex reviews OpenCode's changes and test evidence, then gives focused follow-up instructions when corrections are needed.
-- Confirm the selected provider, model, and reasoning option on delegated work. If a requested provider or model is unavailable, report that limitation and do not claim it was used.
-- OpenCode must follow the Git safeguards above, stage explicit paths, inspect the staged diff, and verify `origin` before every push. Codex must review the resulting branch and commit before the work is reported complete.
+- Use Codex `gpt-6.2-sol` with `reasoningEffort=xhigh` for planning, requirements and TODO tracking, architecture, task instructions, code review, and adjudicating review findings.
+- Use OpenCode Go SubQ Savant 1.4 Free (`opencode-go/subq-savant-1.4-free`) as the required default for implementation, container-based execution, and Git operations. Do not silently substitute either model. If the required model is unavailable, report the limitation before assigning or continuing implementation.
+- Codex directs OpenCode to implement scoped work that follows the business requirements and TODO plan. Keep issue fixes and TODO progress moving in parallel when their dependencies and shared files allow it.
+- Keep OpenCode implementation, review follow-ups, and related delegation inside the current T3 conversation as context-retaining child agents/subagents. Do not create separate T3 conversations or standalone task threads.
+- The user has authorized up to 128 child agents for project work. Delegate scoped, non-conflicting tasks and observe the active runtime's concurrency limits without treating the authorization as a requirement to use every agent.
+- OpenCode runs the applicable container checks, stages only task files by explicit path, inspects the staged diff, verifies `origin` before every fetch or push, and pushes a task-scoped branch as a ready pull request.
+- Codex reviews the exact pushed head, implementation, tests, and requirement/TODO scope. Codex sends focused corrections to the same in-conversation OpenCode work when needed.
+- After Codex review finds no blockers and required checks pass, Codex automatically merges the PR at the reviewed head. If no checks are configured, Codex records that and merges only after the applicable container checks and review pass. Never merge a moved or unreviewed head.
 
 ## Container Development and Deployment
 - Container use is mandatory for application debugging, tests, and deployment. Use `Dockerfile.dev` and `docker-compose.dev.yml` for local source-mounted development and tests.

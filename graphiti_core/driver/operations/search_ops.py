@@ -49,10 +49,14 @@ from graphiti_core.search.search_utils_helpers import (
     RELEVANT_SCHEMA_LIMIT,
     calculate_cosine_similarity,
     fulltext_query,
+    neo4j_fulltext_candidate_limit,
 )
 
 if TYPE_CHECKING:
     from graphiti_core.driver.driver import GraphDriver
+
+# Cypher parameter carrying the opt-in index-level candidate cap.
+FULLTEXT_CANDIDATE_LIMIT_PARAM = 'fulltext_candidate_limit'
 
 
 def _score_order_by(provider: GraphProvider, uuid_variable: str) -> str:
@@ -60,6 +64,23 @@ def _score_order_by(provider: GraphProvider, uuid_variable: str) -> str:
     if provider == GraphProvider.NEO4J:
         return f'ORDER BY score DESC, {uuid_variable}.uuid ASC'
     return 'ORDER BY score DESC'
+
+
+def _neo4j_fulltext_index_limit(
+    provider: GraphProvider,
+) -> tuple[str | None, dict[str, int]]:
+    """Resolve the opt-in Neo4j fulltext candidate cap for one query.
+
+    Returns the Cypher expression for the procedure's index-level limit and the
+    parameters it needs. Every other provider keeps its existing call shape, and
+    an unset cap keeps Neo4j's exact post-filter semantics.
+    """
+    if provider != GraphProvider.NEO4J:
+        return None, {}
+    candidate_limit = neo4j_fulltext_candidate_limit()
+    if candidate_limit is None:
+        return None, {}
+    return f'${FULLTEXT_CANDIDATE_LIMIT_PARAM}', {FULLTEXT_CANDIDATE_LIMIT_PARAM: candidate_limit}
 
 
 class SearchOperations:
@@ -74,6 +95,8 @@ class SearchOperations:
         fuzzy_query = fulltext_query(query, group_ids, driver)
         if fuzzy_query == '':
             return []
+
+        index_limit, index_limit_params = _neo4j_fulltext_index_limit(driver.provider)
 
         filter_queries, filter_params = node_search_filter_query_constructor(
             search_filter,
@@ -124,7 +147,12 @@ class SearchOperations:
         else:
             score_order_by = _score_order_by(driver.provider, 'n')
             query = (
-                get_nodes_query('node_name_and_summary', '$query', provider=driver.provider)
+                get_nodes_query(
+                    'node_name_and_summary',
+                    '$query',
+                    provider=driver.provider,
+                    index_limit=index_limit,
+                )
                 + yield_query
                 + filter_query
                 + f"""
@@ -141,6 +169,7 @@ class SearchOperations:
                 query=fuzzy_query,
                 limit=limit,
                 routing_='r',
+                **index_limit_params,
                 **filter_params,
             )
 
@@ -331,6 +360,8 @@ class SearchOperations:
         if fuzzy_query == '':
             return []
 
+        index_limit, index_limit_params = _neo4j_fulltext_index_limit(driver.provider)
+
         is_neo4j = driver.provider == GraphProvider.NEO4J
         match_query = """
     YIELD relationship AS rel, score
@@ -407,7 +438,11 @@ class SearchOperations:
             score_order_by = _score_order_by(driver.provider, 'e')
             if is_neo4j:
                 query = (
-                    get_relationships_query('edge_name_and_fact', provider=driver.provider)
+                    get_relationships_query(
+                        'edge_name_and_fact',
+                        provider=driver.provider,
+                        index_limit=index_limit,
+                    )
                     + match_query
                     + filter_query
                     + f"""
@@ -439,6 +474,7 @@ class SearchOperations:
                 query=fuzzy_query,
                 limit=limit,
                 routing_='r',
+                **index_limit_params,
                 **filter_params,
             )
 
@@ -649,6 +685,8 @@ class SearchOperations:
         if fuzzy_query == '':
             return []
 
+        index_limit, index_limit_params = _neo4j_fulltext_index_limit(driver.provider)
+
         filter_params: dict[str, Any] = {}
         group_filter_query: LiteralString = ''
         if group_ids is not None:
@@ -699,7 +737,12 @@ class SearchOperations:
             if group_ids is not None:
                 where_clause += ' AND e.group_id IN $group_ids'
             query = (
-                get_nodes_query('episode_content', '$query', provider=driver.provider)
+                get_nodes_query(
+                    'episode_content',
+                    '$query',
+                    provider=driver.provider,
+                    index_limit=index_limit,
+                )
                 + f"""
             YIELD node AS e, score
             WHERE {where_clause}
@@ -712,7 +755,12 @@ class SearchOperations:
             )
 
             records, _, _ = await driver.execute_query(
-                query, query=fuzzy_query, limit=limit, routing_='r', **filter_params
+                query,
+                query=fuzzy_query,
+                limit=limit,
+                routing_='r',
+                **index_limit_params,
+                **filter_params,
             )
         else:
             score_order_by = _score_order_by(driver.provider, 'e')
@@ -752,6 +800,8 @@ class SearchOperations:
         fuzzy_query = fulltext_query(query, group_ids, driver)
         if fuzzy_query == '':
             return []
+
+        index_limit, index_limit_params = _neo4j_fulltext_index_limit(driver.provider)
 
         filter_params: dict[str, Any] = {}
         group_filter_query: LiteralString = ''
@@ -802,7 +852,12 @@ class SearchOperations:
             score_order_by = _score_order_by(driver.provider, 'c')
             if driver.provider == GraphProvider.NEO4J:
                 query = (
-                    get_nodes_query('community_name', '$query', provider=driver.provider)
+                    get_nodes_query(
+                        'community_name',
+                        '$query',
+                        provider=driver.provider,
+                        index_limit=index_limit,
+                    )
                     + yield_query
                     + """
             WITH c, score
@@ -834,7 +889,12 @@ class SearchOperations:
                 )
 
             records, _, _ = await driver.execute_query(
-                query, query=fuzzy_query, limit=limit, routing_='r', **filter_params
+                query,
+                query=fuzzy_query,
+                limit=limit,
+                routing_='r',
+                **index_limit_params,
+                **filter_params,
             )
 
         communities = [get_community_node_from_record(record) for record in records]

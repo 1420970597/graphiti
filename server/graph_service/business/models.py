@@ -3,10 +3,24 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from enum import StrEnum
 from math import isfinite
-from typing import Any
+from typing import Annotated, Any
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from graph_service.business.request_limits import (
+    MAX_SCENARIO_FORCE_COUNT,
+    MAX_SCENARIO_FORCES_BYTES,
+    MAX_SCENARIO_JSON_BYTES,
+    MAX_SCENARIO_JSON_DEPTH,
+    MAX_SCENARIO_JSON_NODES,
+    MAX_SCENARIO_TEXT_BYTES,
+    MAX_SCENARIO_TEXT_ENTRIES,
+    MAX_SCENARIO_TEXT_LENGTH,
+    request_limit_error,
+    validate_json_value,
+    validate_text_list,
+)
 
 
 def utc_now() -> datetime:
@@ -32,15 +46,19 @@ _TIME_KEYS = {
 }
 _START_TIME_KEYS = {'start_time', 'valid_from'}
 _END_TIME_KEYS = {'end_time', 'valid_to'}
+_TIME_PAIRS = (('start_time', 'end_time'), ('valid_from', 'valid_to'))
 
 
 def _parse_scenario_time(value: Any, field_name: str) -> datetime:
     if isinstance(value, bool):
         raise ValueError(f'{field_name} must be an ISO-8601 timestamp or a finite number')
     if isinstance(value, int | float):
-        if not isfinite(float(value)):
+        if isinstance(value, float) and not isfinite(value):
             raise ValueError(f'{field_name} must be finite')
-        return datetime.fromtimestamp(float(value), UTC)
+        try:
+            return datetime.fromtimestamp(value, UTC)
+        except (OverflowError, OSError, ValueError) as error:
+            raise ValueError(f'{field_name} is outside the supported timestamp range') from error
     if isinstance(value, str) and value.strip():
         try:
             parsed = datetime.fromisoformat(value.strip().replace('Z', '+00:00'))
@@ -56,6 +74,17 @@ def _validate_time_fields(value: dict[str, Any], context: str) -> None:
         if value[key] is None:
             raise ValueError(f'{context}.{key} cannot be null')
         parsed[key] = _parse_scenario_time(value[key], f'{context}.{key}')
+    has_complete_pair = False
+    for start_key, end_key in _TIME_PAIRS:
+        if start_key not in parsed or end_key not in parsed:
+            continue
+        has_complete_pair = True
+        if parsed[start_key] > parsed[end_key]:
+            raise ValueError(
+                f'{context} start time must not be after end time: {start_key} is after {end_key}'
+            )
+    if has_complete_pair:
+        return
     starts = [parsed[key] for key in _START_TIME_KEYS if key in parsed]
     ends = [parsed[key] for key in _END_TIME_KEYS if key in parsed]
     if starts and ends and min(starts) > max(ends):
@@ -245,6 +274,56 @@ class ScenarioTemplateCreate(ScenarioTemplateInput):
     template_id: UUID | None = None
 
 
+def _validate_scenario_template_request_limits(
+    request: ScenarioTemplateCreate,
+) -> ScenarioTemplateCreate:
+    validate_text_list(
+        request.objectives,
+        field_name='objectives',
+        max_entries=MAX_SCENARIO_TEXT_ENTRIES,
+        max_entry_length=MAX_SCENARIO_TEXT_LENGTH,
+        max_bytes=MAX_SCENARIO_TEXT_BYTES,
+    )
+    validate_text_list(
+        request.constraints,
+        field_name='constraints',
+        max_entries=MAX_SCENARIO_TEXT_ENTRIES,
+        max_entry_length=MAX_SCENARIO_TEXT_LENGTH,
+        max_bytes=MAX_SCENARIO_TEXT_BYTES,
+    )
+    if len(request.forces) > MAX_SCENARIO_FORCE_COUNT:
+        raise request_limit_error(f'forces must contain at most {MAX_SCENARIO_FORCE_COUNT} entries')
+    for index, force in enumerate(request.forces):
+        validate_json_value(
+            force,
+            field_name=f'forces[{index}]',
+            max_bytes=MAX_SCENARIO_JSON_BYTES,
+            max_depth=MAX_SCENARIO_JSON_DEPTH,
+            max_nodes=MAX_SCENARIO_JSON_NODES,
+        )
+    validate_json_value(
+        request.forces,
+        field_name='forces',
+        max_bytes=MAX_SCENARIO_FORCES_BYTES,
+        max_depth=MAX_SCENARIO_JSON_DEPTH,
+        max_nodes=MAX_SCENARIO_JSON_NODES,
+    )
+    for field_name in ('initial_situation', 'parameters'):
+        validate_json_value(
+            getattr(request, field_name),
+            field_name=field_name,
+            max_bytes=MAX_SCENARIO_JSON_BYTES,
+            max_depth=MAX_SCENARIO_JSON_DEPTH,
+            max_nodes=MAX_SCENARIO_JSON_NODES,
+        )
+    return request
+
+
+BoundedScenarioTemplateCreate = Annotated[
+    ScenarioTemplateCreate, AfterValidator(_validate_scenario_template_request_limits)
+]
+
+
 class ScenarioTemplate(ScenarioTemplateFields):
     template_id: UUID
     version: int = Field(ge=1)
@@ -298,6 +377,25 @@ class ScenarioInstanceCreate(BusinessModel):
     scenario_id: UUID | None = None
 
 
+def _validate_scenario_instance_request_limits(
+    request: ScenarioInstanceCreate,
+) -> ScenarioInstanceCreate:
+    for field_name in ('input_parameters', 'overrides'):
+        validate_json_value(
+            getattr(request, field_name),
+            field_name=field_name,
+            max_bytes=MAX_SCENARIO_JSON_BYTES,
+            max_depth=MAX_SCENARIO_JSON_DEPTH,
+            max_nodes=MAX_SCENARIO_JSON_NODES,
+        )
+    return request
+
+
+BoundedScenarioInstanceCreate = Annotated[
+    ScenarioInstanceCreate, AfterValidator(_validate_scenario_instance_request_limits)
+]
+
+
 class ScenarioSnapshot(BusinessModel):
     scenario_id: UUID
     template_id: UUID
@@ -329,11 +427,12 @@ class TaskCreate(BusinessModel):
     graph_scope: str = Field(min_length=1, max_length=200)
     idempotency_key: str | None = Field(default=None, max_length=200)
 
-
-class TaskUpdate(BusinessModel):
-    status: TaskStatus
-    progress: int = Field(ge=0, le=100)
-    error: str | None = None
+    @field_validator('idempotency_key')
+    @classmethod
+    def reject_blank_idempotency_key(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError('idempotency_key must contain 1 to 200 characters')
+        return value
 
 
 class DatasetTask(BusinessModel):

@@ -22,7 +22,7 @@ from abc import ABC, abstractmethod
 import httpx
 import openai
 from pydantic import BaseModel
-from tenacity import retry, retry_if_exception, stop_after_attempt, wait_random_exponential
+from tenacity import retry, stop_after_attempt, wait_random_exponential
 
 from ..prompts.models import Message
 from ..tracer import NoOpTracer, Tracer
@@ -58,7 +58,23 @@ def is_server_or_retry_error(exception):
     )
 
 
+def _should_retry_llm_call(retry_state: typing.Any) -> bool:
+    outcome = retry_state.outcome
+    if outcome is None or not outcome.failed:
+        return False
+    exception = outcome.exception()
+    if exception is None:
+        return False
+    if isinstance(exception, json.decoder.JSONDecodeError):
+        client = retry_state.args[0] if retry_state.args else None
+        if not getattr(client, 'retry_malformed_json', True):
+            return False
+    return is_server_or_retry_error(exception)
+
+
 class LLMClient(ABC):
+    retry_malformed_json: bool = True
+
     def __init__(self, config: LLMConfig | None):
         if config is None:
             config = LLMConfig()
@@ -100,7 +116,7 @@ class LLMClient(ABC):
     @retry(
         stop=stop_after_attempt(4),
         wait=wait_random_exponential(multiplier=10, min=5, max=120),
-        retry=retry_if_exception(is_server_or_retry_error),
+        retry=_should_retry_llm_call,
         after=lambda retry_state: logger.warning(
             f'Retrying {retry_state.fn.__name__ if retry_state.fn else "function"} after {retry_state.attempt_number} attempts...'
         )

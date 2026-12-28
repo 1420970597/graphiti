@@ -483,23 +483,33 @@ function GraphNeighborhood({ entities, relations, selectedRelationId, onSelectRe
           </p>
         </details>
       </div>
-      <aside className="graph-neighborhood-panel" aria-label="跨文档共享实体与来源文档">
+      <aside className="graph-neighborhood-panel" aria-label="图中实体与来源文档">
         <section className="graph-neighborhood-block">
           <div className="graph-neighborhood-block-heading">
-            <h3>跨文档共享节点</h3>
+            <h3>图中实体</h3>
             <Tag
               size="sm"
               variant={model.sharedNodes.length ? 'success' : 'neutral'}
-              text={`${model.sharedNodes.length} 个`}
+              text={`${model.nodes.length} 个 · 共享 ${model.sharedNodes.length} 个`}
             />
           </div>
-          {model.sharedNodes.length > 0 ? <div
+          {model.nodes.length > 0 ? <div
             className="graph-neighborhood-entity-list"
             role="group"
-            aria-label="跨文档共享实体"
+            aria-label="图中全部实体"
           >
-            {model.sharedNodes.map((node) => {
+            {model.nodes.map((node) => {
               const selected = activeEntityUuid === node.uuid
+              const sourceSummary = node.isShared
+                ? `${node.documentCount} 份文档`
+                : node.documents.length
+                  ? '单文档'
+                  : '无来源文档'
+              const sourceLabel = node.isShared
+                ? `${node.documentCount} 份文档来源`
+                : node.documents.length
+                  ? '单文档来源'
+                  : '无来源文档'
               return <Button
                 key={node.uuid}
                 type="button"
@@ -507,16 +517,18 @@ function GraphNeighborhood({ entities, relations, selectedRelationId, onSelectRe
                 size="small"
                 className={`graph-neighborhood-entity-button${selected ? ' is-selected' : ''}`}
                 aria-pressed={selected}
-                aria-label={`${node.name}，UUID ${node.uuid}，${node.documentCount} 份文档来源`}
+                aria-label={`${node.name}，UUID ${node.uuid}，${sourceLabel}`}
                 onClick={() => selectEntity(node.uuid)}
               >
                 <span className="graph-neighborhood-entity-name">{node.displayName}</span>
                 <span className="graph-neighborhood-entity-meta">
-                  {node.documentCount} 份文档 · UUID {node.shortUuid}
+                  {sourceSummary} · UUID {node.shortUuid}
                 </span>
               </Button>
             })}
-          </div> : <p className="graph-neighborhood-empty">当前检索结果中没有跨文档共享节点。</p>}
+          </div> : <p className="graph-neighborhood-empty">当前检索结果中没有实体。</p>}
+          {model.nodes.length > 0 && model.sharedNodes.length === 0
+            && <p className="graph-neighborhood-empty">当前检索结果中没有跨文档共享节点。</p>}
         </section>
         {selectedNode && <section className="graph-neighborhood-block">
           <div className="graph-neighborhood-block-heading">
@@ -524,7 +536,9 @@ function GraphNeighborhood({ entities, relations, selectedRelationId, onSelectRe
             <Tag
               size="sm"
               variant={selectedNode.isShared ? 'success' : 'neutral'}
-              text={selectedNode.isShared ? `${selectedNode.documentCount} 份文档` : '单文档'}
+              text={selectedNode.isShared
+                ? `${selectedNode.documentCount} 份文档`
+                : selectedNode.documents.length ? '单文档' : '无来源文档'}
             />
           </div>
           <p className="graph-neighborhood-uuid">UUID {selectedNode.uuid}</p>

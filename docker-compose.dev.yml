@@ -1,14 +1,21 @@
 services:
   web-dev:
-    image: node:22-alpine
+    image: node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400
     working_dir: /workspace/frontend
     volumes:
       - ./frontend:/workspace/frontend
+      # Keep npm ci's root-owned dependencies out of the host checkout. The
+      # source stays bind-mounted, so Vite HMR still sees edits.
+      - frontend_node_modules:/workspace/frontend/node_modules
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
+      # Development-only page binding for authorized hosts/networks. Any
+      # client that can reach Vite can also use its authenticated /api proxy;
+      # restrict 5173 with a host firewall or trusted network. The API's own
+      # host port stays loopback-only below.
       - "0.0.0.0:5173:5173"
-    command: ["sh", "-c", "npm install && npm run dev -- --host 0.0.0.0"]
+    command: ["sh", "-c", "npm ci && npm run dev -- --host 0.0.0.0"]
     depends_on:
       - business-api
 
@@ -39,10 +46,26 @@ services:
       NEO4J_USER: neo4j
       NEO4J_PASSWORD: testpass
       DB_BACKEND: neo4j
+    # Uvicorn must not parse X-Forwarded-For/Proto itself: the app trusts only
+    # the single X-Real-IP that the dev Vite proxy sets, and this keeps
+    # 0.0.0.0 as the container listen address.
     command:
-      ["/opt/server-venv/bin/python", "-m", "uvicorn", "graph_service.business_app:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
+      ["/opt/server-venv/bin/python", "-m", "uvicorn", "graph_service.business_app:app", "--host", "0.0.0.0", "--port", "8000", "--no-proxy-headers", "--reload"]
     ports:
       - "127.0.0.1:8010:8000"
+    depends_on:
+      neo4j:
+        # Neo4j is opt-in through the integration profile; keep non-profile
+        # app-dev/test commands valid.
+        condition: service_healthy
+        required: false
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "/opt/server-venv/bin/python", "-m", "graph_service.business.health_probe", "--url", "http://127.0.0.1:8000/readyz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
 
   business-worker:
     env_file:
@@ -75,10 +98,11 @@ services:
       - business-api
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "/opt/server-venv/bin/python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8081), timeout=3).close()"]
+      test: ["CMD", "/opt/server-venv/bin/python", "-m", "graph_service.business.health_probe", "--url", "http://127.0.0.1:8081/readyz"]
       interval: 30s
       timeout: 5s
       retries: 3
+      start_period: 20s
 
   app-dev:
     env_file:
@@ -105,7 +129,7 @@ services:
     command: ["sleep", "infinity"]
 
   neo4j:
-    image: neo4j:5.26-community
+    image: neo4j:5.26-community@sha256:1d8d184679210c332c1ce719bc6b4d17dbed03ee80c419d0c10296fe6ecf3fd5
     profiles: [integration]
     environment:
       NEO4J_AUTH: neo4j/testpass
@@ -139,7 +163,7 @@ services:
       start_period: 30s
 
   falkordb:
-    image: falkordb/falkordb:latest
+    image: falkordb/falkordb:latest@sha256:581f33b16b77e4eaf07ad5c862c470d02bd53113b06aad9b8030620e730d8977
     profiles: [integration]
     ports:
       - "127.0.0.1:6379:6379"
@@ -152,3 +176,4 @@ services:
 volumes:
   neo4j_dev_data:
   business_dev_data:
+  frontend_node_modules:

@@ -58,7 +58,7 @@ async def test_cancellation_immediately_before_complete_wins_terminal_arbitratio
     worker = _worker(queue)
     dispatch_lease_tokens = []
 
-    async def dispatch_then_cancel(job, _cancelled):
+    async def dispatch_then_cancel(job, _cancelled, _watch):
         assert job.lease_token is not None
         dispatch_lease_tokens.append(job.lease_token)
         if stage is not None:
@@ -103,7 +103,7 @@ async def test_worker_honors_bounded_retry_after_then_succeeds(tmp_path, monkeyp
     worker = _worker(queue)
     dispatch_errors = [_rate_limit_error('120'), _rate_limit_error('2.5')]
 
-    async def dispatch_with_two_rate_limits(_job, _cancelled):
+    async def dispatch_with_two_rate_limits(_job, _cancelled, _watch):
         if dispatch_errors:
             raise dispatch_errors.pop(0)
         return {'completed': True}
@@ -153,7 +153,7 @@ async def test_worker_stops_rate_limit_retries_at_max_attempts(tmp_path, monkeyp
     worker = _worker(queue)
     dispatch_attempts = 0
 
-    async def always_rate_limited(_job, _cancelled):
+    async def always_rate_limited(_job, _cancelled, _watch):
         nonlocal dispatch_attempts
         dispatch_attempts += 1
         raise _rate_limit_error('120')
@@ -383,7 +383,9 @@ def test_two_workers_share_one_generation_job_and_persist_one_result(tmp_path, m
     finish_generation = Event()
     persisted_results = []
 
-    async def dispatch_with_barrier(job: Job, cancelled: Event) -> dict[str, list[str]]:
+    async def dispatch_with_barrier(
+        job: Job, cancelled: Event, watch: object
+    ) -> dict[str, list[str]]:
         generation_started.set()
         assert finish_generation.wait(timeout=5), 'generation barrier timed out'
         persisted_results.append((str(job.job_id), 'sample-1'))

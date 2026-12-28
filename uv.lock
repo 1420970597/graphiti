@@ -1060,7 +1060,7 @@ wheels = [
 
 [[package]]
 name = "graphiti-core"
-version = "1.0.1"
+version = "1.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "certifi" },
@@ -1071,6 +1071,7 @@ dependencies = [
     { name = "posthog" },
     { name = "pydantic" },
     { name = "python-dotenv" },
+    { name = "regex" },
     { name = "tenacity" },
 ]
 
@@ -1174,6 +1175,7 @@ requires-dist = [
     { name = "pytest-xdist", marker = "extra == 'dev'", specifier = ">=3.6.1" },
     { name = "python-dotenv", specifier = ">=1.0.1" },
     { name = "redis", marker = "python_full_version >= '3.12' and extra == 'falkordblite'", specifier = "<9" },
+    { name = "regex", specifier = ">=2025.11.3,<2026" },
     { name = "relate-db", marker = "extra == 'dev'", specifier = "==1.0.1" },
     { name = "relate-db", marker = "extra == 'relate'", specifier = "==1.0.1" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.7.1" },
