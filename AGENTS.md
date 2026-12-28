@@ -1,5 +1,7 @@
 # Repository Guidelines
 
+Contributors working in this repository follow the shared guidance below. Sections marked **This fork** describe active business development on `1420970597/graphiti`. The current task supplies session-specific settings.
+
 ## Project Structure & Module Organization
 Graphiti's core library lives under `graphiti_core/`, split into domain modules such as `nodes.py`, `edges.py`, and `search/` for retrieval pipelines. The `graphiti_core/models/` directory contains per-provider query strings. Database drivers in `graphiti_core/driver/` support Neo4j, FalkorDB, and Neptune. Additional core modules include `cross_encoder/` (reranking via BGE, OpenAI, and Gemini), `telemetry/` (OpenTelemetry tracing), `namespaces/` (namespace management), and `migrations/` (database migrations). Service adapters and API glue reside in `server/graph_service/`, while the MCP integration lives in `mcp_server/` (with its own `src/`, `tests/`, `config/`, and `docker/` subdirectories). Shared assets sit in `images/` and `examples/`. Tests cover the core package via `tests/` with configuration in `conftest.py` and `pyproject.toml`. Specifications live in `spec/`, and CLA signatures are in `signatures/`. Tooling manifests live at the repo root, including `pyproject.toml`, `Makefile`, and deployment compose files.
 
@@ -14,16 +16,24 @@ Graphiti's core library lives under `graphiti_core/`, split into domain modules 
 - Start database dependencies with Compose profiles in `docker-compose.dev.yml`, not host-installed database services.
 
 ## Git Workflow
+
+### Repository-wide safeguards
+
 - Before editing, inspect `git status --short`, the current branch, and the relevant diff. Preserve existing user changes and keep unrelated work out of the task.
 - Use a task branch for new implementation work when the worktree permits it. Do not move or discard existing uncommitted changes to create a branch.
 - Make small, task-scoped commits with imperative messages after the relevant checks pass. Stage explicit paths, inspect the staged diff, and do not amend, rebase, or force-push user commits.
-- The authoritative remote is `https://github.com/1420970597/graphiti`. Verify `origin` before every fetch or push.
-- During active business development, push completed task-scoped commits to the current task branch after container checks pass. Never force-push or overwrite another contributor's commits.
+- Never force-push or overwrite another contributor's commits.
 - Run `git diff --check` and inspect `git status --short` before handing work back.
 
+### This fork
+
+- The authoritative remote is `https://github.com/1420970597/graphiti`. Verify that both the fetch and push URLs of `origin` are exactly that URL before every fetch or push.
+- During active business development, push completed task-scoped commits to the current task branch after container checks pass.
+
 ## Agent Roles and Model Selection
-- Use Codex `gpt-6.2-sol` with `reasoningEffort=xhigh` for planning, requirements and TODO tracking, architecture, task instructions, code review, and adjudicating review findings.
-- Use OpenCode Go SubQ Savant 1.4 Free (`opencode-go/subq-savant-1.4-free`) as the required default for implementation, container-based execution, and Git operations. Do not silently substitute either model. If the required model is unavailable, report the limitation before assigning or continuing implementation.
+
+Use Codex `gpt-6.2-sol` with `reasoningEffort=xhigh` for planning, requirements and TODO tracking, architecture, task instructions, code review, and adjudicating review findings. Use OpenCode Go SubQ Savant 1.4 Free (`opencode-go/subq-savant-1.4-free`) as the required default for implementation, container-based execution, and Git operations. Do not silently substitute either model. If the required model is unavailable, report the limitation before assigning or continuing implementation.
+
 - Codex directs OpenCode to implement scoped work that follows the business requirements and TODO plan. Keep issue fixes and TODO progress moving in parallel when their dependencies and shared files allow it.
 - Keep OpenCode implementation, review follow-ups, and related delegation inside the current T3 conversation as context-retaining child agents/subagents. Do not create separate T3 conversations or standalone task threads.
 - The user has authorized up to 128 child agents for project work. Delegate scoped, non-conflicting tasks and observe the active runtime's concurrency limits without treating the authorization as a requirement to use every agent.
@@ -31,11 +41,13 @@ Graphiti's core library lives under `graphiti_core/`, split into domain modules 
 - Codex reviews the exact pushed head, implementation, tests, and requirement/TODO scope. Codex sends focused corrections to the same in-conversation OpenCode work when needed.
 - After Codex review finds no blockers and required checks pass, Codex automatically merges the PR at the reviewed head. If no checks are configured, Codex records that and merges only after the applicable container checks and review pass. Never merge a moved or unreviewed head.
 
+Confirm the selected provider and model on delegated work. If the required provider or model is unavailable, report that limitation and do not claim it was used.
+
 ## Container Development and Deployment
 - Container use is mandatory for application debugging, tests, and deployment. Use `Dockerfile.dev` and `docker-compose.dev.yml` for local source-mounted development and tests.
 - Build the development image with `docker compose -f docker-compose.dev.yml build app-dev`. Run repository checks with `docker compose -f docker-compose.dev.yml run --rm app-dev make <target>`.
 - Run linters, test commands, and application processes inside containers. Host commands may manage Git and Docker, inspect logs, or edit files, but must not launch project Python services or tests directly.
-- Business web services must listen on `0.0.0.0` inside their containers and Compose page mappings must use an explicit `0.0.0.0:HOST:CONTAINER` binding so users can inspect the pages from the host or an authorized network.
+- For this fork's business topology, listen on `0.0.0.0` inside web containers and use explicit host-interface mappings: `0.0.0.0:HOST:CONTAINER` for development pages and `${BUSINESS_WEB_BIND:-0.0.0.0}:HOST:CONTAINER` for the production business web UI (`.env.business.example` sets `BUSINESS_WEB_BIND=127.0.0.1` for loopback-only access behind a same-host TLS proxy). Limit access through the host firewall or equivalent network policy. Vite on port 5173 also proxies login and authenticated `/api` requests despite the API's separate loopback port. For deployments behind a reverse proxy, terminate HTTPS and restrict allowed sources at that proxy. See [business deployment](spec/business_deployment.md) for the development and production network constraints.
 - Run deployment builds from the checked-out source with Docker/Compose. Every business service must have an explicit image build, health check, configuration/secrets contract, and persistent storage declarations where needed.
 - Keep development and production Compose configurations separate. Do not deploy development bind mounts, test credentials, debug tools, or the reference server's unauthenticated routes to production.
 - The B/S business application does not include `mcp_server` in its runtime or deployment topology. Keep this independent Graphiti reference integration isolated unless product requirements explicitly add an MCP client workflow.
