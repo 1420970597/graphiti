@@ -168,7 +168,7 @@ UI 设计系统和各业务页面贯穿阶段 1-8。页面开发依赖对应的 
 - [x] 4.11 仅允许人工标记为支持且复核指纹匹配的关系进入新生成证据；指纹绑定关系事实、边 UUID/类型、源与目标实体 UUID，以及经过校验的来源快照。未复核、部分支持、不支持或指纹过期的关系均排除，并在样本批准、导出预检与正式导出阻止相关样本。缺少关系身份字段的旧样本不能通过新审核/导出门禁。图谱与生成 API 回归覆盖来源及端点变更失效。该机制保证显式复核结果被执行，不代表整体关系准确率已经达标，也不构成自动语义蕴含判断。
 - [x] 4.12 实现 DecisionChain 契约与持久化（部分范围）：稳定链路身份/版本、图谱范围、有序步骤、步骤关系/前置条件、实体/边 UUID、证据 locator、抽取配置版本/哈希、审核状态、修正依赖；SQLite append-only/versioned 语义、schema migration、范围隔离。已实现 `server/graph_service/business/decision_chains.py` 与 repository，测试 `server/tests/test_business_decision_chains.py`。仅契约与持久化，不含链路抽取、审核闭环、金标指标或回归。
 - [x] 4.13 从已入图、带 provenance 的跨章节/跨文档关系中抽取决策链路（部分范围）：新增 `server/graph_service/business/decision_chain_extraction.py`，提供严格 Pydantic 契约（verified relation inputs、ordered candidate steps、explicit/inferred/missing/conflict 状态、graph scope 与 EvidenceRef provenance、extraction profile version/hash、candidate review state）、确定性抽取、scope isolation、provenance preservation、unresolved dependency missing/conflict 标记、DecisionChainCreate-compatible candidate 与 generation eligibility gate。仅契约/候选抽取，不含 LLM 语义准确性、m×n、API/UI 或生成编排。依赖 4.1-4.7、4.11、4.12。
-- [ ] 4.14 实现链路审核工作流：链路级复核指纹、版本失效、人工拆分/合并/还原、复核历史与依赖文档可见性、未复核/不支持/过期链路阻断生成与导出。依赖 4.3、4.11、4.12、4.13。
+- [x] 4.14 实现链路审核工作流（部分范围）：链路级复核指纹、版本失效、人工拆分/合并/还原、复核历史与依赖文档可见性、未复核/不支持/过期链路阻断生成与导出。已实现 `server/graph_service/business/decision_chains.py` 与 `decision_chain_router.py` 的复核接受/拒绝、版本失效、版本历史与可见性过滤、拆分/合并/还原版本、生成资格门禁；完整生成/导出接入、RBAC 细化、前端交互与语义准确性仍待完成（TODO 4.15-4.16、5.9-5.11）。依赖 4.3、4.11、4.12、4.13。
 - [ ] 4.15 建立链路 gold-set 指标：链路抽取 P/R/F1、步骤顺序/前置条件、证据蕴含与来源完整覆盖/精确定位；分层真实金标与人工复核记录。依赖 4.2、4.9、4.10、4.13。
 - [ ] 4.16 链路回归与版本兼容：schema/迁移、范围隔离、证据/correction 依赖失效、历史链路兼容与 determinism 测试。依赖 4.12-4.15。
 

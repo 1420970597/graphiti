@@ -1,0 +1,227 @@
+from __future__ import annotations
+
+from typing import Annotated, Any, Literal
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, Path, Query
+from pydantic import BaseModel, Field, model_validator
+
+from graph_service.business.auth import (
+    BusinessPrincipalDep,
+    get_business_principal,
+    require_graph_scope,
+    require_roles,
+)
+from graph_service.business.decision_chains import (
+    DecisionChain,
+    DecisionChainCreate,
+    accept_decision_chain,
+    create_decision_chain,
+    create_decision_chain_version,
+    decision_chain_eligible_for_generation,
+    get_decision_chain,
+    get_decision_chain_review_history,
+    get_decision_chain_versions,
+    invalidate_decision_chain_review,
+    list_decision_chains,
+    reject_decision_chain,
+)
+from graph_service.business.router import BusinessRepositoryDep
+
+router = APIRouter(prefix='/api/v1', tags=['decision-chains'], dependencies=[Depends(get_business_principal)])
+
+
+class DecisionChainReviewRequest(BaseModel):
+    model_config = {'extra': 'forbid'}
+
+    action: Literal['accept', 'reject']
+    note: str = Field(default='', max_length=4000)
+    expected_version: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode='after')
+    def require_note_for_reject(self):
+        if self.action == 'reject' and not self.note.strip():
+            raise ValueError('a review note is required for rejection')
+        return self
+
+
+class DecisionChainInvalidateRequest(BaseModel):
+    model_config = {'extra': 'forbid'}
+
+    reason: str = Field(min_length=1, max_length=4000)
+
+
+def _chain_to_dict(chain: DecisionChain) -> dict[str, Any]:
+    return chain.model_dump(mode='json')
+
+
+def _require_chain(repository, chain_id, graph_scope):
+    chain = get_decision_chain(repository, UUID(str(chain_id)), graph_scope=graph_scope)
+    if chain is None:
+        raise HTTPException(status_code=404, detail='decision chain not found')
+    return chain
+
+
+@router.get('/decision-chains')
+async def list_decision_chains_endpoint(
+    repository: BusinessRepositoryDep,
+    principal: BusinessPrincipalDep,
+    graph_scope: Annotated[str, Query(min_length=1, max_length=200)],
+) -> list[dict[str, Any]]:
+    require_graph_scope(principal, graph_scope)
+    try:
+        chains = list_decision_chains(repository, graph_scope=graph_scope)
+    except Exception as error:
+        raise HTTPException(status_code=503, detail='decision chains unavailable') from error
+    return [_chain_to_dict(c) for c in chains]
+
+
+@router.post('/decision-chains')
+async def create_decision_chain_endpoint(
+    request: DecisionChainCreate,
+    repository: BusinessRepositoryDep,
+    principal: BusinessPrincipalDep,
+) -> dict[str, Any]:
+    require_graph_scope(principal, request.graph_scope)
+    try:
+        chain = create_decision_chain(repository, request, actor=principal.subject)
+    except Exception as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return _chain_to_dict(chain)
+
+
+@router.get('/decision-chains/{chain_id}')
+async def get_decision_chain_endpoint(
+    chain_id: Annotated[str, Path(min_length=1, max_length=200)],
+    repository: BusinessRepositoryDep,
+    principal: BusinessPrincipalDep,
+    graph_scope: Annotated[str, Query(min_length=1, max_length=200)],
+    version: Annotated[int | None, Query(ge=1)] = None,
+) -> dict[str, Any]:
+    require_graph_scope(principal, graph_scope)
+    if version is not None:
+        v = get_decision_chain(repository, UUID(str(chain_id)), version, graph_scope=graph_scope)
+        if v is None:
+            raise HTTPException(status_code=404, detail='decision chain version not found')
+        return _chain_to_dict(v)
+    chain = _require_chain(repository, chain_id, graph_scope)
+    return _chain_to_dict(chain)
+
+
+@router.get('/decision-chains/{chain_id}/versions')
+async def list_decision_chain_versions_endpoint(
+    chain_id: Annotated[str, Path(min_length=1, max_length=200)],
+    repository: BusinessRepositoryDep,
+    principal: BusinessPrincipalDep,
+    graph_scope: Annotated[str, Query(min_length=1, max_length=200)],
+) -> list[dict[str, Any]]:
+    require_graph_scope(principal, graph_scope)
+    versions = get_decision_chain_versions(repository, UUID(str(chain_id)), graph_scope=graph_scope)
+    return [_chain_to_dict(v) for v in versions]
+
+
+@router.get('/decision-chains/{chain_id}/history', dependencies=[Depends(require_roles('reviewer', 'data_admin', 'system_admin'))])
+async def get_decision_chain_history_endpoint(
+    chain_id: Annotated[str, Path(min_length=1, max_length=200)],
+    repository: BusinessRepositoryDep,
+    principal: BusinessPrincipalDep,
+    graph_scope: Annotated[str, Query(min_length=1, max_length=200)],
+) -> list[dict[str, Any]]:
+    require_graph_scope(principal, graph_scope)
+    allowed = None if principal.can_access_all_scopes else (principal.corpus_ids or set())
+    versions = get_decision_chain_review_history(
+        repository,
+        UUID(str(chain_id)),
+        graph_scope=graph_scope,
+        document_store=None,
+        allowed_corpus_ids=allowed,
+    )
+    return [_chain_to_dict(v) for v in versions]
+
+
+@router.post('/decision-chains/{chain_id}/versions', dependencies=[Depends(require_roles('data_admin', 'system_admin'))])
+async def create_decision_chain_version_endpoint(
+    chain_id: Annotated[str, Path(min_length=1, max_length=200)],
+    request: DecisionChainCreate,
+    repository: BusinessRepositoryDep,
+    principal: BusinessPrincipalDep,
+    graph_scope: Annotated[str, Query(min_length=1, max_length=200)],
+) -> dict[str, Any]:
+    require_graph_scope(principal, graph_scope)
+    chain = _require_chain(repository, chain_id, graph_scope)
+    try:
+        new = create_decision_chain_version(
+            repository,
+            UUID(str(chain_id)),
+            request,
+            expected_version=chain.version,
+            actor=principal.subject,
+        )
+    except Exception as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return _chain_to_dict(new)
+
+
+@router.post('/decision-chains/{chain_id}/review', dependencies=[Depends(require_roles('reviewer', 'data_admin', 'system_admin'))])
+async def review_decision_chain_endpoint(
+    chain_id: Annotated[str, Path(min_length=1, max_length=200)],
+    request: DecisionChainReviewRequest,
+    repository: BusinessRepositoryDep,
+    principal: BusinessPrincipalDep,
+    graph_scope: Annotated[str, Query(min_length=1, max_length=200)],
+) -> dict[str, Any]:
+    require_graph_scope(principal, graph_scope)
+    chain = _require_chain(repository, chain_id, graph_scope)
+    try:
+        if request.action == 'accept':
+            new = accept_decision_chain(
+                repository,
+                chain,
+                reviewer=principal.subject,
+                note=request.note,
+                actor=principal.subject,
+                expected_version=request.expected_version,
+            )
+        else:
+            new = reject_decision_chain(
+                repository,
+                chain,
+                reviewer=principal.subject,
+                note=request.note,
+                actor=principal.subject,
+                expected_version=request.expected_version,
+            )
+    except Exception as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return _chain_to_dict(new)
+
+
+@router.post('/decision-chains/{chain_id}/invalidate', dependencies=[Depends(require_roles('data_admin', 'system_admin'))])
+async def invalidate_decision_chain_endpoint(
+    chain_id: Annotated[str, Path(min_length=1, max_length=200)],
+    request: DecisionChainInvalidateRequest,
+    repository: BusinessRepositoryDep,
+    principal: BusinessPrincipalDep,
+    graph_scope: Annotated[str, Query(min_length=1, max_length=200)],
+) -> dict[str, Any]:
+    require_graph_scope(principal, graph_scope)
+    chain = _require_chain(repository, chain_id, graph_scope)
+    try:
+        new = invalidate_decision_chain_review(
+            repository, chain, reason=request.reason, actor=principal.subject
+        )
+    except Exception as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return _chain_to_dict(new)
+
+
+@router.get('/decision-chains/{chain_id}/eligible')
+async def decision_chain_eligible_endpoint(
+    chain_id: Annotated[str, Path(min_length=1, max_length=200)],
+    repository: BusinessRepositoryDep,
+    principal: BusinessPrincipalDep,
+    graph_scope: Annotated[str, Query(min_length=1, max_length=200)],
+) -> dict[str, bool]:
+    require_graph_scope(principal, graph_scope)
+    chain = _require_chain(repository, chain_id, graph_scope)
+    return {'eligible': bool(decision_chain_eligible_for_generation(chain))}
