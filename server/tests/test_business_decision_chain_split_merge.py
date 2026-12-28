@@ -9,6 +9,7 @@ from graph_service.business.decision_chains import (
     DecisionChainStatus,
     DecisionChainVersionConflictError,
     create_decision_chain,
+    create_decision_chain_version,
     get_decision_chain,
     list_decision_chains,
     merge_decision_chain,
@@ -125,5 +126,78 @@ def test_merge_duplicate_step_ids_and_self_merge(tmp_path):
             merge_decision_chain(
                 repository, primary, other_chain=primary, actor='tester', expected_version=primary.version
             )
+    finally:
+        repository.close()
+
+
+def test_merge_preserves_prerequisites_with_unsorted_step_arrays(tmp_path):
+    repository = BusinessRepository(str(tmp_path / 'business.db'))
+    try:
+        primary = create_decision_chain(
+            repository,
+            _chain(
+                [
+                    {'step_id': 'p2', 'order_index': 1, 'title': 'Primary later', 'prerequisite_step_ids': ['p1']},
+                    {'step_id': 'p1', 'order_index': 0, 'title': 'Primary first'},
+                ],
+                title='Primary',
+            ),
+            actor='tester',
+        )
+        other = create_decision_chain(
+            repository,
+            _chain(
+                [
+                    {'step_id': 'o2', 'order_index': 1, 'title': 'Other later', 'prerequisite_step_ids': ['o1']},
+                    {'step_id': 'o1', 'order_index': 0, 'title': 'Other first'},
+                ],
+                title='Other',
+            ),
+            actor='tester',
+        )
+        from graph_service.business.decision_chains import DecisionChainStepRelation
+
+        primary_rel = DecisionChainStepRelation(source_step_id='p1', target_step_id='p2', relation_type='prerequisite')
+        other_rel = DecisionChainStepRelation(source_step_id='o1', target_step_id='o2', relation_type='prerequisite')
+        # Attach relations via version edit is not needed; recreate chains with relations by updating payload.
+        primary_v = create_decision_chain_version(
+            repository,
+            primary.chain_id,
+            DecisionChainCreate.model_validate(
+                {
+                    **primary.model_dump(exclude={'chain_id', 'version', 'created_at', 'updated_at'}),
+                    'step_relations': [primary_rel.model_dump(mode='json')],
+                }
+            ),
+            expected_version=primary.version,
+            actor='tester',
+        )
+        other_v = create_decision_chain_version(
+            repository,
+            other.chain_id,
+            DecisionChainCreate.model_validate(
+                {
+                    **other.model_dump(exclude={'chain_id', 'version', 'created_at', 'updated_at'}),
+                    'step_relations': [other_rel.model_dump(mode='json')],
+                }
+            ),
+            expected_version=other.version,
+            actor='tester',
+        )
+        merged = merge_decision_chain(
+            repository, primary_v, other_chain=other_v, actor='tester', expected_version=primary_v.version
+        )
+        ids = [s.step_id for s in merged.steps]
+        assert 'p1' in ids and 'p2' in ids
+        assert 'o1' in ids and 'o2' in ids
+        # p2 prerequisite p1 retained
+        p2 = next(s for s in merged.steps if s.step_id == 'p2')
+        assert 'p1' in p2.prerequisite_step_ids
+        o2 = next(s for s in merged.steps if s.step_id == 'o2')
+        assert 'o1' in o2.prerequisite_step_ids
+        # relations retained
+        rel_keys = {(r.source_step_id, r.target_step_id, r.relation_type) for r in merged.step_relations}
+        assert ('p1', 'p2', 'prerequisite') in rel_keys
+        assert ('o1', 'o2', 'prerequisite') in rel_keys
     finally:
         repository.close()

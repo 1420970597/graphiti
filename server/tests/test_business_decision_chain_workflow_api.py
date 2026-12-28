@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
-from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
@@ -15,13 +14,40 @@ from test_business_graph_correction_api import (
 )
 
 from graph_service.business.auth import BusinessRole, get_business_principal
-from graph_service.business.decision_chains import DecisionChainCreate, create_decision_chain, decision_chain_evidence_fingerprint
+from graph_service.business.decision_chains import (
+    DecisionChainCreate,
+    decision_chain_evidence_fingerprint,
+)
 from graph_service.business.documents_router import get_document_store
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.router import get_business_repository
 from graph_service.business_app import app
 
 RESTRICTED_CORPUS = 'restricted-books'
+
+
+def _decision_body_with_steps(graph_scope: str = GRAPH_SCOPE, document_id: str = 'doc-1'):
+    body = _decision_body(graph_scope=graph_scope, document_id=document_id)
+    body['steps'] = [
+        {
+            'step_id': 's1',
+            'order_index': 0,
+            'title': 'Step one',
+            'entity_uuids': ['entity-1'],
+            'edge_uuids': ['edge-1'],
+            'evidence': body['evidence'],
+        },
+        {
+            'step_id': 's2',
+            'order_index': 1,
+            'title': 'Step two',
+            'entity_uuids': ['entity-1'],
+            'edge_uuids': ['edge-1'],
+            'evidence': body['evidence'],
+            'prerequisite_step_ids': ['s1'],
+        },
+    ]
+    return body
 
 
 @pytest.fixture
@@ -65,7 +91,6 @@ async def test_create_rejects_accepted_forgery(client: AsyncClient, repository: 
     document, _ = make_source_fixture('doc-1', f'{CORPUS_ID}:doc-1:0', 'text')
     configure_api(edges=[], episodes=[], documents=[document], roles={BusinessRole.DATA_ADMIN})
     payload = _decision_body()
-    from graph_service.business.decision_chains import DecisionChainCreate
     dc = DecisionChainCreate.model_validate(payload)
     payload['status'] = 'accepted'
     payload['reviewer'] = 'attacker'
@@ -87,7 +112,6 @@ async def test_history_hides_restricted_document_versions(client: AsyncClient, r
     created = await client.post('/api/v1/decision-chains', json=payload, params={'graph_scope': GRAPH_SCOPE})
     assert created.status_code == 200, created.text
     chain_id = created.json()['chain_id']
-    version = created.json()['version']
 
     set_principal({BusinessRole.REVIEWER}, subject='limited', graph_scopes={GRAPH_SCOPE}, corpus_ids={CORPUS_ID})
     history = await client.get(f'/api/v1/decision-chains/{chain_id}/history', params={'graph_scope': GRAPH_SCOPE})
@@ -98,3 +122,317 @@ async def test_history_hides_restricted_document_versions(client: AsyncClient, r
     history2 = await client.get(f'/api/v1/decision-chains/{chain_id}/history', params={'graph_scope': GRAPH_SCOPE})
     assert history2.status_code == 200
     assert len(history2.json()) >= 1
+
+
+@pytest.mark.asyncio
+async def test_decision_chain_role_gates(client: AsyncClient, repository: BusinessRepository):
+    document, _ = make_source_fixture('doc-1', f'{CORPUS_ID}:doc-1:0', 'text')
+    configure_api(edges=[], episodes=[], documents=[document], roles={BusinessRole.DATA_ADMIN})
+    body = _decision_body_with_steps()
+    created = await client.post('/api/v1/decision-chains', json=body, params={'graph_scope': GRAPH_SCOPE})
+    assert created.status_code == 200, created.text
+    chain_id = created.json()['chain_id']
+    version = created.json()['version']
+
+    # reviewer cannot split
+    set_principal({BusinessRole.REVIEWER}, subject='reviewer-1', graph_scopes={GRAPH_SCOPE}, corpus_ids={CORPUS_ID})
+    split_resp = await client.post(
+        f'/api/v1/decision-chains/{chain_id}/split',
+        json={'step_id': 's2', 'reason': 'split', 'expected_version': version},
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert split_resp.status_code == 403
+
+    # reviewer can review
+    review_resp = await client.post(
+        f'/api/v1/decision-chains/{chain_id}/review',
+        json={'action': 'accept', 'note': 'ok', 'expected_version': version},
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert review_resp.status_code == 200, review_resp.text
+
+
+@pytest.mark.asyncio
+async def test_decision_chain_graph_scope_denial(client: AsyncClient, repository: BusinessRepository):
+    document, _ = make_source_fixture('doc-1', f'{CORPUS_ID}:doc-1:0', 'text')
+    configure_api(edges=[], episodes=[], documents=[document], roles={BusinessRole.DATA_ADMIN})
+    body = _decision_body()
+    created = await client.post('/api/v1/decision-chains', json=body, params={'graph_scope': GRAPH_SCOPE})
+    assert created.status_code == 200, created.text
+    chain_id = created.json()['chain_id']
+
+    set_principal({BusinessRole.REVIEWER}, subject='reviewer-2', graph_scopes={'other-scope'}, corpus_ids={CORPUS_ID})
+    get_resp = await client.get(
+        f'/api/v1/decision-chains/{chain_id}', params={'graph_scope': GRAPH_SCOPE}
+    )
+    assert get_resp.status_code == 403
+
+    mutation_resp = await client.post(
+        f'/api/v1/decision-chains/{chain_id}/review',
+        json={'action': 'accept', 'note': 'ok', 'expected_version': 1},
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert mutation_resp.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_decision_chain_stale_conflict_no_persist(client: AsyncClient, repository: BusinessRepository):
+    document, _ = make_source_fixture('doc-1', f'{CORPUS_ID}:doc-1:0', 'text')
+    configure_api(edges=[], episodes=[], documents=[document], roles={BusinessRole.DATA_ADMIN})
+    body = _decision_body()
+    created = await client.post('/api/v1/decision-chains', json=body, params={'graph_scope': GRAPH_SCOPE})
+    assert created.status_code == 200, created.text
+    chain_id = created.json()['chain_id']
+    version = created.json()['version']
+
+    # stale expected_version on review
+    set_principal({BusinessRole.REVIEWER}, subject='reviewer-1', graph_scopes={GRAPH_SCOPE}, corpus_ids={CORPUS_ID})
+    stale = await client.post(
+        f'/api/v1/decision-chains/{chain_id}/review',
+        json={'action': 'reject', 'note': 'bad', 'expected_version': version + 5},
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert stale.status_code == 409
+
+    # versions count unchanged
+    versions = await client.get(
+        f'/api/v1/decision-chains/{chain_id}/versions', params={'graph_scope': GRAPH_SCOPE}
+    )
+    assert versions.status_code == 200
+    assert len(versions.json()) == 1
+
+
+@pytest.mark.asyncio
+async def test_decision_chain_hidden_evidence_mutation_paths(client: AsyncClient, repository: BusinessRepository):
+    public_doc, _ = make_source_fixture('doc-public', f'{CORPUS_ID}:doc-public:0', 'public text')
+    restricted_doc, _ = make_source_fixture(
+        'doc-restricted', f'{RESTRICTED_CORPUS}:doc-restricted:0', 'restricted text', corpus_id=RESTRICTED_CORPUS
+    )
+    configure_api(edges=[], episodes=[], documents=[public_doc, restricted_doc], roles={BusinessRole.DATA_ADMIN})
+    # create chain referencing restricted doc
+    payload = _decision_body(document_id='doc-restricted')
+    payload['steps'] = [
+        {
+            'step_id': 's1',
+            'order_index': 0,
+            'title': 'Step',
+            'entity_uuids': ['entity-1'],
+            'edge_uuids': ['edge-1'],
+            'evidence': payload['evidence'],
+        }
+    ]
+    created = await client.post('/api/v1/decision-chains', json=payload, params={'graph_scope': GRAPH_SCOPE})
+    assert created.status_code == 200, created.text
+    chain_id = created.json()['chain_id']
+    version = created.json()['version']
+
+    # limited user cannot see -> 404 on mutations
+    set_principal({BusinessRole.REVIEWER}, subject='limited', graph_scopes={GRAPH_SCOPE}, corpus_ids={CORPUS_ID})
+    review_resp = await client.post(
+        f'/api/v1/decision-chains/{chain_id}/review',
+        json={'action': 'accept', 'note': 'ok', 'expected_version': version},
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert review_resp.status_code == 404
+
+    # Ensure no new version persisted
+    set_principal({BusinessRole.DATA_ADMIN}, subject='admin-full', graph_scopes={GRAPH_SCOPE}, corpus_ids={CORPUS_ID, RESTRICTED_CORPUS})
+    versions_after = await client.get(
+        f'/api/v1/decision-chains/{chain_id}/versions', params={'graph_scope': GRAPH_SCOPE}
+    )
+    assert versions_after.status_code == 200
+    assert len(versions_after.json()) == 1
+
+
+@pytest.mark.asyncio
+async def test_decision_chain_review_split_merge_restore_success(client: AsyncClient, repository: BusinessRepository):
+    document, _ = make_source_fixture('doc-1', f'{CORPUS_ID}:doc-1:0', 'text')
+    configure_api(edges=[], episodes=[], documents=[document], roles={BusinessRole.DATA_ADMIN})
+    body = _decision_body_with_steps()
+    created = await client.post('/api/v1/decision-chains', json=body, params={'graph_scope': GRAPH_SCOPE})
+    assert created.status_code == 200, created.text
+    chain_id = created.json()['chain_id']
+    version = created.json()['version']
+
+    # review accept
+    set_principal({BusinessRole.REVIEWER}, subject='reviewer-1', graph_scopes={GRAPH_SCOPE}, corpus_ids={CORPUS_ID})
+    review_resp = await client.post(
+        f'/api/v1/decision-chains/{chain_id}/review',
+        json={'action': 'accept', 'note': 'ok', 'expected_version': version},
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert review_resp.status_code == 200, review_resp.text
+    version = review_resp.json()['version']
+
+    # split
+    set_principal({BusinessRole.DATA_ADMIN}, subject='admin-1', graph_scopes={GRAPH_SCOPE}, corpus_ids={CORPUS_ID})
+    split_resp = await client.post(
+        f'/api/v1/decision-chains/{chain_id}/split',
+        json={'step_id': 's2', 'reason': 'split', 'expected_version': version},
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert split_resp.status_code == 200, split_resp.text
+    assert isinstance(split_resp.json(), list)
+    primary = split_resp.json()[0]
+    split_chain = split_resp.json()[1]
+    primary_id = primary['chain_id']
+    primary_version = primary['version']
+
+    # merge back
+    merge_resp = await client.post(
+        f'/api/v1/decision-chains/{primary_id}/merge',
+        json={
+            'other_chain_id': split_chain['chain_id'],
+            'reason': 'merge',
+            'expected_version': primary_version,
+        },
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert merge_resp.status_code == 200, merge_resp.text
+    merged_version = merge_resp.json()['version']
+
+    # restore to previous version
+    restore_resp = await client.post(
+        f'/api/v1/decision-chains/{primary_id}/restore',
+        json={'target_version': 1, 'reason': 'restore', 'expected_version': merged_version},
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert restore_resp.status_code == 200, restore_resp.text
+
+
+@pytest.mark.asyncio
+async def test_create_restricted_evidence_rejected_no_persist(client: AsyncClient, repository: BusinessRepository):
+    public_doc, _ = make_source_fixture('doc-public', f'{CORPUS_ID}:doc-public:0', 'public text')
+    restricted_doc, _ = make_source_fixture(
+        'doc-restricted', f'{RESTRICTED_CORPUS}:doc-restricted:0', 'restricted text', corpus_id=RESTRICTED_CORPUS
+    )
+    configure_api(edges=[], episodes=[], documents=[public_doc, restricted_doc], roles={BusinessRole.DATA_ADMIN})
+    baseline = await client.get('/api/v1/decision-chains', params={'graph_scope': GRAPH_SCOPE})
+    assert baseline.status_code == 200
+    baseline_count = len(baseline.json())
+
+    set_principal({BusinessRole.REVIEWER}, subject='limited', graph_scopes={GRAPH_SCOPE}, corpus_ids={CORPUS_ID})
+    payload = _decision_body(document_id='doc-restricted')
+    resp = await client.post('/api/v1/decision-chains', json=payload, params={'graph_scope': GRAPH_SCOPE})
+    assert resp.status_code == 404
+
+    set_principal({BusinessRole.DATA_ADMIN}, subject='admin-full', graph_scopes={GRAPH_SCOPE}, corpus_ids={CORPUS_ID, RESTRICTED_CORPUS})
+    after = await client.get('/api/v1/decision-chains', params={'graph_scope': GRAPH_SCOPE})
+    assert after.status_code == 200
+    assert len(after.json()) == baseline_count
+
+
+@pytest.mark.asyncio
+async def test_version_edit_restricted_evidence_rejected_no_persist(client: AsyncClient, repository: BusinessRepository):
+    public_doc, _ = make_source_fixture('doc-public', f'{CORPUS_ID}:doc-public:0', 'public text')
+    restricted_doc, _ = make_source_fixture(
+        'doc-restricted', f'{RESTRICTED_CORPUS}:doc-restricted:0', 'restricted text', corpus_id=RESTRICTED_CORPUS
+    )
+    configure_api(edges=[], episodes=[], documents=[public_doc, restricted_doc], roles={BusinessRole.DATA_ADMIN})
+    payload = _decision_body(document_id='doc-public')
+    created = await client.post('/api/v1/decision-chains', json=payload, params={'graph_scope': GRAPH_SCOPE})
+    assert created.status_code == 200, created.text
+    chain_id = created.json()['chain_id']
+    version = created.json()['version']
+
+    versions_before = await client.get(f'/api/v1/decision-chains/{chain_id}/versions', params={'graph_scope': GRAPH_SCOPE})
+    assert versions_before.status_code == 200
+    count_before = len(versions_before.json())
+
+    set_principal({BusinessRole.REVIEWER}, subject='limited', graph_scopes={GRAPH_SCOPE}, corpus_ids={CORPUS_ID})
+    restricted_payload = _decision_body(document_id='doc-restricted')
+    resp = await client.post(
+        f'/api/v1/decision-chains/{chain_id}/versions',
+        json=restricted_payload,
+        params={'graph_scope': GRAPH_SCOPE, 'expected_version': version},
+    )
+    assert resp.status_code == 404
+
+    set_principal({BusinessRole.DATA_ADMIN}, subject='admin-full', graph_scopes={GRAPH_SCOPE}, corpus_ids={CORPUS_ID, RESTRICTED_CORPUS})
+    versions_after = await client.get(f'/api/v1/decision-chains/{chain_id}/versions', params={'graph_scope': GRAPH_SCOPE})
+    assert versions_after.status_code == 200
+    assert len(versions_after.json()) == count_before
+
+
+@pytest.mark.asyncio
+async def test_restore_hidden_historical_version_returns_404_no_persist(client: AsyncClient, repository: BusinessRepository):
+    public_doc, _ = make_source_fixture('doc-public', f'{CORPUS_ID}:doc-public:0', 'public text')
+    restricted_doc, _ = make_source_fixture(
+        'doc-restricted', f'{RESTRICTED_CORPUS}:doc-restricted:0', 'restricted text', corpus_id=RESTRICTED_CORPUS
+    )
+    configure_api(edges=[], episodes=[], documents=[public_doc, restricted_doc], roles={BusinessRole.DATA_ADMIN})
+    restricted_payload = _decision_body(document_id='doc-restricted')
+    created = await client.post('/api/v1/decision-chains', json=restricted_payload, params={'graph_scope': GRAPH_SCOPE})
+    assert created.status_code == 200, created.text
+    chain_id = created.json()['chain_id']
+    version_one = created.json()['version']
+
+    public_payload = _decision_body(document_id='doc-public')
+    public_payload['title'] = 'v2'
+    version_two_resp = await client.post(
+        f'/api/v1/decision-chains/{chain_id}/versions',
+        json=public_payload,
+        params={'graph_scope': GRAPH_SCOPE, 'expected_version': version_one},
+    )
+    assert version_two_resp.status_code == 200, version_two_resp.text
+    version_two = version_two_resp.json()['version']
+
+    versions_before = await client.get(f'/api/v1/decision-chains/{chain_id}/versions', params={'graph_scope': GRAPH_SCOPE})
+    assert versions_before.status_code == 200
+    count_before = len(versions_before.json())
+
+    set_principal({BusinessRole.REVIEWER}, subject='limited', graph_scopes={GRAPH_SCOPE}, corpus_ids={CORPUS_ID})
+    resp = await client.post(
+        f'/api/v1/decision-chains/{chain_id}/restore',
+        json={'target_version': 1, 'reason': 'restore', 'expected_version': version_two},
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert resp.status_code == 404
+
+    set_principal({BusinessRole.DATA_ADMIN}, subject='admin-full', graph_scopes={GRAPH_SCOPE}, corpus_ids={CORPUS_ID, RESTRICTED_CORPUS})
+    versions_after = await client.get(f'/api/v1/decision-chains/{chain_id}/versions', params={'graph_scope': GRAPH_SCOPE})
+    assert versions_after.status_code == 200
+    assert len(versions_after.json()) == count_before
+
+
+@pytest.mark.asyncio
+async def test_versions_missing_expected_version_validation(client: AsyncClient, repository: BusinessRepository):
+    document, _ = make_source_fixture('doc-1', f'{CORPUS_ID}:doc-1:0', 'text')
+    configure_api(edges=[], episodes=[], documents=[document], roles={BusinessRole.DATA_ADMIN})
+    body = _decision_body(document_id='doc-1')
+    created = await client.post('/api/v1/decision-chains', json=body, params={'graph_scope': GRAPH_SCOPE})
+    assert created.status_code == 200, created.text
+    chain_id = created.json()['chain_id']
+
+    resp = await client.post(
+        f'/api/v1/decision-chains/{chain_id}/versions',
+        json=body,
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert resp.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_stale_version_edit_conflicts_no_persist(client: AsyncClient, repository: BusinessRepository):
+    document, _ = make_source_fixture('doc-1', f'{CORPUS_ID}:doc-1:0', 'text')
+    configure_api(edges=[], episodes=[], documents=[document], roles={BusinessRole.DATA_ADMIN})
+    body = _decision_body(document_id='doc-1')
+    created = await client.post('/api/v1/decision-chains', json=body, params={'graph_scope': GRAPH_SCOPE})
+    assert created.status_code == 200, created.text
+    chain_id = created.json()['chain_id']
+    version = created.json()['version']
+
+    versions_before = await client.get(f'/api/v1/decision-chains/{chain_id}/versions', params={'graph_scope': GRAPH_SCOPE})
+    assert versions_before.status_code == 200
+    count_before = len(versions_before.json())
+
+    resp = await client.post(
+        f'/api/v1/decision-chains/{chain_id}/versions',
+        json=body,
+        params={'graph_scope': GRAPH_SCOPE, 'expected_version': version + 5},
+    )
+    assert resp.status_code == 409
+
+    versions_after = await client.get(f'/api/v1/decision-chains/{chain_id}/versions', params={'graph_scope': GRAPH_SCOPE})
+    assert versions_after.status_code == 200
+    assert len(versions_after.json()) == count_before
