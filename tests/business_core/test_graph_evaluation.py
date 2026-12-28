@@ -30,12 +30,15 @@ from business_core.graph_evaluation import (
     GraphGoldSet,
     RelationTriple,
     RetrievalCase,
+    chain_gold_set_sha256,
     evaluate_chain_gold_set,
     evaluate_graph,
     evaluate_graph_gold_set,
     graph_evaluation_report_to_dict,
     graph_gold_set_sha256,
+    load_chain_gold_set,
     load_graph_gold_set,
+    save_chain_gold_set,
     save_graph_gold_set,
 )
 
@@ -2793,6 +2796,76 @@ def _chain_gold_set(
 
 
 def test_chain_evaluation_namespaces_repeated_ids_by_example() -> None:
+    step_b = GoldChainStepAnnotation(
+        step_id='step-1',
+        order_index=0,
+        evidence=(_locator(),),
+        prerequisite_step_ids=(),
+    )
+    chain_b = GoldChainAnnotation(
+        chain_id='chain-1',
+        title='Chain',
+        steps=(step_b,),
+        evidence=(_locator(),),
+    )
+    gold_set = ChainGoldSet(
+        dataset_id='unit-chain-gold-set',
+        revision=1,
+        title='Synthetic chain-evaluation fixture',
+        annotation_protocol_version='protocol-1',
+        status='draft',
+        created_at=datetime(2026, 1, 1, tzinfo=UTC),
+        graph_scope='test-scope',
+        source_documents=(_chain_source_document(),),
+        examples=(
+            ChainGoldExample(
+                example_id='example-a',
+                split='test',
+                modality='pdf_text',
+                scope='single_chunk',
+                document_ids=('doc-a',),
+                chains=(),
+            ),
+            ChainGoldExample(
+                example_id='example-b',
+                split='test',
+                modality='pdf_text',
+                scope='single_chunk',
+                document_ids=('doc-a',),
+                chains=(chain_b,),
+            ),
+        ),
+    )
+
+    prediction_a = ChainExamplePrediction(
+        chains=(
+            ChainPrediction(
+                chain_id='chain-1',
+                steps=(
+                    ChainStepPrediction(
+                        step_id='step-1',
+                        order_index=0,
+                        evidence=(_locator(),),
+                    ),
+                ),
+                evidence=(_locator(),),
+            ),
+        )
+    )
+
+    report = evaluate_chain_gold_set(
+        gold_set,
+        predictions_by_example={'example-a': prediction_a},
+    )
+
+    assert report.metrics.chains.true_positive == 0
+    assert report.metrics.steps.true_positive == 0
+    assert report.metrics.prerequisites.true_positive == 0
+    assert report.metrics.chain_evidence_locators.hits == 0
+    assert report.metrics.step_evidence_locators.hits == 0
+
+
+def test_chain_evaluation_repeated_ids_within_examples_with_correct_predictions() -> None:
     gold_set = _chain_gold_set(example_ids=('example-a', 'example-b'))
     prediction = ChainExamplePrediction(
         chains=(
@@ -3035,3 +3108,25 @@ def test_chain_gold_set_rejects_forward_prerequisite_relation() -> None:
                 ),
             ),
         )
+
+
+def test_chain_gold_set_round_trip_hash_and_reviewed_gate(tmp_path: Path) -> None:
+    gold_set = _chain_gold_set().model_copy(
+        update={
+            'status': 'reviewed',
+            'reviewed_at': datetime(2026, 1, 2, tzinfo=UTC),
+            'reviewed_by': ('test-reviewer',),
+        }
+    )
+    path = tmp_path / 'unit-chain-gold-set-v1.json'
+    digest = save_chain_gold_set(path, gold_set)
+    loaded = load_chain_gold_set(path, require_reviewed=True)
+    assert loaded == gold_set
+    assert digest == chain_gold_set_sha256(loaded)
+    with pytest.raises(FileExistsError, match='new revision'):
+        save_chain_gold_set(path, gold_set)
+
+    draft_path = tmp_path / 'draft-chain-gold-set.json'
+    save_chain_gold_set(draft_path, _chain_gold_set())
+    with pytest.raises(ValueError, match='manually reviewed'):
+        load_chain_gold_set(draft_path, require_reviewed=True)
