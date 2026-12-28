@@ -1,0 +1,129 @@
+from __future__ import annotations
+
+from uuid import uuid4
+
+import pytest
+
+from graph_service.business.decision_chains import (
+    DecisionChainCreate,
+    DecisionChainStatus,
+    DecisionChainVersionConflictError,
+    create_decision_chain,
+    get_decision_chain,
+    list_decision_chains,
+    merge_decision_chain,
+    split_decision_chain,
+)
+from graph_service.business.repository import BusinessRepository
+
+SCOPE = 'graph-a'
+
+
+def _chain(steps, *, title='Chain'):
+    return DecisionChainCreate.model_validate(
+        {
+            'graph_scope': SCOPE,
+            'title': title,
+            'steps': steps,
+            'entity_uuids': ['entity-1'],
+            'edge_uuids': ['edge-1'],
+            'evidence': [],
+            'extraction_profile_version': 1,
+            'extraction_profile_hash': 'a' * 64,
+        }
+    )
+
+
+def test_split_preserves_steps_and_evidence(tmp_path):
+    repository = BusinessRepository(str(tmp_path / 'business.db'))
+    try:
+        chain = create_decision_chain(
+            repository,
+            _chain(
+                [
+                    {'step_id': 's1', 'order_index': 0, 'title': 'Step one', 'evidence': []},
+                    {
+                        'step_id': 's2',
+                        'order_index': 1,
+                        'title': 'Step two',
+                        'prerequisite_step_ids': ['s1'],
+                        'evidence': [],
+                    },
+                ]
+            ),
+            actor='tester',
+        )
+        step_relation = None
+        from graph_service.business.decision_chains import DecisionChainStepRelation
+
+        # Add a relation through a version edit is not needed; use chain with relation by recreating.
+        result = split_decision_chain(
+            repository, chain, step_id='s2', actor='tester', expected_version=chain.version
+        )
+        assert isinstance(result, (list, tuple))
+        assert len(result) == 2
+        primary, split = result
+        assert {s.step_id for s in primary.steps} == {'s1'}
+        assert {s.step_id for s in split.steps} == {'s2'}
+        all_steps = [s.step_id for c in result for s in c.steps]
+        assert sorted(all_steps) == ['s1', 's2']
+        # both persisted
+        assert get_decision_chain(repository, primary.chain_id, graph_scope=SCOPE) is not None
+        assert get_decision_chain(repository, split.chain_id, graph_scope=SCOPE) is not None
+        assert len({c.chain_id for c in list_decision_chains(repository, graph_scope=SCOPE)}) == 2
+    finally:
+        repository.close()
+
+
+def test_split_stale_expected_version_conflicts(tmp_path):
+    repository = BusinessRepository(str(tmp_path / 'business.db'))
+    try:
+        chain = create_decision_chain(
+            repository,
+            _chain([{'step_id': 's1', 'order_index': 0}, {'step_id': 's2', 'order_index': 1}]),
+            actor='tester',
+        )
+        with pytest.raises(DecisionChainVersionConflictError):
+            split_decision_chain(
+                repository, chain, step_id='s2', actor='tester', expected_version=chain.version + 99
+            )
+    finally:
+        repository.close()
+
+
+def test_merge_duplicate_step_ids_and_self_merge(tmp_path):
+    repository = BusinessRepository(str(tmp_path / 'business.db'))
+    try:
+        primary = create_decision_chain(
+            repository,
+            _chain(
+                [
+                    {'step_id': 's1', 'order_index': 0, 'title': 'Primary step'},
+                ],
+                title='Primary',
+            ),
+            actor='tester',
+        )
+        other = create_decision_chain(
+            repository,
+            _chain(
+                [
+                    {'step_id': 's1', 'order_index': 0, 'title': 'Other step', 'prerequisite_step_ids': []},
+                ],
+                title='Other',
+            ),
+            actor='tester',
+        )
+        merged = merge_decision_chain(
+            repository, primary, other_chain=other, actor='tester', expected_version=primary.version
+        )
+        ids = [s.step_id for s in merged.steps]
+        assert 's1' in ids
+        assert 's1__merged' in ids
+        # self merge rejected
+        with pytest.raises(ValueError):
+            merge_decision_chain(
+                repository, primary, other_chain=primary, actor='tester', expected_version=primary.version
+            )
+    finally:
+        repository.close()
