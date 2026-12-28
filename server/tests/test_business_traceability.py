@@ -68,7 +68,7 @@ def test_traceability_matrix_has_unique_existing_references() -> None:
     matrix = traceability.load_matrix(ROOT / 'spec/business_requirements_traceability.json')
 
     assert traceability.validate_matrix(matrix, ROOT) == []
-    assert len(matrix['requirements']) == 29
+    assert len(matrix['requirements']) == 37
     report = traceability.render_markdown(matrix)
     assert '| ID | 类型 | 需求 | 状态 | API | 页面 | 数据契约/模型 | 测试 | 差距 |' in report
     assert report == (ROOT / 'spec/business_requirements_traceability.md').read_text(

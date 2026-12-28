@@ -242,6 +242,10 @@ UI 设计系统和各业务页面贯穿阶段 1-8。页面开发依赖对应的 
 LLaMA-Factory 读取器夹具现以保留的生成阶段参数承载混合标量与哨兵，并以未列入白名单的元数据键校验丢弃行为，规范夹具回读断言在常规无框架门禁中运行。
 - [ ] 8.12 测试空集、超大批次、中文编码、单轮样本边界、think 开关、拒绝样本过滤及证据字段策略。已新增多种 schema/元数据/来源声明/思考脱敏与 DPO 元数据校验用例，并补充导出边界回归：空 approved 选择预览为 0 且正式导出 422 无归档；仅 approved 计入精确/超限批次（超限 413）与工作集/产物 64 MiB 上限，产物字节按 UTF-8 字节而非字符计量；六种格式保留中文/emoji 原文且未转义、ShareGPT 仅一轮 human/gpt 并拒绝多轮对话与额外字段；六种格式 think 开/关不泄漏；draft、needs_review、rejected 不进入导出；空证据、无定位证据、空白 source_id、空白 provenance 字段及空白生成阶段 provenance 在预检报告无效且正式导出 422（共享 `validate_sample` 先拒绝，避免落到最终产物校验 500）。见 `server/tests/test_business_export_boundaries.py`、`server/tests/test_business_export_bounds.py`、`tests/business_core/test_datasets.py` 与 [文档与图谱验证](document_graph_validation.md)。仍为合成夹具，正式规模/真实大批次验收未完成。
 
+- [ ] 8.13 实现版本化 schema 扩展与向后兼容读取器：为 Alpaca/ShareGPT/GRPO Parquet/DPO 及 LLaMA-Factory SFT/DPO 包装增加多轮/工具/澄清 schema 的版本化扩展与历史产物读取器，保持既有 `alpaca.single-turn.v4`、`sharegpt.single-turn.v4`、`grpo.parquet.v8`、`dpo.preference.v5` 与 LLaMA-Factory v2 包的向后兼容（FR-17、AC-11、TODO 6.9-6.13）。
+- [ ] 8.14 实现多轮/工具/澄清导出校验：覆盖多轮消息顺序、角色、工具调用配对、响应来源、澄清开关关闭时无额外 user 回合，以及多轮 schema 的生成与导出 reader 校验（FR-17、AC-17、AC-18、规格 11.1）。
+- [ ] 8.15 在 GRPO 导出中增加 per-completion reward 字段：每个有效 reward 关联同一问题的候选 completion、rubric 版本与教师评分 provenance，无效评分不得默认为零 reward（FR-18、AC-19、TODO 7.9-7.11、规格 11.1）。
+
 **阶段完成条件**：四种内置格式及 LLaMA-Factory SFT/DPO 包装通过指定工具的读取验证；首期样本为单轮；样本、证据和评分配对完整；manifest 可独立说明数据来源与处理版本。
 
 ## 13. 阶段 9：端到端验收、性能与发布
@@ -250,7 +254,7 @@ LLaMA-Factory 读取器夹具现以保留的生成阶段参数承载混合标量
 
 - [ ] 9.1 建立端到端黄金路径：登记 PDF → OCR/解析 → 图谱入库 → 场景实例化 → 覆盖问题 → think/答案 → 审核 → 评分/偏好 → 导出。当前真实书籍节选曾分项完成入图/检索/生成/教师评分/审核/四种格式导出，另有旧书入图和扫描 PDF 视觉/分块记录，但没有单次覆盖全流程（完整 OCR/解析、审核批准、保留策略与正式交付）的端到端验收；详见 [文档与图谱验证](document_graph_validation.md)。
 - [ ] 9.2 构造可公开测试的样例书籍片段、扫描页、图表样例和场景数据，不在提示模板中复制评测集或客户数据。当前真实 PDF 仅在本地且被 gitignore，合成测试/金标契约不能替代公开可分享样例；需按需求建立脱敏/公开样例并保持提示模板不含具体评测行内容。现已新增完全原创、纯虚构的民用天文台/博物馆公开样例包 `examples/business_public_fixtures`：两段共享同一批虚构实体的可选文本 PDF 段落、带真实表格线的表格页、带标签的图表页、由同一作者源渲染并转写的纯栅格单页扫描，以及独立的场景模板/实例请求和被拒绝的悬空引用请求。离线确定性构建器复用 PyMuPDF（无新依赖），以固定 PDF 元数据和稳定身份把产物及含来源声明、源值摘要和字节摘要的 manifest 写入被忽略的 `output/business_public_fixtures`；重复构建逐字节一致，因此不签入二进制 PDF。验收测试 `server/tests/test_business_public_fixtures.py` 经现有解析/渲染/来源块/分块入口核验：栅格页没有可选文本和字体，未做 OCR 时保持 `pending`/`unresolved` 且不产生来源块或分块；受控的仅测试响应以真实渲染 PNG 的摘要和同源转写为约束，并核对页/表格行定位、实际 SHA-256 摘要、页面→来源块→分块的阶段模型归因及同构建可复现；场景请求经现有 server DTO 校验，悬空的 force 引用被拒绝；同时断言提示模板不含样例虚构事实。开发容器内可重复命令：`cd server && PYTHONPATH=/workspace:/workspace/server /opt/server-venv/bin/python -m pytest tests/test_business_public_fixtures.py -q`（隔离网络、关闭遥测，9 passed，无模型/图谱调用）。该样例仅为合成输入，不是真实书籍的公开可分享样例，也不代表 OCR、模型质量、业务批准或发布验收，本项仍保持未完成。
-- [ ] 9.3 验证需求规格全部验收标准并产出逐项结果，不通过项有明确 issue 和阻塞标记。追踪矩阵已建立并随实现更新（[需求追踪矩阵](business_requirements_traceability.md)），29 项需求仍多为 partial，正式逐项验收和业务签字未完成。
+- [ ] 9.3 验证需求规格全部验收标准并产出逐项结果，不通过项有明确 issue 和阻塞标记。追踪矩阵已建立并随实现更新（[需求追踪矩阵](business_requirements_traceability.md)），37 项需求仍多为 partial，正式逐项验收和业务签字未完成。
 - [ ] 9.4 运行来源完整性、越权查询、历史快照变更和未审核样本导出的负向测试。现有单元/API 回归覆盖来源/指纹/修订依赖、RBAC/范围、快照不可变、仅 approved 导出和禁用来源等拒绝路径，但尚未在目标环境与完整业务流程中形成正式负向验收报告。
 - [ ] 9.5 测量文件大小/页数、OCR 吞吐、Graphiti 摄取吞吐、LLM token、并发、任务恢复和导出耗时。已有 10 本 PDF 初次文本层统计（2795 页/1867 待视觉页等）和局部真实任务，但非性能基线；尚无正式吞吐、token、并发、恢复或大导出测量。
 - [ ] 9.6 执行应用与 Graphiti API 的负载、故障注入、数据库恢复、队列重放和外部 LLM 限流测试。已有队列有界重试/租约围栏/并发冷启动回归和隔离 Neo4j 实库排序验证，但未做生产级负载或故障注入。2026-12-23 新增隔离 SQLite 停写快照/恢复到空目录、过期生成租约重放与终态对账演练（`scripts/business_recovery_drill.py`、`server/tests/test_business_recovery_drill.py`；新进程禁止模型与网络，源目录逐字节校验不变），仍非生产级负载或故障注入，Neo4j 配对恢复与外部 LLM 限流未演练。
@@ -276,7 +280,7 @@ LLaMA-Factory 读取器夹具现以保留的生成阶段参数承载混合标量
 - [ ] 10.5 实现可追溯的质量报告和趋势视图，记录评测配置、样本范围及算法版本。
 - [ ] 10.6 根据评测结果决定是否阻断导出、要求补充审核或仅生成警示。
 
-**未来阶段完成条件**：指标、阈值和样本抽样方法经业务评审；多轮生成可被审核并由目标训练框架读取；质量报告可复现且不会替代必要的人工审批。
+**未来阶段完成条件**：指标、阈值和样本抽样方法经业务评审；质量报告可复现且不会替代必要的人工审批。多轮生成的审核与目标训练框架读取属于阶段 6/8，不在此阶段验收。
 
 ## 15. 横向质量门禁
 

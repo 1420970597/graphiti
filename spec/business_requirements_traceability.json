@@ -778,7 +778,7 @@
     {
       "id": "AC-11",
       "type": "acceptance",
-      "title": "首期仅导出单轮样本",
+      "title": "单轮样本导出与多轮/工具/澄清支持",
       "status": "partial",
       "implementation": [
         "business_core/datasets.py",
@@ -793,7 +793,7 @@
         "server/tests/test_business_export_boundaries.py",
         "tests/business_core/test_datasets.py"
       ],
-      "gaps": "单轮样本已支持导出（AC-11 原口径）；多轮/工具交互/澄清回合 schema、生成与导出 reader 支持尚未实现（TODO 6.9-6.13）。"
+      "gaps": "单轮样本导出已实现；多轮/工具交互/澄清回合 schema、生成与导出 reader 支持规划中，尚未实现（TODO 6.9-6.13）。"
     },
     {
       "id": "AC-12",
