@@ -2175,7 +2175,7 @@ def chunk_source_blocks(
             None
         )
         for sequence, (section, parts, overlap, budget) in enumerate(groups):
-            prefix = section_prefix(section)
+            prefix = section_prefix(_common_section_path([locator for _, locator in parts]))
             overlap_text = ''
             overlap_locators: list[SourceLocator] = []
             core_body = body(parts)

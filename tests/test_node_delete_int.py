@@ -106,7 +106,7 @@ async def test_node_namespace_batch_deletes(
         await operations.save(graph_driver, other)
 
     delete = getattr(namespace, delete_method)
-    args = (group_id,) if delete_method == 'delete_by_group_id' else ([target.uuid],)
+    args = (group_id,) if delete_method == 'delete_by_group_id' else ([target.uuid], group_id)
     if use_tx:
         async with graph_driver.transaction() as tx:
             await delete(*args, tx=tx)

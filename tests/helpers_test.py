@@ -95,7 +95,10 @@ async def graph_driver(request):
         yield graph_driver  # provide driver to the test
     finally:
         # always called, even if the test fails or raises
-        # await clean_up(graph_driver)
+        await clear_data(graph_driver, [group_id, group_id_2])
+        if graph_driver.provider == GraphProvider.FALKORDB:
+            for group in (group_id, group_id_2):
+                await clear_data(graph_driver.clone(database=group), [group_id, group_id_2])
         await graph_driver.close()
 
 
