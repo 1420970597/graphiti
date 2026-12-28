@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field, model_validator
 
 from graph_service.business.auth import (
     BusinessPrincipalDep,
+    BusinessRole,
     get_business_principal,
     require_graph_scope,
     require_roles,
@@ -22,7 +23,6 @@ from graph_service.business.decision_chains import (
     decision_chain_eligible_for_generation,
     get_decision_chain,
     get_decision_chain_review_history,
-    get_decision_chain_versions,
     get_decision_chain_versions,
     invalidate_decision_chain_review,
     list_decision_chains,
@@ -241,7 +241,7 @@ async def get_decision_chain_history_endpoint(
     return [_chain_to_dict(v) for v in visible]
 
 
-@router.post('/decision-chains/{chain_id}/versions', dependencies=[Depends(require_roles('data_admin', 'system_admin'))])
+@router.post('/decision-chains/{chain_id}/versions')
 async def create_decision_chain_version_endpoint(
     chain_id: Annotated[str, Path(min_length=1, max_length=200)],
     request: DecisionChainCreate,
@@ -261,6 +261,8 @@ async def create_decision_chain_version_endpoint(
         allowed_corpus_ids=allowed,
     ):
         raise HTTPException(status_code=404, detail='decision chain not found')
+    if not principal.roles.intersection({BusinessRole.DATA_ADMIN, BusinessRole.SYSTEM_ADMIN}):
+        raise HTTPException(status_code=403, detail='insufficient business role')
     try:
         new = create_decision_chain_version(
             repository,
@@ -404,7 +406,7 @@ async def merge_decision_chain_endpoint(
     return _chain_to_dict(new)
 
 
-@router.post('/decision-chains/{chain_id}/restore', dependencies=[Depends(require_roles('data_admin', 'system_admin'))])
+@router.post('/decision-chains/{chain_id}/restore')
 async def restore_decision_chain_endpoint(
     chain_id: Annotated[str, Path(min_length=1, max_length=200)],
     request: DecisionChainRestoreRequest,
@@ -430,6 +432,8 @@ async def restore_decision_chain_endpoint(
         )
     if target is None or not _chain_visible(target, document_store, principal, graph_scope):
         raise HTTPException(status_code=404, detail='decision chain not found')
+    if not principal.roles.intersection({BusinessRole.DATA_ADMIN, BusinessRole.SYSTEM_ADMIN}):
+        raise HTTPException(status_code=403, detail='insufficient business role')
     try:
         new = restore_decision_chain(
             repository,
