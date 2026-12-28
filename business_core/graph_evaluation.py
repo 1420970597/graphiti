@@ -1893,3 +1893,609 @@ def _retrieval_metrics(cases: Sequence[RetrievalCase], cutoffs: Sequence[int]) -
             sum(reciprocal_ranks) / scored_query_count if scored_query_count else None
         ),
     )
+
+
+# ---------------------------------------------------------------------------
+# Decision-chain gold sets
+# ---------------------------------------------------------------------------
+
+
+class GoldChainStepRelation(BaseModel):
+    model_config = ConfigDict(frozen=True, extra='forbid')
+
+    source_step_id: str = Field(min_length=1, max_length=200)
+    target_step_id: str = Field(min_length=1, max_length=200)
+    relation_type: str = Field(default='prerequisite', min_length=1, max_length=100)
+    required: bool = True
+
+
+class GoldChainStepAnnotation(BaseModel):
+    model_config = ConfigDict(frozen=True, extra='forbid')
+
+    step_id: str = Field(min_length=1, max_length=200)
+    order_index: int = Field(ge=0)
+    title: str = Field(default='', max_length=500)
+    description: str = Field(default='', max_length=4000)
+    prerequisite_step_ids: tuple[str, ...] = ()
+    evidence: tuple[EvidenceLocator, ...] = Field(min_length=1)
+    support_status: Literal['supported', 'partially_supported', 'unsupported', 'unreviewed'] = (
+        'unreviewed'
+    )
+    entailment_status: Literal['supported', 'partially_supported', 'unsupported', 'unreviewed'] = (
+        'unreviewed'
+    )
+
+
+class GoldChainAnnotation(BaseModel):
+    model_config = ConfigDict(frozen=True, extra='forbid')
+
+    chain_id: str = Field(min_length=1, max_length=200)
+    title: str = Field(min_length=1, max_length=500)
+    description: str = Field(default='', max_length=4000)
+    steps: tuple[GoldChainStepAnnotation, ...] = Field(min_length=1)
+    step_relations: tuple[GoldChainStepRelation, ...] = ()
+    evidence: tuple[EvidenceLocator, ...] = ()
+    support_status: Literal['supported', 'partially_supported', 'unsupported', 'unreviewed'] = (
+        'unreviewed'
+    )
+    entailment_status: Literal['supported', 'partially_supported', 'unsupported', 'unreviewed'] = (
+        'unreviewed'
+    )
+
+
+class ChainGoldExample(BaseModel):
+    model_config = ConfigDict(frozen=True, extra='forbid')
+
+    example_id: str = Field(min_length=1, max_length=200)
+    split: str = Field(pattern=r'^[a-z][a-z0-9_-]{0,31}$')
+    modality: str = Field(pattern=r'^[a-z][a-z0-9_-]{0,31}$')
+    scope: str = Field(pattern=r'^[a-z][a-z0-9_-]{0,31}$')
+    annotation_completeness: Literal['targeted', 'exhaustive'] = 'targeted'
+    document_ids: tuple[str, ...] = Field(min_length=1)
+    chains: tuple[GoldChainAnnotation, ...] = ()
+
+
+class ChainGoldSet(BaseModel):
+    """Reviewed labels for ordered decision chains pinned to a graph corpus snapshot."""
+
+    model_config = ConfigDict(frozen=True, extra='forbid')
+
+    format: str = Field(default='graphiti-chain-gold-set', pattern=r'^graphiti-chain-gold-set$')
+    schema_version: Literal[1] = 1
+    dataset_id: str = Field(min_length=1, max_length=200)
+    revision: int = Field(ge=1)
+    title: str = Field(min_length=1, max_length=500)
+    annotation_protocol_version: str = Field(min_length=1, max_length=100)
+    status: Literal['draft', 'reviewed']
+    created_at: datetime
+    reviewed_at: datetime | None = None
+    reviewed_by: tuple[str, ...] = ()
+    graph_scope: str = Field(min_length=1, max_length=200)
+    graph_snapshot_id: str | None = Field(default=None, max_length=300)
+    source_documents: tuple[GoldSourceDocument, ...] = Field(min_length=1)
+    examples: tuple[ChainGoldExample, ...] = Field(min_length=1)
+
+    @model_validator(mode='after')
+    def validate_annotations(self) -> ChainGoldSet:
+        if self.created_at.tzinfo is None or (
+            self.reviewed_at is not None and self.reviewed_at.tzinfo is None
+        ):
+            raise ValueError('gold set timestamps must include a timezone')
+        if self.status == 'reviewed' and (self.reviewed_at is None or not self.reviewed_by):
+            raise ValueError('reviewed gold sets require reviewed_at and reviewed_by')
+        if self.status == 'draft' and (self.reviewed_at is not None or self.reviewed_by):
+            raise ValueError('draft gold sets cannot have review metadata')
+        if self.reviewed_at is not None and self.reviewed_at < self.created_at:
+            raise ValueError('reviewed_at cannot precede created_at')
+        if self.status == 'reviewed' and not any(example.chains for example in self.examples):
+            raise ValueError('reviewed gold sets require at least one chain annotation')
+        documents = {document.document_id: document for document in self.source_documents}
+        if len(documents) != len(self.source_documents):
+            raise ValueError('source document ids must be unique')
+        examples = {example.example_id: example for example in self.examples}
+        if len(examples) != len(self.examples):
+            raise ValueError('example ids must be unique')
+
+        for example in self.examples:
+            if len(set(example.document_ids)) != len(example.document_ids):
+                raise ValueError(f'document ids must be unique in example {example.example_id}')
+            if any(document_id not in documents for document_id in example.document_ids):
+                raise ValueError(f'example {example.example_id} references an unknown document')
+            allowed_hashes = {
+                documents[document_id].file_sha256 for document_id in example.document_ids
+            }
+            chain_ids: set[str] = set()
+            for chain in example.chains:
+                if chain.chain_id in chain_ids:
+                    raise ValueError(f'chain ids must be unique in example {example.example_id}')
+                chain_ids.add(chain.chain_id)
+                step_ids = {step.step_id for step in chain.steps}
+                if len(step_ids) != len(chain.steps):
+                    raise ValueError(f'step ids must be unique in chain {chain.chain_id}')
+                order_indices = [step.order_index for step in chain.steps]
+                if len(set(order_indices)) != len(order_indices):
+                    raise ValueError(
+                        f'step order_index values must be unique in chain {chain.chain_id}'
+                    )
+                for step in chain.steps:
+                    if any(locator.file_sha256 not in allowed_hashes for locator in step.evidence):
+                        raise ValueError(
+                            f'step {step.step_id} evidence must reference a document listed by its example'
+                        )
+                    unknown = [item for item in step.prerequisite_step_ids if item not in step_ids]
+                    if unknown:
+                        raise ValueError(
+                            f'step {step.step_id} references unknown prerequisite step ids: '
+                            + ', '.join(sorted(set(unknown)))
+                        )
+                    if any(
+                        step.order_index
+                        <= next(s.order_index for s in chain.steps if s.step_id == item)
+                        for item in step.prerequisite_step_ids
+                    ):
+                        raise ValueError('chain prerequisites must precede dependent steps')
+                for relation in chain.step_relations:
+                    if (
+                        relation.source_step_id not in step_ids
+                        or relation.target_step_id not in step_ids
+                    ):
+                        raise ValueError(
+                            f'chain {chain.chain_id} step relation references an unknown step'
+                        )
+                for locator in chain.evidence:
+                    if locator.file_sha256 not in allowed_hashes:
+                        raise ValueError(
+                            f'chain {chain.chain_id} evidence must reference a document listed by its example'
+                        )
+        return self
+
+
+@dataclass(frozen=True, slots=True)
+class ChainStepPrediction:
+    step_id: str
+    order_index: int = 0
+    title: str = ''
+    prerequisite_step_ids: tuple[str, ...] = ()
+    evidence: tuple[EvidenceLocator, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ChainStepRelationPrediction:
+    source_step_id: str
+    target_step_id: str
+    relation_type: str = 'prerequisite'
+    required: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class ChainPrediction:
+    chain_id: str
+    title: str = ''
+    steps: tuple[ChainStepPrediction, ...] = ()
+    step_relations: tuple[ChainStepRelationPrediction, ...] = ()
+    evidence: tuple[EvidenceLocator, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ChainExamplePrediction:
+    chains: tuple[ChainPrediction, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ChainOrderMetrics:
+    evaluated_chains: int
+    correct_order_chains: int
+    order_accuracy: float | None
+
+
+@dataclass(frozen=True, slots=True)
+class ChainEvaluationReport:
+    chains: ClassificationMetrics
+    steps: ClassificationMetrics
+    order: ChainOrderMetrics
+    prerequisites: ClassificationMetrics
+    chain_evidence_locators: LocatorHitMetrics
+    chain_evidence_locator_sources: SourceLocatorMetrics
+    step_evidence_locators: LocatorHitMetrics
+    step_evidence_locator_sources: SourceLocatorMetrics
+
+    @property
+    def evidence_locators(self) -> LocatorHitMetrics:
+        return self.step_evidence_locators
+
+    @property
+    def evidence_locator_sources(self) -> SourceLocatorMetrics:
+        return self.step_evidence_locator_sources
+
+
+@dataclass(frozen=True, slots=True)
+class VersionedChainEvaluationReport:
+    dataset_id: str
+    revision: int
+    gold_set_sha256: str
+    split: str | None
+    modality: str | None
+    scope: str | None
+    example_count: int
+    chain_count: int
+    step_count: int
+    metrics: ChainEvaluationReport
+
+
+def chain_gold_set_sha256(gold_set: ChainGoldSet) -> str:
+    canonical = json.dumps(
+        gold_set.model_dump(mode='json'),
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(',', ':'),
+    )
+    return hashlib.sha256(canonical.encode('utf-8')).hexdigest()
+
+
+def save_chain_gold_set(path: str | Path, gold_set: ChainGoldSet) -> str:
+    target = Path(path)
+    payload = (
+        json.dumps(
+            gold_set.model_dump(mode='json'),
+            ensure_ascii=False,
+            sort_keys=True,
+            indent=2,
+        )
+        + '\n'
+    ).encode('utf-8')
+    if len(payload) > MAX_GRAPH_GOLD_SET_BYTES:
+        raise ValueError(_gold_set_size_limit_message())
+    temporary_path: str | None = None
+    try:
+        file_descriptor, temporary_path = tempfile.mkstemp(
+            prefix=f'.{target.name}.', suffix='.tmp', dir=target.parent
+        )
+        with os.fdopen(file_descriptor, 'wb') as temporary_file:
+            temporary_file.write(payload)
+            temporary_file.flush()
+            os.fsync(temporary_file.fileno())
+        os.link(temporary_path, target)
+        return chain_gold_set_sha256(gold_set)
+    except FileExistsError as error:
+        raise FileExistsError(
+            f'gold set already exists at {target}; save a new revision to a new path'
+        ) from error
+    finally:
+        if temporary_path is not None:
+            Path(temporary_path).unlink(missing_ok=True)
+
+
+def load_chain_gold_set(path: str | Path, *, require_reviewed: bool = False) -> ChainGoldSet:
+    source = Path(path)
+    size_limit_message = _gold_set_size_limit_message()
+    if source.stat().st_size > MAX_GRAPH_GOLD_SET_BYTES:
+        raise ValueError(size_limit_message)
+    with source.open('rb') as file:
+        content = file.read(MAX_GRAPH_GOLD_SET_BYTES + 1)
+    if len(content) > MAX_GRAPH_GOLD_SET_BYTES:
+        raise ValueError(size_limit_message)
+    gold_set = ChainGoldSet.model_validate_json(content.decode('utf-8'))
+    if require_reviewed and gold_set.status != 'reviewed':
+        raise ValueError('evaluation requires a manually reviewed gold set')
+    return gold_set
+
+
+def _chain_step_key(chain_key: str, step_id: str) -> tuple[str, str]:
+    return (chain_key, step_id)
+
+
+def _normalize_predicted_step_relations(
+    prediction: ChainPrediction,
+) -> list[tuple[str, str]]:
+    result: list[tuple[str, str]] = []
+    for item in prediction.step_relations:
+        if isinstance(item, (tuple, list)):
+            if len(item) >= 2:
+                result.append((str(item[0]), str(item[1])))
+        else:
+            source = getattr(item, 'source_step_id', None)
+            target = getattr(item, 'target_step_id', None)
+            if source is not None and target is not None:
+                result.append((str(source), str(target)))
+    return result
+
+
+def evaluate_chain_gold_set(
+    gold_set: ChainGoldSet,
+    *,
+    predictions_by_example: Mapping[str, ChainExamplePrediction],
+    split: str | None = None,
+    modality: str | None = None,
+    scope: str | None = None,
+) -> VersionedChainEvaluationReport:
+    selected_examples = [
+        example
+        for example in gold_set.examples
+        if (split is None or example.split == split)
+        and (modality is None or example.modality == modality)
+        and (scope is None or example.scope == scope)
+    ]
+
+    gold_chain_keys: list[str] = []
+    gold_step_keys: list[tuple[str, str]] = []
+    gold_prereq_pairs: list[tuple[str, str, str]] = []
+    gold_chain_evidence: list[list[EvidenceLocator]] = []
+    gold_step_evidence: list[list[EvidenceLocator]] = []
+
+    predicted_chain_keys: list[str] = []
+    predicted_step_keys: list[tuple[str, str]] = []
+    predicted_prereq_pairs: list[tuple[str, str, str]] = []
+    predicted_chain_evidence: list[list[EvidenceLocator]] = []
+    predicted_step_evidence: list[list[EvidenceLocator]] = []
+
+    correct_order_chains = 0
+    evaluated_chains_for_order = 0
+
+    for example in selected_examples:
+        prediction = predictions_by_example.get(example.example_id, ChainExamplePrediction())
+        # gold
+        ex_gold_chain_keys: list[str] = []
+        for chain in example.chains:
+            ex_gold_chain_keys.append(chain.chain_id)
+            gold_chain_keys.append(chain.chain_id)
+            gold_chain_evidence.append(list(chain.evidence))
+            for step in chain.steps:
+                gold_step_keys.append((chain.chain_id, step.step_id))
+                gold_step_evidence.append(list(step.evidence))
+            for step in chain.steps:
+                for prereq in step.prerequisite_step_ids:
+                    gold_prereq_pairs.append((chain.chain_id, prereq, step.step_id))
+            for relation in chain.step_relations:
+                if relation.relation_type == 'prerequisite':
+                    gold_prereq_pairs.append(
+                        (chain.chain_id, relation.source_step_id, relation.target_step_id)
+                    )
+        # predicted
+        ex_pred_chain_keys: list[str] = []
+        for chain in prediction.chains:
+            ex_pred_chain_keys.append(chain.chain_id)
+            predicted_chain_keys.append(chain.chain_id)
+            predicted_chain_evidence.append(list(chain.evidence))
+            for step in chain.steps:
+                predicted_step_keys.append((chain.chain_id, step.step_id))
+                predicted_step_evidence.append(list(step.evidence))
+            for step in chain.steps:
+                for prereq in step.prerequisite_step_ids:
+                    predicted_prereq_pairs.append((chain.chain_id, prereq, step.step_id))
+            for source, target in _normalize_predicted_step_relations(chain):
+                predicted_prereq_pairs.append((chain.chain_id, source, target))
+        # order correctness for matched chains
+        gold_chains_by_id = {chain.chain_id: chain for chain in example.chains}
+        pred_chains_by_id = {chain.chain_id: chain for chain in prediction.chains}
+        for chain_id, gold_chain in gold_chains_by_id.items():
+            if chain_id not in pred_chains_by_id:
+                continue
+            pred_chain = pred_chains_by_id[chain_id]
+            evaluated_chains_for_order += 1
+            gold_order = [
+                step.step_id for step in sorted(gold_chain.steps, key=lambda s: s.order_index)
+            ]
+            pred_order = [
+                step.step_id for step in sorted(pred_chain.steps, key=lambda s: s.order_index)
+            ]
+            if (gold_order == pred_order and len(gold_order) > 0) or (
+                len(gold_order) == 0 and len(pred_order) == 0
+            ):
+                correct_order_chains += 1
+
+    # chain/step metrics
+    chains_metric = _multiset_metrics(gold_chain_keys, predicted_chain_keys)
+    steps_metric = _multiset_metrics(gold_step_keys, predicted_step_keys)
+    prereq_metric = _multiset_metrics(gold_prereq_pairs, predicted_prereq_pairs)
+
+    # evidence locators: containment coverage for matched identity
+    # Build candidate matching by key index
+    # For step evidence, use simple one-to-one by matching step keys
+    def _evidence_locator_hits(
+        gold_evidence_list: list[list[EvidenceLocator]],
+        predicted_evidence_list: list[list[EvidenceLocator]],
+    ) -> tuple[int, int]:
+        # match by position in flattened lists is not identity-aware; instead match by key
+        return 0, 0
+
+    # Instead, compute hits by matching keys between gold and predicted step/chain lists
+    # rebuild maps from selected examples
+    gold_step_evidence_by_key: dict[tuple[str, str], list[EvidenceLocator]] = {}
+    pred_step_evidence_by_key: dict[tuple[str, str], list[EvidenceLocator]] = {}
+    for example in selected_examples:
+        for chain in example.chains:
+            for step in chain.steps:
+                gold_step_evidence_by_key[(chain.chain_id, step.step_id)] = list(step.evidence)
+        prediction = predictions_by_example.get(example.example_id, ChainExamplePrediction())
+        for chain in prediction.chains:
+            for step in chain.steps:
+                pred_step_evidence_by_key[(chain.chain_id, step.step_id)] = list(step.evidence)
+
+    gold_chain_evidence_by_key: dict[str, list[EvidenceLocator]] = {}
+    pred_chain_evidence_by_key: dict[str, list[EvidenceLocator]] = {}
+    for example in selected_examples:
+        for chain in example.chains:
+            gold_chain_evidence_by_key[chain.chain_id] = list(chain.evidence)
+        prediction = predictions_by_example.get(example.example_id, ChainExamplePrediction())
+        for chain in prediction.chains:
+            pred_chain_evidence_by_key[chain.chain_id] = list(chain.evidence)
+
+    # containment hits: for each gold key present in predicted, check covers
+    step_hits = 0
+    step_evaluated = len(gold_step_evidence_by_key)
+    for key, ge in gold_step_evidence_by_key.items():
+        if key in pred_step_evidence_by_key:
+            pe = pred_step_evidence_by_key[key]
+            if _has_containment_match(pe, ge):
+                # also all files? containment single
+                step_hits += 1
+    # source metrics for steps
+    step_full_hits = 0
+    for key, ge in gold_step_evidence_by_key.items():
+        if key in pred_step_evidence_by_key:
+            pe = pred_step_evidence_by_key[key]
+            if _covers_all_gold_files(pe, ge):
+                step_full_hits += 1
+    step_exact_hits = 0
+    for key, ge in gold_step_evidence_by_key.items():
+        if key in pred_step_evidence_by_key:
+            pe = pred_step_evidence_by_key[key]
+            if _exactly_matches_all_gold_files(pe, ge):
+                step_exact_hits += 1
+
+    chain_hits = 0
+    chain_evaluated = len(gold_chain_evidence_by_key)
+    for key, ge in gold_chain_evidence_by_key.items():
+        if key in pred_chain_evidence_by_key:
+            pe = pred_chain_evidence_by_key[key]
+            if _has_containment_match(pe, ge):
+                chain_hits += 1
+    chain_full_hits = 0
+    for key, ge in gold_chain_evidence_by_key.items():
+        if key in pred_chain_evidence_by_key:
+            pe = pred_chain_evidence_by_key[key]
+            if _covers_all_gold_files(pe, ge):
+                chain_full_hits += 1
+    chain_exact_hits = 0
+    for key, ge in gold_chain_evidence_by_key.items():
+        if key in pred_chain_evidence_by_key:
+            pe = pred_chain_evidence_by_key[key]
+            if _exactly_matches_all_gold_files(pe, ge):
+                chain_exact_hits += 1
+
+    step_multi_indices = [
+        key for key, ge in gold_step_evidence_by_key.items() if len({loc.file_sha256 for loc in ge}) > 1
+    ]
+    chain_multi_indices = [
+        key
+        for key, ge in gold_chain_evidence_by_key.items()
+        if len({loc.file_sha256 for loc in ge}) > 1
+    ]
+
+    step_multi_full = sum(
+        1
+        for key in step_multi_indices
+        if key in pred_step_evidence_by_key
+        and _covers_all_gold_files(pred_step_evidence_by_key[key], gold_step_evidence_by_key[key])
+    )
+    step_multi_exact = sum(
+        1
+        for key in step_multi_indices
+        if key in pred_step_evidence_by_key
+        and _exactly_matches_all_gold_files(
+            pred_step_evidence_by_key[key], gold_step_evidence_by_key[key]
+        )
+    )
+    chain_multi_full = sum(
+        1
+        for key in chain_multi_indices
+        if key in pred_chain_evidence_by_key
+        and _covers_all_gold_files(pred_chain_evidence_by_key[key], gold_chain_evidence_by_key[key])
+    )
+    chain_multi_exact = sum(
+        1
+        for key in chain_multi_indices
+        if key in pred_chain_evidence_by_key
+        and _exactly_matches_all_gold_files(
+            pred_chain_evidence_by_key[key], gold_chain_evidence_by_key[key]
+        )
+    )
+
+    step_locator = LocatorHitMetrics(
+        hits=step_hits,
+        evaluated_items=step_evaluated,
+        hit_rate=step_hits / step_evaluated if step_evaluated else None,
+    )
+    chain_locator = LocatorHitMetrics(
+        hits=chain_hits,
+        evaluated_items=chain_evaluated,
+        hit_rate=chain_hits / chain_evaluated if chain_evaluated else None,
+    )
+
+    step_source = SourceLocatorMetrics(
+        full_source_hits=step_full_hits,
+        evaluated_items=step_evaluated,
+        full_source_hit_rate=step_full_hits / step_evaluated if step_evaluated else None,
+        exact_hits=step_exact_hits,
+        exact_hit_rate=step_exact_hits / step_evaluated if step_evaluated else None,
+        multi_file_evaluated_items=len(step_multi_indices),
+        multi_file_full_source_hits=step_multi_full,
+        multi_file_full_source_hit_rate=(
+            step_multi_full / len(step_multi_indices) if step_multi_indices else None
+        ),
+        multi_file_exact_hits=step_multi_exact,
+        multi_file_exact_hit_rate=(
+            step_multi_exact / len(step_multi_indices) if step_multi_indices else None
+        ),
+    )
+    chain_source = SourceLocatorMetrics(
+        full_source_hits=chain_full_hits,
+        evaluated_items=chain_evaluated,
+        full_source_hit_rate=chain_full_hits / chain_evaluated if chain_evaluated else None,
+        exact_hits=chain_exact_hits,
+        exact_hit_rate=chain_exact_hits / chain_evaluated if chain_evaluated else None,
+        multi_file_evaluated_items=len(chain_multi_indices),
+        multi_file_full_source_hits=chain_multi_full,
+        multi_file_full_source_hit_rate=(
+            chain_multi_full / len(chain_multi_indices) if chain_multi_indices else None
+        ),
+        multi_file_exact_hits=chain_multi_exact,
+        multi_file_exact_hit_rate=(
+            chain_multi_exact / len(chain_multi_indices) if chain_multi_indices else None
+        ),
+    )
+
+    order_metric = ChainOrderMetrics(
+        evaluated_chains=evaluated_chains_for_order,
+        correct_order_chains=correct_order_chains,
+        order_accuracy=(
+            correct_order_chains / evaluated_chains_for_order
+            if evaluated_chains_for_order
+            else None
+        ),
+    )
+
+    report = ChainEvaluationReport(
+        chains=chains_metric,
+        steps=steps_metric,
+        order=order_metric,
+        prerequisites=prereq_metric,
+        chain_evidence_locators=chain_locator,
+        chain_evidence_locator_sources=chain_source,
+        step_evidence_locators=step_locator,
+        step_evidence_locator_sources=step_source,
+    )
+
+    return VersionedChainEvaluationReport(
+        dataset_id=gold_set.dataset_id,
+        revision=gold_set.revision,
+        gold_set_sha256=chain_gold_set_sha256(gold_set),
+        split=split,
+        modality=modality,
+        scope=scope,
+        example_count=len(selected_examples),
+        chain_count=len(gold_chain_keys),
+        step_count=len(gold_step_keys),
+        metrics=report,
+    )
+
+
+# Aliases for naming variants
+DecisionChainGoldSet = ChainGoldSet
+DecisionChainGoldExample = ChainGoldExample
+GoldChain = GoldChainAnnotation
+GoldChainAnnotation = GoldChainAnnotation
+GoldChainStep = GoldChainStepAnnotation
+GoldChainStepAnnotation = GoldChainStepAnnotation
+GoldChainStepRelation = GoldChainStepRelation
+ChainGoldChain = GoldChainAnnotation
+ChainGoldStep = GoldChainStepAnnotation
+ChainGoldStepRelation = GoldChainStepRelation
+
+DecisionChainStepPrediction = ChainStepPrediction
+ChainStepPrediction = ChainStepPrediction
+
+save_decision_chain_gold_set = save_chain_gold_set
+load_decision_chain_gold_set = load_chain_gold_set
+decision_chain_gold_set_sha256 = chain_gold_set_sha256
+evaluate_decision_chain_gold_set = evaluate_chain_gold_set
