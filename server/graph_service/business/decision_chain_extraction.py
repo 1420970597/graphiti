@@ -3,7 +3,6 @@ from __future__ import annotations
 from datetime import datetime
 from enum import StrEnum
 from typing import Any, Literal
-from uuid import UUID, uuid4
 
 from business_core.documents import EvidenceRef
 from pydantic import BaseModel, Field, model_validator
@@ -14,6 +13,7 @@ from graph_service.business.decision_chains import (
     DecisionChainStep,
     DecisionChainStepRelation,
     DecisionChainCorrectionDependency,
+    decision_chain_evidence_fingerprint,
 )
 from graph_service.business.graph_review import relation_evidence_hash
 
@@ -96,7 +96,6 @@ class DecisionChainCandidateStep(DecisionChainStep):
 
 class DecisionChainExtractionCandidate(DecisionChainCreate):
     steps: list[DecisionChainCandidateStep] = Field(default_factory=list, max_length=1024)
-    candidate_id: UUID | None = None
     review_state: DecisionChainCandidateReviewState = (
         DecisionChainCandidateReviewState.PENDING
     )
@@ -113,12 +112,16 @@ def _relation_has_verified_evidence(relation: VerifiedGraphRelation) -> bool:
     if not relation.evidence:
         return False
     for ref in relation.evidence:
-        if not isinstance(ref, EvidenceRef):
+        if not isinstance(ref, EvidenceRef) or ref.kind not in {'document_chunk', 'episode'}:
             return False
         if not str(ref.source_id).strip():
             return False
-        if ref.kind in {'document_chunk', 'episode'} and (
-            ref.document_id is None or ref.chunk_id is None
+        if (
+            ref.document_id is None
+            or ref.chunk_id is None
+            or ref.file_sha256 is None
+            or ref.chunk_sha256 is None
+            or (ref.page_start is None and not ref.source_locators)
         ):
             return False
     return True
@@ -126,21 +129,25 @@ def _relation_has_verified_evidence(relation: VerifiedGraphRelation) -> bool:
 
 def _relation_accepted(relation: VerifiedGraphRelation, *, graph_scope: str) -> bool:
     review = relation.evidence_review
-    if review is None or review.status != 'supported' or review.stale:
+    if (
+        review is None
+        or review.status != 'supported'
+        or review.stale
+        or review.reviewer is None
+        or review.updated_at is None
+        or review.evidence_sha256 is None
+    ):
         return False
-    if review.evidence_sha256 is not None:
-        expected = relation_evidence_hash(
-            relation.fact,
-            relation.evidence,
-            graph_scope=graph_scope,
-            edge_uuid=relation.edge_uuid,
-            edge_name=relation.name,
-            source_node_uuid=relation.source_node_uuid,
-            target_node_uuid=relation.target_node_uuid,
-        )
-        if review.evidence_sha256 != expected:
-            return False
-    return True
+    expected = relation_evidence_hash(
+        relation.fact,
+        relation.evidence,
+        graph_scope=graph_scope,
+        edge_uuid=relation.edge_uuid,
+        edge_name=relation.name,
+        source_node_uuid=relation.source_node_uuid,
+        target_node_uuid=relation.target_node_uuid,
+    )
+    return review.evidence_sha256 == expected
 
 
 def extract_decision_chain_candidate(
@@ -180,6 +187,7 @@ def extract_decision_chain_candidate(
         raise ValueError('relation edge_uuid values must be unique')
 
     edge_set = set(edge_uuids)
+    relation_positions = {relation.edge_uuid: index for index, relation in enumerate(relations)}
     steps: list[DecisionChainCandidateStep] = []
     for index, relation in enumerate(relations):
         missing_dependencies = [
@@ -189,6 +197,16 @@ def extract_decision_chain_candidate(
         conflict_reasons: list[str] = []
         if relation.correction_stale:
             conflict_reasons.append('correction_stale')
+        out_of_order_dependencies = [
+            dependency
+            for dependency in relation.prerequisite_edge_uuids
+            if dependency in relation_positions
+            and relation_positions[dependency] >= relation_positions[relation.edge_uuid]
+        ]
+        conflict_reasons.extend(
+            f'prerequisite_order_conflict:{dependency}'
+            for dependency in out_of_order_dependencies
+        )
         review_status = (
             relation.evidence_review.status
             if relation.evidence_review is not None
@@ -237,7 +255,10 @@ def extract_decision_chain_candidate(
     for relation in relations:
         source_step = step_by_edge[relation.edge_uuid]
         for prerequisite in relation.prerequisite_edge_uuids:
-            if prerequisite in step_by_edge:
+            if (
+                prerequisite in step_by_edge
+                and relation_positions[prerequisite] < relation_positions[relation.edge_uuid]
+            ):
                 step_relations_items.append(
                     {
                         'source_step_id': step_by_edge[prerequisite].step_id,
@@ -280,24 +301,10 @@ def extract_decision_chain_candidate(
         extraction_profile_hash=extraction_profile_hash,
         created_by=created_by,
         metadata=metadata or {},
-        candidate_id=None,
         review_state=DecisionChainCandidateReviewState.PENDING,
         source_relation_edge_uuids=edge_uuids,
     )
     return candidate
-
-
-def extract_decision_chain_candidates(**kwargs: Any) -> list[DecisionChainExtractionCandidate]:
-    return [extract_decision_chain_candidate(**kwargs)]
-
-
-def decision_chain_candidate_has_blocking_steps(candidate: Any) -> bool:
-    steps = getattr(candidate, 'steps', None) or []
-    return any(
-        getattr(getattr(step, 'status', None), 'value', getattr(step, 'status', None))
-        in {'missing', 'conflict'}
-        for step in steps
-    )
 
 
 def decision_chain_candidate_relation_evidence_accepted(candidate: Any) -> bool:
@@ -308,46 +315,32 @@ def decision_chain_candidate_relation_evidence_accepted(candidate: Any) -> bool:
         if not getattr(step, 'evidence', None):
             return False
         status = getattr(getattr(step, 'status', None), 'value', getattr(step, 'status', None))
-        if status == 'conflict':
-            reasons = getattr(step, 'conflict_reasons', None) or []
-            if 'unsupported_evidence' in reasons:
-                return False
+        if status != DecisionChainCandidateStepStatus.EXPLICIT.value:
+            return False
     return True
 
 
 def decision_chain_candidate_eligible_for_generation(candidate: Any) -> bool:
-    steps = getattr(candidate, 'steps', None) or []
-    if not steps:
+    if not decision_chain_candidate_relation_evidence_accepted(candidate):
         return False
-    for step in steps:
-        status = getattr(getattr(step, 'status', None), 'value', getattr(step, 'status', None))
-        if status in {'missing', 'conflict'}:
-            return False
-        if not getattr(step, 'evidence', None):
-            return False
     review_state = getattr(candidate, 'review_state', None)
     review_value = getattr(review_state, 'value', review_state)
-    if review_value == 'rejected':
+    if review_value != DecisionChainCandidateReviewState.ACCEPTED.value:
+        return False
+    status = getattr(getattr(candidate, 'status', None), 'value', getattr(candidate, 'status', None))
+    reviewer = getattr(candidate, 'reviewer', None)
+    reviewed_at = getattr(candidate, 'reviewed_at', None)
+    reviewed_evidence_sha256 = getattr(candidate, 'reviewed_evidence_sha256', None)
+    if (
+        status != DecisionChainStatus.ACCEPTED.value
+        or not isinstance(reviewer, str)
+        or not reviewer.strip()
+        or reviewed_at is None
+        or reviewed_evidence_sha256 != decision_chain_evidence_fingerprint(candidate)
+    ):
         return False
     return True
 
 
-DecisionChainCandidate = DecisionChainExtractionCandidate
-DecisionChainCandidateStepStatus = DecisionChainCandidateStepStatus
-DecisionChainCandidateStatus = DecisionChainCandidateStepStatus
-DecisionChainExtractionCandidateStep = DecisionChainCandidateStep
-DecisionChainExtractionCandidateStatus = DecisionChainCandidateStepStatus
-DecisionChainStepStatus = DecisionChainCandidateStepStatus
-
-
 def relation_evidence_accepted(relation: VerifiedGraphRelation, *, graph_scope: str) -> bool:
     return _relation_accepted(relation, graph_scope=graph_scope)
-
-# Additional compatibility aliases for plausible caller/test names.
-VerifiedRelation = VerifiedGraphRelation
-VerifiedRelationInput = VerifiedGraphRelation
-GraphRelationInput = VerifiedGraphRelation
-GraphRelationCandidateInput = VerifiedGraphRelation
-DecisionChainCandidateInput = VerifiedGraphRelation
-DecisionChainCandidateReviewStatus = DecisionChainCandidateReviewState
-DecisionChainExtractionResult = DecisionChainExtractionCandidate

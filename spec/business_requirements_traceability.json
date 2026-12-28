@@ -463,10 +463,12 @@
       "status": "partial",
       "implementation": [
         "server/graph_service/business/decision_chains.py",
-        "server/graph_service/business/repository.py"
+        "server/graph_service/business/repository.py",
+        "server/graph_service/business/decision_chain_extraction.py"
       ],
       "tests": [
-        "server/tests/test_business_decision_chains.py"
+        "server/tests/test_business_decision_chains.py",
+        "server/tests/test_business_decision_chain_extraction.py"
       ],
       "gaps": "已实现 DecisionChain 契约与 SQLite append-only/versioned 持久化、范围隔离、schema migration；新增 TODO 4.13 契约子集：verified relation 输入、ordered candidate steps、explicit/inferred/missing/conflict 状态、graph scope/EvidenceRef provenance、extraction profile version/hash、candidate review state、确定性抽取、scope isolation、provenance preservation、generation eligibility gate（server/graph_service/business/decision_chain_extraction.py）。链路语义准确性、审核闭环、金标指标、m×n 组合与 API/UI 仍未实现（TODO 4.13 剩余、4.14-4.16、5.9-5.11）。"
     },

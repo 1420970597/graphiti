@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
+import pytest
 from business_core.documents import EvidenceRef, SourceLocator
-from pydantic import ValidationError
 
 from graph_service.business.decision_chain_extraction import (
+    DecisionChainCandidateReviewState,
     DecisionChainCandidateStepStatus,
     DecisionChainExtractionCandidate,
     RelationEvidenceReview,
@@ -11,6 +14,11 @@ from graph_service.business.decision_chain_extraction import (
     decision_chain_candidate_eligible_for_generation,
     extract_decision_chain_candidate,
 )
+from graph_service.business.decision_chains import (
+    DecisionChainStatus,
+    decision_chain_evidence_fingerprint,
+)
+from graph_service.business.graph_review import relation_evidence_hash
 
 SCOPE = 'graph-a'
 OTHER_SCOPE = 'graph-b'
@@ -43,16 +51,46 @@ def _relation(**overrides) -> VerifiedGraphRelation:
         'source_node_uuid': 'entity-1',
         'target_node_uuid': 'entity-2',
         'evidence': [_evidence()],
-        'evidence_review': RelationEvidenceReview(status='supported'),
+        'evidence_review': None,
     }
     values.update(overrides)
+    if 'evidence_review' not in overrides:
+        values['evidence_review'] = RelationEvidenceReview(
+            status='supported',
+            reviewer='reviewer-1',
+            updated_at=datetime.now(UTC),
+            evidence_sha256=relation_evidence_hash(
+                values['fact'],
+                values['evidence'],
+                graph_scope=values['graph_scope'],
+                edge_uuid=values['edge_uuid'],
+                edge_name=values['name'],
+                source_node_uuid=values['source_node_uuid'],
+                target_node_uuid=values['target_node_uuid'],
+            ),
+        )
     return VerifiedGraphRelation.model_validate(values)
+
+
+def _accepted_candidate(
+    candidate: DecisionChainExtractionCandidate,
+) -> DecisionChainExtractionCandidate:
+    return DecisionChainExtractionCandidate.model_validate(
+        {
+            **candidate.model_dump(mode='python'),
+            'status': DecisionChainStatus.ACCEPTED,
+            'review_state': DecisionChainCandidateReviewState.ACCEPTED,
+            'reviewer': 'reviewer-1',
+            'reviewed_at': datetime.now(UTC),
+            'reviewed_evidence_sha256': decision_chain_evidence_fingerprint(candidate),
+        }
+    )
 
 
 def test_scope_isolation_rejects_mixed_scopes() -> None:
     rel_a = _relation(edge_uuid='edge-1', graph_scope=SCOPE)
     rel_b = _relation(edge_uuid='edge-2', graph_scope=OTHER_SCOPE)
-    with __import__('pytest').raises(ValueError, match='same graph_scope'):
+    with pytest.raises(ValueError, match='same graph_scope'):
         extract_decision_chain_candidate(
             graph_scope=SCOPE,
             title='Chain',
@@ -85,14 +123,13 @@ def test_provenance_and_source_order_preserved() -> None:
 
 def test_explicit_inferred_missing_conflict_statuses() -> None:
     # explicit
-    rel_explicit = _relation(edge_uuid='edge-explicit', evidence_review=RelationEvidenceReview(status='supported'))
+    rel_explicit = _relation(edge_uuid='edge-explicit')
     # inferred (partially supported)
     rel_inferred = _relation(edge_uuid='edge-inferred', evidence_review=RelationEvidenceReview(status='partially_supported'))
     # missing dependency
     rel_missing = _relation(
         edge_uuid='edge-missing',
         prerequisite_edge_uuids=['does-not-exist'],
-        evidence_review=RelationEvidenceReview(status='supported'),
     )
     # conflict (unsupported evidence)
     rel_conflict = _relation(edge_uuid='edge-conflict', evidence_review=RelationEvidenceReview(status='unsupported'))
@@ -116,7 +153,7 @@ def test_explicit_inferred_missing_conflict_statuses() -> None:
 
 def test_rejects_unverified_evidence() -> None:
     rel = _relation(edge_uuid='edge-1', evidence=[])
-    with __import__('pytest').raises(ValueError, match='verified evidence'):
+    with pytest.raises(ValueError, match='verified evidence'):
         extract_decision_chain_candidate(
             graph_scope=SCOPE,
             title='Chain',
@@ -129,7 +166,7 @@ def test_rejects_unverified_evidence() -> None:
 def test_rejects_scope_inconsistent_evidence_kind() -> None:
     bad = EvidenceRef(kind='episode', source_id='episode-1')
     rel = _relation(edge_uuid='edge-1', evidence=[bad])
-    with __import__('pytest').raises(ValueError, match='verified evidence'):
+    with pytest.raises(ValueError, match='verified evidence'):
         extract_decision_chain_candidate(
             graph_scope=SCOPE,
             title='Chain',
@@ -161,8 +198,26 @@ def test_deterministic_ordering() -> None:
     assert c1.model_dump(mode='json') == c2.model_dump(mode='json')
 
 
+def test_out_of_order_dependency_is_marked_as_conflict() -> None:
+    candidate = extract_decision_chain_candidate(
+        graph_scope=SCOPE,
+        title='Chain',
+        relations=[
+            _relation(edge_uuid='edge-1', prerequisite_edge_uuids=['edge-2']),
+            _relation(edge_uuid='edge-2', prerequisite_edge_uuids=['edge-1']),
+        ],
+        extraction_profile_version=1,
+        extraction_profile_hash='a' * 64,
+    )
+    assert candidate.steps[0].status == DecisionChainCandidateStepStatus.CONFLICT
+    assert candidate.steps[0].conflict_reasons == ['prerequisite_order_conflict:edge-2']
+    assert decision_chain_candidate_eligible_for_generation(
+        _accepted_candidate(candidate)
+    ) is False
+
+
 def test_generation_eligibility_gate() -> None:
-    rel_ok = _relation(edge_uuid='edge-ok', evidence_review=RelationEvidenceReview(status='supported'))
+    rel_ok = _relation(edge_uuid='edge-ok')
     candidate_ok = extract_decision_chain_candidate(
         graph_scope=SCOPE,
         title='Chain',
@@ -170,12 +225,31 @@ def test_generation_eligibility_gate() -> None:
         extraction_profile_version=1,
         extraction_profile_hash='a' * 64,
     )
-    assert decision_chain_candidate_eligible_for_generation(candidate_ok) is True
+    assert decision_chain_candidate_eligible_for_generation(candidate_ok) is False
+    accepted = _accepted_candidate(candidate_ok)
+    assert decision_chain_candidate_eligible_for_generation(accepted) is True
+    edited = accepted.model_copy(update={'metadata': {'source': 'edited'}})
+    assert decision_chain_candidate_eligible_for_generation(edited) is False
+
+    rel_unreviewed = _relation(
+        edge_uuid='edge-unreviewed',
+        evidence_review=RelationEvidenceReview(status='supported'),
+    )
+    candidate_unreviewed = extract_decision_chain_candidate(
+        graph_scope=SCOPE,
+        title='Chain',
+        relations=[rel_unreviewed],
+        extraction_profile_version=1,
+        extraction_profile_hash='a' * 64,
+    )
+    assert candidate_unreviewed.steps[0].status == DecisionChainCandidateStepStatus.INFERRED
+    assert decision_chain_candidate_eligible_for_generation(
+        _accepted_candidate(candidate_unreviewed)
+    ) is False
 
     rel_missing = _relation(
         edge_uuid='edge-missing',
         prerequisite_edge_uuids=['nope'],
-        evidence_review=RelationEvidenceReview(status='supported'),
     )
     candidate_bad = extract_decision_chain_candidate(
         graph_scope=SCOPE,
@@ -187,5 +261,10 @@ def test_generation_eligibility_gate() -> None:
     assert decision_chain_candidate_eligible_for_generation(candidate_bad) is False
 
     # rejected review state blocks
-    candidate_ok.review_state = __import__('graph_service.business.decision_chain_extraction', fromlist=['DecisionChainCandidateReviewState']).DecisionChainCandidateReviewState.REJECTED
-    assert decision_chain_candidate_eligible_for_generation(candidate_ok) is False
+    rejected = DecisionChainExtractionCandidate.model_validate(
+        {
+            **_accepted_candidate(candidate_ok).model_dump(mode='python'),
+            'review_state': DecisionChainCandidateReviewState.REJECTED,
+        }
+    )
+    assert decision_chain_candidate_eligible_for_generation(rejected) is False
