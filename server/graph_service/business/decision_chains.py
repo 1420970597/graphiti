@@ -1106,7 +1106,6 @@ def merge_decision_chain(
     reason='merge',
     expected_version=None,
     other_expected_version=None,
-    **_ignored,
 ):
     if other_chain is None:
         raise ValueError('decision chain merge requires another decision chain')

@@ -208,6 +208,18 @@ def test_merge_transaction_rolls_back_if_donor_audit_fails(tmp_path):
         donor_versions_before = len(get_decision_chain_versions(repository, donor.chain_id, graph_scope=SCOPE, allow_cross_scope=True))
         primary_status_before = primary.status
         donor_status_before = donor.status
+        audit_rows_before = [
+            tuple(row)
+            for row in repository._connection.execute(
+                'SELECT * FROM audit_events ORDER BY event_id'
+            ).fetchall()
+        ]
+        audit_count_before = len(audit_rows_before)
+        audit_last_event_id_before = (
+            repository._connection.execute(
+                'SELECT COALESCE(MAX(event_id), 0) AS last_event_id FROM audit_events'
+            ).fetchone()['last_event_id']
+        )
 
         audit_calls = {'count': 0}
         original_record_audit = repository.record_audit
@@ -239,5 +251,18 @@ def test_merge_transaction_rolls_back_if_donor_audit_fails(tmp_path):
         assert donor_after.status == donor_status_before
         assert len(get_decision_chain_versions(repository, primary.chain_id, graph_scope=SCOPE, allow_cross_scope=True)) == primary_versions_before
         assert len(get_decision_chain_versions(repository, donor.chain_id, graph_scope=SCOPE, allow_cross_scope=True)) == donor_versions_before
+
+        audit_rows_after = [
+            tuple(row)
+            for row in repository._connection.execute(
+                'SELECT * FROM audit_events ORDER BY event_id'
+            ).fetchall()
+        ]
+        assert audit_rows_after == audit_rows_before
+        assert len(audit_rows_after) == audit_count_before
+        audit_last_event_id_after = repository._connection.execute(
+            'SELECT COALESCE(MAX(event_id), 0) AS last_event_id FROM audit_events'
+        ).fetchone()['last_event_id']
+        assert audit_last_event_id_after == audit_last_event_id_before
     finally:
         repository.close()
