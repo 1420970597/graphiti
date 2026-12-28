@@ -126,11 +126,11 @@ def test_create_and_version_chain(tmp_path) -> None:
         assert second.title == 'Updated chain'
         assert second.status == DecisionChainStatus.NEEDS_REVIEW
 
-        latest = get_decision_chain(repository, first.chain_id)
+        latest = get_decision_chain(repository, first.chain_id, graph_scope=SCOPE)
         assert latest is not None
         assert latest.version == 2
 
-        v1 = get_decision_chain(repository, first.chain_id, 1)
+        v1 = get_decision_chain(repository, first.chain_id, 1, graph_scope=SCOPE)
         assert v1 is not None
         assert v1.title == 'Chain title'
         assert v1.version == 1
@@ -159,8 +159,21 @@ def test_versions_are_immutable(tmp_path) -> None:
 def test_scope_isolation(tmp_path) -> None:
     repository = BusinessRepository(str(tmp_path / 'business.db'))
     try:
-        create_decision_chain(repository, _chain_create(graph_scope=SCOPE), actor='tester')
-        create_decision_chain(repository, _chain_create(graph_scope=OTHER_SCOPE), actor='tester')
+        chain_a = create_decision_chain(repository, _chain_create(graph_scope=SCOPE), actor='tester')
+        chain_b = create_decision_chain(
+            repository,
+            _chain_create(
+                graph_scope=OTHER_SCOPE,
+                correction_dependencies=[
+                    DecisionChainCorrectionDependency(
+                        graph_scope=OTHER_SCOPE,
+                        edge_uuid='edge-1',
+                        revision=2,
+                    )
+                ],
+            ),
+            actor='tester',
+        )
 
         scoped = list_decision_chains(repository, graph_scope=SCOPE)
         other = list_decision_chains(repository, graph_scope=OTHER_SCOPE)
@@ -168,7 +181,16 @@ def test_scope_isolation(tmp_path) -> None:
         assert len(other) == 1
         assert scoped[0].graph_scope == SCOPE
         assert other[0].graph_scope == OTHER_SCOPE
-        assert {c.graph_scope for c in list_decision_chains(repository)} == {SCOPE, OTHER_SCOPE}
+        assert {c.graph_scope for c in list_decision_chains(repository, allow_cross_scope=True)} == {SCOPE, OTHER_SCOPE}
+
+        # A graph-a caller cannot read graph-b chains.
+        assert get_decision_chain(repository, chain_b.chain_id, graph_scope=SCOPE) is None
+        assert get_decision_chain(repository, chain_b.chain_id, graph_scope=OTHER_SCOPE) is not None
+        assert get_decision_chain(repository, chain_a.chain_id, graph_scope=OTHER_SCOPE) is None
+        with pytest.raises(ValueError):
+            get_decision_chain(repository, chain_b.chain_id)
+        with pytest.raises(ValueError):
+            list_decision_chains(repository)
     finally:
         repository.close()
 
@@ -176,65 +198,125 @@ def test_scope_isolation(tmp_path) -> None:
 def test_evidence_and_correction_dependency_invalidation(tmp_path) -> None:
     repository = BusinessRepository(str(tmp_path / 'business.db'))
     try:
-        accepted = create_decision_chain(
-            repository,
-            _chain_create(
-                status=DecisionChainStatus.ACCEPTED,
-                reviewer='reviewer-1',
-                reviewed_at=datetime.now(),
-                reviewed_evidence_sha256=None,
-            ),
-            actor='tester',
-        )
-        # Set reviewed fingerprint to current fingerprint by creating a corrected version.
-        fingerprint = decision_chain_evidence_fingerprint(accepted)
+        base = create_decision_chain(repository, _chain_create(), actor='tester')
+        fingerprint = decision_chain_evidence_fingerprint(base)
+
         reviewed = create_decision_chain_version(
             repository,
-            accepted.chain_id,
+            base.chain_id,
             _chain_create(
                 status=DecisionChainStatus.ACCEPTED,
                 reviewer='reviewer-1',
                 reviewed_at=datetime.now(),
                 reviewed_evidence_sha256=fingerprint,
             ),
-            expected_version=accepted.version,
+            expected_version=base.version,
             actor='tester',
         )
         assert decision_chain_review_is_valid(reviewed)
 
-        # Changed correction dependency should invalidate review.
-        changed = create_decision_chain_version(
-            repository,
-            reviewed.chain_id,
-            _chain_create(
-                status=DecisionChainStatus.ACCEPTED,
-                reviewer='reviewer-1',
-                reviewed_at=datetime.now(),
-                reviewed_evidence_sha256=fingerprint,
-                correction_dependencies=[
-                    DecisionChainCorrectionDependency(
-                        graph_scope=SCOPE,
-                        edge_uuid='edge-1',
-                        revision=3,
-                    )
-                ],
-            ),
-            expected_version=reviewed.version,
-            actor='tester',
+        # Changed correction dependency invalidates the stored review.
+        changed_dep = DecisionChainCorrectionDependency(
+            graph_scope=SCOPE,
+            edge_uuid='edge-1',
+            revision=3,
         )
-        assert not decision_chain_review_is_valid(changed)
+        assert not decision_chain_review_is_valid(
+            reviewed, current_correction_dependencies=[changed_dep]
+        )
+
         # Old reviewed version remains valid/immutable.
-        old = get_decision_chain(repository, reviewed.chain_id, reviewed.version)
+        old = get_decision_chain(repository, reviewed.chain_id, reviewed.version, graph_scope=SCOPE)
         assert old is not None
         assert decision_chain_review_is_valid(old)
 
         # Explicit invalidation creates a new needs_review version.
         invalidated = invalidate_decision_chain_review(
-            repository, changed, reason='evidence changed', actor='tester'
+            repository, reviewed, reason='evidence changed', actor='tester'
         )
-        assert invalidated.version == changed.version + 1
+        assert invalidated.version == reviewed.version + 1
         assert invalidated.status == DecisionChainStatus.NEEDS_REVIEW
         assert invalidated.reviewed_evidence_sha256 is None
+    finally:
+        repository.close()
+
+
+def test_prerequisite_and_step_relation_fingerprint_invalidation() -> None:
+    from uuid import uuid4
+
+    from graph_service.business.decision_chains import DecisionChain
+
+    chain_values = _chain_create(
+        steps=[
+            {'step_id': 's1', 'order_index': 0, 'title': 'Step one', 'step_type': 'action'},
+            {'step_id': 's2', 'order_index': 1, 'title': 'Step two', 'prerequisite_step_ids': ['s1']},
+        ],
+        step_relations=[
+            {'source_step_id': 's1', 'target_step_id': 's2', 'relation_type': 'prerequisite'},
+        ],
+    ).model_dump(exclude={'chain_id', 'version', 'created_at', 'updated_at'})
+
+    chain_a = DecisionChain(
+        **chain_values,
+        chain_id=uuid4(),
+        version=1,
+        created_at=datetime.now(),
+        updated_at=datetime.now(),
+    )
+    fp_a = decision_chain_evidence_fingerprint(chain_a)
+
+    # prerequisite edit
+    edited_steps = [
+        step.model_copy(update={'prerequisite_step_ids': []}) if step.step_id == 's2' else step
+        for step in chain_a.steps
+    ]
+    chain_b = chain_a.model_copy(update={'steps': edited_steps})
+    assert decision_chain_evidence_fingerprint(chain_b) != fp_a
+
+    # step relation edit
+    chain_c = chain_a.model_copy(update={'step_relations': []})
+    assert decision_chain_evidence_fingerprint(chain_c) != fp_a
+
+    # step text/type edit
+    chain_d = chain_a.model_copy(update={
+        'steps': [step.model_copy(update={'title': 'renamed', 'step_type': 'decision'}) if step.step_id == 's1' else step for step in chain_a.steps]
+    })
+    assert decision_chain_evidence_fingerprint(chain_d) != fp_a
+
+    # entity/edge id edit
+    chain_e = chain_a.model_copy(update={'entity_uuids': ['entity-2'], 'edge_uuids': ['edge-2']})
+    assert decision_chain_evidence_fingerprint(chain_e) != fp_a
+
+    # evidence edit
+    chain_f = chain_a.model_copy(update={'evidence': []})
+    assert decision_chain_evidence_fingerprint(chain_f) != fp_a
+
+    # correction dependency edit
+    chain_g = chain_a.model_copy(update={'correction_dependencies': []})
+    assert decision_chain_evidence_fingerprint(chain_g) != fp_a
+
+
+def test_review_invalidated_by_content_edit(tmp_path) -> None:
+    repository = BusinessRepository(str(tmp_path / 'business.db'))
+    try:
+        base = create_decision_chain(repository, _chain_create(), actor='tester')
+        fingerprint = decision_chain_evidence_fingerprint(base)
+        reviewed = create_decision_chain_version(
+            repository,
+            base.chain_id,
+            _chain_create(
+                status=DecisionChainStatus.ACCEPTED,
+                reviewer='reviewer-1',
+                reviewed_at=datetime.now(),
+                reviewed_evidence_sha256=fingerprint,
+            ),
+            expected_version=base.version,
+            actor='tester',
+        )
+        edited = base.model_copy(update={'title': 'changed title'})
+        edited_fp = decision_chain_evidence_fingerprint(edited)
+        assert edited_fp != fingerprint
+        assert not decision_chain_review_is_valid(reviewed, current_evidence_sha256=edited_fp)
     finally:
         repository.close()
 

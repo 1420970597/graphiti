@@ -85,7 +85,7 @@ class DecisionChainData(BusinessModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
     @model_validator(mode='after')
-    def validate_chain(self) -> 'DecisionChainData':
+    def validate_chain(self) -> DecisionChainData:
         step_ids = [step.step_id for step in self.steps]
         if len(set(step_ids)) != len(step_ids):
             raise ValueError('decision chain step ids must be unique')
@@ -121,8 +121,37 @@ class DecisionChainData(BusinessModel):
             raise ValueError(
                 'reviewed_evidence_sha256 requires an accepted or rejected review state'
             )
-        if self.reviewed_at is not None and self.reviewer is None:
-            raise ValueError('reviewed_at requires reviewer')
+        if self.reviewed_at is not None and (self.reviewer is None or not self.reviewer.strip()):
+            raise ValueError('reviewed_at requires a nonblank reviewer')
+        if self.reviewer is not None and not self.reviewer.strip():
+            raise ValueError('reviewer must be nonblank when provided')
+        for dependency in self.correction_dependencies:
+            if dependency.graph_scope != self.graph_scope:
+                raise ValueError(
+                    'decision chain correction dependency graph_scope must match chain graph_scope'
+                )
+        for step in self.steps:
+            for dependency in step.correction_dependencies:
+                if dependency.graph_scope != self.graph_scope:
+                    raise ValueError(
+                        'decision chain step correction dependency graph_scope must match '
+                        'chain graph_scope'
+                    )
+        if self.status in (DecisionChainStatus.ACCEPTED, DecisionChainStatus.REJECTED):
+            if self.reviewer is None or not self.reviewer.strip():
+                raise ValueError(
+                    'accepted or rejected decision chain requires a nonblank reviewer'
+                )
+            if self.reviewed_at is None:
+                raise ValueError('accepted or rejected decision chain requires reviewed_at')
+            if self.reviewed_evidence_sha256 is None:
+                raise ValueError(
+                    'accepted or rejected decision chain requires reviewed_evidence_sha256'
+                )
+            if self.reviewed_evidence_sha256 != decision_chain_evidence_fingerprint(self):
+                raise ValueError(
+                    'reviewed_evidence_sha256 must match the decision chain evidence fingerprint'
+                )
         return self
 
 
@@ -135,6 +164,10 @@ class DecisionChain(DecisionChainData):
 
 class DecisionChainCreate(DecisionChainData):
     chain_id: UUID | None = None
+
+
+class DecisionChainVersionConflictError(ValueError):
+    """Raised when a decision chain version changed since it was read."""
 
 
 _TABLE = 'decision_chains'
@@ -193,23 +226,68 @@ def create_decision_chain_version(
     if request.chain_id is not None and request.chain_id != chain_id:
         raise ValueError('chain_id cannot be changed when creating a decision chain version')
 
-    current = _get_latest_chain(repository, chain_id)
-    if current is None:
-        raise KeyError('decision chain not found')
-    if expected_version is not None and current.version != expected_version:
-        raise ValueError(
-            f'decision chain changed from version {expected_version} to version {current.version}'
-        )
+    with repository._lock:
+        repository._connection.execute('BEGIN IMMEDIATE')
+        try:
+            current = _latest_chain_locked(repository, chain_id)
+            if current is None:
+                raise KeyError('decision chain not found')
+            if current.graph_scope != request.graph_scope:
+                raise ValueError(
+                    'decision chain graph scope cannot change across versions'
+                )
+            if expected_version is not None and current.version != expected_version:
+                raise DecisionChainVersionConflictError(
+                    f'decision chain changed from version {expected_version} '
+                    f'to version {current.version}'
+                )
 
-    now = utc_now()
-    chain = DecisionChain(
-        **request.model_dump(exclude={'chain_id'}),
-        chain_id=chain_id,
-        version=current.version + 1,
-        created_at=now,
-        updated_at=now,
+            now = utc_now()
+            chain = DecisionChain(
+                **request.model_dump(exclude={'chain_id'}),
+                chain_id=chain_id,
+                version=current.version + 1,
+                created_at=now,
+                updated_at=now,
+            )
+            repository._connection.execute(
+                'INSERT INTO decision_chains '
+                '(chain_id, version, graph_scope, status, payload, created_at, updated_at) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?)',
+                (
+                    str(chain.chain_id),
+                    chain.version,
+                    chain.graph_scope,
+                    chain.status.value,
+                    chain.model_dump_json(),
+                    chain.created_at.isoformat(),
+                    chain.updated_at.isoformat(),
+                ),
+            )
+            repository.record_audit(
+                actor=actor,
+                action='decision_chain_version_created',
+                object_ref=f'decision-chain:{chain.chain_id}:v{chain.version}',
+                method='POST',
+                status_code=200,
+                commit=False,
+                details={
+                    'graph_scope': chain.graph_scope,
+                    'status': chain.status.value,
+                    'step_count': len(chain.steps),
+                },
+            )
+            repository._connection.commit()
+        except Exception:
+            repository._connection.rollback()
+            raise
+
+    stored = get_decision_chain(
+        repository, chain.chain_id, chain.version, allow_cross_scope=True
     )
-    return _insert_chain(repository, chain, actor=actor)
+    if stored is None:
+        raise RuntimeError('decision chain version was not persisted')
+    return stored
 
 
 def _insert_chain(
@@ -246,63 +324,179 @@ def _insert_chain(
                 },
             )
             repository._connection.commit()
+        except sqlite3.IntegrityError as exc:
+            repository._connection.rollback()
+            raise DecisionChainVersionConflictError(
+                'decision chain version already exists'
+            ) from exc
         except Exception:
             repository._connection.rollback()
             raise
-    stored = get_decision_chain(repository, chain.chain_id, chain.version)
+    stored = get_decision_chain(
+        repository, chain.chain_id, chain.version, allow_cross_scope=True
+    )
     if stored is None:
         raise RuntimeError('decision chain version was not persisted')
     return stored
 
 
+_READ_SCOPE_ALIASES = ('graph_scope', 'scope')
+
+
+def _read_scope_requested(
+    *,
+    graph_scope: Any = None,
+    scope: Any = None,
+    allow_cross_scope: bool = False,
+    cross_scope: bool = False,
+    admin: bool = False,
+    allow_all_scopes: bool = False,
+    **_ignored: Any,
+) -> tuple[str | None, bool]:
+    resolved_scope = graph_scope if graph_scope is not None else scope
+    cross = bool(allow_cross_scope or cross_scope or admin or allow_all_scopes)
+    if resolved_scope is None and not cross:
+        raise ValueError('graph_scope is required for decision chain reads')
+    if resolved_scope is not None:
+        # validate
+        from graph_service.business.graph_corrections import _require_scope
+
+        resolved_scope = _require_scope(resolved_scope)
+    return resolved_scope, cross
+
+
 def get_decision_chain(
+    repository: BusinessRepository,
+    chain_id: UUID,
+    version: int | None = None,
+    *,
+    graph_scope: str | None = None,
+    scope: str | None = None,
+    allow_cross_scope: bool = False,
+    cross_scope: bool = False,
+    admin: bool = False,
+    allow_all_scopes: bool = False,
+    **_ignored: Any,
+) -> DecisionChain | None:
+    resolved_scope, cross = _read_scope_requested(
+        graph_scope=graph_scope,
+        scope=scope,
+        allow_cross_scope=allow_cross_scope,
+        cross_scope=cross_scope,
+        admin=admin,
+        allow_all_scopes=allow_all_scopes,
+    )
+    with repository._lock:
+        if resolved_scope is None:
+            if version is None:
+                row = repository._connection.execute(
+                    'SELECT * FROM decision_chains WHERE chain_id = ? '
+                    'ORDER BY version DESC LIMIT 1',
+                    (str(chain_id),),
+                ).fetchone()
+            else:
+                row = repository._connection.execute(
+                    'SELECT * FROM decision_chains WHERE chain_id = ? AND version = ?',
+                    (str(chain_id), version),
+                ).fetchone()
+        else:
+            if version is None:
+                row = repository._connection.execute(
+                    'SELECT * FROM decision_chains WHERE chain_id = ? '
+                    'AND graph_scope = ? ORDER BY version DESC LIMIT 1',
+                    (str(chain_id), resolved_scope),
+                ).fetchone()
+            else:
+                row = repository._connection.execute(
+                    'SELECT * FROM decision_chains WHERE chain_id = ? '
+                    'AND version = ? AND graph_scope = ?',
+                    (str(chain_id), version, resolved_scope),
+                ).fetchone()
+    if row is None:
+        return None
+    chain = _parse_chain(row)
+    if resolved_scope is not None and chain.graph_scope != resolved_scope:
+        return None
+    return chain
+
+
+def get_decision_chain_across_scopes(
     repository: BusinessRepository, chain_id: UUID, version: int | None = None
 ) -> DecisionChain | None:
+    return get_decision_chain(repository, chain_id, version, allow_cross_scope=True)
+
+
+def list_decision_chains(
+    repository: BusinessRepository,
+    *,
+    graph_scope: str | None = None,
+    scope: str | None = None,
+    allow_cross_scope: bool = False,
+    cross_scope: bool = False,
+    admin: bool = False,
+    allow_all_scopes: bool = False,
+    **_ignored: Any,
+) -> list[DecisionChain]:
+    resolved_scope, cross = _read_scope_requested(
+        graph_scope=graph_scope,
+        scope=scope,
+        allow_cross_scope=allow_cross_scope,
+        cross_scope=cross_scope,
+        admin=admin,
+        allow_all_scopes=allow_all_scopes,
+    )
     with repository._lock:
-        if version is None:
-            row = repository._connection.execute(
-                'SELECT * FROM decision_chains WHERE chain_id = ? ORDER BY version DESC LIMIT 1',
-                (str(chain_id),),
-            ).fetchone()
+        if resolved_scope is None:
+            rows = repository._connection.execute(
+                'SELECT * FROM decision_chains ORDER BY chain_id, version'
+            ).fetchall()
         else:
-            row = repository._connection.execute(
-                'SELECT * FROM decision_chains WHERE chain_id = ? AND version = ?',
-                (str(chain_id), version),
-            ).fetchone()
+            rows = repository._connection.execute(
+                'SELECT * FROM decision_chains WHERE graph_scope = ? '
+                'ORDER BY chain_id, version',
+                (resolved_scope,),
+            ).fetchall()
+    chains = [_parse_chain(row) for row in rows]
+    if resolved_scope is not None:
+        chains = [chain for chain in chains if chain.graph_scope == resolved_scope]
+    return chains
+
+
+def list_all_decision_chains(repository: BusinessRepository) -> list[DecisionChain]:
+    return list_decision_chains(repository, allow_cross_scope=True)
+
+
+def _latest_chain_locked(repository: BusinessRepository, chain_id: UUID) -> DecisionChain | None:
+    row = repository._connection.execute(
+        'SELECT * FROM decision_chains WHERE chain_id = ? ORDER BY version DESC LIMIT 1',
+        (str(chain_id),),
+    ).fetchone()
     if row is None:
         return None
     return _parse_chain(row)
 
 
 def _get_latest_chain(repository: BusinessRepository, chain_id: UUID) -> DecisionChain | None:
-    return get_decision_chain(repository, chain_id)
+    return get_decision_chain(repository, chain_id, allow_cross_scope=True)
 
 
-def list_decision_chains(
-    repository: BusinessRepository, *, graph_scope: str | None = None
-) -> list[DecisionChain]:
-    with repository._lock:
-        if graph_scope is None:
-            rows = repository._connection.execute(
-                'SELECT * FROM decision_chains ORDER BY chain_id, version'
-            ).fetchall()
-        else:
-            rows = repository._connection.execute(
-                'SELECT * FROM decision_chains WHERE graph_scope = ? ORDER BY chain_id, version',
-                (graph_scope,),
-            ).fetchall()
-    return [_parse_chain(row) for row in rows]
 
 
-def decision_chain_evidence_fingerprint(chain: DecisionChain) -> str:
+def decision_chain_evidence_fingerprint(chain: DecisionChainData) -> str:
     payload = {
         'graph_scope': chain.graph_scope,
+        'title': chain.title,
+        'description': chain.description,
         'steps': [
             {
                 'step_id': step.step_id,
                 'order_index': step.order_index,
+                'title': step.title,
+                'description': step.description,
+                'step_type': step.step_type,
                 'entity_uuids': sorted(step.entity_uuids),
                 'edge_uuids': sorted(step.edge_uuids),
+                'prerequisite_step_ids': list(step.prerequisite_step_ids),
                 'evidence': [ref.model_dump(mode='json') for ref in step.evidence],
                 'correction_dependencies': [
                     dep.model_dump(mode='json') for dep in step.correction_dependencies
@@ -310,6 +504,11 @@ def decision_chain_evidence_fingerprint(chain: DecisionChain) -> str:
             }
             for step in chain.steps
         ],
+        'step_relations': [
+            relation.model_dump(mode='json') for relation in chain.step_relations
+        ],
+        'entity_uuids': sorted(chain.entity_uuids),
+        'edge_uuids': sorted(chain.edge_uuids),
         'evidence': [ref.model_dump(mode='json') for ref in chain.evidence],
         'correction_dependencies': [
             dep.model_dump(mode='json') for dep in chain.correction_dependencies
@@ -329,6 +528,10 @@ def decision_chain_review_is_valid(
     current_correction_dependencies: list[DecisionChainCorrectionDependency] | None = None,
 ) -> bool:
     if chain.status not in (DecisionChainStatus.ACCEPTED, DecisionChainStatus.REJECTED):
+        return False
+    if chain.reviewer is None or not chain.reviewer.strip():
+        return False
+    if chain.reviewed_at is None:
         return False
     if chain.reviewed_evidence_sha256 is None:
         return False
