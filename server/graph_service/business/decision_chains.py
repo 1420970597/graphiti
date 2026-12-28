@@ -1097,13 +1097,42 @@ def split_decision_chain(repository, chain, *, step_id, actor='system', reason='
 
 
 
-def merge_decision_chain(repository, chain, *, other_chain=None, actor='system', reason='merge', expected_version=None, **_ignored):
+def merge_decision_chain(
+    repository,
+    chain,
+    *,
+    other_chain=None,
+    actor='system',
+    reason='merge',
+    expected_version=None,
+    other_expected_version=None,
+    donor_expected_version=None,
+    other_chain_expected_version=None,
+    donor_version=None,
+    other_version=None,
+    **_ignored,
+):
     if other_chain is None:
         raise ValueError('decision chain merge requires another decision chain')
     if getattr(other_chain, 'chain_id', None) == getattr(chain, 'chain_id', None):
         raise ValueError('decision chain cannot be merged with itself')
     if getattr(other_chain, 'graph_scope', None) != chain.graph_scope:
         raise ValueError('decision chain graph scope mismatch during merge')
+
+    donor_expected = (
+        other_expected_version
+        if other_expected_version is not None
+        else donor_expected_version
+        if donor_expected_version is not None
+        else other_chain_expected_version
+        if other_chain_expected_version is not None
+        else donor_version
+        if donor_version is not None
+        else other_version
+        if other_version is not None
+        else getattr(other_chain, 'version', None)
+    )
+    primary_expected = chain.version if expected_version is None else expected_version
 
     primary_steps = sorted(
         [step for step in (chain.steps or [])], key=lambda item: item.order_index
@@ -1237,10 +1266,140 @@ def merge_decision_chain(repository, chain, *, other_chain=None, actor='system',
         review_note=str(reason or ''),
         metadata={**chain.metadata, 'merged_chain_ids': [str(getattr(other_chain, 'chain_id', ''))]},
     )
-    ev = chain.version if expected_version is None else expected_version
-    return create_decision_chain_version(
-        repository, chain.chain_id, request, expected_version=ev, actor=actor
+    with repository._lock:
+        repository._connection.execute('BEGIN IMMEDIATE')
+        try:
+            current_primary = _latest_chain_locked(repository, chain.chain_id)
+            if current_primary is None:
+                raise KeyError('decision chain not found')
+            if current_primary.graph_scope != chain.graph_scope:
+                raise ValueError('decision chain graph scope mismatch during merge')
+            if current_primary.version != primary_expected:
+                raise DecisionChainVersionConflictError(
+                    f'decision chain changed from version {primary_expected} '
+                    f'to version {current_primary.version}'
+                )
+
+            current_donor = _latest_chain_locked(repository, other_chain.chain_id)
+            if current_donor is None:
+                raise KeyError('decision chain not found')
+            if current_donor.graph_scope != other_chain.graph_scope:
+                raise ValueError('decision chain graph scope mismatch during merge')
+            if current_donor.version != donor_expected:
+                raise DecisionChainVersionConflictError(
+                    f'decision chain changed from version {donor_expected} '
+                    f'to version {current_donor.version}'
+                )
+
+            now = utc_now()
+            primary_chain = DecisionChain(
+                **request.model_dump(exclude={'chain_id'}),
+                chain_id=chain.chain_id,
+                version=current_primary.version + 1,
+                created_at=now,
+                updated_at=now,
+            )
+            donor_chain = DecisionChain(
+                **DecisionChainCreate.model_validate(
+                    {
+                        **current_donor.model_dump(
+                            exclude={
+                                'chain_id',
+                                'version',
+                                'created_at',
+                                'updated_at',
+                                'status',
+                                'reviewer',
+                                'reviewed_at',
+                                'reviewed_evidence_sha256',
+                                'review_note',
+                            }
+                        ),
+                        'status': DecisionChainStatus.NEEDS_REVIEW.value,
+                        'review_note': str(reason or ''),
+                        'metadata': {
+                            **current_donor.metadata,
+                            'merged_into': str(chain.chain_id),
+                            'merge_reason': str(reason or ''),
+                        },
+                    }
+                ).model_dump(exclude={'chain_id'}),
+                chain_id=other_chain.chain_id,
+                version=current_donor.version + 1,
+                created_at=now,
+                updated_at=now,
+            )
+
+            repository._connection.execute(
+                'INSERT INTO decision_chains '
+                '(chain_id, version, graph_scope, status, payload, created_at, updated_at) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?)',
+                (
+                    str(primary_chain.chain_id),
+                    primary_chain.version,
+                    primary_chain.graph_scope,
+                    primary_chain.status.value,
+                    primary_chain.model_dump_json(),
+                    primary_chain.created_at.isoformat(),
+                    primary_chain.updated_at.isoformat(),
+                ),
+            )
+            repository.record_audit(
+                actor=actor,
+                action='decision_chain_version_created',
+                object_ref=f'decision-chain:{primary_chain.chain_id}:v{primary_chain.version}',
+                method='POST',
+                status_code=200,
+                commit=False,
+                details={
+                    'graph_scope': primary_chain.graph_scope,
+                    'status': primary_chain.status.value,
+                    'step_count': len(primary_chain.steps),
+                    'merge': True,
+                    'merged_chain_id': str(getattr(other_chain, 'chain_id', '')),
+                },
+            )
+
+            repository._connection.execute(
+                'INSERT INTO decision_chains '
+                '(chain_id, version, graph_scope, status, payload, created_at, updated_at) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?)',
+                (
+                    str(donor_chain.chain_id),
+                    donor_chain.version,
+                    donor_chain.graph_scope,
+                    donor_chain.status.value,
+                    donor_chain.model_dump_json(),
+                    donor_chain.created_at.isoformat(),
+                    donor_chain.updated_at.isoformat(),
+                ),
+            )
+            repository.record_audit(
+                actor=actor,
+                action='decision_chain_version_created',
+                object_ref=f'decision-chain:{donor_chain.chain_id}:v{donor_chain.version}',
+                method='POST',
+                status_code=200,
+                commit=False,
+                details={
+                    'graph_scope': donor_chain.graph_scope,
+                    'status': donor_chain.status.value,
+                    'step_count': len(donor_chain.steps),
+                    'merge': True,
+                    'merged_into': str(chain.chain_id),
+                },
+            )
+            repository._connection.commit()
+        except Exception:
+            repository._connection.rollback()
+            raise
+
+    stored_primary = get_decision_chain(
+        repository, primary_chain.chain_id, primary_chain.version, allow_cross_scope=True
     )
+    if stored_primary is None:
+        raise RuntimeError('decision chain merge was not persisted')
+    return stored_primary
 
 
 

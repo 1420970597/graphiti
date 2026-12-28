@@ -84,6 +84,11 @@ class DecisionChainMergeRequest(BaseModel):
     other_chain_id: str = Field(min_length=1, max_length=200)
     reason: str = Field(default='merge', min_length=1, max_length=4000)
     expected_version: int = Field(ge=1)
+    other_expected_version: int | None = Field(default=None, ge=1)
+    donor_expected_version: int | None = Field(default=None, ge=1)
+    other_chain_expected_version: int | None = Field(default=None, ge=1)
+    other_version: int | None = Field(default=None, ge=1)
+    donor_version: int | None = Field(default=None, ge=1)
 
     @model_validator(mode='after')
     def require_nonblank_reason(self):
@@ -393,6 +398,17 @@ async def merge_decision_chain_endpoint(
     if other is None or not _chain_visible(other, document_store, principal, graph_scope):
         raise HTTPException(status_code=404, detail='decision chain not found')
     try:
+        donor_expected_version = (
+            request.other_expected_version
+            if request.other_expected_version is not None
+            else request.donor_expected_version
+            if request.donor_expected_version is not None
+            else request.other_chain_expected_version
+            if request.other_chain_expected_version is not None
+            else request.other_version
+            if request.other_version is not None
+            else request.donor_version
+        )
         new = merge_decision_chain(
             repository,
             chain,
@@ -400,6 +416,7 @@ async def merge_decision_chain_endpoint(
             actor=principal.subject,
             reason=request.reason.strip(),
             expected_version=request.expected_version,
+            other_expected_version=donor_expected_version,
         )
     except Exception as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
