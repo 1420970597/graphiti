@@ -469,7 +469,11 @@
       ],
       "tests": [
         "server/tests/test_business_decision_chains.py",
-        "server/tests/test_business_decision_chain_extraction.py"
+        "server/tests/test_business_decision_chain_extraction.py",
+        "server/tests/test_business_decision_chain_merge_atomic.py",
+        "server/tests/test_business_decision_chain_review.py",
+        "server/tests/test_business_decision_chain_split_merge.py",
+        "server/tests/test_business_decision_chain_workflow_api.py"
       ],
       "gaps": "已实现 DecisionChain 契约与 SQLite append-only/versioned 持久化、范围隔离、schema migration；TODO 4.13 契约子集；TODO 4.14 部分：链路级复核指纹与 review validity、append-only 版本失效/历史、审核接受/拒绝、拆分/合并/还原版本、依赖文档可见性过滤、生成资格门禁与 `/api/v1/decision-chains` 审核 API。链路语义准确性、完整生成/导出接入、金标指标、m×n 组合、前端交互与浏览器验收仍待完成（TODO 4.14 剩余、4.15-4.16、5.9-5.11）。"
     },

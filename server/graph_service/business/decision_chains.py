@@ -1106,10 +1106,6 @@ def merge_decision_chain(
     reason='merge',
     expected_version=None,
     other_expected_version=None,
-    donor_expected_version=None,
-    other_chain_expected_version=None,
-    donor_version=None,
-    other_version=None,
     **_ignored,
 ):
     if other_chain is None:
@@ -1122,14 +1118,6 @@ def merge_decision_chain(
     donor_expected = (
         other_expected_version
         if other_expected_version is not None
-        else donor_expected_version
-        if donor_expected_version is not None
-        else other_chain_expected_version
-        if other_chain_expected_version is not None
-        else donor_version
-        if donor_version is not None
-        else other_version
-        if other_version is not None
         else getattr(other_chain, 'version', None)
     )
     primary_expected = chain.version if expected_version is None else expected_version

@@ -197,3 +197,47 @@ def test_merge_scope_mismatch_rejected(tmp_path):
             )
     finally:
         repository.close()
+
+
+def test_merge_transaction_rolls_back_if_donor_audit_fails(tmp_path):
+    repository = BusinessRepository(str(tmp_path / 'business.db'))
+    try:
+        primary = _accepted_chain(repository, 'Primary')
+        donor = _accepted_chain(repository, 'Donor')
+        primary_versions_before = len(get_decision_chain_versions(repository, primary.chain_id, graph_scope=SCOPE, allow_cross_scope=True))
+        donor_versions_before = len(get_decision_chain_versions(repository, donor.chain_id, graph_scope=SCOPE, allow_cross_scope=True))
+        primary_status_before = primary.status
+        donor_status_before = donor.status
+
+        audit_calls = {'count': 0}
+        original_record_audit = repository.record_audit
+
+        def patched_record_audit(*args, **kwargs):
+            audit_calls['count'] += 1
+            if audit_calls['count'] == 2:
+                raise RuntimeError('donor audit failure')
+            return original_record_audit(*args, **kwargs)
+
+        repository.record_audit = patched_record_audit
+
+        with pytest.raises(RuntimeError, match='donor audit failure'):
+            merge_decision_chain(
+                repository,
+                primary,
+                other_chain=donor,
+                actor='tester',
+                reason='merge donor',
+                expected_version=primary.version,
+                other_expected_version=donor.version,
+            )
+
+        primary_after = get_decision_chain(repository, primary.chain_id, graph_scope=SCOPE, allow_cross_scope=True)
+        donor_after = get_decision_chain(repository, donor.chain_id, graph_scope=SCOPE, allow_cross_scope=True)
+        assert primary_after.version == primary.version
+        assert donor_after.version == donor.version
+        assert primary_after.status == primary_status_before
+        assert donor_after.status == donor_status_before
+        assert len(get_decision_chain_versions(repository, primary.chain_id, graph_scope=SCOPE, allow_cross_scope=True)) == primary_versions_before
+        assert len(get_decision_chain_versions(repository, donor.chain_id, graph_scope=SCOPE, allow_cross_scope=True)) == donor_versions_before
+    finally:
+        repository.close()

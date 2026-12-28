@@ -285,6 +285,7 @@ async def test_decision_chain_review_split_merge_restore_success(client: AsyncCl
             'other_chain_id': split_chain['chain_id'],
             'reason': 'merge',
             'expected_version': primary_version,
+            'other_expected_version': split_chain['version'],
         },
         params={'graph_scope': GRAPH_SCOPE},
     )
@@ -489,8 +490,15 @@ async def test_decision_chain_merge_atomic_donor_and_stale_expected_version(clie
     assert donor_latest['metadata'].get('merged_into') == primary_id
     assert len(donor_latest_versions.json()) == 3
 
+    # capture state before stale donor expected version conflict
+    primary_before_stale_versions = await client.get(f'/api/v1/decision-chains/{primary_id}/versions', params={'graph_scope': GRAPH_SCOPE})
+    donor_before_stale_versions = await client.get(f'/api/v1/decision-chains/{donor_id}/versions', params={'graph_scope': GRAPH_SCOPE})
+    primary_before_stale_status = primary_before_stale_versions.json()[-1]['status']
+    donor_before_stale_status = donor_before_stale_versions.json()[-1]['status']
+    primary_before_stale_version = primary_before_stale_versions.json()[-1]['version']
+    donor_before_stale_version = donor_before_stale_versions.json()[-1]['version']
+
     # stale donor expected version conflict
-    # create fresh accepted donor for another merge attempt? Reuse current primary latest
     primary_latest_versions = await client.get(f'/api/v1/decision-chains/{primary_id}/versions', params={'graph_scope': GRAPH_SCOPE})
     primary_latest_version = primary_latest_versions.json()[-1]['version']
     stale_resp = await client.post(
@@ -504,3 +512,53 @@ async def test_decision_chain_merge_atomic_donor_and_stale_expected_version(clie
         params={'graph_scope': GRAPH_SCOPE},
     )
     assert stale_resp.status_code == 409, stale_resp.text
+
+    primary_after_stale_versions = await client.get(f'/api/v1/decision-chains/{primary_id}/versions', params={'graph_scope': GRAPH_SCOPE})
+    donor_after_stale_versions = await client.get(f'/api/v1/decision-chains/{donor_id}/versions', params={'graph_scope': GRAPH_SCOPE})
+    assert len(primary_after_stale_versions.json()) == len(primary_before_stale_versions.json())
+    assert len(donor_after_stale_versions.json()) == len(donor_before_stale_versions.json())
+    assert primary_after_stale_versions.json()[-1]['version'] == primary_before_stale_version
+    assert donor_after_stale_versions.json()[-1]['version'] == donor_before_stale_version
+    assert primary_after_stale_versions.json()[-1]['status'] == primary_before_stale_status
+    assert donor_after_stale_versions.json()[-1]['status'] == donor_before_stale_status
+
+
+@pytest.mark.asyncio
+async def test_decision_chain_merge_requires_other_expected_version(client: AsyncClient, repository: BusinessRepository):
+    document, _ = make_source_fixture('doc-1', f'{CORPUS_ID}:doc-1:0', 'text')
+    configure_api(edges=[], episodes=[], documents=[document], roles={BusinessRole.DATA_ADMIN, BusinessRole.REVIEWER})
+    body = _decision_body_with_steps()
+    first = await client.post('/api/v1/decision-chains', json=body, params={'graph_scope': GRAPH_SCOPE})
+    assert first.status_code == 200, first.text
+    second = await client.post('/api/v1/decision-chains', json=body, params={'graph_scope': GRAPH_SCOPE})
+    assert second.status_code == 200, second.text
+    primary_id = first.json()['chain_id']
+    donor_id = second.json()['chain_id']
+    primary_version = first.json()['version']
+    donor_version = second.json()['version']
+
+    set_principal({BusinessRole.REVIEWER}, subject='reviewer-1', graph_scopes={GRAPH_SCOPE}, corpus_ids={CORPUS_ID})
+    for cid, ver in ((primary_id, primary_version), (donor_id, donor_version)):
+        resp = await client.post(
+            f'/api/v1/decision-chains/{cid}/review',
+            json={'action': 'accept', 'note': 'ok', 'expected_version': ver},
+            params={'graph_scope': GRAPH_SCOPE},
+        )
+        assert resp.status_code == 200, resp.text
+
+    set_principal({BusinessRole.DATA_ADMIN}, subject='admin-1', graph_scopes={GRAPH_SCOPE}, corpus_ids={CORPUS_ID})
+    primary_versions = await client.get(f'/api/v1/decision-chains/{primary_id}/versions', params={'graph_scope': GRAPH_SCOPE})
+    donor_versions = await client.get(f'/api/v1/decision-chains/{donor_id}/versions', params={'graph_scope': GRAPH_SCOPE})
+    primary_version = primary_versions.json()[-1]['version']
+    donor_version = donor_versions.json()[-1]['version']
+
+    missing_resp = await client.post(
+        f'/api/v1/decision-chains/{primary_id}/merge',
+        json={
+            'other_chain_id': donor_id,
+            'reason': 'merge',
+            'expected_version': primary_version,
+        },
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert missing_resp.status_code == 422, missing_resp.text
