@@ -2364,7 +2364,9 @@ def evaluate_chain_gold_set(
                 chain_exact_hits += 1
 
     step_multi_indices = [
-        key for key, ge in gold_step_evidence_by_key.items() if len({loc.file_sha256 for loc in ge}) > 1
+        key
+        for key, ge in gold_step_evidence_by_key.items()
+        if len({loc.file_sha256 for loc in ge}) > 1
     ]
     chain_multi_indices = [
         key
