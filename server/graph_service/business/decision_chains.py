@@ -89,7 +89,11 @@ class DecisionChainData(BusinessModel):
         step_ids = [step.step_id for step in self.steps]
         if len(set(step_ids)) != len(step_ids):
             raise ValueError('decision chain step ids must be unique')
+        order_indices = [step.order_index for step in self.steps]
+        if len(set(order_indices)) != len(order_indices):
+            raise ValueError('decision chain step order_index values must be unique')
         step_id_set = set(step_ids)
+        step_order = {step.step_id: step.order_index for step in self.steps}
         for step in self.steps:
             unknown = [item for item in step.prerequisite_step_ids if item not in step_id_set]
             if unknown:
@@ -97,6 +101,8 @@ class DecisionChainData(BusinessModel):
                     'decision chain step references unknown prerequisite step ids: '
                     + ', '.join(sorted(set(unknown)))
                 )
+            if any(step_order[item] >= step.order_index for item in step.prerequisite_step_ids):
+                raise ValueError('decision chain prerequisites must precede dependent steps')
         for relation in self.step_relations:
             if relation.source_step_id not in step_id_set:
                 raise ValueError(
@@ -108,6 +114,11 @@ class DecisionChainData(BusinessModel):
                     f'decision chain step relation references unknown target step '
                     f'{relation.target_step_id}'
                 )
+            if (
+                relation.relation_type == 'prerequisite'
+                and step_order[relation.source_step_id] >= step_order[relation.target_step_id]
+            ):
+                raise ValueError('prerequisite relations must point from earlier to later steps')
         if len(set(self.entity_uuids)) != len(self.entity_uuids):
             raise ValueError('decision chain entity_uuids must be unique')
         if len(set(self.edge_uuids)) != len(self.edge_uuids):
@@ -515,6 +526,7 @@ def decision_chain_evidence_fingerprint(chain: DecisionChainData) -> str:
         ],
         'extraction_profile_version': chain.extraction_profile_version,
         'extraction_profile_hash': chain.extraction_profile_hash,
+        'metadata': chain.model_dump(mode='json', include={'metadata'})['metadata'],
     }
     return hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(',', ':')).encode('utf-8')

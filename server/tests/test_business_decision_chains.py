@@ -88,6 +88,49 @@ def test_schema_validation_rejects_invalid_chain() -> None:
             }
         )
 
+    with pytest.raises(ValidationError, match='order_index values must be unique'):
+        DecisionChainCreate.model_validate(
+            {
+                'graph_scope': SCOPE,
+                'title': 'Chain',
+                'steps': [
+                    {'step_id': 's1', 'order_index': 0},
+                    {'step_id': 's2', 'order_index': 0},
+                ],
+            }
+        )
+
+    with pytest.raises(ValidationError, match='prerequisites must precede'):
+        DecisionChainCreate.model_validate(
+            {
+                'graph_scope': SCOPE,
+                'title': 'Chain',
+                'steps': [
+                    {'step_id': 's1', 'order_index': 0, 'prerequisite_step_ids': ['s2']},
+                    {'step_id': 's2', 'order_index': 1},
+                ],
+            }
+        )
+
+    with pytest.raises(ValidationError, match='prerequisite relations must point'):
+        DecisionChainCreate.model_validate(
+            {
+                'graph_scope': SCOPE,
+                'title': 'Chain',
+                'steps': [
+                    {'step_id': 's1', 'order_index': 0},
+                    {'step_id': 's2', 'order_index': 1},
+                ],
+                'step_relations': [
+                    {
+                        'source_step_id': 's2',
+                        'target_step_id': 's1',
+                        'relation_type': 'prerequisite',
+                    }
+                ],
+            }
+        )
+
     with pytest.raises(ValidationError, match='extraction_profile_hash requires'):
         DecisionChainCreate.model_validate(
             {
@@ -264,6 +307,9 @@ def test_prerequisite_and_step_relation_fingerprint_invalidation() -> None:
         updated_at=datetime.now(),
     )
     fp_a = decision_chain_evidence_fingerprint(chain_a)
+
+    metadata_edit = chain_a.model_copy(update={'metadata': {'review_context': 'changed'}})
+    assert decision_chain_evidence_fingerprint(metadata_edit) != fp_a
 
     # prerequisite edit
     edited_steps = [
