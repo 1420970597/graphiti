@@ -769,8 +769,10 @@ def decision_chain_eligible_for_generation(chain) -> bool:
     if not decision_chain_review_is_valid(chain):
         return False
     steps = getattr(chain, 'steps', None) or []
+    if not steps:
+        return False
     top_level_evidence = getattr(chain, 'evidence', None) or []
-    if steps and not all(getattr(step, 'evidence', None) for step in steps):
+    if not all(getattr(step, 'evidence', None) for step in steps):
         return False
     return not (
         not top_level_evidence
@@ -918,10 +920,14 @@ def split_decision_chain(repository, chain, *, step_id, actor='system', reason='
         edge for step in removed_steps for edge in step.edge_uuids
     } - remaining_edges
     remaining_evidence_keys = {
-        ref.model_dump(mode='json') for step in remaining_steps for ref in step.evidence
+        json.dumps(ref.model_dump(mode='json'), sort_keys=True)
+        for step in remaining_steps
+        for ref in step.evidence
     }
     removed_evidence_keys = {
-        ref.model_dump(mode='json') for step in removed_steps for ref in step.evidence
+        json.dumps(ref.model_dump(mode='json'), sort_keys=True)
+        for step in removed_steps
+        for ref in step.evidence
     } - remaining_evidence_keys
 
     remaining_entity_uuids = [value for value in chain.entity_uuids if value not in removed_entities]
@@ -931,12 +937,12 @@ def split_decision_chain(repository, chain, *, step_id, actor='system', reason='
     remaining_top_evidence = [
         ref.model_copy(deep=True)
         for ref in chain.evidence
-        if ref.model_dump(mode='json') not in removed_evidence_keys
+        if json.dumps(ref.model_dump(mode='json'), sort_keys=True) not in removed_evidence_keys
     ]
     removed_top_evidence = [
         ref.model_copy(deep=True)
         for ref in chain.evidence
-        if ref.model_dump(mode='json') in removed_evidence_keys
+        if json.dumps(ref.model_dump(mode='json'), sort_keys=True) in removed_evidence_keys
     ]
     remaining_correction_dependencies = [
         dep.model_copy(deep=True)
@@ -1099,9 +1105,17 @@ def merge_decision_chain(repository, chain, *, other_chain=None, actor='system',
     if getattr(other_chain, 'graph_scope', None) != chain.graph_scope:
         raise ValueError('decision chain graph scope mismatch during merge')
 
-    existing_ids = {step.step_id for step in chain.steps}
+    primary_steps = sorted(
+        [step for step in (chain.steps or [])], key=lambda item: item.order_index
+    )
+    other_steps = sorted(
+        [step for step in (getattr(other_chain, 'steps', None) or [])],
+        key=lambda item: item.order_index,
+    )
+
+    existing_ids = {step.step_id for step in primary_steps}
     id_map: dict[str, str] = {}
-    for step in getattr(other_chain, 'steps', None) or []:
+    for step in other_steps:
         source_id = step.step_id
         if source_id in existing_ids or source_id in id_map.values():
             candidate = f'{source_id}__merged'
@@ -1115,9 +1129,9 @@ def merge_decision_chain(repository, chain, *, other_chain=None, actor='system',
         id_map[source_id] = target_id
         existing_ids.add(target_id)
 
-    merged_steps = [step.model_copy(deep=True) for step in chain.steps]
+    merged_steps = [step.model_copy(deep=True) for step in primary_steps]
     other_step_start = len(merged_steps)
-    for step in getattr(other_chain, 'steps', None) or []:
+    for step in other_steps:
         source_id = step.step_id
         target_id = id_map[source_id]
         prerequisite_ids = []

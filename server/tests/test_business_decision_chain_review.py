@@ -38,6 +38,16 @@ def _create(repository):
             {
                 'graph_scope': SCOPE,
                 'title': 'Chain',
+                'steps': [
+                    {
+                        'step_id': 'step-1',
+                        'order_index': 0,
+                        'title': 'Step one',
+                        'entity_uuids': ['entity-1'],
+                        'edge_uuids': ['edge-1'],
+                        'evidence': [_evidence()],
+                    }
+                ],
                 'entity_uuids': ['entity-1'],
                 'edge_uuids': ['edge-1'],
                 'evidence': [_evidence()],
@@ -86,5 +96,29 @@ def test_invalidation_and_restore(tmp_path):
         assert restored.version == invalidated.version + 1
         history = get_decision_chain_review_history(repository, restored.chain_id, graph_scope=SCOPE)
         assert len(history) >= 1
+    finally:
+        repository.close()
+
+
+def test_eligibility_rejects_empty_chain(tmp_path):
+    repository = BusinessRepository(str(tmp_path / 'business.db'))
+    try:
+        empty = create_decision_chain(
+            repository,
+            DecisionChainCreate.model_validate(
+                {
+                    'graph_scope': SCOPE,
+                    'title': 'Empty chain',
+                    'entity_uuids': ['entity-1'],
+                    'edge_uuids': ['edge-1'],
+                    'evidence': [_evidence()],
+                    'extraction_profile_version': 1,
+                    'extraction_profile_hash': 'a' * 64,
+                }
+            ),
+            actor='tester',
+        )
+        accepted = accept_decision_chain(repository, empty, reviewer='reviewer-1', note='ok', actor='tester')
+        assert decision_chain_eligible_for_generation(accepted) is False
     finally:
         repository.close()

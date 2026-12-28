@@ -23,6 +23,7 @@ from graph_service.business.decision_chains import (
     get_decision_chain,
     get_decision_chain_review_history,
     get_decision_chain_versions,
+    get_decision_chain_versions,
     invalidate_decision_chain_review,
     list_decision_chains,
     merge_decision_chain,
@@ -160,8 +161,17 @@ async def create_decision_chain_endpoint(
     request: DecisionChainCreate,
     repository: BusinessRepositoryDep,
     principal: BusinessPrincipalDep,
+    document_store: DocumentStoreDep,
 ) -> dict[str, Any]:
     require_graph_scope(principal, request.graph_scope)
+    allowed = None if principal.can_access_all_scopes else (principal.corpus_ids or set())
+    if not decision_chain_correction_dependencies_visible(
+        request,
+        document_store=document_store,
+        graph_scope=request.graph_scope,
+        allowed_corpus_ids=allowed,
+    ):
+        raise HTTPException(status_code=404, detail='decision chain not found')
     try:
         chain = create_decision_chain(repository, request, actor=principal.subject)
     except Exception as error:
@@ -243,6 +253,14 @@ async def create_decision_chain_version_endpoint(
 ) -> dict[str, Any]:
     require_graph_scope(principal, graph_scope)
     _require_visible_chain(repository, chain_id, graph_scope, document_store, principal)
+    allowed = None if principal.can_access_all_scopes else (principal.corpus_ids or set())
+    if not decision_chain_correction_dependencies_visible(
+        request,
+        document_store=document_store,
+        graph_scope=graph_scope,
+        allowed_corpus_ids=allowed,
+    ):
+        raise HTTPException(status_code=404, detail='decision chain not found')
     try:
         new = create_decision_chain_version(
             repository,
@@ -253,8 +271,6 @@ async def create_decision_chain_version_endpoint(
         )
     except Exception as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
-    if not _chain_visible(new, document_store, principal, graph_scope):
-        raise HTTPException(status_code=404, detail='decision chain not found')
     return _chain_to_dict(new)
 
 
@@ -290,8 +306,6 @@ async def review_decision_chain_endpoint(
             )
     except Exception as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
-    if not _chain_visible(new, document_store, principal, graph_scope):
-        raise HTTPException(status_code=404, detail='decision chain not found')
     return _chain_to_dict(new)
 
 
@@ -316,8 +330,6 @@ async def invalidate_decision_chain_endpoint(
         )
     except Exception as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
-    if not _chain_visible(new, document_store, principal, graph_scope):
-        raise HTTPException(status_code=404, detail='decision chain not found')
     return _chain_to_dict(new)
 
 
@@ -357,8 +369,6 @@ async def split_decision_chain_endpoint(
     except Exception as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     visible = [c for c in chains if _chain_visible(c, document_store, principal, graph_scope)]
-    if len(visible) != len(chains):
-        raise HTTPException(status_code=404, detail='decision chain not found')
     return [_chain_to_dict(c) for c in visible]
 
 
@@ -391,8 +401,6 @@ async def merge_decision_chain_endpoint(
         )
     except Exception as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
-    if not _chain_visible(new, document_store, principal, graph_scope):
-        raise HTTPException(status_code=404, detail='decision chain not found')
     return _chain_to_dict(new)
 
 
@@ -407,6 +415,21 @@ async def restore_decision_chain_endpoint(
 ) -> dict[str, Any]:
     require_graph_scope(principal, graph_scope)
     chain = _require_visible_chain(repository, chain_id, graph_scope, document_store, principal)
+    if request.target_version is None:
+        versions = get_decision_chain_versions(
+            repository, chain.chain_id, graph_scope=graph_scope, allow_cross_scope=True
+        )
+        target = versions[0] if versions else None
+    else:
+        target = get_decision_chain(
+            repository,
+            chain.chain_id,
+            request.target_version,
+            graph_scope=graph_scope,
+            allow_cross_scope=True,
+        )
+    if target is None or not _chain_visible(target, document_store, principal, graph_scope):
+        raise HTTPException(status_code=404, detail='decision chain not found')
     try:
         new = restore_decision_chain(
             repository,
@@ -418,6 +441,4 @@ async def restore_decision_chain_endpoint(
         )
     except Exception as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
-    if not _chain_visible(new, document_store, principal, graph_scope):
-        raise HTTPException(status_code=404, detail='decision chain not found')
     return _chain_to_dict(new)
