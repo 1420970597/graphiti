@@ -457,6 +457,47 @@
       "gaps": "有独立业务 API、RBAC/范围、凭据脱敏、三套 Compose 与 AST 校验；缺私有表/跨模块连接/锁/SQL 禁止、worker/router 解耦与混合模块拆分、跨模块事务/outbox、jobs 外契约与版本协商测试，及正式环境部署/镜像/恢复演练。"
     },
     {
+      "id": "FR-15",
+      "type": "functional",
+      "title": "图谱决策链路",
+      "status": "partial",
+      "implementation": [
+        "server/graph_service/business/decision_chains.py",
+        "server/graph_service/business/repository.py"
+      ],
+      "tests": [
+        "server/tests/test_business_decision_chains.py"
+      ],
+      "gaps": "已实现 DecisionChain 契约与 SQLite append-only/versioned 持久化、范围隔离、schema migration；链路抽取、审核闭环、金标指标、回归与 m×n 组合尚未实现（TODO 4.13-4.16、5.9-5.11）。"
+    },
+    {
+      "id": "FR-16",
+      "type": "functional",
+      "title": "链路—场景组合问题生成",
+      "status": "planned",
+      "implementation": [],
+      "tests": [],
+      "gaps": "尚未实现 m×n 候选组合规划、组合生成与覆盖报告（TODO 5.9-5.11）；不得宣称完全覆盖。"
+    },
+    {
+      "id": "FR-17",
+      "type": "functional",
+      "title": "多轮对话与工具交互样本",
+      "status": "planned",
+      "implementation": [],
+      "tests": [],
+      "gaps": "尚未实现 conversation/turn schema、多轮编排、工具 schema/模拟 provenance、澄清开关与轮次级生成/校验/导出（TODO 6.9-6.13）；仅单轮样本已交付。"
+    },
+    {
+      "id": "FR-18",
+      "type": "functional",
+      "title": "决策链路驱动的 GRPO 奖励数据",
+      "status": "planned",
+      "implementation": [],
+      "tests": [],
+      "gaps": "尚未实现链路派生 rubric、GRPO reward 关联与校验（TODO 7.9-7.11）；现有 rubric 为任务配置通用评分。"
+    },
+    {
       "id": "AC-01",
       "type": "acceptance",
       "title": "PDF 文本与 OCR 页码可定位",
@@ -738,7 +779,7 @@
       "id": "AC-11",
       "type": "acceptance",
       "title": "首期仅导出单轮样本",
-      "status": "done",
+      "status": "partial",
       "implementation": [
         "business_core/datasets.py",
         "server/graph_service/business/generation.py",
@@ -752,7 +793,7 @@
         "server/tests/test_business_export_boundaries.py",
         "tests/business_core/test_datasets.py"
       ],
-      "gaps": ""
+      "gaps": "单轮样本已支持导出（AC-11 原口径）；多轮/工具交互/澄清回合 schema、生成与导出 reader 支持尚未实现（TODO 6.9-6.13）。"
     },
     {
       "id": "AC-12",
@@ -904,6 +945,42 @@
         "frontend/tests/document-list-row.test.js"
       ],
       "gaps": "已有服务端 RBAC/范围校验、会话撤销与前端权限状态，但浏览器验收仍缺完整角色矩阵、跨范围登录态写入/采用与导出全流程、读屏/辅助技术及多设备实测；页面权限与 API 权限一致性也缺所有角色和操作的整站验收。"
+    },
+    {
+      "id": "AC-16",
+      "type": "acceptance",
+      "title": "链路—场景 m×n 组合生成",
+      "status": "planned",
+      "implementation": [],
+      "tests": [],
+      "gaps": "尚未实现 m×n 候选组合规划、组合生成、状态/失败原因与覆盖报告（TODO 5.9-5.11）。"
+    },
+    {
+      "id": "AC-17",
+      "type": "acceptance",
+      "title": "默认 agent 式多轮样本",
+      "status": "planned",
+      "implementation": [],
+      "tests": [],
+      "gaps": "尚未实现多轮编排、轮次级 think/answer 与导出（TODO 6.9-6.13）；仅单轮已交付。"
+    },
+    {
+      "id": "AC-18",
+      "type": "acceptance",
+      "title": "澄清/需求确认开关",
+      "status": "planned",
+      "implementation": [],
+      "tests": [],
+      "gaps": "尚未实现澄清开关、标记 user 回合与来源记录（TODO 6.12）。"
+    },
+    {
+      "id": "AC-19",
+      "type": "acceptance",
+      "title": "链路驱动的 GRPO 奖励数据",
+      "status": "planned",
+      "implementation": [],
+      "tests": [],
+      "gaps": "尚未实现链路派生 rubric 与 reward 关联/校验（TODO 7.9-7.11）。"
     }
   ]
 }
