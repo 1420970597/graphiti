@@ -501,6 +501,7 @@ async def test_graph_relation_review_is_persisted_and_bound_to_source_snapshot(
             'status': 'partially_supported',
             'note': 'The citation omits the stated intent.',
             'expected_evidence_sha256': expected_fingerprint,
+            'expected_correction_revision': 0,
         },
     )
 
@@ -540,6 +541,7 @@ async def test_graph_relation_review_is_persisted_and_bound_to_source_snapshot(
             'status': 'supported',
             'note': 'The old review cannot authorize a changed endpoint.',
             'expected_evidence_sha256': expected_fingerprint,
+            'expected_correction_revision': 0,
         },
     )
     assert stale_endpoint_review.status_code == 409
@@ -556,6 +558,7 @@ async def test_graph_relation_review_is_persisted_and_bound_to_source_snapshot(
             'status': 'supported',
             'note': 'This stale source cannot support a new review.',
             'expected_evidence_sha256': expected_fingerprint,
+            'expected_correction_revision': 0,
         },
     )
     assert stale.status_code == 409
@@ -575,6 +578,7 @@ async def test_graph_relation_review_is_persisted_and_bound_to_source_snapshot(
             'status': 'supported',
             'note': 'The updated source excerpt supports the relation.',
             'expected_evidence_sha256': moved_fingerprint,
+            'expected_correction_revision': 0,
         },
     )
     assert second_review.status_code == 200
@@ -612,7 +616,11 @@ async def test_graph_relation_review_requires_note_when_evidence_is_not_full(cli
     response = await client.put(
         '/api/v1/graph/relations/edge-1/review',
         params={'graph_scope': 'public-books-graph'},
-        json={'status': 'unsupported', 'expected_evidence_sha256': '0' * 64},
+        json={
+            'status': 'unsupported',
+            'expected_evidence_sha256': '0' * 64,
+            'expected_correction_revision': 0,
+        },
     )
 
     assert response.status_code == 422

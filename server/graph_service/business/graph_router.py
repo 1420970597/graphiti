@@ -162,6 +162,7 @@ class GraphEvidenceReviewHistory(BaseModel):
     reviewer: str
     note: str
     evidence_sha256: str
+    correction_revision: int = Field(ge=0)
     updated_at: str
     stale: bool = False
 
@@ -171,6 +172,7 @@ class GraphEvidenceReview(BaseModel):
     reviewer: str
     note: str
     evidence_sha256: str
+    correction_revision: int = Field(ge=0)
     updated_at: str
     stale: bool = False
     history: list[GraphEvidenceReviewHistory] = Field(default_factory=list)
@@ -182,6 +184,7 @@ class GraphEvidenceReviewRequest(BaseModel):
     status: Literal['supported', 'partially_supported', 'unsupported']
     note: str = Field(default='', max_length=2_000)
     expected_evidence_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
+    expected_correction_revision: int = Field(ge=0, strict=True)
 
     @model_validator(mode='after')
     def require_explanation_for_negative_assessments(self) -> GraphEvidenceReviewRequest:
@@ -1033,7 +1036,13 @@ async def search_graph(
             relation_history = review_history.get(relation.uuid, [])
             if not relation_history or any(
                 review.get(field) != relation_history[0].get(field)
-                for field in ('status', 'reviewer', 'note', 'evidence_sha256')
+                for field in (
+                    'status',
+                    'reviewer',
+                    'note',
+                    'evidence_sha256',
+                    'correction_revision',
+                )
             ):
                 continue
             current_fingerprint = relation_fingerprints[relation.uuid]
@@ -1043,6 +1052,7 @@ async def search_graph(
                     'stale': (
                         review['evidence_sha256'] != current_fingerprint
                         or relation.correction_stale
+                        or review['correction_revision'] != relation.correction_revision
                     ),
                     'history': [
                         {
@@ -1050,6 +1060,7 @@ async def search_graph(
                             'stale': (
                                 item['evidence_sha256'] != current_fingerprint
                                 or relation.correction_stale
+                                or item['correction_revision'] != relation.correction_revision
                             ),
                         }
                         for item in relation_history
@@ -1328,6 +1339,11 @@ async def review_graph_relation(
         ) from error
     correction = corrections.get(edge.uuid)
     correction_revision = correction.revision if correction is not None else 0
+    if request.expected_correction_revision != correction_revision:
+        raise HTTPException(
+            status_code=409,
+            detail='relation correction changed; reload before reviewing',
+        )
     allowed_corpus_ids = None if principal.can_access_all_scopes else principal.corpus_ids or set()
     if correction is not None:
         try:
@@ -1381,7 +1397,7 @@ async def review_graph_relation(
             reviewer=principal.subject,
             note=request.note.strip(),
             evidence_sha256=evidence_sha256,
-            expected_correction_revision=correction_revision,
+            expected_correction_revision=request.expected_correction_revision,
             correction_document_ids=correction_document_ids(correction),
         )
     except (CorrectionConflict, ValueError) as error:
@@ -1405,7 +1421,10 @@ async def review_graph_relation(
             'history': [
                 {
                     **item,
-                    'stale': item.get('evidence_sha256') != evidence_sha256,
+                    'stale': (
+                        item.get('evidence_sha256') != evidence_sha256
+                        or item.get('correction_revision') != correction_revision
+                    ),
                 }
                 for item in history.get(edge.uuid, [])
             ],
