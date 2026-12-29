@@ -34,6 +34,7 @@ PURE_BUSINESS_MODULES = (
     'repository',
     'models',
     'request_limits',
+    'scenario_schema',
     'identity',
     'exports',
     'export_limits',
