@@ -137,6 +137,8 @@ const GENERATION_STOP_REASON_TEXT = {
   coverage_threshold_met: '覆盖阈值已达到',
   retry_budget_exhausted: '有界重试轮次已用尽',
   candidate_attempt_budget_exhausted: '候选尝试预算已用尽',
+  goal_question_budget_exhausted: '覆盖目标问题配额已用尽',
+  manual_stop: '已人工停止',
 }
 
 export function describeGenerationStopReason(value) {

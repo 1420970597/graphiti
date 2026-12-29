@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 from datetime import datetime
 from functools import lru_cache
 from typing import Annotated, Any
@@ -17,6 +18,7 @@ from graph_service.business.auth import (
     require_roles,
 )
 from graph_service.business.document_store import INGESTION_CANCELLED_ERROR
+from graph_service.business.generation import manual_stop_termination_for_job_payload
 from graph_service.business.jobs import (
     _FINAL_STAGES,
     MAX_IDEMPOTENCY_KEY_LENGTH,
@@ -317,6 +319,21 @@ def _cancel_job_request(
                         task_status=TaskStatus.CANCELLED,
                         error=public_cancellation_error(cancelled.error, 'Cancelled by user'),
                     )
+                    if cancelled.error in {None, 'cancelled'}:
+                        try:
+                            termination = manual_stop_termination_for_job_payload(
+                                cancelled.payload,
+                                stage=cancelled.stage,
+                                progress=cancelled.progress,
+                            )
+                            queue.record_generation_termination(
+                                cancelled.job_id,
+                                termination.model_dump(mode='json'),
+                            )
+                        except (ValueError, sqlite3.Error):
+                            # Cancellation and task reconciliation already committed;
+                            # terminal reconciliation can still record a fallback event.
+                            pass
             if cancelled.job_type == 'document_ingest':
                 document_store.reconcile_cancelled_ingestion(
                     str(cancelled.job_id),
