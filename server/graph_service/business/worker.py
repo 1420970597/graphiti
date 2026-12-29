@@ -97,6 +97,7 @@ from graph_service.business.jobs import (
     JobStatus,
     LeaseLostError,
     SQLiteJobQueue,
+    StageArtifactRef,
     generation_task_id,
 )
 from graph_service.business.models import TaskStatus
@@ -480,6 +481,8 @@ class BusinessJobWorker:
         stage: str,
         progress: int,
         detail: dict[str, Any] | None,
+        input_artifacts: Iterable[StageArtifactRef | dict[str, Any]] | None = None,
+        output_artifacts: Iterable[StageArtifactRef | dict[str, Any]] | None = None,
         watch: _JobProgressWatch | None = None,
     ) -> None:
         self.health_tracker.record_heartbeat(job.lease_owner)
@@ -490,6 +493,8 @@ class BusinessJobWorker:
             stage=stage,
             progress=max(current_progress, progress),
             detail=detail,
+            input_artifacts=input_artifacts,
+            output_artifacts=output_artifacts,
         )
         if watch is not None:
             unit_key = _COMPLETED_UNITS_BY_STAGE.get(stage)
