@@ -10,6 +10,7 @@ import pytest_asyncio
 from business_core.documents import EvidenceRef, SourceLocator
 from httpx import ASGITransport, AsyncClient
 
+import graph_service.business.chain_rubric_router as chain_rubric_router
 from graph_service.business.auth import BusinessPrincipal, BusinessRole, get_business_principal
 from graph_service.business.decision_chains import (
     DecisionChainCreate,
@@ -194,7 +195,7 @@ def _publish_template(repository: BusinessRepository, template_id) -> None:
     )
 
 
-def _publish_generation_template(repository: BusinessRepository, template) -> None:
+def _publish_generation_template(repository: BusinessRepository, template):
     repository.submit_generation_template_for_review(
         template.template_id, template.version, actor='submitter-1'
     )
@@ -206,6 +207,22 @@ def _publish_generation_template(repository: BusinessRepository, template) -> No
         template.version,
         TemplateStatus.PUBLISHED,
         actor='admin-1',
+    )
+    published = repository.get_generation_template(template.template_id, template.version)
+    assert published is not None
+    return published
+
+
+def _reject_generation_template(repository: BusinessRepository, template) -> None:
+    repository.submit_generation_template_for_review(
+        template.template_id, template.version, actor='submitter-1'
+    )
+    repository.review_generation_template(
+        template.template_id,
+        template.version,
+        approved=False,
+        actor='reviewer-1',
+        note='rejected template',
     )
 
 
@@ -668,16 +685,17 @@ async def test_hidden_correction_dependency_document_hides_rubric(
 
 
 @pytest.mark.asyncio
-async def test_unverifiable_evidence_denies_restricted_rubric_access(
+async def test_unverifiable_evidence_fails_closed_for_all_principals(
     client: AsyncClient,
     repository: BusinessRepository,
     document_store: FakeDocumentStore,
 ) -> None:
     graph_node_ref = EvidenceRef(kind='graph_node', source_id='entity-1')
+    scenario_field_ref = EvidenceRef(kind='scenario_field', source_id='field-1')
     payload = _chain_payload(title='No document evidence')
     payload['steps'][0]['evidence'] = [graph_node_ref]
-    payload['steps'][1]['evidence'] = [graph_node_ref]
-    payload['evidence'] = [graph_node_ref]
+    payload['steps'][1]['evidence'] = [scenario_field_ref]
+    payload['evidence'] = [graph_node_ref, scenario_field_ref]
     chain = _accepted_chain(
         repository,
         title='No document evidence',
@@ -686,57 +704,18 @@ async def test_unverifiable_evidence_denies_restricted_rubric_access(
     )
     initial_state = _rubric_state(repository)
 
-    _set_principal(
-        {BusinessRole.DATA_PREPARER},
-        subject='restricted-preparer',
-        corpus_ids={CORPUS_ID},
-    )
-    hidden_derive = await client.post(
-        f'/api/v1/decision-chains/{chain.chain_id}/rubrics',
-        json={'corpus_scope': []},
-        params={'graph_scope': GRAPH_SCOPE},
-    )
-    assert hidden_derive.status_code == 404
-    assert _rubric_state(repository) == initial_state
-
-    _set_principal({BusinessRole.DATA_ADMIN}, subject='admin-1', corpus_ids=None)
-    derived = await client.post(
-        f'/api/v1/decision-chains/{chain.chain_id}/rubrics',
-        json={'corpus_scope': []},
-        params={'graph_scope': GRAPH_SCOPE},
-    )
-    assert derived.status_code == 200, derived.text
-    rubric_id = derived.json()['rubric_id']
-    before = _rubric_state(repository)
-
-    _set_principal(
-        {BusinessRole.REVIEWER},
-        subject='restricted-reviewer',
-        corpus_ids={CORPUS_ID},
-    )
-    assert (
-        await client.get(f'/api/v1/chain-rubrics/{rubric_id}', params={'graph_scope': GRAPH_SCOPE})
-    ).status_code == 404
-    assert (
-        await client.get(
+    for roles, subject in (
+        ({BusinessRole.DATA_PREPARER}, 'restricted-preparer'),
+        ({BusinessRole.DATA_ADMIN}, 'admin-1'),
+    ):
+        _set_principal(roles, subject=subject, corpus_ids={CORPUS_ID})
+        response = await client.post(
             f'/api/v1/decision-chains/{chain.chain_id}/rubrics',
+            json={'corpus_scope': []},
             params={'graph_scope': GRAPH_SCOPE},
         )
-    ).status_code == 404
-    assert (
-        await client.get(
-            f'/api/v1/chain-rubrics/{rubric_id}/versions',
-            params={'graph_scope': GRAPH_SCOPE},
-        )
-    ).status_code == 404
-    assert (
-        await client.post(
-            f'/api/v1/chain-rubrics/{rubric_id}/review',
-            json={'action': 'accept', 'note': 'hidden', 'expected_version': 1},
-            params={'graph_scope': GRAPH_SCOPE},
-        )
-    ).status_code == 404
-    assert _rubric_state(repository) == before
+        assert response.status_code == 404
+        assert _rubric_state(repository) == initial_state
 
     graph_edge_ref = EvidenceRef(kind='graph_edge', source_id='edge-without-document')
     episode_ref = EvidenceRef(kind='episode', source_id='episode-without-document')
@@ -746,12 +725,14 @@ async def test_unverifiable_evidence_denies_restricted_rubric_access(
         graph_edge_ref,
         episode_ref,
         document_chunk_ref,
+        scenario_field_ref,
     ]
     mixed_payload['evidence'] = [
         mixed_payload['steps'][0]['evidence'][0],
         graph_edge_ref,
         episode_ref,
         document_chunk_ref,
+        scenario_field_ref,
     ]
     mixed_chain = _accepted_chain(
         repository,
@@ -759,22 +740,33 @@ async def test_unverifiable_evidence_denies_restricted_rubric_access(
         steps=mixed_payload['steps'],
         evidence=mixed_payload['evidence'],
     )
-    _set_principal(
-        {BusinessRole.DATA_PREPARER},
-        subject='restricted-preparer',
-        corpus_ids={CORPUS_ID},
-    )
-    mixed_hidden_derive = await client.post(
-        f'/api/v1/decision-chains/{mixed_chain.chain_id}/rubrics',
+    for roles, subject in (
+        ({BusinessRole.DATA_PREPARER}, 'restricted-preparer'),
+        ({BusinessRole.DATA_ADMIN}, 'admin-1'),
+    ):
+        _set_principal(roles, subject=subject, corpus_ids={CORPUS_ID})
+        mixed_response = await client.post(
+            f'/api/v1/decision-chains/{mixed_chain.chain_id}/rubrics',
+            json={'corpus_scope': []},
+            params={'graph_scope': GRAPH_SCOPE},
+        )
+        assert mixed_response.status_code == 404
+        assert _rubric_state(repository) == initial_state
+
+    normal_chain = _accepted_chain(repository, title='Empty store chain')
+    document_store.documents.clear()
+    _set_principal({BusinessRole.DATA_ADMIN}, subject='admin-1', corpus_ids={CORPUS_ID})
+    empty_store_response = await client.post(
+        f'/api/v1/decision-chains/{normal_chain.chain_id}/rubrics',
         json={'corpus_scope': []},
         params={'graph_scope': GRAPH_SCOPE},
     )
-    assert mixed_hidden_derive.status_code == 404
-    assert _rubric_state(repository) == before
+    assert empty_store_response.status_code == 404
+    assert _rubric_state(repository) == initial_state
 
 
 @pytest.mark.asyncio
-async def test_hidden_snapshot_and_generation_template_sources_return_404(
+async def test_hidden_snapshot_and_generation_template_lifecycle(
     client: AsyncClient,
     repository: BusinessRepository,
     document_store: FakeDocumentStore,
@@ -786,10 +778,48 @@ async def test_hidden_snapshot_and_generation_template_sources_return_404(
             content='尚未发布的模板正文。',
         )
     )
+    rejected_template = repository.create_generation_template(
+        GenerationTemplateCreate(
+            template_kind=GenerationTemplateKind.ANSWER,
+            name='Rejected answer template',
+            content='已拒绝的模板正文。',
+        )
+    )
+    _reject_generation_template(repository, rejected_template)
+    published_template = _publish_generation_template(
+        repository,
+        repository.create_generation_template(
+            GenerationTemplateCreate(
+                template_kind=GenerationTemplateKind.ANSWER,
+                name='Published answer template',
+                content='已发布的模板正文。',
+            )
+        ),
+    )
+    inactive_template = _publish_generation_template(
+        repository,
+        repository.create_generation_template(
+            GenerationTemplateCreate(
+                template_kind=GenerationTemplateKind.ANSWER,
+                name='Inactive answer template',
+                content='已停用的模板正文。',
+            )
+        ),
+    )
+    repository.disable_generation_template(
+        inactive_template.template_id, inactive_template.version, actor='admin-1'
+    )
     scenario_template = repository.create_template(
         ScenarioTemplateCreate(name='Scoped scenario template')
     )
     _publish_template(repository, scenario_template.template_id)
+    scoped_snapshot = repository.create_snapshot(
+        ScenarioInstanceCreate(
+            template_id=scenario_template.template_id,
+            template_version=1,
+            graph_scope=GRAPH_SCOPE,
+        )
+    )
     other_scope_snapshot = repository.create_snapshot(
         ScenarioInstanceCreate(
             template_id=scenario_template.template_id,
@@ -797,17 +827,10 @@ async def test_hidden_snapshot_and_generation_template_sources_return_404(
             graph_scope=OTHER_SCOPE,
         )
     )
-    source_snapshot = repository.create_snapshot(
-        ScenarioInstanceCreate(
-            template_id=scenario_template.template_id,
-            template_version=1,
-            graph_scope=GRAPH_SCOPE,
-        )
-    )
     source_row = repository._connection.execute(
         'SELECT payload, input_parameters, overrides, instantiation_diff, created_at '
         'FROM scenario_snapshots WHERE scenario_id = ? AND snapshot_version = ?',
-        (str(source_snapshot.scenario_id), source_snapshot.snapshot_version),
+        (str(scoped_snapshot.scenario_id), scoped_snapshot.snapshot_version),
     ).fetchone()
     legacy_scenario_id = uuid4()
     repository._connection.execute(
@@ -838,42 +861,32 @@ async def test_hidden_snapshot_and_generation_template_sources_return_404(
         graph_scopes={GRAPH_SCOPE},
         corpus_ids={CORPUS_ID},
     )
-    hidden_template = await client.post(
-        f'/api/v1/decision-chains/{chain.chain_id}/rubrics',
-        json={
-            'corpus_scope': [],
-            'answer_template': {
-                'template_id': str(draft_template.template_id),
-                'version': draft_template.version,
+    for template in (draft_template, rejected_template, inactive_template):
+        hidden_template = await client.post(
+            f'/api/v1/decision-chains/{chain.chain_id}/rubrics',
+            json={
+                'corpus_scope': [],
+                'answer_template': {
+                    'template_id': str(template.template_id),
+                    'version': template.version,
+                },
             },
-        },
-        params={'graph_scope': GRAPH_SCOPE},
-    )
-    assert hidden_template.status_code == 404
-    hidden_legacy_snapshot = await client.post(
-        f'/api/v1/decision-chains/{chain.chain_id}/rubrics',
-        json={
-            'corpus_scope': [],
-            'scenario_snapshot': {
-                'scenario_id': str(legacy_scenario_id),
-                'snapshot_version': 1,
+            params={'graph_scope': GRAPH_SCOPE},
+        )
+        assert hidden_template.status_code == 404
+    for scenario_id in (legacy_scenario_id, other_scope_snapshot.scenario_id):
+        hidden_snapshot = await client.post(
+            f'/api/v1/decision-chains/{chain.chain_id}/rubrics',
+            json={
+                'corpus_scope': [],
+                'scenario_snapshot': {
+                    'scenario_id': str(scenario_id),
+                    'snapshot_version': 1,
+                },
             },
-        },
-        params={'graph_scope': GRAPH_SCOPE},
-    )
-    assert hidden_legacy_snapshot.status_code == 404
-    hidden_other_scope_snapshot = await client.post(
-        f'/api/v1/decision-chains/{chain.chain_id}/rubrics',
-        json={
-            'corpus_scope': [],
-            'scenario_snapshot': {
-                'scenario_id': str(other_scope_snapshot.scenario_id),
-                'snapshot_version': other_scope_snapshot.snapshot_version,
-            },
-        },
-        params={'graph_scope': GRAPH_SCOPE},
-    )
-    assert hidden_other_scope_snapshot.status_code == 404
+            params={'graph_scope': GRAPH_SCOPE},
+        )
+        assert hidden_snapshot.status_code == 404
     assert _rubric_state(repository) == initial_state
 
     _set_principal(
@@ -882,46 +895,20 @@ async def test_hidden_snapshot_and_generation_template_sources_return_404(
         graph_scopes={GRAPH_SCOPE},
         corpus_ids=None,
     )
-    admin_derived = await client.post(
-        f'/api/v1/decision-chains/{chain.chain_id}/rubrics',
-        json={
-            'corpus_scope': [],
-            'answer_template': {
-                'template_id': str(draft_template.template_id),
-                'version': draft_template.version,
+    for template in (draft_template, rejected_template, inactive_template):
+        rejected_template_source = await client.post(
+            f'/api/v1/decision-chains/{chain.chain_id}/rubrics',
+            json={
+                'corpus_scope': [],
+                'answer_template': {
+                    'template_id': str(template.template_id),
+                    'version': template.version,
+                },
             },
-        },
-        params={'graph_scope': GRAPH_SCOPE},
-    )
-    assert admin_derived.status_code == 200, admin_derived.text
-    assert admin_derived.json()['provenance']['source_inputs']['answer_template'][
-        'template_id'
-    ] == str(draft_template.template_id)
-    admin_rubric_id = admin_derived.json()['rubric_id']
-    _set_principal(
-        {BusinessRole.DATA_PREPARER},
-        subject='restricted-preparer',
-        graph_scopes={GRAPH_SCOPE},
-        corpus_ids={CORPUS_ID},
-    )
-    assert (
-        await client.get(
-            f'/api/v1/chain-rubrics/{admin_rubric_id}', params={'graph_scope': GRAPH_SCOPE}
+            params={'graph_scope': GRAPH_SCOPE},
         )
-    ).status_code == 404
-
-    _set_principal(
-        {BusinessRole.DATA_ADMIN},
-        subject='admin-1',
-        graph_scopes={GRAPH_SCOPE},
-        corpus_ids=None,
-    )
-    assert (
-        await client.get(
-            f'/api/v1/chain-rubrics/{admin_rubric_id}', params={'graph_scope': GRAPH_SCOPE}
-        )
-    ).status_code == 200
-    admin_legacy_derived = await client.post(
+        assert rejected_template_source.status_code == 422
+    unscoped_snapshot = await client.post(
         f'/api/v1/decision-chains/{chain.chain_id}/rubrics',
         json={
             'corpus_scope': [],
@@ -932,14 +919,31 @@ async def test_hidden_snapshot_and_generation_template_sources_return_404(
         },
         params={'graph_scope': GRAPH_SCOPE},
     )
-    assert admin_legacy_derived.status_code == 200, admin_legacy_derived.text
-    legacy_rubric_id = admin_legacy_derived.json()['rubric_id']
-    assert (
-        await client.get(
-            f'/api/v1/chain-rubrics/{legacy_rubric_id}', params={'graph_scope': GRAPH_SCOPE}
-        )
-    ).status_code == 200
+    assert unscoped_snapshot.status_code == 404
+    assert _rubric_state(repository) == initial_state
 
+    admin_derived = await client.post(
+        f'/api/v1/decision-chains/{chain.chain_id}/rubrics',
+        json={
+            'corpus_scope': [],
+            'answer_template': {
+                'template_id': str(published_template.template_id),
+                'version': published_template.version,
+            },
+            'scenario_snapshot': {
+                'scenario_id': str(scoped_snapshot.scenario_id),
+                'snapshot_version': scoped_snapshot.snapshot_version,
+            },
+        },
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert admin_derived.status_code == 200, admin_derived.text
+    rubric_id = admin_derived.json()['rubric_id']
+
+    repository.disable_generation_template(
+        published_template.template_id, published_template.version, actor='admin-1'
+    )
+    before_lifecycle_read = _rubric_state(repository)
     _set_principal(
         {BusinessRole.DATA_PREPARER},
         subject='restricted-preparer',
@@ -947,7 +951,219 @@ async def test_hidden_snapshot_and_generation_template_sources_return_404(
         corpus_ids={CORPUS_ID},
     )
     assert (
+        await client.get(f'/api/v1/chain-rubrics/{rubric_id}', params={'graph_scope': GRAPH_SCOPE})
+    ).status_code == 404
+    _set_principal(
+        {BusinessRole.DATA_ADMIN},
+        subject='admin-1',
+        graph_scopes={GRAPH_SCOPE},
+        corpus_ids=None,
+    )
+    assert (
+        await client.get(f'/api/v1/chain-rubrics/{rubric_id}', params={'graph_scope': GRAPH_SCOPE})
+    ).status_code == 200
+    disabled_review = await client.post(
+        f'/api/v1/chain-rubrics/{rubric_id}/review',
+        json={'action': 'accept', 'note': 'disabled source', 'expected_version': 1},
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert disabled_review.status_code == 422
+    assert _rubric_state(repository) == before_lifecycle_read
+
+
+@pytest.mark.asyncio
+async def test_stale_correction_revision_blocks_rubric_derivation_and_visibility(
+    client: AsyncClient,
+    repository: BusinessRepository,
+    document_store: FakeDocumentStore,
+) -> None:
+    save_correction(
+        repository,
+        graph_scope=GRAPH_SCOPE,
+        edge_uuid='edge-1',
+        expected_revision=0,
+        raw_evidence_sha256='b' * 64,
+        source_node_uuid='entity-1',
+        target_node_uuid='entity-2',
+        action='merge',
+        endpoint='source',
+        target_uuid='entity-1-merged',
+        merge_document_ids=('doc-1',),
+        actor='admin-1',
+        reason='first correction',
+    )
+    chain = _accepted_chain(
+        repository,
+        title='Pinned correction chain',
+        correction_dependencies=[
+            {'graph_scope': GRAPH_SCOPE, 'edge_uuid': 'edge-1', 'revision': 1}
+        ],
+    )
+    _set_principal(
+        {BusinessRole.DATA_ADMIN},
+        subject='admin-1',
+        graph_scopes={GRAPH_SCOPE},
+        corpus_ids=None,
+    )
+    derived = await client.post(
+        f'/api/v1/decision-chains/{chain.chain_id}/rubrics',
+        json={'corpus_scope': []},
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert derived.status_code == 200, derived.text
+    rubric_id = derived.json()['rubric_id']
+    before = _rubric_state(repository)
+
+    save_correction(
+        repository,
+        graph_scope=GRAPH_SCOPE,
+        edge_uuid='edge-1',
+        expected_revision=1,
+        raw_evidence_sha256='b' * 64,
+        source_node_uuid='entity-1',
+        target_node_uuid='entity-2',
+        action='split',
+        endpoint='target',
+        target_uuid=None,
+        actor='admin-1',
+        reason='second correction',
+    )
+    assert (
+        await client.get(f'/api/v1/chain-rubrics/{rubric_id}', params={'graph_scope': GRAPH_SCOPE})
+    ).status_code == 404
+    assert (
         await client.get(
-            f'/api/v1/chain-rubrics/{legacy_rubric_id}', params={'graph_scope': GRAPH_SCOPE}
+            f'/api/v1/chain-rubrics/{rubric_id}/versions', params={'graph_scope': GRAPH_SCOPE}
         )
     ).status_code == 404
+    assert (
+        await client.get(
+            f'/api/v1/decision-chains/{chain.chain_id}/rubrics',
+            params={'graph_scope': GRAPH_SCOPE},
+        )
+    ).status_code == 404
+    assert (
+        await client.post(
+            f'/api/v1/chain-rubrics/{rubric_id}/review',
+            json={'action': 'accept', 'note': 'stale', 'expected_version': 1},
+            params={'graph_scope': GRAPH_SCOPE},
+        )
+    ).status_code == 404
+    stale_derive = await client.post(
+        f'/api/v1/decision-chains/{chain.chain_id}/rubrics',
+        json={'corpus_scope': []},
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert stale_derive.status_code == 404
+    stale_chain = _accepted_chain(
+        repository,
+        title='Stale pinned chain',
+        correction_dependencies=[
+            {'graph_scope': GRAPH_SCOPE, 'edge_uuid': 'edge-1', 'revision': 0}
+        ],
+    )
+    stale_chain_derive = await client.post(
+        f'/api/v1/decision-chains/{stale_chain.chain_id}/rubrics',
+        json={'corpus_scope': []},
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert stale_chain_derive.status_code == 404
+    assert _rubric_state(repository) == before
+
+
+@pytest.mark.asyncio
+async def test_persistence_revalidates_document_visibility_race(
+    client: AsyncClient,
+    repository: BusinessRepository,
+    document_store: FakeDocumentStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    chain = _accepted_chain(repository, title='Visibility race chain')
+    initial_state = _rubric_state(repository)
+    original_derive = chain_rubric_router.derive_chain_rubric
+
+    def mutate_after_derive(*args, **kwargs):
+        result = original_derive(*args, **kwargs)
+        document_store.documents['doc-1'].corpus_id = OTHER_CORPUS
+        return result
+
+    monkeypatch.setattr(chain_rubric_router, 'derive_chain_rubric', mutate_after_derive)
+    _set_principal(
+        {BusinessRole.DATA_PREPARER},
+        subject='restricted-preparer',
+        graph_scopes={GRAPH_SCOPE},
+        corpus_ids={CORPUS_ID},
+    )
+    raced = await client.post(
+        f'/api/v1/decision-chains/{chain.chain_id}/rubrics',
+        json={'corpus_scope': []},
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert raced.status_code == 409
+    assert _rubric_state(repository) == initial_state
+
+
+@pytest.mark.asyncio
+async def test_persistence_revalidates_stale_correction_race(
+    client: AsyncClient,
+    repository: BusinessRepository,
+    document_store: FakeDocumentStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    save_correction(
+        repository,
+        graph_scope=GRAPH_SCOPE,
+        edge_uuid='edge-1',
+        expected_revision=0,
+        raw_evidence_sha256='b' * 64,
+        source_node_uuid='entity-1',
+        target_node_uuid='entity-2',
+        action='merge',
+        endpoint='source',
+        target_uuid='entity-1-merged',
+        merge_document_ids=('doc-1',),
+        actor='admin-1',
+        reason='first correction',
+    )
+    chain = _accepted_chain(
+        repository,
+        title='Correction race chain',
+        correction_dependencies=[
+            {'graph_scope': GRAPH_SCOPE, 'edge_uuid': 'edge-1', 'revision': 1}
+        ],
+    )
+    initial_state = _rubric_state(repository)
+    original_derive = chain_rubric_router.derive_chain_rubric
+
+    def mutate_correction_after_derive(*args, **kwargs):
+        result = original_derive(*args, **kwargs)
+        save_correction(
+            repository,
+            graph_scope=GRAPH_SCOPE,
+            edge_uuid='edge-1',
+            expected_revision=1,
+            raw_evidence_sha256='b' * 64,
+            source_node_uuid='entity-1',
+            target_node_uuid='entity-2',
+            action='split',
+            endpoint='target',
+            target_uuid=None,
+            actor='admin-1',
+            reason='race correction',
+        )
+        return result
+
+    monkeypatch.setattr(chain_rubric_router, 'derive_chain_rubric', mutate_correction_after_derive)
+    _set_principal(
+        {BusinessRole.DATA_ADMIN},
+        subject='admin-1',
+        graph_scopes={GRAPH_SCOPE},
+        corpus_ids=None,
+    )
+    raced = await client.post(
+        f'/api/v1/decision-chains/{chain.chain_id}/rubrics',
+        json={'corpus_scope': []},
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert raced.status_code == 409
+    assert _rubric_state(repository) == initial_state

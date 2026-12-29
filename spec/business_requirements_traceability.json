@@ -566,7 +566,7 @@
         "server/tests/test_business_chain_rubrics.py",
         "server/tests/test_business_chain_rubric_api.py"
       ],
-      "gaps": "已实现 GRPO `grpo.parquet.v9` 逐候选 reward 关联与读取校验（completion_id、prompt/prompt_id、rubric_id/version/hash、teacher_scoring provenance、显式 reward_status 以及对缺省/无效/失败评分不置零），教师评分流程持久化真实 provenance，历史 v8/v7 保持可读；新增链路派生版本化 rubric 契约、全部步骤/前置依赖/任务目标映射、证据支持/场景约束一致性/答案完整性/模板遵从基线维度、每条 criterion 可判定描述/适用证据/链路 step refs/权重/0–1 量表/阈值/版本来源、链路 ID/version/fingerprint 与可选场景快照/答案/think 模板版本来源输入记录（场景快照沿用图谱范围可见性并拒绝受限主体的无范围旧快照，生成模板沿用其状态/角色可见性）、仅 accepted 且 review-valid/eligible 链路可派生、`provisional_default` 权重阈值标记、稳定指纹、复核/失效/版本、图谱/语料范围隔离、文档/修订依赖可见性（隐藏证据或缺少可验证 document_id 的非场景证据对受限主体返回 404 且不派生/变更/写领域审计）及不可变持久化/API（TODO 7.9）。仍缺将已复核链路 rubric 强制绑定教师评分请求与 GRPO reward 校验、教师奖励校准/人工一致性验证与人工复核比例（TODO 7.10-7.11、8.15）；当前 `chain-rubric.v1` 默认权重/阈值尚未获业务签收，reward 仍经 prompt_id 与采样级 evidence_sha256 关联证据，无逐 completion 独立证据副本。"
+      "gaps": "已实现 GRPO `grpo.parquet.v9` 逐候选 reward 关联与读取校验（completion_id、prompt/prompt_id、rubric_id/version/hash、teacher_scoring provenance、显式 reward_status 以及对缺省/无效/失败评分不置零），教师评分流程持久化真实 provenance，历史 v8/v7 保持可读；新增链路派生版本化 rubric 契约、全部步骤/前置依赖/任务目标映射、证据支持/场景约束一致性/答案完整性/模板遵从基线维度、每条 criterion 可判定描述/适用证据/链路 step refs/权重/0–1 量表/阈值/版本来源、链路 ID/version/fingerprint 与可选场景快照/答案/think 模板版本来源输入记录（场景快照必须有非空图谱范围并沿用图谱范围可见性，拒绝无范围旧快照；生成模板来源须 published + enabled）、仅 accepted 且 review-valid/eligible 且 correction 依赖 pinned revision 当前一致的链路可派生、`provisional_default` 权重阈值标记、稳定指纹、复核/失效/版本、图谱/语料范围隔离、文档/修订依赖可见性（按 pinned correction revision 校验并拒绝过期/不一致依赖；所有证据须有 direct document_id，缺失/空 document store 一律 fail closed；持久化与复核事务内重验链路/修订/文档/来源可见性并接入 chain_rubric_validation_errors，不一致返回 404/409/422 且不派生/变更/写领域审计）及不可变持久化/API（TODO 7.9）。仍缺将已复核链路 rubric 强制绑定教师评分请求与 GRPO reward 校验、教师奖励校准/人工一致性验证与人工复核比例（TODO 7.10-7.11、8.15）；当前 `chain-rubric.v1` 默认权重/阈值尚未获业务签收，reward 仍经 prompt_id 与采样级 evidence_sha256 关联证据，无逐 completion 独立证据副本。"
     },
     {
       "id": "AC-01",
@@ -1130,7 +1130,7 @@
         "server/tests/test_business_chain_rubrics.py",
         "server/tests/test_business_chain_rubric_api.py"
       ],
-      "gaps": "GRPO v9 已可验证每个有效 reward 的候选 completion、rubric 版本/哈希、逐维分数/理由、教师版本与 provenance、显式评分状态并拒绝无效/缺省奖励置零；已实现链路派生 rubric 的可判定步骤/前置依赖/任务目标与 FR-18 基线维度映射、每条 criterion 证据/链路 step refs/权重/量表/阈值/版本来源、链路与可选场景/模板来源版本 provenance（场景快照/生成模板来源沿用原有图谱范围与状态可见性，受限主体隐藏来源返回 404）、仅 review-valid 链路可派生、复核/失效/版本、范围隔离与文档/修订依赖可见性（隐藏证据或缺少可验证 document_id 的非场景证据对受限主体返回 404 且不派生/变更/写领域审计）与不可变持久化/API（TODO 7.9，`chain-rubric.v1` 权重阈值为未签收 `provisional_default`）；仍缺教师评分请求/GRPO reward 对已复核链路 rubric 的强制绑定与格式读取校验、教师奖励校准/人工复核比例（TODO 7.10-7.11、8.15），当前分支亦未包含 TODO 4.13/4.14 链路抽取/审核 API。"
+      "gaps": "GRPO v9 已可验证每个有效 reward 的候选 completion、rubric 版本/哈希、逐维分数/理由、教师版本与 provenance、显式评分状态并拒绝无效/缺省奖励置零；已实现链路派生 rubric 的可判定步骤/前置依赖/任务目标与 FR-18 基线维度映射、每条 criterion 证据/链路 step refs/权重/量表/阈值/版本来源、链路与可选场景/模板来源版本 provenance（场景快照须非空图谱范围，生成模板来源须 published + enabled；受限主体隐藏来源返回 404）、仅 review-valid 且 correction 依赖 pinned revision 一致的链路可派生、复核/失效/版本、范围隔离与文档/修订依赖可见性（全部证据须 direct document_id，缺失/空 document store fail closed；隐藏证据返回 404/409 且不派生/变更/写领域审计）与事务内重验的不可变持久化/API（TODO 7.9，`chain-rubric.v1` 权重阈值为未签收 `provisional_default`）；仍缺教师评分请求/GRPO reward 对已复核链路 rubric 的强制绑定与格式读取校验、教师奖励校准/人工复核比例（TODO 7.10-7.11、8.15），当前分支亦未包含 TODO 4.13/4.14 链路抽取/审核 API。"
     }
   ]
 }

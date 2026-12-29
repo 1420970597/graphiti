@@ -16,6 +16,7 @@ from graph_service.business.chain_rubrics import (
     ChainRubricPolicyStatus,
     ChainRubricSourceInputs,
     ChainRubricStatus,
+    ChainRubricValidationError,
     ChainRubricVersionConflictError,
     GenerationTemplateSource,
     ScenarioSnapshotSource,
@@ -43,6 +44,7 @@ from graph_service.business.decision_chains import (
     decision_chain_evidence_fingerprint,
     invalidate_decision_chain_review,
 )
+from graph_service.business.graph_corrections import save_correction
 from graph_service.business.models import GenerationTemplateKind
 from graph_service.business.repository import BusinessRepository
 
@@ -126,9 +128,13 @@ def _chain_payload(*, graph_scope: str = SCOPE, title: str = 'Chain', **override
 
 
 def _accepted_chain(
-    repository: BusinessRepository, *, graph_scope: str = SCOPE, title: str = 'Chain'
+    repository: BusinessRepository,
+    *,
+    graph_scope: str = SCOPE,
+    title: str = 'Chain',
+    **overrides,
 ):
-    payload = _chain_payload(graph_scope=graph_scope, title=title)
+    payload = _chain_payload(graph_scope=graph_scope, title=title, **overrides)
     draft = create_decision_chain(
         repository,
         DecisionChainCreate.model_validate(payload),
@@ -429,43 +435,42 @@ def test_fingerprint_is_deterministic_and_legacy_rubric_compatibility() -> None:
             answer_template=answer,
             think_template=think,
         )
-    finally:
-        repository.close()
+        legacy_derived = derive_chain_rubric(chain, corpus_scope=[CORPUS_A])
 
-    first_fingerprint = chain_rubric_fingerprint(first)
-    assert chain_rubric_fingerprint(second) == first_fingerprint
-    reordered = first.model_copy(update={'dimensions': list(reversed(first.dimensions))})
-    assert chain_rubric_fingerprint(reordered) == first_fingerprint
-    assert chain_rubric_fingerprint(first.model_copy(update={'metadata': {'context': 'test'}})) != (
-        first_fingerprint
-    )
-    changed_source = first.model_copy(
-        update={
-            'provenance': first.provenance.model_copy(
-                update={
-                    'source_inputs': ChainRubricSourceInputs(
-                        scenario_snapshot=scenario,
-                        answer_template=answer.model_copy(update={'version': 9}),
-                        think_template=think,
-                    )
-                }
-            )
-        }
-    )
-    assert chain_rubric_fingerprint(changed_source) != first_fingerprint
-    edited_dimensions = [
-        dimension.model_copy(update={'description': dimension.description + ' 补充条件。'})
-        if dimension.name == 'step:s1'
-        else dimension
-        for dimension in first.dimensions
-    ]
-    assert chain_rubric_fingerprint(first.model_copy(update={'dimensions': edited_dimensions})) != (
-        first_fingerprint
-    )
+        first_fingerprint = chain_rubric_fingerprint(first)
+        assert chain_rubric_fingerprint(second) == first_fingerprint
+        reordered = first.model_copy(update={'dimensions': list(reversed(first.dimensions))})
+        assert chain_rubric_fingerprint(reordered) == first_fingerprint
+        assert (
+            chain_rubric_fingerprint(first.model_copy(update={'metadata': {'context': 'test'}}))
+            != first_fingerprint
+        )
+        changed_source = first.model_copy(
+            update={
+                'provenance': first.provenance.model_copy(
+                    update={
+                        'source_inputs': ChainRubricSourceInputs(
+                            scenario_snapshot=scenario,
+                            answer_template=answer.model_copy(update={'version': 9}),
+                            think_template=think,
+                        )
+                    }
+                )
+            }
+        )
+        assert chain_rubric_fingerprint(changed_source) != first_fingerprint
+        edited_dimensions = [
+            dimension.model_copy(update={'description': dimension.description + ' 补充条件。'})
+            if dimension.name == 'step:s1'
+            else dimension
+            for dimension in first.dimensions
+        ]
+        assert (
+            chain_rubric_fingerprint(first.model_copy(update={'dimensions': edited_dimensions}))
+            != first_fingerprint
+        )
 
-    storage_repository = BusinessRepository(':memory:')
-    try:
-        stored = create_chain_rubric(storage_repository, first, actor='preparer-1')
+        stored = create_chain_rubric(repository, legacy_derived, actor='preparer-1')
         legacy = stored.to_scoring_rubric()
         assert isinstance(legacy, Rubric)
         assert legacy.version == f'chain-rubric.v1:chain-v{chain.version}:rubric-v1'
@@ -480,7 +485,7 @@ def test_fingerprint_is_deterministic_and_legacy_rubric_compatibility() -> None:
             legacy.model_dump(mode='json')
         )
     finally:
-        storage_repository.close()
+        repository.close()
 
 
 def test_persistence_versions_review_invalidation_scope_and_immutability(tmp_path) -> None:
@@ -803,6 +808,13 @@ def test_rejects_malformed_rubrics_and_forged_review_state(tmp_path) -> None:
         with pytest.raises(ValidationError, match='graph_scope'):
             ChainRubricCreate.model_validate(bad_scenario_scope)
 
+        missing_scenario_scope = payload()
+        missing_scenario_scope['provenance']['source_inputs']['scenario_snapshot'][
+            'graph_scope'
+        ] = None
+        with pytest.raises(ValidationError, match='graph_scope'):
+            ChainRubricCreate.model_validate(missing_scenario_scope)
+
         bad_template_kind = payload()
         bad_template_kind['provenance']['source_inputs']['answer_template'] = {
             'template_id': str(uuid4()),
@@ -876,6 +888,174 @@ def test_rejects_malformed_rubrics_and_forged_review_state(tmp_path) -> None:
             'unknown decision chain steps' in error
             for error in chain_rubric_validation_errors(unknown_step_ref, chain)
         )
+    finally:
+        repository.close()
+
+
+def _rubric_persistence_state(
+    repository: BusinessRepository,
+) -> tuple[int, int, list[tuple[int, str]]]:
+    rubric_count = repository._connection.execute(
+        'SELECT COUNT(*) FROM decision_chain_rubrics'
+    ).fetchone()[0]
+    audit_count = repository._connection.execute(
+        "SELECT COUNT(*) FROM audit_events WHERE action = 'decision_chain_rubric_version_created'"
+    ).fetchone()[0]
+    versions = [
+        (row[0], row[1])
+        for row in repository._connection.execute(
+            'SELECT version, status FROM decision_chain_rubrics ORDER BY rubric_id, version'
+        ).fetchall()
+    ]
+    return rubric_count, audit_count, versions
+
+
+def test_persistence_and_review_validate_pinned_chain_provenance(tmp_path) -> None:
+    repository = BusinessRepository(str(tmp_path / 'business.db'))
+    try:
+        chain = _accepted_chain(repository)
+        derived = derive_chain_rubric(chain, corpus_scope=[CORPUS_A])
+        foreign_evidence = _evidence('foreign-doc', 'foreign-chunk')
+        bad_dimensions = [
+            dimension.model_copy(update={'evidence': [foreign_evidence]})
+            if dimension.name == 'step:s1'
+            else dimension
+            for dimension in derived.dimensions
+        ]
+        bad_request = derived.model_copy(
+            update={
+                'dimensions': bad_dimensions,
+                'provenance': derived.provenance.model_copy(
+                    update={'evidence_sha256': chain_rubric_evidence_sha256(bad_dimensions)}
+                ),
+            }
+        )
+        with pytest.raises(ChainRubricValidationError, match='evidence must come from'):
+            create_chain_rubric(repository, bad_request, actor='preparer-1')
+        assert _rubric_persistence_state(repository) == (0, 0, [])
+
+        stored = create_chain_rubric(repository, derived, actor='preparer-1')
+        before = _rubric_persistence_state(repository)
+        with pytest.raises(ChainRubricValidationError, match='evidence must come from'):
+            create_chain_rubric_version(
+                repository,
+                stored.rubric_id,
+                bad_request,
+                expected_version=1,
+                actor='preparer-1',
+            )
+        assert _rubric_persistence_state(repository) == before
+
+        forged_provenance = stored.provenance.model_copy(
+            update={'decision_chain_evidence_sha256': '0' * 64}
+        )
+        forged_fingerprint = stored.model_copy(
+            update={
+                'decision_chain_evidence_sha256': '0' * 64,
+                'provenance': forged_provenance,
+            }
+        )
+        with pytest.raises(ChainRubricValidationError, match='fingerprint must match'):
+            accept_chain_rubric(
+                repository,
+                forged_fingerprint,
+                reviewer='reviewer-1',
+                expected_version=1,
+                actor='reviewer-1',
+            )
+        assert _rubric_persistence_state(repository) == before
+
+        edited_dimensions = [
+            dimension.model_copy(update={'description': dimension.description + ' 补充核对条件。'})
+            if dimension.name == 'step:s1'
+            else dimension
+            for dimension in stored.dimensions
+        ]
+        forged_content = stored.model_copy(update={'dimensions': edited_dimensions})
+        with pytest.raises(ChainRubricVersionConflictError, match='content must match'):
+            accept_chain_rubric(
+                repository,
+                forged_content,
+                reviewer='reviewer-1',
+                expected_version=1,
+                actor='reviewer-1',
+            )
+        assert _rubric_persistence_state(repository) == before
+
+        forged_version = stored.model_copy(
+            update={
+                'decision_chain_version': 99,
+                'provenance': stored.provenance.model_copy(update={'decision_chain_version': 99}),
+            }
+        )
+        with pytest.raises(ChainRubricValidationError, match='pinned decision chain version'):
+            accept_chain_rubric(
+                repository,
+                forged_version,
+                reviewer='reviewer-1',
+                expected_version=1,
+                actor='reviewer-1',
+            )
+        assert _rubric_persistence_state(repository) == before
+    finally:
+        repository.close()
+
+
+def test_stale_correction_revision_rejected_at_persistence(tmp_path) -> None:
+    repository = BusinessRepository(str(tmp_path / 'business.db'))
+    try:
+        save_correction(
+            repository,
+            graph_scope=SCOPE,
+            edge_uuid='edge-1',
+            expected_revision=0,
+            raw_evidence_sha256='b' * 64,
+            source_node_uuid='entity-1',
+            target_node_uuid='entity-2',
+            action='merge',
+            endpoint='source',
+            target_uuid='entity-1-merged',
+            merge_document_ids=('doc-1',),
+            actor='admin-1',
+            reason='first correction',
+        )
+        chain = _accepted_chain(
+            repository,
+            title='Correction dependency chain',
+            correction_dependencies=[{'graph_scope': SCOPE, 'edge_uuid': 'edge-1', 'revision': 1}],
+        )
+        derived = derive_chain_rubric(chain, corpus_scope=[CORPUS_A])
+        stored = create_chain_rubric(repository, derived, actor='preparer-1')
+        before = _rubric_persistence_state(repository)
+        save_correction(
+            repository,
+            graph_scope=SCOPE,
+            edge_uuid='edge-1',
+            expected_revision=1,
+            raw_evidence_sha256='b' * 64,
+            source_node_uuid='entity-1',
+            target_node_uuid='entity-2',
+            action='split',
+            endpoint='target',
+            target_uuid=None,
+            actor='admin-1',
+            reason='second correction',
+        )
+        fresh = derive_chain_rubric(chain, corpus_scope=[CORPUS_A])
+        with pytest.raises(ChainRubricValidationError, match='stale or inconsistent'):
+            create_chain_rubric(repository, fresh, actor='preparer-1')
+        errors = chain_rubric_validation_errors(fresh, chain, repository=repository)
+        assert any('stale or inconsistent' in error for error in errors)
+        with pytest.raises(ChainRubricValidationError, match='stale or inconsistent'):
+            accept_chain_rubric(
+                repository,
+                stored,
+                reviewer='reviewer-1',
+                expected_version=1,
+                actor='reviewer-1',
+            )
+        assert _rubric_persistence_state(repository) == before
+        assert get_chain_rubric(repository, stored.rubric_id, graph_scope=SCOPE) is not None
     finally:
         repository.close()
 

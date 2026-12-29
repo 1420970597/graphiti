@@ -632,22 +632,29 @@ def _decision_chain_correction_dependency_document_ids(
             history = get_correction_history(repository, dependency_scope, edge_uuid)
         except Exception:
             return None
-        if not history:
-            if any(revision > 0 for revision in revisions):
+        latest_revision = history[0].revision if history else 0
+        if any(revision != latest_revision for revision in revisions):
+            return None
+        if latest_revision == 0:
+            if history:
                 return None
             continue
-        corrections_by_revision = {correction.revision: correction for correction in history}
-        chosen = {history[0].revision: history[0]}
-        for revision in revisions:
-            if revision == 0:
-                continue
-            match = corrections_by_revision.get(revision)
-            if match is None:
-                return None
-            chosen[match.revision] = match
-        for correction in chosen.values():
-            document_ids.update(correction_document_ids(correction))
+        if not history or any(revision <= 0 for revision in revisions):
+            return None
+        document_ids.update(correction_document_ids(history[0]))
     return document_ids
+
+
+def decision_chain_correction_dependency_document_ids(
+    chain: DecisionChain | DecisionChainCreate,
+    *,
+    repository: BusinessRepository,
+    graph_scope: str | None = None,
+) -> set[str] | None:
+    scope = graph_scope if graph_scope is not None else getattr(chain, 'graph_scope', None)
+    return _decision_chain_correction_dependency_document_ids(
+        chain, repository=repository, graph_scope=scope
+    )
 
 
 def _decision_chain_correction_dependencies_visible(
@@ -660,7 +667,7 @@ def _decision_chain_correction_dependencies_visible(
 ) -> bool:
     scope = graph_scope if graph_scope is not None else getattr(chain, 'graph_scope', None)
     if document_store is None:
-        return allowed_corpus_ids is None
+        return False
     dependency_document_ids = _decision_chain_correction_dependency_document_ids(
         chain, repository=repository, graph_scope=scope
     )
@@ -674,22 +681,20 @@ def _decision_chain_correction_dependencies_visible(
             for reference in (getattr(step, 'evidence', None) or [])
         ),
     ]
-    if allowed_corpus_ids is not None:
-        # Restricted readers need verifiable corpus provenance. Scenario-field
-        # evidence has no corpus, but a chain with no verifiable document still
-        # cannot be authorized below.
-        for reference in evidence_refs:
-            if getattr(reference, 'kind', None) == 'scenario_field':
-                continue
-            document_id = getattr(reference, 'document_id', None)
-            if (
-                not isinstance(document_id, str)
-                or not document_id.strip()
-                or document_id != document_id.strip()
-            ):
-                return False
+    # Fail closed for unverifiable provenance: every evidence reference must
+    # carry a direct document id so its corpus and graph scope can be checked.
+    if not evidence_refs:
+        return False
+    for reference in evidence_refs:
+        document_id = getattr(reference, 'document_id', None)
+        if (
+            not isinstance(document_id, str)
+            or not document_id.strip()
+            or document_id != document_id.strip()
+        ):
+            return False
     visible_ids = decision_chain_visible_document_ids(chain) | dependency_document_ids
-    if allowed_corpus_ids is not None and not visible_ids:
+    if not visible_ids:
         return False
     for document_id in visible_ids:
         try:

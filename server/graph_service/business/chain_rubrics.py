@@ -18,12 +18,16 @@ from pydantic import Field, ValidationError, field_validator, model_validator
 from graph_service.business.decision_chains import (
     DecisionChain,
     DecisionChainStatus,
+    decision_chain_correction_dependencies_visible,
+    decision_chain_correction_dependency_document_ids,
     decision_chain_evidence_fingerprint,
     decision_chain_review_is_valid,
+    get_decision_chain,
 )
 from graph_service.business.models import (
     BusinessModel,
     GenerationTemplateKind,
+    TemplateStatus,
     utc_now,
 )
 from graph_service.business.repository import BusinessRepository
@@ -131,6 +135,16 @@ class BaselineDimensionSpec:
     kind: ChainRubricDimensionKind
     name: str
     description: str
+
+
+@dataclass(frozen=True)
+class ChainRubricVisibilityContext:
+    """Caller authorization context rechecked inside persistence transactions."""
+
+    document_store: Any
+    allowed_corpus_ids: set[str] | None
+    allowed_graph_scopes: set[str] | None
+    can_access_all_scopes: bool
 
 
 @dataclass(frozen=True)
@@ -327,14 +341,12 @@ class ScenarioSnapshotSource(BusinessModel):
     snapshot_version: int = Field(ge=1)
     template_id: UUID
     template_version: int = Field(ge=1)
-    graph_scope: str | None = Field(default=None, max_length=200)
+    graph_scope: str = Field(min_length=1, max_length=200)
 
     @field_validator('graph_scope')
     @classmethod
-    def validate_graph_scope(cls, value: str | None) -> str | None:
-        if value is not None:
-            _require_scope_text(value, 'source_inputs.scenario_snapshot.graph_scope')
-        return value
+    def validate_graph_scope(cls, value: str) -> str:
+        return _require_scope_text(value, 'source_inputs.scenario_snapshot.graph_scope')
 
 
 class GenerationTemplateSource(BusinessModel):
@@ -674,11 +686,7 @@ class ChainRubricData(BusinessModel):
         ):
             errors.append('rubric provenance must match the pinned decision chain identity')
         scenario_source = self.provenance.source_inputs.scenario_snapshot
-        if (
-            scenario_source is not None
-            and scenario_source.graph_scope is not None
-            and scenario_source.graph_scope != self.graph_scope
-        ):
+        if scenario_source is not None and scenario_source.graph_scope != self.graph_scope:
             errors.append(
                 'rubric source_inputs scenario snapshot graph_scope must match the rubric scope'
             )
@@ -1233,9 +1241,111 @@ def derive_chain_rubric(
         ) from error
 
 
+def _generation_template_source_errors(
+    source: GenerationTemplateSource, repository: BusinessRepository
+) -> list[str]:
+    errors: list[str] = []
+    template = repository.get_generation_template(source.template_id, source.version)
+    if template is None:
+        return ['rubric source template version does not exist']
+    if template.template_kind is not source.template_kind:
+        errors.append('rubric source template kind does not match the stored template')
+    if template.status is not TemplateStatus.PUBLISHED or not template.enabled:
+        errors.append('rubric source template must reference a published and enabled template')
+    if source.content_sha256 is not None and (
+        hashlib.sha256(template.content.encode('utf-8')).hexdigest() != source.content_sha256
+    ):
+        errors.append('rubric source template content hash does not match the stored template')
+    return errors
+
+
+def _source_input_validation_errors(
+    rubric: ChainRubricData, repository: BusinessRepository
+) -> list[str]:
+    errors: list[str] = []
+    source_inputs = rubric.provenance.source_inputs
+    scenario_source = source_inputs.scenario_snapshot
+    if scenario_source is not None:
+        snapshot = repository.get_snapshot(
+            scenario_source.scenario_id, scenario_source.snapshot_version
+        )
+        if snapshot is None:
+            errors.append('rubric source scenario snapshot does not exist')
+        else:
+            if snapshot.graph_scope is None or snapshot.graph_scope != scenario_source.graph_scope:
+                errors.append('rubric source scenario snapshot graph scope is invalid')
+            if (
+                snapshot.template_id != scenario_source.template_id
+                or snapshot.template_version != scenario_source.template_version
+            ):
+                errors.append('rubric source scenario snapshot template provenance is invalid')
+    for template_source in (source_inputs.answer_template, source_inputs.think_template):
+        if template_source is not None:
+            errors.extend(_generation_template_source_errors(template_source, repository))
+    return errors
+
+
+def _has_direct_document_id(reference: Any) -> bool:
+    document_id = getattr(reference, 'document_id', None)
+    return (
+        isinstance(document_id, str)
+        and bool(document_id.strip())
+        and document_id == document_id.strip()
+    )
+
+
+def chain_rubric_source_inputs_visible(
+    rubric: ChainRubricData,
+    repository: BusinessRepository,
+    *,
+    can_access_all_scopes: bool,
+    allowed_graph_scopes: set[str] | None,
+) -> bool:
+    source_inputs = rubric.provenance.source_inputs
+    scenario_source = source_inputs.scenario_snapshot
+    if scenario_source is not None:
+        if not can_access_all_scopes and scenario_source.graph_scope not in (
+            allowed_graph_scopes or set()
+        ):
+            return False
+        snapshot = repository.get_snapshot(
+            scenario_source.scenario_id, scenario_source.snapshot_version
+        )
+        if (
+            snapshot is None
+            or snapshot.graph_scope is None
+            or snapshot.graph_scope != scenario_source.graph_scope
+            or snapshot.template_id != scenario_source.template_id
+            or snapshot.template_version != scenario_source.template_version
+        ):
+            return False
+    for template_source in (source_inputs.answer_template, source_inputs.think_template):
+        if template_source is None:
+            continue
+        template = repository.get_generation_template(
+            template_source.template_id, template_source.version
+        )
+        if template is None or template.template_kind is not template_source.template_kind:
+            return False
+        if template_source.content_sha256 is not None and (
+            hashlib.sha256(template.content.encode('utf-8')).hexdigest()
+            != template_source.content_sha256
+        ):
+            return False
+        if not can_access_all_scopes and (
+            template.status is not TemplateStatus.PUBLISHED or not template.enabled
+        ):
+            return False
+    return True
+
+
 def chain_rubric_validation_errors(
     rubric: ChainRubricData,
     chain: DecisionChain | None = None,
+    *,
+    repository: BusinessRepository | None = None,
+    document_store: Any | None = None,
+    allowed_corpus_ids: set[str] | None = None,
 ) -> list[str]:
     errors: list[str] = []
     payload = rubric.model_dump(mode='json')
@@ -1249,11 +1359,42 @@ def chain_rubric_validation_errors(
             for item in error.errors()
         )
 
+    if repository is not None:
+        errors.extend(_source_input_validation_errors(rubric, repository))
+
     if chain is None:
         return errors
 
     if not _decision_chain_eligible_for_rubric(chain):
         errors.append('decision chain must be accepted, review-valid and eligible for derivation')
+    chain_evidence_refs = [
+        *chain.evidence,
+        *(reference for step in chain.steps for reference in step.evidence),
+    ]
+    if not chain_evidence_refs or any(
+        not _has_direct_document_id(reference) for reference in chain_evidence_refs
+    ):
+        errors.append('decision chain evidence must include direct document_id provenance')
+    if (
+        repository is not None
+        and decision_chain_correction_dependency_document_ids(
+            chain, repository=repository, graph_scope=chain.graph_scope
+        )
+        is None
+    ):
+        errors.append('decision chain correction dependencies are stale or inconsistent')
+    if (
+        repository is not None
+        and document_store is not None
+        and not decision_chain_correction_dependencies_visible(
+            chain,
+            repository=repository,
+            document_store=document_store,
+            graph_scope=chain.graph_scope,
+            allowed_corpus_ids=allowed_corpus_ids,
+        )
+    ):
+        errors.append('decision chain evidence is not visible or verifiable')
     if rubric.graph_scope != chain.graph_scope:
         errors.append('rubric graph_scope must match the decision chain graph_scope')
     if rubric.decision_chain_id != chain.chain_id:
@@ -1365,8 +1506,18 @@ def chain_rubric_validation_errors(
 def validate_chain_rubric(
     rubric: ChainRubricData,
     chain: DecisionChain | None = None,
+    *,
+    repository: BusinessRepository | None = None,
+    document_store: Any | None = None,
+    allowed_corpus_ids: set[str] | None = None,
 ) -> None:
-    errors = chain_rubric_validation_errors(rubric, chain)
+    errors = chain_rubric_validation_errors(
+        rubric,
+        chain,
+        repository=repository,
+        document_store=document_store,
+        allowed_corpus_ids=allowed_corpus_ids,
+    )
     if errors:
         raise ChainRubricValidationError('; '.join(errors))
 
@@ -1376,6 +1527,9 @@ def chain_rubric_review_is_valid(
     *,
     chain: DecisionChain | None = None,
     current_decision_chain_evidence_sha256: str | None = None,
+    repository: BusinessRepository | None = None,
+    document_store: Any | None = None,
+    allowed_corpus_ids: set[str] | None = None,
 ) -> bool:
     if rubric.status not in (ChainRubricStatus.ACCEPTED, ChainRubricStatus.REJECTED):
         return False
@@ -1401,19 +1555,32 @@ def chain_rubric_review_is_valid(
             return False
         if not _decision_chain_eligible_for_rubric(chain):
             return False
-        if chain_rubric_validation_errors(rubric, chain):
-            return False
-    return True
+    return not chain_rubric_validation_errors(
+        rubric,
+        chain,
+        repository=repository,
+        document_store=document_store,
+        allowed_corpus_ids=allowed_corpus_ids,
+    )
 
 
 def chain_rubric_eligible_for_scoring(
     rubric: ChainRubricData,
     *,
     chain: DecisionChain | None = None,
+    repository: BusinessRepository | None = None,
+    document_store: Any | None = None,
+    allowed_corpus_ids: set[str] | None = None,
 ) -> bool:
     if rubric.status != ChainRubricStatus.ACCEPTED:
         return False
-    return chain_rubric_review_is_valid(rubric, chain=chain)
+    return chain_rubric_review_is_valid(
+        rubric,
+        chain=chain,
+        repository=repository,
+        document_store=document_store,
+        allowed_corpus_ids=allowed_corpus_ids,
+    )
 
 
 def _parse_rubric(row: sqlite3.Row) -> ChainRubric:
@@ -1449,12 +1616,56 @@ def _normalize_chain_rubric_create_request(
     return request
 
 
+def _validate_rubric_persistence_chain(
+    repository: BusinessRepository,
+    rubric: ChainRubricData,
+    visibility: ChainRubricVisibilityContext | None,
+) -> DecisionChain:
+    chain = get_decision_chain(
+        repository,
+        rubric.decision_chain_id,
+        rubric.decision_chain_version,
+        graph_scope=rubric.graph_scope,
+    )
+    if chain is None:
+        raise ChainRubricValidationError('pinned decision chain version was not found')
+    errors = chain_rubric_validation_errors(rubric, chain, repository=repository)
+    if errors:
+        raise ChainRubricValidationError('; '.join(errors))
+    if visibility is not None:
+        if visibility.allowed_corpus_ids is not None and not set(rubric.corpus_scope).issubset(
+            visibility.allowed_corpus_ids
+        ):
+            raise ChainRubricConflictError('rubric corpus scope changed before rubric persistence')
+        if not decision_chain_correction_dependencies_visible(
+            chain,
+            repository=repository,
+            document_store=visibility.document_store,
+            graph_scope=rubric.graph_scope,
+            allowed_corpus_ids=visibility.allowed_corpus_ids,
+        ):
+            raise ChainRubricConflictError(
+                'decision chain visibility changed before rubric persistence'
+            )
+        if not chain_rubric_source_inputs_visible(
+            rubric,
+            repository,
+            can_access_all_scopes=visibility.can_access_all_scopes,
+            allowed_graph_scopes=visibility.allowed_graph_scopes,
+        ):
+            raise ChainRubricConflictError(
+                'rubric source input visibility changed before rubric persistence'
+            )
+    return chain
+
+
 def create_chain_rubric(
     repository: BusinessRepository,
     request: ChainRubricCreate,
     *,
     actor: str = 'system',
     allow_review_state: bool = False,
+    visibility: ChainRubricVisibilityContext | None = None,
 ) -> ChainRubric:
     request = _normalize_chain_rubric_create_request(request, allow_review_state=allow_review_state)
     rubric_id = request.rubric_id or uuid4()
@@ -1466,7 +1677,7 @@ def create_chain_rubric(
         created_at=now,
         updated_at=now,
     )
-    return _insert_chain_rubric(repository, rubric, actor=actor)
+    return _insert_chain_rubric(repository, rubric, actor=actor, visibility=visibility)
 
 
 def _is_chain_rubric_version_conflict(error: sqlite3.IntegrityError) -> bool:
@@ -1481,11 +1692,16 @@ def _is_chain_rubric_version_conflict(error: sqlite3.IntegrityError) -> bool:
 
 
 def _insert_chain_rubric(
-    repository: BusinessRepository, rubric: ChainRubric, *, actor: str
+    repository: BusinessRepository,
+    rubric: ChainRubric,
+    *,
+    actor: str,
+    visibility: ChainRubricVisibilityContext | None = None,
 ) -> ChainRubric:
     with repository._lock:
         repository._connection.execute('BEGIN IMMEDIATE')
         try:
+            _validate_rubric_persistence_chain(repository, rubric, visibility)
             try:
                 repository._connection.execute(
                     'INSERT INTO decision_chain_rubrics '
@@ -1557,6 +1773,7 @@ def create_chain_rubric_version(
     expected_version: int | None = None,
     actor: str = 'system',
     allow_review_state: bool = False,
+    visibility: ChainRubricVisibilityContext | None = None,
 ) -> ChainRubric:
     normalized_id = rubric_id if isinstance(rubric_id, UUID) else UUID(str(rubric_id))
     if request.rubric_id is not None and request.rubric_id != normalized_id:
@@ -1583,6 +1800,12 @@ def create_chain_rubric_version(
                     f'chain rubric changed from version {expected_version} '
                     f'to version {current.version}'
                 )
+            if allow_review_state and chain_rubric_fingerprint(request) != (
+                chain_rubric_fingerprint(current)
+            ):
+                raise ChainRubricVersionConflictError(
+                    'chain rubric review content must match the persisted version'
+                )
             now = utc_now()
             rubric = ChainRubric(
                 **request.model_dump(exclude={'rubric_id'}),
@@ -1591,6 +1814,7 @@ def create_chain_rubric_version(
                 created_at=now,
                 updated_at=now,
             )
+            _validate_rubric_persistence_chain(repository, rubric, visibility)
             repository._connection.execute(
                 'INSERT INTO decision_chain_rubrics '
                 '(rubric_id, version, graph_scope, decision_chain_id, decision_chain_version, '
@@ -1857,6 +2081,51 @@ def _chain_rubric_review_request(
     )
 
 
+def _validate_rubric_against_pinned_chain(
+    repository: BusinessRepository,
+    rubric: ChainRubricData,
+    visibility: ChainRubricVisibilityContext | None,
+) -> DecisionChain:
+    chain = get_decision_chain(
+        repository,
+        rubric.decision_chain_id,
+        rubric.decision_chain_version,
+        graph_scope=rubric.graph_scope,
+    )
+    if chain is None:
+        raise ChainRubricValidationError('pinned decision chain version was not found')
+    validate_chain_rubric(
+        rubric,
+        chain,
+        repository=repository,
+        document_store=visibility.document_store if visibility is not None else None,
+        allowed_corpus_ids=visibility.allowed_corpus_ids if visibility is not None else None,
+    )
+    if visibility is not None:
+        if visibility.allowed_corpus_ids is not None and not set(rubric.corpus_scope).issubset(
+            visibility.allowed_corpus_ids
+        ):
+            raise ChainRubricConflictError('rubric corpus scope changed before rubric persistence')
+        if not decision_chain_correction_dependencies_visible(
+            chain,
+            repository=repository,
+            document_store=visibility.document_store,
+            graph_scope=rubric.graph_scope,
+            allowed_corpus_ids=visibility.allowed_corpus_ids,
+        ):
+            raise ChainRubricConflictError('decision chain visibility changed before rubric review')
+        if not chain_rubric_source_inputs_visible(
+            rubric,
+            repository,
+            can_access_all_scopes=visibility.can_access_all_scopes,
+            allowed_graph_scopes=visibility.allowed_graph_scopes,
+        ):
+            raise ChainRubricConflictError(
+                'rubric source input visibility changed before rubric review'
+            )
+    return chain
+
+
 def review_chain_rubric(
     repository: BusinessRepository,
     rubric: ChainRubric,
@@ -1866,11 +2135,13 @@ def review_chain_rubric(
     note: str = '',
     actor: str = 'system',
     expected_version: int | None = None,
+    visibility: ChainRubricVisibilityContext | None = None,
 ) -> ChainRubric:
     if isinstance(status, str):
         status = ChainRubricStatus(status)
     if status not in (ChainRubricStatus.ACCEPTED, ChainRubricStatus.REJECTED):
         raise ChainRubricValidationError('chain rubric review status must be accepted or rejected')
+    _validate_rubric_against_pinned_chain(repository, rubric, visibility)
     request = _chain_rubric_review_request(
         rubric,
         status=status,
@@ -1886,6 +2157,7 @@ def review_chain_rubric(
         expected_version=expected,
         actor=actor,
         allow_review_state=True,
+        visibility=visibility,
     )
 
 
@@ -1897,6 +2169,7 @@ def accept_chain_rubric(
     note: str = '',
     actor: str = 'system',
     expected_version: int | None = None,
+    visibility: ChainRubricVisibilityContext | None = None,
 ) -> ChainRubric:
     return review_chain_rubric(
         repository,
@@ -1906,6 +2179,7 @@ def accept_chain_rubric(
         note=note,
         actor=actor,
         expected_version=expected_version,
+        visibility=visibility,
     )
 
 
@@ -1917,6 +2191,7 @@ def reject_chain_rubric(
     note: str = '',
     actor: str = 'system',
     expected_version: int | None = None,
+    visibility: ChainRubricVisibilityContext | None = None,
 ) -> ChainRubric:
     return review_chain_rubric(
         repository,
@@ -1926,6 +2201,7 @@ def reject_chain_rubric(
         note=note,
         actor=actor,
         expected_version=expected_version,
+        visibility=visibility,
     )
 
 
@@ -1936,9 +2212,18 @@ def invalidate_chain_rubric_review(
     reason: str,
     actor: str = 'system',
     expected_version: int | None = None,
+    visibility: ChainRubricVisibilityContext | None = None,
 ) -> ChainRubric:
     if not isinstance(reason, str) or not reason.strip():
         raise ChainRubricValidationError('invalidation reason must be nonblank')
+    current = get_chain_rubric(repository, rubric.rubric_id, rubric.version, allow_cross_scope=True)
+    if current is None:
+        raise ChainRubricNotFoundError('chain rubric not found')
+    if chain_rubric_fingerprint(current) != chain_rubric_fingerprint(rubric):
+        raise ChainRubricVersionConflictError(
+            'chain rubric content does not match the persisted version'
+        )
+    _validate_rubric_against_pinned_chain(repository, rubric, visibility)
     request = ChainRubricCreate(
         **rubric.model_dump(
             exclude={
@@ -1967,6 +2252,7 @@ def invalidate_chain_rubric_review(
         request,
         expected_version=expected,
         actor=actor,
+        visibility=visibility,
     )
 
 

@@ -10,7 +10,6 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from graph_service.business.auth import (
     BusinessPrincipal,
     BusinessPrincipalDep,
-    BusinessRole,
     get_business_principal,
     require_graph_scope,
     require_roles,
@@ -22,11 +21,13 @@ from graph_service.business.chain_rubrics import (
     ChainRubricNotFoundError,
     ChainRubricValidationError,
     ChainRubricVersionConflictError,
+    ChainRubricVisibilityContext,
     GenerationTemplateSource,
     ScenarioSnapshotSource,
     _decision_chain_eligible_for_rubric,
     _require_scope_text,
     accept_chain_rubric,
+    chain_rubric_source_inputs_visible,
     create_chain_rubric,
     create_chain_rubric_version,
     derive_chain_rubric,
@@ -205,39 +206,17 @@ def _require_visible_chain(
     return chain
 
 
-def _rubric_source_inputs_visible(
-    rubric: ChainRubric,
-    repository: BusinessRepository,
-    principal: BusinessPrincipal,
-) -> bool:
-    if principal.can_access_all_scopes:
-        return True
-    source_inputs = rubric.provenance.source_inputs
-    scenario_source = source_inputs.scenario_snapshot
-    if scenario_source is not None and (
-        scenario_source.graph_scope is None
-        or scenario_source.graph_scope not in (principal.graph_scopes or set())
-    ):
-        return False
-    for template_source in (source_inputs.answer_template, source_inputs.think_template):
-        if template_source is None:
-            continue
-        template = repository.get_generation_template(
-            template_source.template_id, template_source.version
-        )
-        if template is None or template.template_kind is not template_source.template_kind:
-            return False
-        if template_source.content_sha256 is not None and (
-            hashlib.sha256(template.content.encode('utf-8')).hexdigest()
-            != template_source.content_sha256
-        ):
-            return False
-        if template.status is TemplateStatus.PUBLISHED:
-            continue
-        if template.status is TemplateStatus.IN_REVIEW and BusinessRole.REVIEWER in principal.roles:
-            continue
-        return False
-    return True
+def _visibility_context(
+    document_store: Any, principal: BusinessPrincipal
+) -> ChainRubricVisibilityContext:
+    return ChainRubricVisibilityContext(
+        document_store=document_store,
+        allowed_corpus_ids=_allowed_corpus_ids(principal),
+        allowed_graph_scopes=(
+            None if principal.can_access_all_scopes else set(principal.graph_scopes or set())
+        ),
+        can_access_all_scopes=principal.can_access_all_scopes,
+    )
 
 
 def _rubric_visible(
@@ -253,7 +232,14 @@ def _rubric_visible(
         allowed = set(principal.corpus_ids or set())
         if not set(rubric.corpus_scope).issubset(allowed):
             return False
-    if not _rubric_source_inputs_visible(rubric, repository, principal):
+    if not chain_rubric_source_inputs_visible(
+        rubric,
+        repository,
+        can_access_all_scopes=principal.can_access_all_scopes,
+        allowed_graph_scopes=(
+            None if principal.can_access_all_scopes else set(principal.graph_scopes or set())
+        ),
+    ):
         return False
     chain = get_decision_chain(
         repository,
@@ -308,10 +294,10 @@ def _resolve_source_inputs(
             request.scenario_snapshot.scenario_id,
             request.scenario_snapshot.snapshot_version,
         )
-        if snapshot is None:
+        if snapshot is None or snapshot.graph_scope is None:
             raise HTTPException(status_code=404, detail='scenario snapshot not found')
         _require_snapshot_access(principal, snapshot.graph_scope)
-        if snapshot.graph_scope is not None and snapshot.graph_scope != chain_graph_scope:
+        if snapshot.graph_scope != chain_graph_scope:
             raise HTTPException(
                 status_code=409,
                 detail='scenario snapshot graph scope does not match the decision chain',
@@ -338,6 +324,11 @@ def _resolve_source_inputs(
             raise HTTPException(status_code=404, detail='generation template version not found')
         if template.template_kind is not expected_kind:
             raise HTTPException(status_code=422, detail='generation template kind mismatch')
+        if template.status is not TemplateStatus.PUBLISHED or not template.enabled:
+            raise HTTPException(
+                status_code=422,
+                detail='generation template source must reference a published and enabled template',
+            )
         return GenerationTemplateSource(
             template_id=template.template_id,
             version=template.version,
@@ -371,6 +362,7 @@ async def derive_decision_chain_rubric_endpoint(
     graph_scope: GraphScopeQuery,
 ) -> dict[str, Any]:
     require_graph_scope(principal, graph_scope)
+    visibility = _visibility_context(document_store, principal)
     if request.rubric_id is not None:
         _require_visible_rubric(
             repository, request.rubric_id, graph_scope, document_store, principal
@@ -409,7 +401,12 @@ async def derive_decision_chain_rubric_endpoint(
         ) from error
     try:
         if request.rubric_id is None:
-            rubric = create_chain_rubric(repository, create_request, actor=principal.subject)
+            rubric = create_chain_rubric(
+                repository,
+                create_request,
+                actor=principal.subject,
+                visibility=visibility,
+            )
         else:
             existing = _require_visible_rubric(
                 repository, request.rubric_id, graph_scope, document_store, principal
@@ -426,6 +423,7 @@ async def derive_decision_chain_rubric_endpoint(
                 version_request,
                 expected_version=request.expected_version,
                 actor=principal.subject,
+                visibility=visibility,
             )
     except ChainRubricVersionConflictError as error:
         raise HTTPException(
@@ -434,6 +432,8 @@ async def derive_decision_chain_rubric_endpoint(
     except ChainRubricNotFoundError as error:
         raise HTTPException(status_code=404, detail=CHAIN_RUBRIC_NOT_FOUND_DETAIL) from error
     except ChainRubricConflictError as error:
+        raise HTTPException(status_code=409, detail=CHAIN_RUBRIC_CONFLICT_DETAIL) from error
+    except ChainRubricValidationError as error:
         raise HTTPException(status_code=409, detail=CHAIN_RUBRIC_CONFLICT_DETAIL) from error
     return _rubric_to_dict(rubric)
 
@@ -520,6 +520,7 @@ async def review_chain_rubric_endpoint(
     graph_scope: GraphScopeQuery,
 ) -> dict[str, Any]:
     require_graph_scope(principal, graph_scope)
+    visibility = _visibility_context(document_store, principal)
     rubric = _require_visible_rubric(repository, rubric_id, graph_scope, document_store, principal)
     try:
         if request.action == 'accept':
@@ -538,6 +539,7 @@ async def review_chain_rubric_endpoint(
                 note=request.note.strip(),
                 actor=principal.subject,
                 expected_version=request.expected_version,
+                visibility=visibility,
             )
         else:
             new = reject_chain_rubric(
@@ -547,6 +549,7 @@ async def review_chain_rubric_endpoint(
                 note=request.note.strip(),
                 actor=principal.subject,
                 expected_version=request.expected_version,
+                visibility=visibility,
             )
     except HTTPException:
         raise
@@ -576,6 +579,7 @@ async def invalidate_chain_rubric_endpoint(
     graph_scope: GraphScopeQuery,
 ) -> dict[str, Any]:
     require_graph_scope(principal, graph_scope)
+    visibility = _visibility_context(document_store, principal)
     rubric = _require_visible_rubric(repository, rubric_id, graph_scope, document_store, principal)
     try:
         new = invalidate_chain_rubric_review(
@@ -584,6 +588,7 @@ async def invalidate_chain_rubric_endpoint(
             reason=request.reason.strip(),
             actor=principal.subject,
             expected_version=request.expected_version,
+            visibility=visibility,
         )
     except ChainRubricVersionConflictError as error:
         raise HTTPException(
