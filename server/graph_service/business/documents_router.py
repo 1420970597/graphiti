@@ -7,7 +7,7 @@ import os
 import re
 import sqlite3
 import tempfile
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from functools import lru_cache
@@ -202,6 +202,14 @@ UPLOAD_STAGING_CHUNK_BYTES = 1024 * 1024
 # the per-process 600 MiB /tmp tmpfs contract.
 MAX_CONCURRENT_DOCUMENT_REGISTRATIONS = 1
 DOCUMENT_REGISTRATION_ROLES = ('data_admin', 'data_preparer', 'system_admin')
+# Page-image requests read and hash the whole stored PDF before rendering one
+# page. PyMuPDF already serializes native document operations in this process,
+# and a 512 MiB source dominates the API memory budget, so admit one
+# verification/render at a time per API process. Extra requests are rejected
+# immediately instead of waiting behind whole-PDF reads.
+MAX_CONCURRENT_PAGE_IMAGE_RENDERS = 1
+PAGE_IMAGE_RENDER_CAPACITY_DETAIL = 'page image rendering is at capacity; retry later'
+PAGE_IMAGE_RENDER_RETRY_AFTER_SECONDS = 5
 PDF_PARSING_UNAVAILABLE_DETAIL = 'PDF parsing temporarily unavailable'
 PDF_PARSE_FAILED_DETAIL = 'PDF could not be parsed; the PDF may be corrupt or unsupported'
 DOCUMENT_PARSING_UNAVAILABLE_DETAIL = 'document parsing temporarily unavailable'
@@ -228,6 +236,9 @@ _SAFE_ERROR_TYPE_NAME = re.compile(r'^[A-Za-z_][A-Za-z0-9_]{0,80}$')
 _registration_semaphores: WeakKeyDictionary[
     asyncio.AbstractEventLoop, tuple[int, asyncio.Semaphore]
 ] = WeakKeyDictionary()
+_page_image_render_semaphores: WeakKeyDictionary[
+    asyncio.AbstractEventLoop, tuple[int, asyncio.Semaphore]
+] = WeakKeyDictionary()
 
 
 @dataclass(frozen=True)
@@ -247,6 +258,41 @@ def _registration_semaphore() -> asyncio.Semaphore:
         _registration_semaphores[loop] = (limit, semaphore)
         return semaphore
     return entry[1]
+
+
+def _page_image_render_semaphore() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    limit = MAX_CONCURRENT_PAGE_IMAGE_RENDERS
+    entry = _page_image_render_semaphores.get(loop)
+    if entry is None or entry[0] != limit:
+        semaphore = asyncio.Semaphore(limit)
+        _page_image_render_semaphores[loop] = (limit, semaphore)
+        return semaphore
+    return entry[1]
+
+
+@asynccontextmanager
+async def _admit_page_image_render() -> AsyncIterator[None]:
+    """Reject page-image work when this process is already verifying or rendering.
+
+    The slot is claimed without waiting for a busy semaphore, so overload does
+    not accumulate queued requests. The permit is released synchronously in
+    ``finally`` for every exit, including cancellation; the caller keeps the
+    native read/render inside owned work so the slot stays occupied until that
+    thread actually returns.
+    """
+    semaphore = _page_image_render_semaphore()
+    if semaphore.locked():
+        raise HTTPException(
+            status_code=503,
+            detail=PAGE_IMAGE_RENDER_CAPACITY_DETAIL,
+            headers={'Retry-After': str(PAGE_IMAGE_RENDER_RETRY_AFTER_SECONDS)},
+        )
+    await semaphore.acquire()
+    try:
+        yield
+    finally:
+        semaphore.release()
 
 
 @asynccontextmanager
@@ -1307,25 +1353,30 @@ async def get_document_page_image(
         page_region = parse_page_region(region) if region is not None else None
     except PageRegionError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
-    pdf_bytes = await _read_verified_pdf(repository, document)
-    parser = PyMuPdfPageParser()
-    try:
-        if page_region is None:
-            _, page_png, _ = await run_in_threadpool(parser.render_page, pdf_bytes, page_number)
-        else:
-            page_png = await run_in_threadpool(
-                parser.render_page_region, pdf_bytes, page_number, page_region
-            )
-    except PageRegionError as error:
-        raise HTTPException(status_code=422, detail=str(error)) from error
-    except PageRenderTooLargeError as error:
-        # A full-page render over the shared pixel budget is a documented
-        # refusal, not a rendering outage or a missing page.
-        raise HTTPException(status_code=422, detail=PAGE_RENDER_TOO_LARGE_ERROR) from error
-    except (IndexError, ValueError) as error:
-        raise HTTPException(status_code=404, detail='PDF page not found') from error
-    except Exception as error:
-        raise HTTPException(status_code=502, detail='PDF page rendering failed') from error
+    async with _admit_page_image_render():
+        pdf_bytes = await _await_owned_work(_read_verified_pdf(repository, document))
+        parser = PyMuPdfPageParser()
+        try:
+            if page_region is None:
+                _, page_png, _ = await _await_owned_work(
+                    run_in_threadpool(parser.render_page, pdf_bytes, page_number)
+                )
+            else:
+                page_png = await _await_owned_work(
+                    run_in_threadpool(
+                        parser.render_page_region, pdf_bytes, page_number, page_region
+                    )
+                )
+        except PageRegionError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        except PageRenderTooLargeError as error:
+            # A full-page render over the shared pixel budget is a documented
+            # refusal, not a rendering outage or a missing page.
+            raise HTTPException(status_code=422, detail=PAGE_RENDER_TOO_LARGE_ERROR) from error
+        except (IndexError, ValueError) as error:
+            raise HTTPException(status_code=404, detail='PDF page not found') from error
+        except Exception as error:
+            raise HTTPException(status_code=502, detail='PDF page rendering failed') from error
     return Response(
         content=page_png,
         media_type='image/png',

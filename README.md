@@ -66,10 +66,11 @@ cap on that route and streams it to the API without buffering it in the web cont
 The registration admission middleware holds one process-local permit before multipart parsing, so each API process
 admits at most one registration request at a time; its 513 MiB whole-request cap is bounded against that process's
 600 MiB `/tmp` contract. This is a per-process limit only, not a guarantee for multiple API processes, aggregate
-capacity, or other temporary files. No new operator-facing setting is required. Queued page-enrichment jobs
-submitted from the UI
-for one or more selected pages, document ingestion, and single-turn generation run asynchronously through the SQLite
-queue and worker.
+capacity, or other temporary files. Page-image requests likewise bound whole-PDF verification and rendering to one
+concurrent request per API process and reject excess requests immediately with a fixed 503 and `Retry-After`
+instead of queueing; no new operator-facing setting is required and no response or PDF is cached across requests.
+Queued page-enrichment jobs submitted from the UI for one or more selected pages, document ingestion, and single-turn
+generation run asynchronously through the SQLite queue and worker.
 
 `POST /api/v1/documents` accepts the file and registration metadata as multipart form fields, including the
 required `corpus_id` and `group_id`. Existing clients can still send metadata in the query string. If a field
