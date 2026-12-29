@@ -230,6 +230,7 @@ button:disabled { cursor: not-allowed; opacity: .56; }
 .setting-row small { display: block; margin-top: 4px; color: var(--muted); font-size: 11px; }
 .app-footer { display: flex; justify-content: space-between; gap: 12px; padding: 0 28px 15px; color: #667477; font-size: 11px; }
 .toast-region { position: fixed; z-index: 8; right: 20px; bottom: 20px; width: min(400px, calc(100vw - 32px)); }
+.workspace-toast-list { display: grid; gap: 8px; }
 .workspace-toast { display: flex; align-items: flex-start; gap: 8px; }
 .workspace-toast-message { flex: 1; min-width: 0; }
 .workspace-toast-dismiss { flex: 0 0 auto; }

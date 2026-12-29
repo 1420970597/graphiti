@@ -14,30 +14,39 @@ function ToastCallout({ toast }) {
   )
 }
 
-export function WorkspaceToast({ toast, onDismiss }) {
+function ToastRow({ toast, onDismiss }) {
   const assertive = isAssertiveWorkspaceToast(toast)
   return (
     <div className="workspace-toast">
       <div className="workspace-toast-message">
-        <div role="status" aria-live="polite" aria-atomic="true">
-          {toast && !assertive ? <ToastCallout key={toast.id} toast={toast} /> : null}
-        </div>
-        <div role="alert" aria-live="assertive" aria-atomic="true">
-          {toast && assertive ? <ToastCallout key={toast.id} toast={toast} /> : null}
+        <div
+          role={assertive ? 'alert' : 'status'}
+          aria-live={assertive ? 'assertive' : 'polite'}
+          aria-atomic="true"
+        >
+          <ToastCallout key={toast.id} toast={toast} />
         </div>
       </div>
-      {toast && (
-        <IconButton
-          type="button"
-          className="workspace-toast-dismiss"
-          icon={<X size={14} />}
-          aria-label="关闭通知"
-          title="关闭通知"
-          variant="tertiary"
-          size="2-extra-small"
-          onClick={() => onDismiss(toast.id)}
-        />
-      )}
+      <IconButton
+        type="button"
+        className="workspace-toast-dismiss"
+        icon={<X size={14} />}
+        aria-label="关闭通知"
+        title="关闭通知"
+        variant="tertiary"
+        size="2-extra-small"
+        onClick={() => onDismiss(toast.id)}
+      />
+    </div>
+  )
+}
+
+export function WorkspaceToast({ toast = null, toasts, onDismiss }) {
+  const items = (Array.isArray(toasts) ? toasts : toast ? [toast] : []).filter(Boolean)
+  if (items.length === 0) return null
+  return (
+    <div className="workspace-toast-list">
+      {items.map((item) => <ToastRow key={item.id} toast={item} onDismiss={onDismiss} />)}
     </div>
   )
 }
