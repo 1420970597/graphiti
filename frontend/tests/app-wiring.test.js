@@ -166,26 +166,26 @@ function installSyntheticFormData(t) {
 
 async function renderApp(t, { roles = ['system_admin'], identity = {} } = {}) {
   installSyntheticFormData(t)
-  authApi.login = async (username) => ({
-    token: 'synthetic-token',
+  const verifiedIdentity = {
+    subject: 'synthetic-user',
     user_id: 'user-1',
-    username,
+    username: 'synthetic-user',
     roles,
+    corpus_ids: null,
+    graph_scopes: null,
     ...identity,
-  })
+  }
+  authApi.me = async () => verifiedIdentity
+  authApi.login = async () => verifiedIdentity
+  authApi.logout = async () => {}
   documentsApi.formats = async () => ({
     max_file_bytes: 1024 * 1024,
     extensions: ['.md'],
   })
   const harness = createHookHarness(AppContent, { sessionEpoch: { current: 0 } }, { runEffects: false })
-  const loginForm = formWithField(harness.tree, 'username')
-  assert.ok(loginForm, 'login form should render')
-  loginForm.props.onSubmit({
-    preventDefault() {},
-    currentTarget: { entries: [['username', 'synthetic-user'], ['password', 'synthetic-pass']] },
-  })
+  harness.flushEffects()
   await flushPromises()
-  assert.equal(formWithField(harness.tree, 'username'), null, 'login form closes after login')
+  assert.equal(formWithField(harness.tree, 'username'), null, 'login form stays closed for a verified session')
   return harness
 }
 
