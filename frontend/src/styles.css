@@ -493,6 +493,21 @@ button:disabled { cursor: not-allowed; opacity: .56; }
 .review-subpanel .panel-heading { margin-bottom: 11px; }
 .review-subpanel h3 { margin: 0; font-size: 13px; font-weight: 650; }
 .review-subpanel .panel-heading p { margin: 4px 0 0; }
+.review-question-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 8px; }
+.review-question-heading h3 { margin: 0; }
+.review-question-tags { display: flex; flex-wrap: wrap; gap: 6px; }
+.question-review-editor { display: grid; gap: 10px; margin-top: 8px; }
+.question-review-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.question-review-original { margin-top: 10px; padding: 8px 10px; border-left: 2px solid var(--line); background: #f7faf8; }
+.question-review-original h4 { margin: 0 0 4px; color: #435153; font-size: 11px; }
+.question-review-original p { margin: 0; color: #3f4d50; font-size: 12px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+.question-review-history { margin-top: 10px; color: #435153; font-size: 11px; }
+.question-review-history summary { cursor: pointer; font-weight: 600; }
+.question-review-history ol { display: grid; gap: 8px; margin: 8px 0 0; padding-left: 18px; }
+.question-review-history li { min-width: 0; overflow-wrap: anywhere; }
+.question-review-history p { margin: 4px 0 0; color: #526164; font-size: 11px; line-height: 1.5; white-space: pre-wrap; }
+.review-history-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+.review-history-meta span { color: #586669; font-size: 11px; }
 .review-stage-evidence { min-width: 0; }
 .review-stage-evidence-note { margin: 0 0 8px; color: #586669; font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
 .review-stage-section { min-width: 0; padding: 9px 0; border-top: 1px solid #edf1ee; }

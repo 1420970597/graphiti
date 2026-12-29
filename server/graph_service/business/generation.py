@@ -132,6 +132,7 @@ from graph_service.business.request_limits import (
     MAX_RUBRIC_JSON_NODES,
     MAX_RUBRIC_VERSION_LENGTH,
     MAX_SAMPLE_PREFERENCE_LENGTH,
+    MAX_SAMPLE_QUESTION_LENGTH,
     request_limit_error,
     validate_json_value,
     validate_text_list,
@@ -773,6 +774,214 @@ class SampleReview(BaseModel):
                 f'{info.field_name} must be at most {MAX_SAMPLE_PREFERENCE_LENGTH} characters'
             )
         return value
+
+
+QUESTION_REVIEW_METADATA_KEY = 'question_review'
+QUESTION_REVIEW_VERSION = 'question-review.v1'
+QUESTION_REVIEW_HISTORY_LIMIT = 50
+DATASET_SAMPLE_QUESTION_LOCKED_DETAIL = 'dataset sample question is locked'
+DATASET_SAMPLE_QUESTION_UNCHANGED_DETAIL = 'dataset sample question is unchanged'
+_QUESTION_REVIEW_PREFERENCE_KEYS = (
+    'preference_source',
+    'chosen_completion_id',
+    'rejected_completion_id',
+    'preference_reviewer',
+    'preference_decided_at',
+    'preference_reason',
+)
+
+
+class SampleQuestionUpdate(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    question: str
+    reason: str | None = Field(default=None, max_length=2_000)
+
+    @field_validator('question')
+    @classmethod
+    def validate_question(cls, value: str) -> str:
+        trimmed = value.strip()
+        if not trimmed:
+            raise ValueError('question must not be empty')
+        if len(trimmed) > MAX_SAMPLE_QUESTION_LENGTH:
+            raise request_limit_error(
+                f'question must be at most {MAX_SAMPLE_QUESTION_LENGTH} characters'
+            )
+        return trimmed
+
+
+class SampleQuestionLockUpdate(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    locked: bool
+    reason: str | None = Field(default=None, max_length=2_000)
+
+
+def _question_review_digest(question: str) -> str:
+    return hashlib.sha256(question.encode('utf-8')).hexdigest()
+
+
+def sample_question_review_state(sample: DatasetSample) -> dict[str, Any]:
+    """Load the validated question review block, initializing it on first use."""
+
+    raw = sample.metadata.get(QUESTION_REVIEW_METADATA_KEY)
+    if raw is None:
+        return {
+            'version': QUESTION_REVIEW_VERSION,
+            'original_question': sample.question,
+            'original_question_sha256': _question_review_digest(sample.question),
+            'locked': False,
+            'revisions': [],
+            'review_history': [],
+        }
+    if not isinstance(raw, Mapping) or raw.get('version') != QUESTION_REVIEW_VERSION:
+        raise DatasetValidationError('sample question review metadata is invalid')
+    original = raw.get('original_question')
+    if not isinstance(original, str) or not original.strip():
+        raise DatasetValidationError('sample question review metadata is invalid')
+    original_sha256 = raw.get('original_question_sha256', _question_review_digest(original))
+    if (
+        not isinstance(original_sha256, str)
+        or original_sha256 != _question_review_digest(original)
+    ):
+        raise DatasetValidationError('sample question review metadata is invalid')
+    locked = raw.get('locked', False)
+    if not isinstance(locked, bool):
+        raise DatasetValidationError('sample question review metadata is invalid')
+    revisions = raw.get('revisions', [])
+    if not isinstance(revisions, list) or any(
+        not isinstance(item, Mapping) for item in revisions
+    ):
+        raise DatasetValidationError('sample question review metadata is invalid')
+    review_history = raw.get('review_history', [])
+    if not isinstance(review_history, list) or any(
+        not isinstance(item, Mapping) for item in review_history
+    ):
+        raise DatasetValidationError('sample question review metadata is invalid')
+    state = dict(raw)
+    state.update(
+        {
+            'version': QUESTION_REVIEW_VERSION,
+            'original_question': original,
+            'original_question_sha256': original_sha256,
+            'locked': locked,
+            'revisions': [dict(item) for item in revisions],
+            'review_history': [dict(item) for item in review_history],
+        }
+    )
+    return state
+
+
+def apply_sample_question_edit(
+    sample: DatasetSample,
+    update: SampleQuestionUpdate,
+    *,
+    actor: str,
+    edited_at: str,
+) -> DatasetSample:
+    """Return a re-reviewable copy preserving the original and every revision."""
+
+    state = sample_question_review_state(sample)
+    if state['locked']:
+        raise DatasetSampleConflictError(DATASET_SAMPLE_QUESTION_LOCKED_DETAIL)
+    new_question = update.question
+    if new_question == sample.question:
+        raise DatasetValidationError(DATASET_SAMPLE_QUESTION_UNCHANGED_DETAIL)
+    reason = update.reason.strip() if update.reason is not None else ''
+    revision: dict[str, Any] = {
+        'revision': len(state['revisions']) + 1,
+        'previous_question': sample.question,
+        'question': new_question,
+        'actor': actor,
+        'edited_at': edited_at,
+        'previous_status': sample.status.value,
+    }
+    if reason:
+        revision['reason'] = reason
+    state['revisions'].append(revision)
+    state['updated_by'] = actor
+    state['updated_at'] = edited_at
+    metadata = dict(sample.metadata)
+    for key in _QUESTION_REVIEW_PREFERENCE_KEYS:
+        metadata.pop(key, None)
+    metadata[QUESTION_REVIEW_METADATA_KEY] = state
+    values = sample.model_dump()
+    values.update(
+        {
+            'question': new_question,
+            'metadata': metadata,
+            'status': DatasetStatus.NEEDS_REVIEW.value,
+            'review_reason': None,
+            'chosen': None,
+            'rejected': None,
+        }
+    )
+    if sample.conversation is not None:
+        updated_turns = []
+        replaced = False
+        for turn in sample.conversation.turns:
+            if not replaced and turn.role is ConversationTurnRole.USER:
+                updated_turns.append(turn.model_copy(update={'question': new_question}))
+                replaced = True
+            else:
+                updated_turns.append(turn)
+        if not replaced:
+            raise DatasetValidationError('multi-turn sample is missing its initial user turn')
+        values['conversation'] = sample.conversation.model_copy(
+            update={'turns': updated_turns}
+        )
+    return DatasetSample.model_validate(values)
+
+
+def apply_sample_question_lock(
+    sample: DatasetSample,
+    *,
+    locked: bool,
+    actor: str,
+    locked_at: str,
+) -> DatasetSample:
+    """Return a copy with the manual lock flag changed (no-op when unchanged)."""
+
+    state = sample_question_review_state(sample)
+    if state['locked'] == locked:
+        return sample
+    state['locked'] = locked
+    state['locked_by'] = actor if locked else None
+    state['locked_at'] = locked_at if locked else None
+    state['updated_by'] = actor
+    state['updated_at'] = locked_at
+    metadata = dict(sample.metadata)
+    metadata[QUESTION_REVIEW_METADATA_KEY] = state
+    return sample.model_copy(update={'metadata': metadata})
+
+
+def append_sample_review_history(
+    sample: DatasetSample,
+    *,
+    actor: str,
+    reviewed_at: str,
+    reason: str | None = None,
+) -> None:
+    """Keep a bounded display history beside the append-only audit trail."""
+
+    try:
+        state = sample_question_review_state(sample)
+    except DatasetValidationError:
+        return
+    entry: dict[str, Any] = {
+        'status': sample.status.value,
+        'actor': actor,
+        'reviewed_at': reviewed_at,
+        'question_sha256': _question_review_digest(sample.question),
+    }
+    if reason:
+        entry['reason'] = reason
+    history = [*state['review_history'], entry]
+    state['review_history'] = history[-QUESTION_REVIEW_HISTORY_LIMIT:]
+    sample.metadata = {
+        **sample.metadata,
+        QUESTION_REVIEW_METADATA_KEY: state,
+    }
 
 
 class ScoringCandidateInput(BaseModel):
@@ -1720,6 +1929,7 @@ class DatasetSampleRepository:
         allowed_graph_scopes: set[str] | None = None,
         allowed_corpus_ids: set[str] | None = None,
         search: str | None = None,
+        question_locked: bool | None = None,
         filter_document_sources: bool = False,
         require_document_authorization: bool = False,
         require_graph_scope: bool = False,
@@ -1782,6 +1992,15 @@ class DatasetSampleRepository:
             json_conditions.append(
                 "CASE WHEN json_type(payload, '$.evidence') = 'array' "
                 "THEN json_array_length(payload, '$.evidence') > 0 ELSE 0 END = 1"
+            )
+        if question_locked is True:
+            json_conditions.append(
+                "json_type(payload, '$.metadata.question_review.locked') = 'true'"
+            )
+        elif question_locked is False:
+            json_conditions.append(
+                "COALESCE(json_type(payload, '$.metadata.question_review.locked'), '') "
+                "!= 'true'"
             )
         if scenario_id is not None:
             json_conditions.append("json_type(payload, '$.scenario_id') = 'text'")
@@ -2156,6 +2375,7 @@ class DatasetSampleRepository:
         allowed_graph_scopes: set[str] | None = None,
         allowed_corpus_ids: set[str] | None = None,
         search: str | None = None,
+        question_locked: bool | None = None,
         filter_document_sources: bool = False,
         require_document_authorization: bool = False,
         require_graph_scope: bool = False,
@@ -2182,6 +2402,7 @@ class DatasetSampleRepository:
             allowed_graph_scopes=allowed_graph_scopes,
             allowed_corpus_ids=allowed_corpus_ids,
             search=search,
+            question_locked=question_locked,
             filter_document_sources=filter_document_sources,
             require_document_authorization=require_document_authorization,
             require_graph_scope=require_graph_scope,
@@ -2219,6 +2440,7 @@ class DatasetSampleRepository:
         allowed_graph_scopes: set[str] | None = None,
         allowed_corpus_ids: set[str] | None = None,
         search: str | None = None,
+        question_locked: bool | None = None,
         filter_document_sources: bool = False,
         require_document_authorization: bool = False,
         require_graph_scope: bool = True,
@@ -2233,6 +2455,7 @@ class DatasetSampleRepository:
             allowed_graph_scopes=allowed_graph_scopes,
             allowed_corpus_ids=allowed_corpus_ids,
             search=search,
+            question_locked=question_locked,
             filter_document_sources=filter_document_sources,
             require_document_authorization=require_document_authorization,
             require_graph_scope=require_graph_scope,

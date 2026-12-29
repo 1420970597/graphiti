@@ -38,6 +38,7 @@ from graph_service.business.documents_router import (
 )
 from graph_service.business.exports import DatasetExportRepository, new_export_manifest
 from graph_service.business.generation import (
+    DATASET_SAMPLE_QUESTION_LOCKED_DETAIL,
     SCENARIO_FIELD_EXCERPT_LIMIT,
     SCENARIO_FIELD_EXCERPT_TRUNCATION_MARK,
     SCENARIO_FIELD_MAX_DEPTH,
@@ -4517,6 +4518,216 @@ async def test_review_if_match_requires_current_strong_revision_and_keeps_audit_
     )
     assert hidden.status_code == 403
     assert samples.get(to_approve.sample_id).status is DatasetStatus.APPROVED
+
+
+@pytest.mark.asyncio
+async def test_question_review_edit_lock_preserves_original_diff_and_review_records(
+    client, app_state
+):
+    repository, samples, snapshot, task = app_state
+    sample = approved_sample(str(task.task_id), snapshot=snapshot, with_dpo=True).model_copy(
+        update={'status': DatasetStatus.NEEDS_REVIEW}
+    )
+    samples.create_many([sample])
+
+    edited = await client.patch(
+        f'/api/v1/samples/{sample.sample_id}/question',
+        json={'question': '  修订后的问题？  ', 'reason': '聚焦任务目标'},
+    )
+    assert edited.status_code == 200, edited.text
+    body = edited.json()
+    assert body['question'] == '修订后的问题？'
+    assert body['status'] == DatasetStatus.NEEDS_REVIEW.value
+    assert body['review_reason'] is None
+    assert body['chosen'] is None
+    assert body['rejected'] is None
+    assert 'preference_source' not in body['metadata']
+    assert body['metadata']['teacher_scoring'] == sample.metadata['teacher_scoring']
+    review_state = body['metadata']['question_review']
+    assert review_state['original_question'] == sample.question
+    assert review_state['locked'] is False
+    assert review_state['revisions'] == [
+        {
+            'revision': 1,
+            'previous_question': sample.question,
+            'question': '修订后的问题？',
+            'actor': 'reviewer-1',
+            'edited_at': review_state['revisions'][0]['edited_at'],
+            'previous_status': DatasetStatus.NEEDS_REVIEW.value,
+            'reason': '聚焦任务目标',
+        }
+    ]
+    assert review_state['updated_by'] == 'reviewer-1'
+    persisted = samples.get(sample.sample_id)
+    assert persisted is not None
+    assert persisted.question == '修订后的问题？'
+    edit_audit = repository._connection.execute(
+        "SELECT actor, action, details_json FROM audit_events "
+        "WHERE object_ref = ? AND action = 'dataset_sample_question_edited'",
+        (sample.sample_id,),
+    ).fetchone()
+    assert edit_audit is not None
+    assert edit_audit['actor'] == 'reviewer-1'
+    details = json.loads(edit_audit['details_json'])
+    assert details['revision'] == 1
+    assert details['previous_status'] == DatasetStatus.NEEDS_REVIEW.value
+    assert details['status'] == DatasetStatus.NEEDS_REVIEW.value
+    assert details['previous_question_sha256'] != details['question_sha256']
+    assert details['reason'] == '聚焦任务目标'
+
+    save_supported_reviews_for_sample(repository, persisted)
+    approved = await client.patch(
+        f'/api/v1/samples/{sample.sample_id}/review',
+        json={'status': DatasetStatus.APPROVED.value},
+    )
+    assert approved.status_code == 200, approved.text
+    history = approved.json()['metadata']['question_review']['review_history']
+    assert history[-1]['status'] == DatasetStatus.APPROVED.value
+    assert history[-1]['actor'] == 'reviewer-1'
+    assert history[-1]['question_sha256']
+
+    locked = await client.patch(
+        f'/api/v1/samples/{sample.sample_id}/question/lock',
+        json={'locked': True, 'reason': '已复核，防止误改'},
+    )
+    assert locked.status_code == 200, locked.text
+    assert locked.json()['metadata']['question_review']['locked'] is True
+    assert locked.json()['metadata']['question_review']['locked_by'] == 'reviewer-1'
+    lock_audit = repository._connection.execute(
+        "SELECT actor, details_json FROM audit_events "
+        "WHERE object_ref = ? AND action = 'dataset_sample_question_locked'",
+        (sample.sample_id,),
+    ).fetchone()
+    assert lock_audit is not None
+    assert json.loads(lock_audit['details_json'])['locked'] is True
+    assert json.loads(lock_audit['details_json'])['revision_count'] == 1
+    assert json.loads(lock_audit['details_json'])['reason'] == '已复核，防止误改'
+
+    audit_before_blocked_edit = repository._connection.execute(
+        'SELECT COUNT(*) FROM audit_events WHERE object_ref = ?', (sample.sample_id,)
+    ).fetchone()[0]
+    blocked = await client.patch(
+        f'/api/v1/samples/{sample.sample_id}/question',
+        json={'question': '锁定后不应写入的问题？'},
+    )
+    assert blocked.status_code == 409
+    assert blocked.json() == {'detail': DATASET_SAMPLE_QUESTION_LOCKED_DETAIL}
+    assert samples.get(sample.sample_id).question == '修订后的问题？'
+    assert (
+        repository._connection.execute(
+            'SELECT COUNT(*) FROM audit_events WHERE object_ref = ?', (sample.sample_id,)
+        ).fetchone()[0]
+        == audit_before_blocked_edit
+    )
+    repeated_lock = await client.patch(
+        f'/api/v1/samples/{sample.sample_id}/question/lock',
+        json={'locked': True},
+    )
+    assert repeated_lock.status_code == 200
+    assert repeated_lock.json()['metadata']['question_review']['locked'] is True
+    assert (
+        repository._connection.execute(
+            'SELECT COUNT(*) FROM audit_events WHERE object_ref = ?', (sample.sample_id,)
+        ).fetchone()[0]
+        == audit_before_blocked_edit
+    )
+
+    unlocked = await client.patch(
+        f'/api/v1/samples/{sample.sample_id}/question/lock',
+        json={'locked': False},
+    )
+    assert unlocked.status_code == 200
+    assert unlocked.json()['metadata']['question_review']['locked'] is False
+    assert unlocked.json()['metadata']['question_review']['locked_by'] is None
+    assert repository._connection.execute(
+        "SELECT 1 FROM audit_events WHERE object_ref = ? "
+        "AND action = 'dataset_sample_question_unlocked'",
+        (sample.sample_id,),
+    ).fetchone() is not None
+
+    edited_again = await client.patch(
+        f'/api/v1/samples/{sample.sample_id}/question',
+        json={'question': '第二次修订后的问题？'},
+    )
+    assert edited_again.status_code == 200, edited_again.text
+    assert edited_again.json()['status'] == DatasetStatus.NEEDS_REVIEW.value
+    final_state = edited_again.json()['metadata']['question_review']
+    assert final_state['original_question'] == sample.question
+    assert [item['revision'] for item in final_state['revisions']] == [1, 2]
+    assert final_state['revisions'][1]['previous_question'] == '修订后的问题？'
+    assert final_state['revisions'][1]['question'] == '第二次修订后的问题？'
+    assert len(final_state['review_history']) == 1
+
+
+@pytest.mark.asyncio
+async def test_question_review_permissions_scope_validation_and_lock_filter(
+    client, app_state, api_app
+):
+    repository, samples, snapshot, task = app_state
+    first = approved_sample(str(task.task_id), snapshot=snapshot).model_copy(
+        update={'status': DatasetStatus.NEEDS_REVIEW}
+    )
+    second = approved_sample(str(task.task_id), snapshot=snapshot).model_copy(
+        update={'status': DatasetStatus.NEEDS_REVIEW}
+    )
+    samples.create_many([first, second])
+    first_url = f'/api/v1/samples/{first.sample_id}/question'
+    first_lock_url = f'/api/v1/samples/{first.sample_id}/question/lock'
+
+    for payload in ({'question': '   '}, {'question': first.question}):
+        invalid = await client.patch(first_url, json=payload)
+        assert invalid.status_code == 422, invalid.text
+    assert samples.get(first.sample_id).question == first.question
+
+    def reviewer_principal(
+        *,
+        roles: set[BusinessRole] | None = None,
+        graph_scopes: set[str] | None = None,
+    ) -> BusinessPrincipal:
+        return BusinessPrincipal(
+            subject='reviewer-1',
+            roles=roles or {BusinessRole.REVIEWER},
+            graph_scopes=graph_scopes or {'books-graph'},
+            corpus_ids={'books'},
+        )
+
+    api_app.dependency_overrides[get_business_principal] = lambda: reviewer_principal(
+        roles={BusinessRole.DATA_PREPARER}
+    )
+    denied_role = await client.patch(first_url, json={'question': '角色越权修订？'})
+    assert denied_role.status_code == 403
+    denied_lock = await client.patch(first_lock_url, json={'locked': True})
+    assert denied_lock.status_code == 403
+    api_app.dependency_overrides[get_business_principal] = lambda: reviewer_principal(
+        graph_scopes={'other-graph'}
+    )
+    hidden_edit = await client.patch(first_url, json={'question': '范围越权修订？'})
+    assert hidden_edit.status_code == 403
+    hidden_lock = await client.patch(first_lock_url, json={'locked': True})
+    assert hidden_lock.status_code == 403
+    assert samples.get(first.sample_id).question == first.question
+
+    api_app.dependency_overrides[get_business_principal] = lambda: reviewer_principal()
+    locked = await client.patch(first_lock_url, json={'locked': True})
+    assert locked.status_code == 200, locked.text
+
+    locked_list = await client.get(
+        '/api/v1/samples',
+        params={'task_id': str(task.task_id), 'question_locked': 'true'},
+    )
+    assert locked_list.status_code == 200, locked_list.text
+    assert [item['sample_id'] for item in locked_list.json()] == [first.sample_id]
+    unlocked_list = await client.get(
+        '/api/v1/samples',
+        params={'task_id': str(task.task_id), 'question_locked': 'false'},
+    )
+    assert unlocked_list.status_code == 200, unlocked_list.text
+    assert [item['sample_id'] for item in unlocked_list.json()] == [second.sample_id]
+    assert [
+        sample.sample_id
+        for sample in samples.list(task_id=str(task.task_id), question_locked=True)
+    ] == [first.sample_id]
+    assert samples.count(task_id=str(task.task_id), question_locked=True) == 1
 
 
 def _evidence_sha256(evidence: list[EvidenceRef]) -> str:

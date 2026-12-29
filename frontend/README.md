@@ -79,12 +79,17 @@ scope checks. A generation job can end `succeeded` with a failed business result
 with the mapped stop reason, preserve configured-goal coverage without candidate fact labels, store no samples, and
 keep them out of review. Metrics distinguish 有效候选数, 二次检索证据, and 已入库样本, showing 不可用 when unavailable.
 
-**Review and export.** Review uses persisted samples and evidence. Teacher scoring submits 2–20 candidate answers with
-a versioned rubric to the configured teacher model; teacher scores do not replace explicit human approval or rejection.
-DPO choices pair two distinct scored candidates and require a review reason on approval; ordinary single-turn SFT
-approval requires explicit human review, not a preference pair or teacher-scored candidates, and rejection requires a
-reason. Export preview and creation recheck provenance, approval, schema, and source policy; existing archive downloads
-check manifest visibility, disabled sources, revocation, expiry, and file SHA-256 without re-running sample validation.
+**Review and export.** Review uses persisted samples and evidence. The queue filters by review status, search, and
+question lock, and shows lock/revision markers. Reviewers can edit the question and lock or unlock it through the
+backend-gated question endpoints: edits keep the original generated question, per-revision before/after history, and
+review history, reset the sample to needs_review, clear stale preference pairs, and remain blocked while locked or
+returned. Non-review roles see the question and evidence read-only with an explicit permission note. Teacher scoring
+submits 2–20 candidate answers with a versioned rubric to the configured teacher model; teacher scores do not replace
+explicit human approval or rejection. DPO choices pair two distinct scored candidates and require a review reason on
+approval; ordinary single-turn SFT approval requires explicit human review, not a preference pair or teacher-scored
+candidates, and rejection requires a reason. Export preview and creation recheck provenance, approval, schema, and
+source policy; existing archive downloads check manifest visibility, disabled sources, revocation, expiry, and file
+SHA-256 without re-running sample validation.
 
 **Evidence and provenance.** Relation details show short excerpts and collapse multiple locators; full chunks load on
 explicit request with loading, error/stale, and retry states and stale-response guards, and PDF page images load on

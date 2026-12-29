@@ -1028,6 +1028,302 @@ test('teacher scoring does not prefill or submit disabled legacy sample think', 
   harness.unmount()
 })
 
+test('review question queue filters, edits, locks, and keeps revision and review history visible', async (t) => {
+  const harness = await renderApp(t, { roles: ['reviewer'] })
+  await settleReviewWorkspace(t, harness)
+  const originalSetTimeout = window.setTimeout
+  let loadPage
+  window.setTimeout = (callback) => { loadPage = callback; return 1 }
+  t.after(() => { window.setTimeout = originalSetTimeout })
+  let currentSample = reviewSampleDetail()
+  currentSample.metadata.question_review = {
+    version: 'question-review.v1',
+    original_question: 'Original generated question?',
+    original_question_sha256: 'a'.repeat(64),
+    locked: false,
+    revisions: [{
+      revision: 1,
+      previous_question: 'Original generated question?',
+      question: 'Synthetic review question?',
+      actor: 'reviewer-old',
+      edited_at: '2026-12-29T07:00:00+00:00',
+      reason: '初始澄清',
+    }],
+    review_history: [{
+      status: 'needs_review',
+      actor: 'reviewer-old',
+      reviewed_at: '2026-12-29T07:05:00+00:00',
+      reason: '待复核',
+    }],
+  }
+  const pageCalls = []
+  const editCalls = []
+  const lockCalls = []
+  samplesApi.page = async (options) => {
+    pageCalls.push(options)
+    return { items: [currentSample], total: 1, next_offset: null }
+  }
+  samplesApi.get = async () => currentSample
+  samplesApi.updateQuestion = async (sampleId, values) => {
+    editCalls.push({ sampleId, values })
+    const review = currentSample.metadata.question_review
+    currentSample = {
+      ...currentSample,
+      question: values.question,
+      status: 'needs_review',
+      metadata: {
+        ...currentSample.metadata,
+        question_review: {
+          ...review,
+          revisions: [
+            ...review.revisions,
+            {
+              revision: review.revisions.length + 1,
+              previous_question: currentSample.question,
+              question: values.question,
+              actor: 'reviewer-1',
+              edited_at: '2026-12-29T08:00:00+00:00',
+              reason: values.reason || '',
+            },
+          ],
+        },
+      },
+    }
+    return currentSample
+  }
+  samplesApi.setQuestionLock = async (sampleId, values) => {
+    lockCalls.push({ sampleId, values })
+    currentSample = {
+      ...currentSample,
+      metadata: {
+        ...currentSample.metadata,
+        question_review: {
+          ...currentSample.metadata.question_review,
+          locked: values.locked,
+          locked_by: values.locked ? 'reviewer-1' : null,
+          locked_at: values.locked ? '2026-12-29T09:00:00+00:00' : null,
+        },
+      },
+    }
+    return currentSample
+  }
+
+  await navigate(harness, '审核与评分')
+  harness.flushEffects()
+  assert.equal(typeof loadPage, 'function')
+  loadPage()
+  await flushPromises()
+  harness.flushEffects()
+  await flushPromises()
+
+  const queueItem = findInPage(harness, (element) => (
+    String(element.props?.className ?? '').split(/\s+/).includes('review-queue-item')
+  ))
+  assert.match(textOf(queueItem), /问题已修订/)
+  let pageText = textOf(currentPage(harness))
+  assert.match(pageText, /原始生成问题/)
+  assert.match(pageText, /问题修订记录（1）/)
+  assert.match(pageText, /审核记录（1）/)
+  assert.match(pageText, /修改前：Original generated question\?/)
+
+  findInPage(harness, (element) => (
+    element.type === DropdownField && element.props?.label === '问题锁定'
+  )).props.onValueChange('locked')
+  harness.flushEffects()
+  loadPage()
+  await flushPromises()
+  assert.deepEqual(pageCalls.at(-1), {
+    status: '',
+    search: '',
+    limit: DEFAULT_PAGE_SIZE,
+    offset: 0,
+    questionLocked: true,
+  })
+  findInPage(harness, (element) => (
+    element.type === DropdownField && element.props?.label === '问题锁定'
+  )).props.onValueChange('unlocked')
+  harness.flushEffects()
+  loadPage()
+  await flushPromises()
+  assert.deepEqual(pageCalls.at(-1), {
+    status: '',
+    search: '',
+    limit: DEFAULT_PAGE_SIZE,
+    offset: 0,
+    questionLocked: false,
+  })
+
+  findInPage(harness, (element) => element.props?.['aria-label'] === '编辑问题')
+    .props.onChange({ target: { value: 'Revised synthetic question?' } })
+  findInPage(harness, (element) => element.props?.['aria-label'] === '问题修订或锁定说明')
+    .props.onChange({ target: { value: '澄清范围' } })
+  const saveButton = findInPage(harness, (element) => element.props?.children === '保存问题修订')
+  assert.equal(saveButton.props.disabled, false)
+  await saveButton.props.onClick()
+  await flushPromises()
+  assert.deepEqual(editCalls, [{
+    sampleId: 'sample-valid',
+    values: { question: 'Revised synthetic question?', reason: '澄清范围' },
+  }])
+  const editNotice = findInPage(harness, (element) => (
+    element.props?.title === '问题操作已完成'
+    && element.props?.description === '问题修订已保存，样本已重置为待审核。'
+  ))
+  assert.ok(editNotice)
+  assert.equal(
+    findInPage(harness, (element) => element.props?.['aria-label'] === '编辑问题').props.value,
+    'Revised synthetic question?',
+  )
+  assert.match(textOf(currentPage(harness)), /问题修订记录（2）/)
+
+  const lockButton = findInPage(harness, (element) => element.props?.children === '锁定问题')
+  await lockButton.props.onClick()
+  await flushPromises()
+  assert.deepEqual(lockCalls[0], {
+    sampleId: 'sample-valid',
+    values: { locked: true },
+  })
+  assert.ok(findInPage(harness, (element) => (
+    element.props?.title === '问题操作已完成'
+    && element.props?.description === '问题已锁定。'
+  )))
+  assert.equal(
+    findInPage(harness, (element) => element.props?.['aria-label'] === '编辑问题').props.disabled,
+    true,
+  )
+  const unlockButton = findInPage(harness, (element) => element.props?.children === '取消锁定')
+  await unlockButton.props.onClick()
+  await flushPromises()
+  assert.deepEqual(lockCalls[1], {
+    sampleId: 'sample-valid',
+    values: { locked: false },
+  })
+  assert.equal(
+    findInPage(harness, (element) => element.props?.['aria-label'] === '编辑问题').props.disabled,
+    false,
+  )
+
+  samplesApi.updateQuestion = async () => { throw new Error('问题已被其他审核者修改') }
+  findInPage(harness, (element) => element.props?.['aria-label'] === '编辑问题')
+    .props.onChange({ target: { value: 'Another synthetic question?' } })
+  await findInPage(harness, (element) => element.props?.children === '保存问题修订').props.onClick()
+  await flushPromises()
+  const errorCallout = findInPage(harness, (element) => (
+    element.props?.title === '问题操作未完成'
+  ))
+  assert.ok(errorCallout)
+  assert.match(errorCallout.props.description, /其他审核者修改/)
+  assert.equal(
+    findInPage(harness, (element) => element.props?.['aria-label'] === '编辑问题').props.value,
+    'Another synthetic question?',
+  )
+  harness.unmount()
+})
+
+test('review question controls stay read-only without sample review permission', async (t) => {
+  const harness = await renderApp(t, { roles: ['data_preparer'] })
+  await settleReviewWorkspace(t, harness)
+  const originalSetTimeout = window.setTimeout
+  let loadPage
+  window.setTimeout = (callback) => { loadPage = callback; return 1 }
+  t.after(() => { window.setTimeout = originalSetTimeout })
+  const sample = reviewSampleDetail()
+  samplesApi.page = async () => ({ items: [sample], total: 1, next_offset: null })
+  samplesApi.get = async () => sample
+
+  await navigate(harness, '审核与评分')
+  harness.flushEffects()
+  loadPage()
+  await flushPromises()
+  harness.flushEffects()
+  await flushPromises()
+
+  assert.equal(
+    findInPage(harness, (element) => element.props?.['aria-label'] === '编辑问题'),
+    null,
+  )
+  assert.equal(
+    findInPage(harness, (element) => element.props?.children === '保存问题修订'),
+    null,
+  )
+  assert.equal(
+    findInPage(harness, (element) => element.props?.children === '锁定问题'),
+    null,
+  )
+  const pageText = textOf(currentPage(harness))
+  assert.match(pageText, /当前账号仅可查看问题与证据，不能编辑、锁定或审核。/)
+  assert.match(pageText, /来源证据/)
+  assert.ok(findInPage(harness, (element) => (
+    element.type === DropdownField && element.props?.label === '问题锁定'
+  )))
+  harness.unmount()
+})
+
+test('review question details preserve accept/reject actions and evidence visibility', async (t) => {
+  const harness = await renderApp(t, { roles: ['reviewer'] })
+  await settleReviewWorkspace(t, harness)
+  const originalSetTimeout = window.setTimeout
+  let loadPage
+  window.setTimeout = (callback) => { loadPage = callback; return 1 }
+  t.after(() => { window.setTimeout = originalSetTimeout })
+  let currentSample = {
+    ...reviewSampleDetail(),
+    metadata: {
+      ...reviewSampleDetail().metadata,
+      question_review: {
+        version: 'question-review.v1',
+        original_question: 'Synthetic review question?',
+        locked: false,
+        revisions: [],
+        review_history: [],
+      },
+    },
+  }
+  samplesApi.page = async () => ({ items: [currentSample], total: 1, next_offset: null })
+  samplesApi.get = async () => currentSample
+  const reviewCalls = []
+  samplesApi.review = async (sampleId, values) => {
+    reviewCalls.push({ sampleId, values })
+    currentSample = {
+      ...currentSample,
+      status: values.status,
+      review_reason: values.status === 'rejected' ? values.reason : currentSample.review_reason,
+    }
+    return currentSample
+  }
+
+  await navigate(harness, '审核与评分')
+  harness.flushEffects()
+  loadPage()
+  await flushPromises()
+  harness.flushEffects()
+  await flushPromises()
+
+  const pageText = textOf(currentPage(harness))
+  assert.match(pageText, /来源证据/)
+  assert.match(pageText, /GRAPH EDGE EXCERPT/)
+  findInPage(harness, (element) => (
+    typeof element.props?.onChange === 'function'
+    && typeof element.props?.placeholder === 'string'
+    && element.props.placeholder.includes('拒绝或设置 DPO 偏好对时保存')
+  )).props.onChange({ target: { value: '证据不足' } })
+  await findInPage(harness, (element) => element.props?.children === '拒绝样本').props.onClick()
+  await flushPromises()
+  assert.deepEqual(reviewCalls[0], {
+    sampleId: 'sample-valid',
+    values: { status: 'rejected', reason: '证据不足' },
+  })
+  assert.match(textOf(currentPage(harness)), /拒绝原因：证据不足/)
+
+  await findInPage(harness, (element) => element.props?.children === '批准样本').props.onClick()
+  await flushPromises()
+  assert.deepEqual(reviewCalls[1], {
+    sampleId: 'sample-valid',
+    values: { status: 'approved' },
+  })
+  harness.unmount()
+})
+
 test('uncovered generation units render a candidate label only when one matches', () => {
   const markup = renderToStaticMarkup(React.createElement(GenerationUncoveredUnits, {
     result: {
