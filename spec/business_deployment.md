@@ -381,6 +381,30 @@ compose() {
   ```
   报告为 JSON，包含各类别 cutoff、归档/清理/延迟数量、`has_more` 和 `next_cursor`；预算用尽时按 `business_decisions.md` 0.10 使用相同 `--now`/设置和 `--cursor` 续跑。归档目录和保留窗口的恢复/备份责任仍在部署方；当前没有删除请求 API/前端流程、保留期限业务批准、图谱退役或多副本恢复演练。
 
+### 角色门控审核与导出门禁
+
+- 角色定义见 `server/graph_service/business/auth.py`：`read_only`、`reviewer`、`data_preparer`、`data_admin`、`system_admin`；bootstrap 首位管理员为 `system_admin`。
+- 文档/图谱写操作（登记、入图、分块采用、页面增强）要求 `data_admin`/`data_preparer`/`system_admin`；管理员可跨范围，其他账号按任务载荷中的 `corpus_id`/`group_id` 过滤，不可见任务统一返回 404。
+- 任务查询/取消：`GET /api/v1/jobs`、`GET /api/v1/jobs/{job_id}`、事件查询按范围过滤；`data_admin`/`system_admin` 可跨范围；取消要求 `data_admin`/`data_preparer`/`system_admin` 且任务可见。
+- 样本审核：`POST /api/v1/datasets/.../review` 仅 `reviewer`/`data_admin`/`system_admin`；导出预览与正式导出仅 `data_admin`/`data_preparer`/`system_admin`。
+- 场景模板四眼控制：`BUSINESS_SCENARIO_REVIEW_SEPARATION=true` 时，提交某模板版本的账号不能批准或拒绝该版本。
+- 导出门禁：正式导出要求 `BUSINESS_CODE_VERSION` 非空且非 `unknown`；未配置时预览返回 warning，正式导出返回 HTTP 422；manifest 记录代码版本、样本、来源/场景版本、筛选条件、校验结果与文件哈希。未实现：删除请求 API/前端流程、保留期限审批、审计备份恢复。
+
+### 发布分支与版本处理（1.1.0 业务线）
+
+- 业务开发基线分支为 `codex/business-container-guidance`；功能与修复分支按 `fix/1.1.0/...`、`todo/1.1.0/...` 命名，PR base 为业务分支，不直接向 `main` 推送或合并。
+- `main` 保持稳定/上游基线；业务改动仅在 Codex 审查与容器检查通过后合并到业务分支，不声明或发布版本。
+- `BUSINESS_CODE_VERSION` 必须设为实际发布或源码修订（例如 `1.1.0-<short sha>`），不得使用 `development`、空值或 `unknown`；正式导出依赖此值。
+- `VCS_REF` 为构建参数；修改后必须重建共享后端镜像并同时重新创建 `business-api` 与 `business-worker`。
+- 不修改 Git hosting 设置；分支合并仅在审查与检查通过后由维护者执行。
+
+### 升级与应急
+
+- 升级前：确认 `compose ps` 全部 `healthy`，记录 `git rev-parse HEAD`、`BUSINESS_CODE_VERSION`（脱敏）、`VCS_REF`，并在仓库外归档 `$BUSINESS_ENV`（权限 `600`）与命名卷快照。
+- 常见故障按“健康检查与日志诊断”定位；worker 不推进时结合队列深度信号与 `expired_running_leases`/`unreconciled_terminal`/最老等待时长；模型配置漂移按“模型供应商配置与变更”重新入队，不手工修改 SQLite。
+- 应急升级：升级失败或数据异常时停止写入（`compose stop business-api business-worker`），保留卷与日志，使用已验证的恢复演练流程与 Neo4j 独立备份恢复；不要直接修改 SQLite 或 `/data` 卷。
+- 升级/应急仍待目标环境签字：真实密钥管理、持久卷、配对备份恢复、容灾演练、告警路由、批量导入/重提等均未在目标环境验证；升级前应按“当前未实现或未验证的运维步骤”确认范围。
+
 ### 当前未实现或未验证的运维步骤
 
 - 在目标环境使用真实密钥管理、持久卷和镜像构建运行生产 Compose，执行重启、密钥注入、SQLite+Neo4j 配对备份恢复及容灾演练（TODO 9.11/9.12 保持未完成；本地拓扑冒烟不替代目标环境）。
