@@ -305,7 +305,7 @@ compose() {
 
 ### 模型供应商配置与变更
 
-当前没有模型供应商设置的 UI/API、按阶段路由或独立视觉/奖励模型。凭据只通过部署 env 注入：业务问题/think/答案生成、教师评分、页面视觉识别与 Graphiti 抽取共用 `LLM_API_KEY`、`LLM_BASE_URL`、`LLM_MODEL_ID` 指向的单个 OpenAI 兼容模型；嵌入独立使用 `EMBEDDING_*`，未配置外部嵌入时使用缓存于 `/data/models` 的本地 FastEmbed 模型，`GRAPHITI_EMBEDDING_MODEL` 只用于本地后备模型，`EMBEDDING_DIM` 默认 4096。
+当前没有模型供应商设置的 UI/API、按阶段路由或独立视觉/奖励模型。凭据只通过部署 env 注入：业务问题/think/答案生成、教师评分、页面视觉识别与 Graphiti 抽取共用 `LLM_API_KEY`、`LLM_BASE_URL`、`LLM_MODEL_ID` 指向的单个 OpenAI 兼容模型；嵌入独立使用 `EMBEDDING_*`，未配置外部嵌入时使用缓存于 `/data/models` 的本地 FastEmbed 模型，`GRAPHITI_EMBEDDING_MODEL` 只用于本地后备模型，`EMBEDDING_DIM` 默认 4096。应用通过版本化 `secret-provider.v1` / `env-settings.v1` 边界（`server/graph_service/business/secret_provider.py`）读取上述凭据与 `NEO4J_PASSWORD`、bootstrap 密码；该边界无 vault/外部密钥库依赖。可选的 `BUSINESS_SECRET_ROTATION_ID` 是 1–64 字符的安全标识符（不能放凭据值），仅用于日志/快照标明一次手工轮换；启动日志只输出 provider 版本、该标签和进程内 revision，不输出凭据。日志消息和异常栈、API/校验错误详情、文档入图失败与导出 manifest 元数据都会按已配置凭据值脱敏，但正式跨进程密钥管理、自动轮换和密钥库集成仍需另行建设与演练。
 
 前提与规则：
 
@@ -316,7 +316,7 @@ compose() {
 - 队列影响：页增强、单轮生成与文档入图任务在入队时绑定规范化 base URL、模型 ID 和配置指纹（不保存密钥或其哈希），该绑定进入任务载荷和幂等/活动资源请求身份；相同请求在相同 provider 配置下重放同一任务，修改 provider 配置或请求字段返回 409，不会把旧任务重放到新端点。修改端点或模型后，旧的 queued/retry_wait 页增强、生成或文档入图任务会在调用模型或构造图客户端前以固定脱敏原因 `queued job provider configuration differs from current settings; re-enqueue the job` 失败，不自动重试，需修复配置后重新提交；同一有效目标与模型下更换 API key 不会使这些任务失效。升级前已入队且未记录 provider 字段（无法证明原 provider 配置）的历史文档入图任务在构造 Graphiti/提供方客户端或执行摄取前以固定脱敏不可验证原因失败，不自动重试；只有持久载荷明确记录 `base_url` 与 `model_id` 的历史任务在规范化 provider 指纹与当前设置一致时可兼容执行（同目标密钥轮换允许），端点或模型漂移按固定脱敏漂移原因失败。历史文档入图请求的幂等键/活动资源重放只承认持久任务载荷明确记录的 `base_url` 与 `model_id`（若还记录配置指纹则必须校验通过）：重算的规范化 provider 指纹必须与当前请求一致，且重算的历史请求哈希必须与持久 `request_hash` 一致，才可重放；完全未记录 provider 字段的历史任务（包括已完成任务）无法从持久数据证明原配置，一律返回 409，不用当前设置推断同配置。文档入图任务还固定来源快照、嵌入配置和抽取配置，嵌入/抽取配置漂移或冲突会在任务事件和文档诊断中返回固定错误码（如 `INGEST_EMBEDDING_CONFIG_CHANGED`、`INGEST_EMBEDDING_PROFILE_CONFLICT`、`INGEST_EXTRACTION_PROFILE_INVALID`）。
 - 当前没有供应商连接测试、模型自检或配额查询；`/readyz` 不调用外部模型。配置是否可用只能在页面增强、入图、生成或教师评分的真实调用中观察；失败时依据任务事件、文档诊断和已脱敏日志定位，不要把 env 文件或完整容器配置发到工单。
 - 抽取配置（实体/关系类型、端点映射、抽取指令）在“文档与图谱 → 抽取配置”按图谱范围管理，不是供应商凭据设置；范围开始入图后配置锁定，需在入图前配置或使用新图谱范围。
-- 当前只支持手动编辑部署 env 后重建服务来更换密钥；没有密钥管理器集成、自动轮换或完整密钥生命周期流程。修改 `NEO4J_PASSWORD` 环境变量不会改变已有 Neo4j 数据卷的密码，可能导致认证失败；现有卷的 Neo4j 密码轮换流程未实现/未验证，须另行规划。
+- 当前只支持手动编辑部署 env 后重建服务来更换密钥；可在重建时更新 `BUSINESS_SECRET_ROTATION_ID` 作为非敏感轮换标签，worker 进程内也提供 `rotate_credentials()` 显式切换注入的 Settings 供测试/受控调用使用，但没有密钥管理器集成、自动轮换、多进程热重载或完整密钥生命周期流程。修改 `NEO4J_PASSWORD` 环境变量不会改变已有 Neo4j 数据卷的密码，可能导致认证失败；现有卷的 Neo4j 密码轮换流程未实现/未验证，须另行规划。
 
 ### 数据与文档导入
 
