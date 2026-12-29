@@ -499,10 +499,22 @@
       "id": "FR-18",
       "type": "functional",
       "title": "决策链路驱动的 GRPO 奖励数据",
-      "status": "planned",
-      "implementation": [],
-      "tests": [],
-      "gaps": "尚未实现链路派生 rubric、GRPO reward 关联与校验（TODO 7.9-7.11）；现有 rubric 为任务配置通用评分。"
+      "status": "partial",
+      "implementation": [
+        "server/graph_service/business/chain_rubrics.py",
+        "server/graph_service/business/chain_rubric_router.py",
+        "server/graph_service/business/repository.py",
+        "server/graph_service/business/generation.py",
+        "server/graph_service/business/generation_router.py",
+        "business_core/datasets.py"
+      ],
+      "tests": [
+        "server/tests/test_business_chain_rubrics.py",
+        "server/tests/test_business_chain_rubric_api.py",
+        "server/tests/test_business_generation_api.py",
+        "tests/business_core/test_datasets.py"
+      ],
+      "gaps": "已实现链路派生版本化 rubric 契约、步骤/依赖/任务目标维度映射、图谱/语料范围、provenance、复核/失效、稳定指纹、校验与 SQLite 不可变持久化（TODO 7.9 契约与持久化范围）；GRPO 多候选 completion 的 reward 关联、逐维分数/理由配对、per-completion reward 导出与教师评分校准仍待完成（TODO 7.10-7.11、8.15）。"
     },
     {
       "id": "AC-01",
@@ -984,10 +996,20 @@
       "id": "AC-19",
       "type": "acceptance",
       "title": "链路驱动的 GRPO 奖励数据",
-      "status": "planned",
-      "implementation": [],
-      "tests": [],
-      "gaps": "尚未实现链路派生 rubric 与 reward 关联/校验（TODO 7.9-7.11）。"
+      "status": "partial",
+      "implementation": [
+        "server/graph_service/business/chain_rubrics.py",
+        "server/graph_service/business/chain_rubric_router.py",
+        "server/graph_service/business/repository.py",
+        "server/graph_service/business/generation.py",
+        "server/graph_service/business/generation_router.py"
+      ],
+      "tests": [
+        "server/tests/test_business_chain_rubrics.py",
+        "server/tests/test_business_chain_rubric_api.py",
+        "server/tests/test_business_generation_api.py"
+      ],
+      "gaps": "已实现链路派生 rubric 的可判定步骤/依赖映射、范围隔离、provenance、复核/失效、校验与不可变持久化（TODO 7.9）；GRPO reward 与候选 completion/rubric/教师评分 provenance 的强制关联及格式读取器验证仍待完成（TODO 7.10-7.11、8.15）。"
     }
   ]
 }

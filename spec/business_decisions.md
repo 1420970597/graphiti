@@ -108,7 +108,7 @@
 
 **场景字段证据**：`snapshot-fields.v2` 是当前生成标记：按排序键深度优先迭代遍历，字段路径按 `~0`/`~1` 转义并以 `scenario-field:{scenario_id}:{snapshot_version}:{path_sha256}` 标识；根值使用 JSON Pointer URI fragment `#`，空键子字段则是 `/`，两者不混淆。超过 64 层或下一字段路径超过 500 字符时停止下钻，在仍合法的精确路径上为剩余子树生成一条引用；excerpt 上限 2,000 字符并带 `…[truncated]` 标记，普通短值保持原 JSON 序列化。历史 `snapshot-fields.v1` 与无标记样本仍按原契约校验：完整、无界 excerpt、根路径 `/`；v1 要求引用全集，无标记样本保留历史子集兼容，未知标记版本明确拒绝。旧路径超限等不可验证情形返回校验错误而不是泄漏异常。生成、样本读取/审核、预览和导出共用同一套按版本分派的实现。
 
-**新增需求边界**：已实现 DecisionChain 契约与 SQLite append-only/versioned 持久化（稳定链路身份/版本、图谱范围、有序步骤、步骤关系/前置条件、实体/边 UUID、证据 locator、抽取配置版本/哈希、审核状态、修正依赖、范围隔离与 schema migration），见 `server/graph_service/business/decision_chains.py`、repository 与 `server/tests/test_business_decision_chains.py`；但链路抽取、人工审核闭环、金标指标、回归与链路到场景的 m×n 组合仍未实现。现有流程仍无多轮会话/轮次 schema、工具调用消息或澄清回合开关。现有 rubric 是任务方配置后由教师模型评分，不是由图谱决策链自动归纳出的准则。除已实现的 DecisionChain 契约与持久化外，其余均为本次补充的待实施能力，不得从现有单轮或通用评分测试推断已完成。
+**新增需求边界**：已实现 DecisionChain 契约与 SQLite append-only/versioned 持久化（稳定链路身份/版本、图谱范围、有序步骤、步骤关系/前置条件、实体/边 UUID、证据 locator、抽取配置版本/哈希、审核状态、修正依赖、范围隔离与 schema migration），见 `server/graph_service/business/decision_chains.py`、repository 与 `server/tests/test_business_decision_chains.py`；但链路抽取、人工审核闭环、金标指标、回归与链路到场景的 m×n 组合仍未实现。现有流程仍无多轮会话/轮次 schema、工具调用消息或澄清回合开关。现有评分请求仍使用任务方配置的通用 rubric；链路派生版本化 rubric 契约、映射、校验与不可变持久化已实现（TODO 7.9 契约与持久化范围），但尚未接入问题生成、教师评分请求与 GRPO reward 导出。除已实现的 DecisionChain 契约与持久化外，其余均为本次补充的待实施能力，不得从现有单轮或通用评分测试推断已完成。
 
 **待确认**：业务与审核负责人确认覆盖单元分类、停止条件与预算、rubric 维度/权重/合格阈值、think/答案模板及人工审核门槛，并明确教师评分不替代人工审核。链路起止/步骤定义、链路人工复核门槛、m×n 上限与部分失败口径另见 0.12；多轮/工具/澄清策略见 0.13；链路派生 rubric 和 teacher calibration 见 0.14。
 
@@ -158,7 +158,7 @@
 
 ## 0.14 决策链路驱动的 GRPO rubric
 
-**当前状态**：已有版本化 rubric schema、外部 LLM 多候选评分、逐维分数/理由校验和评分摘要；现有评分使用任务配置的通用 rubric，没有决策链到准则的生成映射、会话级 completion 定义、reward 校准结果或具名人工抽样比例。
+**当前状态**：已有版本化 rubric schema、外部 LLM 多候选评分、逐维分数/理由校验和评分摘要；已实现链路派生版本化 rubric 契约（步骤/依赖/任务目标到可判定维度、图谱/语料范围、provenance、复核/失效、稳定指纹、校验与不可变持久化，TODO 7.9 契约与持久化范围），但尚未接入教师评分请求或 GRPO completion reward 关联；仍无会话级 completion 正式 reward 定义、reward 校准结果或具名人工抽样比例。
 
 **待决策**：确认如何把链路步骤/依赖映射为可判定评分维度，教师模型可观察的证据输入，尺度/权重/合格阈值、同 prompt 候选组大小、完整多轮 trajectory 的评分粒度，以及缺失/格式异常/教师超时的处理方式。确定教师模型与评分 prompt 版本策略、人工抽样和校准指标；reward 是否只用于训练或也参与候选筛选，须明确区分。教师高分不能单独绕过事实证据与人工审核门禁。
 

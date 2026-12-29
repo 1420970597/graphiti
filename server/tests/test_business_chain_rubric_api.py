@@ -1,0 +1,263 @@
+from __future__ import annotations
+
+from collections.abc import AsyncIterator, Iterator
+
+import pytest
+import pytest_asyncio
+from httpx import ASGITransport, AsyncClient
+from test_business_graph_correction_api import (
+    CORPUS_ID,
+    GRAPH_SCOPE,
+    configure_api,
+    make_source_fixture,
+    set_principal,
+)
+
+from graph_service.business.auth import BusinessRole, get_business_principal
+from graph_service.business.documents_router import get_document_store
+from graph_service.business.repository import BusinessRepository
+from graph_service.business.router import get_business_repository
+from graph_service.business_app import app
+
+OTHER_SCOPE = 'restricted-graph'
+OTHER_CORPUS = 'restricted-books'
+
+
+@pytest.fixture
+def repository() -> Iterator[BusinessRepository]:
+    value = BusinessRepository(':memory:')
+    try:
+        yield value
+    finally:
+        value.close()
+
+
+@pytest_asyncio.fixture
+async def client(repository: BusinessRepository) -> AsyncIterator[AsyncClient]:
+    app.dependency_overrides[get_business_repository] = lambda: repository
+    async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as value:
+        yield value
+    for dependency in (get_business_repository, get_business_principal, get_document_store):
+        app.dependency_overrides.pop(dependency, None)
+
+
+def _evidence(document_id: str, source_id: str) -> dict:
+    return {
+        'kind': 'document_chunk',
+        'source_id': source_id,
+        'document_id': document_id,
+        'page_start': 1,
+        'page_end': 1,
+    }
+
+
+def _chain_body() -> dict:
+    evidence_one = _evidence('doc-1', 'chunk-1')
+    evidence_two = _evidence('doc-2', 'chunk-2')
+    return {
+        'graph_scope': GRAPH_SCOPE,
+        'title': 'Chain',
+        'steps': [
+            {
+                'step_id': 's1',
+                'order_index': 0,
+                'title': 'Step one',
+                'entity_uuids': ['entity-1'],
+                'edge_uuids': ['edge-1'],
+                'evidence': [evidence_one],
+            },
+            {
+                'step_id': 's2',
+                'order_index': 1,
+                'title': 'Step two',
+                'entity_uuids': ['entity-2'],
+                'edge_uuids': ['edge-2'],
+                'prerequisite_step_ids': ['s1'],
+                'evidence': [evidence_two],
+            },
+        ],
+        'step_relations': [
+            {
+                'source_step_id': 's1',
+                'target_step_id': 's2',
+                'relation_type': 'prerequisite',
+                'required': True,
+            }
+        ],
+        'entity_uuids': ['entity-1', 'entity-2'],
+        'edge_uuids': ['edge-1', 'edge-2'],
+        'evidence': [evidence_one, evidence_two],
+        'extraction_profile_version': 1,
+        'extraction_profile_hash': 'a' * 64,
+    }
+
+
+@pytest.mark.asyncio
+async def test_chain_rubric_api_generation_review_scope_and_invalidation(
+    client: AsyncClient, repository: BusinessRepository
+) -> None:
+    doc_one, _ = make_source_fixture('doc-1', f'{CORPUS_ID}:doc-1:0', 'first text')
+    doc_two, _ = make_source_fixture('doc-2', f'{CORPUS_ID}:doc-2:0', 'second text')
+    configure_api(
+        edges=[], episodes=[], documents=[doc_one, doc_two], roles={BusinessRole.DATA_ADMIN}
+    )
+    created = await client.post(
+        '/api/v1/decision-chains', json=_chain_body(), params={'graph_scope': GRAPH_SCOPE}
+    )
+    assert created.status_code == 200, created.text
+    chain_id = created.json()['chain_id']
+
+    ineligible = await client.post(
+        f'/api/v1/decision-chains/{chain_id}/rubrics',
+        json={},
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert ineligible.status_code == 409
+
+    set_principal(
+        {BusinessRole.REVIEWER},
+        subject='reviewer-1',
+        graph_scopes={GRAPH_SCOPE},
+        corpus_ids={CORPUS_ID},
+    )
+    reviewed = await client.post(
+        f'/api/v1/decision-chains/{chain_id}/review',
+        json={'action': 'accept', 'note': 'ok', 'expected_version': 1},
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert reviewed.status_code == 200, reviewed.text
+
+    set_principal(
+        {BusinessRole.DATA_ADMIN},
+        subject='admin-1',
+        graph_scopes={GRAPH_SCOPE},
+        corpus_ids={CORPUS_ID},
+    )
+    derived = await client.post(
+        f'/api/v1/decision-chains/{chain_id}/rubrics',
+        json={'task_goals': ['给出可执行建议']},
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert derived.status_code == 200, derived.text
+    body = derived.json()
+    rubric_id = body['rubric_id']
+    assert body['status'] == 'needs_review'
+    assert body['version'] == 1
+    assert body['graph_scope'] == GRAPH_SCOPE
+    assert body['corpus_scope'] == [CORPUS_ID]
+    dimension_names = {dimension['name'] for dimension in body['dimensions']}
+    assert {'step:s1', 'step:s2', 'dependency:s1->s2', 'evidence_support'} <= dimension_names
+    assert body['scoring_rubric']['dimensions'].keys() == {
+        dimension['name'] for dimension in body['dimensions']
+    }
+    assert body['scoring_rubric']['minimum_score'] == 0.7
+    assert body['provenance']['task_goals'] == ['给出可执行建议']
+
+    unknown_config = await client.post(
+        f'/api/v1/decision-chains/{chain_id}/rubrics',
+        json={'config_version': 'chain-rubric.v999'},
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert unknown_config.status_code == 422
+    invalid_id = await client.get(
+        '/api/v1/chain-rubrics/not-a-uuid', params={'graph_scope': GRAPH_SCOPE}
+    )
+    assert invalid_id.status_code == 422
+
+    fetched = await client.get(
+        f'/api/v1/chain-rubrics/{rubric_id}', params={'graph_scope': GRAPH_SCOPE}
+    )
+    assert fetched.status_code == 200
+    assert fetched.json()['version'] == 1
+
+    set_principal(
+        {BusinessRole.REVIEWER},
+        subject='limited-reviewer',
+        graph_scopes={GRAPH_SCOPE},
+        corpus_ids={OTHER_CORPUS},
+    )
+    hidden = await client.get(
+        f'/api/v1/chain-rubrics/{rubric_id}', params={'graph_scope': GRAPH_SCOPE}
+    )
+    assert hidden.status_code == 404
+    hidden_list = await client.get(
+        f'/api/v1/decision-chains/{chain_id}/rubrics',
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert hidden_list.status_code == 200
+    assert hidden_list.json() == []
+
+    set_principal(
+        {BusinessRole.REVIEWER},
+        subject='wrong-scope',
+        graph_scopes={OTHER_SCOPE},
+        corpus_ids={CORPUS_ID},
+    )
+    denied = await client.get(
+        f'/api/v1/chain-rubrics/{rubric_id}', params={'graph_scope': GRAPH_SCOPE}
+    )
+    assert denied.status_code == 403
+
+    set_principal(
+        {BusinessRole.REVIEWER},
+        subject='reviewer-1',
+        graph_scopes={GRAPH_SCOPE},
+        corpus_ids={CORPUS_ID},
+    )
+    accepted = await client.post(
+        f'/api/v1/chain-rubrics/{rubric_id}/review',
+        json={'action': 'accept', 'note': 'ok', 'expected_version': 1},
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()['version'] == 2
+    assert accepted.json()['status'] == 'accepted'
+    reviewer_invalidate = await client.post(
+        f'/api/v1/chain-rubrics/{rubric_id}/invalidate',
+        json={'reason': 'change', 'expected_version': 2},
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert reviewer_invalidate.status_code == 403
+
+    set_principal(
+        {BusinessRole.DATA_ADMIN},
+        subject='admin-1',
+        graph_scopes={GRAPH_SCOPE},
+        corpus_ids={CORPUS_ID},
+    )
+    invalidated = await client.post(
+        f'/api/v1/chain-rubrics/{rubric_id}/invalidate',
+        json={'reason': 'chain revised', 'expected_version': 2},
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert invalidated.status_code == 200, invalidated.text
+    assert invalidated.json()['version'] == 3
+    assert invalidated.json()['status'] == 'needs_review'
+
+    rederived = await client.post(
+        f'/api/v1/decision-chains/{chain_id}/rubrics',
+        json={
+            'task_goals': ['更新后的目标'],
+            'rubric_id': rubric_id,
+            'expected_version': 3,
+        },
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert rederived.status_code == 200, rederived.text
+    assert rederived.json()['version'] == 4
+    assert rederived.json()['provenance']['task_goals'] == ['更新后的目标']
+
+    versions = await client.get(
+        f'/api/v1/chain-rubrics/{rubric_id}/versions', params={'graph_scope': GRAPH_SCOPE}
+    )
+    assert versions.status_code == 200
+    assert [item['version'] for item in versions.json()] == [1, 2, 3, 4]
+    assert (
+        len(
+            repository._connection.execute(
+                'SELECT version FROM decision_chain_rubrics WHERE rubric_id = ?',
+                (rubric_id,),
+            ).fetchall()
+        )
+        == 4
+    )
