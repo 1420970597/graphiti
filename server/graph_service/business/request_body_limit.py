@@ -22,11 +22,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import AsyncExitStack
+from typing import Annotated
 
+from fastapi import Depends
+from fastapi.dependencies.models import Dependant
+from fastapi.dependencies.utils import get_dependant, solve_dependencies
 from starlette.exceptions import HTTPException
-from starlette.requests import ClientDisconnect
+from starlette.requests import ClientDisconnect, Request
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from graph_service.business.auth import BusinessPrincipal, get_business_principal
 from graph_service.business.request_limits import (
     MAX_BUSINESS_JSON_BODY_BYTES,
     MAX_BUSINESS_UPLOAD_BODY_BYTES,
@@ -124,7 +130,7 @@ async def _send_json_error(
     send: Send,
     *,
     status_code: int,
-    detail: str,
+    detail: object,
     headers: list[tuple[bytes, bytes]] | None = None,
 ) -> None:
     body = json.dumps({'detail': detail}, separators=(',', ':')).encode('utf-8')
@@ -238,6 +244,98 @@ DOCUMENT_REGISTRATION_CAPACITY_DETAIL = 'document registration is at capacity; r
 DOCUMENT_REGISTRATION_RETRY_AFTER_SECONDS = 1
 
 
+async def _resolve_document_registration_principal(
+    principal: Annotated[BusinessPrincipal, Depends(get_business_principal)],
+) -> BusinessPrincipal:
+    """Expose the login principal as one solvable FastAPI dependency."""
+
+    return principal
+
+
+_DOCUMENT_REGISTRATION_AUTH_DEPENDANT: Dependant = get_dependant(
+    path=DOCUMENT_REGISTRATION_PATH,
+    call=_resolve_document_registration_principal,
+)
+
+
+class BusinessDocumentRegistrationAuthMiddleware:
+    """Authenticate and authorize document uploads before admission or multipart parsing.
+
+    FastAPI resolves authentication dependencies only after it has read and
+    spooled a multipart body. Running the same principal and role checks at the
+    ASGI layer first ensures unauthenticated or insufficiently privileged slow
+    uploads are rejected without acquiring an upload permit or spooling data.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope.get('type') != 'http' or not _is_document_registration(scope):
+            await self.app(scope, receive, send)
+            return
+
+        request = Request(scope, receive)
+        try:
+            await _resolve_authorized_document_registration_principal(request)
+        except HTTPException as error:
+            await _send_json_error(
+                send,
+                status_code=error.status_code,
+                detail=error.detail,
+                headers=_http_exception_headers(error),
+            )
+            return
+        await self.app(scope, receive, send)
+
+
+def _http_exception_headers(error: HTTPException) -> list[tuple[bytes, bytes]]:
+    if not error.headers:
+        return []
+    return [
+        (name.lower().encode('latin-1'), str(value).encode('latin-1'))
+        for name, value in error.headers.items()
+    ]
+
+
+async def _resolve_authorized_document_registration_principal(
+    request: Request,
+) -> BusinessPrincipal:
+    from graph_service.business.documents_router import DOCUMENT_REGISTRATION_ROLES
+
+    scope = request.scope
+    previous_inner = scope.get('fastapi_inner_astack')
+    previous_function = scope.get('fastapi_function_astack')
+    async with AsyncExitStack() as inner_stack, AsyncExitStack() as function_stack:
+        scope['fastapi_inner_astack'] = inner_stack
+        scope['fastapi_function_astack'] = function_stack
+        try:
+            solved = await solve_dependencies(
+                request=request,
+                dependant=_DOCUMENT_REGISTRATION_AUTH_DEPENDANT,
+                dependency_overrides_provider=scope.get('app'),
+                async_exit_stack=inner_stack,
+                embed_body_fields=False,
+            )
+        finally:
+            if previous_inner is None:
+                scope.pop('fastapi_inner_astack', None)
+            else:
+                scope['fastapi_inner_astack'] = previous_inner
+            if previous_function is None:
+                scope.pop('fastapi_function_astack', None)
+            else:
+                scope['fastapi_function_astack'] = previous_function
+    if solved.errors:
+        raise HTTPException(status_code=400, detail='invalid authentication request')
+    principal = solved.values.get('principal')
+    if not isinstance(principal, BusinessPrincipal):
+        raise HTTPException(status_code=503, detail='business API role configuration is invalid')
+    if not principal.roles.intersection(DOCUMENT_REGISTRATION_ROLES):
+        raise HTTPException(status_code=403, detail='insufficient business role')
+    return principal
+
+
 class DocumentRegistrationAdmissionMiddleware:
     """Admit document uploads before Starlette spools their multipart body.
 
@@ -246,8 +344,11 @@ class DocumentRegistrationAdmissionMiddleware:
     late to prevent several large uploads from being spooled to ``/tmp`` at
     once. This middleware acquires the same semaphore before calling the
     downstream application and returns a bounded overload response when no slot
-    becomes available in time. The downstream handler observes the admission
-    marker on ``request.state`` and does not acquire the semaphore again.
+    becomes available in time. It is registered inside the body-size limiter
+    and the authentication middleware so declared oversized requests are
+    rejected with 413 and unauthenticated requests with 401 before any permit is
+    acquired. The downstream handler observes the admission marker on
+    ``request.state`` and does not acquire the semaphore again.
     """
 
     def __init__(
@@ -264,8 +365,23 @@ class DocumentRegistrationAdmissionMiddleware:
         self.wait_seconds = wait_seconds
         self.retry_after_seconds = retry_after_seconds
 
+    async def _acquire(self, semaphore: asyncio.Semaphore) -> bool:
+        if self.wait_seconds == 0:
+            # ``asyncio.wait_for(..., timeout=0)`` can cancel an acquire that
+            # would succeed immediately, so handle the zero-wait case without
+            # waiting and only reject when no permit is actually free.
+            if semaphore.locked():
+                return False
+            await semaphore.acquire()
+            return True
+        try:
+            await asyncio.wait_for(semaphore.acquire(), timeout=self.wait_seconds)
+        except TimeoutError:
+            return False
+        return True
+
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if not _is_document_registration(scope):
+        if scope.get('type') != 'http' or not _is_document_registration(scope):
             await self.app(scope, receive, send)
             return
 
@@ -274,10 +390,8 @@ class DocumentRegistrationAdmissionMiddleware:
         semaphore = _registration_semaphore()
         acquired = False
         try:
-            try:
-                await asyncio.wait_for(semaphore.acquire(), timeout=self.wait_seconds)
-                acquired = True
-            except (asyncio.TimeoutError, TimeoutError):
+            acquired = await self._acquire(semaphore)
+            if not acquired:
                 await _send_json_error(
                     send,
                     status_code=429,
@@ -285,14 +399,13 @@ class DocumentRegistrationAdmissionMiddleware:
                     headers=[
                         (
                             b'retry-after',
-                            str(DOCUMENT_REGISTRATION_RETRY_AFTER_SECONDS).encode('ascii'),
+                            str(self.retry_after_seconds).encode('ascii'),
                         )
                     ],
                 )
                 return
-            if acquired:
-                scope.setdefault('state', {})['document_registration_admitted'] = True
-                await self.app(scope, receive, send)
+            scope.setdefault('state', {})['document_registration_admitted'] = True
+            await self.app(scope, receive, send)
         finally:
             if acquired:
                 semaphore.release()

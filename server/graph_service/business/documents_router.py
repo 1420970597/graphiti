@@ -83,8 +83,6 @@ from graph_service.business.auth import (
     require_graph_scope,
     require_roles,
 )
-from graph_service.business.identity import validate_scope_identifier
-from graph_service.business.request_limits import request_limit_error
 from graph_service.business.document_integrity import (
     CHUNK_INTEGRITY_ERROR,
     MISSING_SOURCE_SNAPSHOT,
@@ -117,6 +115,7 @@ from graph_service.business.graph_ingestion import (
     ingest_document_chunk,
     validate_graph_embedding_dimension,
 )
+from graph_service.business.identity import validate_scope_identifier
 from graph_service.business.ingestion_diagnostics import (
     INGEST_DOCUMENT_IN_PROGRESS,
     INGEST_DOCUMENT_NOT_FOUND,
@@ -177,6 +176,7 @@ from graph_service.business.public_errors import (
     DOCUMENT_PARSE_FAILED_DETAIL,
     public_document_parse_error,
 )
+from graph_service.business.request_limits import request_limit_error
 from graph_service.business.router import BusinessRepositoryDep
 from graph_service.config import ZepEnvDep, get_settings
 from graph_service.zep_graphiti import ZepGraphiti
@@ -198,6 +198,7 @@ PAGE_ENRICHMENT_OVERLAP_DETAIL = (
 )
 UPLOAD_STAGING_CHUNK_BYTES = 1024 * 1024
 MAX_CONCURRENT_DOCUMENT_REGISTRATIONS = 2
+DOCUMENT_REGISTRATION_ROLES = ('data_admin', 'data_preparer', 'system_admin')
 PDF_PARSING_UNAVAILABLE_DETAIL = 'PDF parsing temporarily unavailable'
 PDF_PARSE_FAILED_DETAIL = 'PDF could not be parsed; the PDF may be corrupt or unsupported'
 DOCUMENT_PARSING_UNAVAILABLE_DETAIL = 'document parsing temporarily unavailable'
@@ -214,9 +215,10 @@ _SAFE_ERROR_TYPE_NAME = re.compile(r'^[A-Za-z_][A-Za-z0-9_]{0,80}$')
 
 # FastAPI/Starlette parses multipart requests before this route runs and spools uploads larger
 # than 1 MiB into the process temporary directory (the production API image mounts /tmp as a
-# 600 MiB tmpfs). That upstream multipart spool is per request and outside this route's
-# per-process registration bound. This module bounds its own work with a small per-process
-# semaphore (one event loop per API process) and stages bounded chunks into the persistent
+# 600 MiB tmpfs). The ASGI admission middleware authenticates the request and acquires this
+# module's process-local semaphore before FastAPI reads multipart, so bound uploads are
+# rejected before spooling. Direct handler callers (tests) do not carry the middleware marker
+# and acquire the same semaphore here. This module stages bounded chunks into the persistent
 # document storage directory before atomically publishing the exact staged file.
 _registration_semaphores: WeakKeyDictionary[
     asyncio.AbstractEventLoop, tuple[int, asyncio.Semaphore]
@@ -861,7 +863,7 @@ def _summary(document: StoredDocument) -> DocumentSummary:
     '/documents',
     response_model=DocumentSummary,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_roles('data_admin', 'data_preparer', 'system_admin'))],
+    dependencies=[Depends(require_roles(*DOCUMENT_REGISTRATION_ROLES))],
     description=(
         'Register one document. Metadata fields may be sent as multipart form fields '
         '(preferred) or as legacy query parameters. A field provided in both locations '
