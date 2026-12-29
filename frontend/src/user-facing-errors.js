@@ -320,6 +320,34 @@ const KNOWN_ERROR_PATTERNS = [
     '当前筛选范围内没有已批准样本；请先完成样本审核批准或调整筛选范围。',
   ],
   [
+    /only approved samples can be exported/i,
+    '仅已批准样本可以导出，请先完成样本审核批准。',
+  ],
+  [
+    /export sample validation failed/i,
+    '部分样本未通过导出校验，请查看预检结果并修复问题后重试。',
+  ],
+  [
+    /export source provenance bindings could not be verified/i,
+    '导出样本的来源或任务绑定无法验证，请刷新样本后重新运行预检；如仍失败，请联系管理员。',
+  ],
+  [
+    /export sample|dataset export references disabled source documents|disabled export source documents:/i,
+    '导出引用了已禁用导出的来源文档，请检查来源导出策略或调整筛选范围后重试。',
+  ],
+  [
+    /stored dataset samples exceed the export working set/i,
+    '导出样本范围超出工作集上限，请联系管理员或收窄筛选范围后重试。',
+  ],
+  [
+    /trainer-only projection exceeds the allowed artifact size/i,
+    '仅训练列副本超过允许的产物大小上限，请减少样本或改用规范包后再试。',
+  ],
+  [
+    /generated export failed validation|trainer-only projection failed/i,
+    '生成的导出文件未通过校验，请重新运行预检或联系管理员。',
+  ],
+  [
     /production code version must be explicitly configured/i,
     '生产环境尚未配置明确的代码版本（BUSINESS_CODE_VERSION 或 VCS_REF），请联系管理员配置实际发布版本后重试。',
   ],
@@ -371,6 +399,42 @@ const KNOWN_ERROR_PATTERNS = [
     /document could not be parsed/i,
     '文档解析失败，请确认文件内容与格式匹配后重试。',
   ],
+  [
+    /supported formats are/i,
+    '不支持该文档格式，请选择服务端支持的格式后重新上传。',
+  ],
+  [
+    /file extension and PDF content do not match/i,
+    '文件扩展名与 PDF 内容不一致，请确认文件类型后重试。',
+  ],
+  [
+    /Idempotency-Key must contain/i,
+    '请求重复标识格式无效，请刷新页面后重试。',
+  ],
+  [
+    /provider configuration is (?:invalid|unverifiable|drift)/i,
+    '模型服务配置无效或已变化，请联系管理员检查配置后重试。',
+  ],
+  [
+    /graph episode (?:resolution|source) is unavailable/i,
+    '来源片段归并记录暂不可用，请稍后重试。',
+  ],
+  [
+    /relation correction is not allowed/i,
+    '当前关系不允许执行该修订操作，请重新检索确认后重试。',
+  ],
+  [
+    /sample revision|dataset sample stale|stale review/i,
+    '样本内容或审核状态已变化，请刷新审核队列后重试。',
+  ],
+  [
+    /scenario template status changed concurrently/i,
+    '场景模板状态已被其他操作更新，请刷新后重试。',
+  ],
+  [
+    /generation template status changed concurrently/i,
+    '生成模板状态已被其他操作更新，请刷新后重试。',
+  ],
   [/graph relation not found/i, '关系不存在或已不可访问，请重新检索。'],
   [/graph episode not found/i, '来源片段不存在或已不可访问，请重新检索。'],
   [
@@ -409,6 +473,8 @@ function formatUserFacingErrorCore(error, fallback) {
   const raw = normalizeLegacyMessage(rawErrorMessage(error))
   const status = httpStatus(error)
   if (raw) {
+    const ingestionDiagnostic = parseIngestionErrorText(raw)
+    if (ingestionDiagnostic) return formatDiagnosticText(ingestionDiagnostic)
     for (const [pattern, message] of KNOWN_ERROR_PATTERNS) {
       if (pattern.test(raw)) return message
     }
