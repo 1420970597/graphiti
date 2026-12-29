@@ -1423,6 +1423,34 @@ def test_html_excludes_script_style_and_hidden_content() -> None:
             '<select><option hidden>Secret option</select><p>Visible after</p>',
             [('paragraph', 'Visible after')],
         ),
+        (
+            '<p hidden><span>Secret paragraph<p>Visible paragraph</p>',
+            [('paragraph', 'Visible paragraph')],
+        ),
+        (
+            '<ul><li hidden><span>Secret item<li>Visible item</ul>',
+            [('list_item', 'Visible item')],
+        ),
+        (
+            '<p hidden><span><em>Secret paragraph<p>Visible paragraph</p>',
+            [('paragraph', 'Visible paragraph')],
+        ),
+        (
+            '<div><p hidden><span>Secret paragraph</div><p>Visible after</p>',
+            [('paragraph', 'Visible after')],
+        ),
+        (
+            '<table><tr><td hidden><span>Secret cell<td>Visible cell</tr></table>',
+            [('table_row', 'Visible cell')],
+        ),
+        (
+            '<select><option hidden><span>Secret option<option>Visible option</select>',
+            [('text_block', 'Visible option')],
+        ),
+        (
+            '<dl><dt hidden><span>Secret term<dd>Visible definition</dd></dl>',
+            [('paragraph', 'Visible definition')],
+        ),
     ],
 )
 def test_html_hidden_subtrees_closed_by_optional_end_tags_do_not_swallow_visible_text(

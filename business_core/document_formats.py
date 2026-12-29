@@ -516,6 +516,31 @@ class _StructuredHtmlParser(HTMLParser):
     _TABLE_CELL_CLOSING_TAGS = frozenset(
         {'td', 'th', 'tr', 'thead', 'tbody', 'tfoot', 'caption', 'colgroup'}
     )
+    _OPTIONAL_CLOSABLE_TAGS = frozenset(
+        {
+            'caption',
+            'colgroup',
+            'dd',
+            'dt',
+            'head',
+            'li',
+            'optgroup',
+            'option',
+            'p',
+            'rp',
+            'rt',
+            'tbody',
+            'td',
+            'tfoot',
+            'th',
+            'thead',
+            'tr',
+        }
+    )
+    _DEFAULT_SCOPE_BARRIERS = frozenset(
+        {'applet', 'caption', 'html', 'marquee', 'object', 'table', 'td', 'th', 'template'}
+    )
+    _BUTTON_SCOPE_BARRIERS = _DEFAULT_SCOPE_BARRIERS | {'button'}
     _VOID_TAGS = {
         'area',
         'base',
@@ -758,11 +783,93 @@ class _StructuredHtmlParser(HTMLParser):
             return incoming_tag == 'body'
         return False
 
+    def _tag_blocks_optional_closure(self, open_tag: str, target: str) -> bool:
+        if open_tag == target:
+            return False
+        if target == 'p':
+            return open_tag in self._BUTTON_SCOPE_BARRIERS
+        if target == 'li':
+            return (
+                open_tag in self._BLOCK_TAGS
+                or open_tag in self._CONTAINER_TAGS
+                or open_tag in self._IGNORED_TAGS
+            ) and open_tag not in {'address', 'div', 'p'}
+        if target in {'dt', 'dd'}:
+            return open_tag in self._DEFAULT_SCOPE_BARRIERS
+        if target == 'option':
+            return open_tag in {
+                'datalist',
+                'html',
+                'optgroup',
+                'select',
+                'table',
+                'td',
+                'template',
+                'th',
+            }
+        if target == 'optgroup':
+            return open_tag in {'datalist', 'html', 'select', 'table', 'td', 'template', 'th'}
+        if target in {'td', 'th'}:
+            return open_tag in {
+                'caption',
+                'colgroup',
+                'html',
+                'table',
+                'tbody',
+                'tfoot',
+                'thead',
+                'template',
+                'tr',
+            }
+        if target == 'tr':
+            return open_tag in {
+                'caption',
+                'colgroup',
+                'html',
+                'table',
+                'tbody',
+                'tfoot',
+                'thead',
+                'template',
+            }
+        if target in {'thead', 'tbody', 'tfoot'}:
+            return open_tag in {'html', 'table', 'template'}
+        if target in {'colgroup', 'caption'}:
+            return open_tag in {'html', 'table', 'template'}
+        if target in {'rt', 'rp'}:
+            return open_tag in {'html', 'ruby', 'table', 'td', 'template', 'th'}
+        if target == 'head':
+            return open_tag in {'html'}
+        return True
+
+    def _find_implied_open_index(self, incoming_tag: str) -> int | None:
+        candidates = {
+            target
+            for target in self._OPTIONAL_CLOSABLE_TAGS
+            if self.open_tag_counts.get(target, 0)
+            and self._incoming_closes_open_tag(target, incoming_tag)
+        }
+        if not candidates:
+            return None
+        blocked: set[str] = set()
+        for index in range(len(self.open_stack) - 1, -1, -1):
+            open_tag = self.open_stack[index].tag
+            if open_tag in candidates and open_tag not in blocked:
+                return index
+            for target in candidates:
+                if target not in blocked and self._tag_blocks_optional_closure(open_tag, target):
+                    blocked.add(target)
+            if len(blocked) == len(candidates):
+                break
+        return None
+
     def _close_implied_open_tags(self, incoming_tag: str) -> None:
-        while self.open_stack and self._incoming_closes_open_tag(
-            self.open_stack[-1].tag, incoming_tag
-        ):
-            self._pop_open_tag()
+        while True:
+            index = self._find_implied_open_index(incoming_tag)
+            if index is None:
+                return
+            while len(self.open_stack) > index:
+                self._pop_open_tag()
 
     def _separate_hidden_block_boundary(self, tag: str) -> None:
         top_frame = self.table_stack[-1] if self.table_stack else None
