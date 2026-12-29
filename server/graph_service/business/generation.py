@@ -6,7 +6,7 @@ import math
 import re
 import unicodedata
 from collections import Counter
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
 from difflib import SequenceMatcher
@@ -16,9 +16,15 @@ from uuid import UUID, uuid4
 
 import httpx
 from business_core.datasets import (
+    CONVERSATION_SCHEMA_VERSION,
     LLAMAFACTORY_TRAINER_PROJECTION_FORMATS,
     MAX_STORED_SAMPLE_PAYLOAD_BYTES,
+    MULTI_TURN_SAMPLE_SCHEMA_VERSION,
     CandidateCompletion,
+    ConversationMode,
+    ConversationTurnRole,
+    DatasetConversation,
+    DatasetConversationTurn,
     DatasetSample,
     DatasetStatus,
     DatasetValidationError,
@@ -110,6 +116,9 @@ COVERAGE_ITERATION_VERSION = 'coverage-iteration.v1'
 COVERAGE_ITERATION_MAX_ROUNDS = 4
 COVERAGE_ITERATION_MAX_CANDIDATE_ATTEMPTS = 200
 COVERAGE_THRESHOLD_SCALE = 10_000
+MULTI_TURN_ORCHESTRATION_VERSION = 'multi-turn.v1'
+MULTI_TURN_MAX_ASSISTANT_TURNS = 8
+MULTI_TURN_DEFAULT_ASSISTANT_TURNS = 2
 _EPISODE_SOURCE_LOOKUP_BATCH_SIZE = 25
 _GRAPH_EDGE_SOURCE_FIELDS = (
     'document_id',
@@ -355,6 +364,13 @@ class GenerationRequest(BaseModel):
     answer_template_version: str = Field(min_length=1, max_length=100)
     instruction: str = Field(default='', max_length=5_000)
     include_think: bool = True
+    output_mode: Literal['single_turn', 'multi_turn'] = 'single_turn'
+    multi_turn_assistant_turns: int = Field(
+        default=MULTI_TURN_DEFAULT_ASSISTANT_TURNS,
+        ge=1,
+        le=MULTI_TURN_MAX_ASSISTANT_TURNS,
+    )
+    clarification_enabled: bool = False
 
     @field_validator('coverage_goals')
     @classmethod
@@ -370,6 +386,13 @@ class GenerationRequest(BaseModel):
             raise ValueError('answer_template must not be blank')
         if not self.answer_template_version.strip():
             raise ValueError('answer_template_version must not be blank')
+        if self.output_mode == 'single_turn':
+            if self.clarification_enabled:
+                raise ValueError('clarification_enabled requires output_mode multi_turn')
+            if self.multi_turn_assistant_turns != MULTI_TURN_DEFAULT_ASSISTANT_TURNS:
+                raise ValueError(
+                    'multi_turn_assistant_turns only applies when output_mode is multi_turn'
+                )
         if self.include_think:
             if self.think_template is None:
                 raise ValueError('think_template is required when include_think is enabled')
@@ -419,6 +442,13 @@ def generation_request_identity_payload(request: GenerationRequest) -> dict[str,
     payload = request.model_dump(mode='json')
     if request.coverage_iteration is None:
         payload.pop('coverage_iteration', None)
+    # Default single-turn mode keeps the historical request shape and stored hash.
+    if request.output_mode == 'single_turn':
+        payload.pop('output_mode', None)
+    if request.multi_turn_assistant_turns == MULTI_TURN_DEFAULT_ASSISTANT_TURNS:
+        payload.pop('multi_turn_assistant_turns', None)
+    if not request.clarification_enabled:
+        payload.pop('clarification_enabled', None)
     return payload
 
 
@@ -646,8 +676,24 @@ _GENERATION_REQUEST_PAYLOAD_FIELDS_WITH_PROVIDER = _GENERATION_REQUEST_PAYLOAD_F
     PROVIDER_CONFIG_FINGERPRINT_KEY
 }
 _GENERATION_REQUEST_FIELDS = frozenset(GenerationRequest.model_fields)
-# Requests queued before the optional coverage iteration policy existed omit it.
+# Requests queued before the optional coverage iteration policy and multi-turn
+# configuration existed omit those fields and validate with the historical defaults.
 _LEGACY_GENERATION_REQUEST_FIELDS = _GENERATION_REQUEST_FIELDS - {'coverage_iteration'}
+_OPTIONAL_GENERATION_REQUEST_FIELDS = frozenset(
+    {
+        'coverage_iteration',
+        'output_mode',
+        'multi_turn_assistant_turns',
+        'clarification_enabled',
+    }
+)
+
+
+def _valid_generation_request_field_set(payload: Mapping[str, Any]) -> bool:
+    keys = frozenset(payload)
+    return keys <= _GENERATION_REQUEST_FIELDS and (
+        _GENERATION_REQUEST_FIELDS - keys
+    ) <= _OPTIONAL_GENERATION_REQUEST_FIELDS
 _GENERATION_PARAMETER_FIELDS = frozenset(GenerationModelParameters.model_fields)
 # A return regeneration job is a generation owner too, but it regenerates one
 # frozen child instead of running a GenerationRequest. Its payload is the
@@ -703,10 +749,7 @@ def _generation_job_identity_verifiable(job: Job) -> bool:
     request_payload = payload.get('request')
     if not isinstance(request_payload, dict):
         return False
-    if frozenset(request_payload) not in (
-        _GENERATION_REQUEST_FIELDS,
-        _LEGACY_GENERATION_REQUEST_FIELDS,
-    ):
+    if not _valid_generation_request_field_set(request_payload):
         return False
     parameters = payload.get('generation_parameters')
     if not isinstance(parameters, dict):
@@ -2170,7 +2213,7 @@ class GenerationService:
         llm_call: LLMCall,
         model_id: str,
         generation_parameters: GenerationModelParameters | None = None,
-        generator_version: str = 'single-turn.v1',
+        generator_version: str | None = None,
         check_cancelled: JobCheck | None = None,
         on_progress: JobProgress | None = None,
         defer_task_failure: bool = False,
@@ -2835,6 +2878,11 @@ class GenerationService:
             answer_prompt_version = (
                 f'{request.answer_template_version}.{_content_digest(request.answer_template)}'
             )
+            generator_version = self.generator_version or (
+                MULTI_TURN_ORCHESTRATION_VERSION
+                if request.output_mode == 'multi_turn'
+                else 'single-turn.v1'
+            )
             for goal in covered_goals:
                 async for queued_question in iter_goal_questions(goal):
                     self._check_cancelled()
@@ -2846,45 +2894,89 @@ class GenerationService:
                         continue
                     evidence_count += len(answer_evidence)
                     graph_evidence = _merge_evidence_sources(question_evidence, answer_evidence)
-                    sample_evidence = _merge_evidence_sources(graph_evidence, scenario_evidence)
-                    evidence_context = _evidence_context(answer_evidence)
-                    think = None
-                    if request.include_think:
-                        if think_template is None:
-                            raise ValueError(
-                                'think_template is required when include_think is enabled'
-                            )
-                        think = (
+                    conversation: DatasetConversation | None = None
+                    if request.output_mode == 'multi_turn':
+                        self.business_repository.update_task(
+                            task.task_id, TaskStatus.ANSWER_GENERATION, 65
+                        )
+                        dialogue = await self._generate_multi_turn_dialogue(
+                            request=request,
+                            scope=scope,
+                            question=question,
+                            question_evidence=question_evidence,
+                            answer_evidence=answer_evidence,
+                            scenario_context=scenario_context,
+                            scenario_evidence=scenario_evidence,
+                            think_template=think_template,
+                            think_prompt_version=think_prompt_version,
+                            answer_prompt_version=answer_prompt_version,
+                            stage_parameters=stage_parameters,
+                        )
+                        self._check_cancelled()
+                        graph_evidence = dialogue.graph_evidence
+                        evidence_count += dialogue.retrieved_evidence_count
+                        think = dialogue.final_think
+                        answer = dialogue.final_answer
+                        conversation = DatasetConversation(
+                            schema_version=CONVERSATION_SCHEMA_VERSION,
+                            conversation_id=str(uuid4()),
+                            mode=ConversationMode.MULTI_TURN,
+                            scenario_id=str(snapshot.scenario_id),
+                            scenario_version=str(snapshot.snapshot_version),
+                            scenario_snapshot_id=(
+                                f'{snapshot.scenario_id}:{snapshot.snapshot_version}'
+                            ),
+                            graph_scope=scope,
+                            include_think=request.include_think,
+                            clarification_enabled=request.clarification_enabled,
+                            turns=dialogue.turns,
+                        )
+                        sample_evidence = _merge_evidence_sources(graph_evidence, scenario_evidence)
+                    else:
+                        sample_evidence = _merge_evidence_sources(graph_evidence, scenario_evidence)
+                        evidence_context = _evidence_context(answer_evidence)
+                        think = None
+                        if request.include_think:
+                            if think_template is None:
+                                raise ValueError(
+                                    'think_template is required when include_think is enabled'
+                                )
+                            think = (
+                                await self.llm_call(
+                                    _template_prompt(
+                                        think_template,
+                                        question,
+                                        scenario_context,
+                                        evidence_context,
+                                    )
+                                )
+                            ).strip()
+                            if not think:
+                                raise ValueError('think-generation model returned empty content')
+                        self._check_cancelled()
+                        self.business_repository.update_task(
+                            task.task_id, TaskStatus.ANSWER_GENERATION, 65
+                        )
+                        answer = (
                             await self.llm_call(
                                 _template_prompt(
-                                    think_template,
+                                    request.answer_template,
                                     question,
                                     scenario_context,
                                     evidence_context,
+                                    think=think,
                                 )
                             )
                         ).strip()
-                        if not think:
-                            raise ValueError('think-generation model returned empty content')
-                    self._check_cancelled()
-                    self.business_repository.update_task(
-                        task.task_id, TaskStatus.ANSWER_GENERATION, 65
+                        if not answer:
+                            raise ValueError('answer-generation model returned empty content')
+                        self._check_cancelled()
+                    stage_answer_evidence = (
+                        graph_evidence
+                        if request.output_mode == 'multi_turn'
+                        else answer_evidence
                     )
-                    answer = (
-                        await self.llm_call(
-                            _template_prompt(
-                                request.answer_template,
-                                question,
-                                scenario_context,
-                                evidence_context,
-                                think=think,
-                            )
-                        )
-                    ).strip()
-                    if not answer:
-                        raise ValueError('answer-generation model returned empty content')
-                    self._check_cancelled()
-                    sample_units = _coverage_units(scope, answer_evidence)
+                    sample_units = _coverage_units(scope, stage_answer_evidence)
                     sample_unit_ids = [unit.unit_id for unit in sample_units]
                     candidate_unit_ids = {unit.unit_id for unit in goal_units[goal]}
                     covered_units_by_goal[goal].update(
@@ -2920,7 +3012,7 @@ class GenerationService:
                             parameters=dict(stage_parameters),
                         )
                         stage_sources['think'] = _stage_source_record(
-                            answer_evidence,
+                            stage_answer_evidence,
                             prompt_version=think_prompt_version,
                         )
                     prompt_version += f'answer.{answer_prompt_version}'
@@ -2930,7 +3022,7 @@ class GenerationService:
                         parameters=dict(stage_parameters),
                     )
                     stage_sources['answer'] = _stage_source_record(
-                        answer_evidence,
+                        stage_answer_evidence,
                         prompt_version=answer_prompt_version,
                     )
                     dependency_document_ids = self._sample_dependency_document_ids(
@@ -2947,6 +3039,18 @@ class GenerationService:
                         'stage_sources': stage_sources,
                         'answer_template_snapshot': request.answer_template,
                     }
+                    if request.output_mode == 'multi_turn':
+                        sample_metadata.update(
+                            {
+                                'output_mode': request.output_mode,
+                                'clarification_enabled': request.clarification_enabled,
+                                'conversation_schema_version': CONVERSATION_SCHEMA_VERSION,
+                                'multi_turn_assistant_turns': request.multi_turn_assistant_turns,
+                                'multi_turn_orchestration_version': (
+                                    MULTI_TURN_ORCHESTRATION_VERSION
+                                ),
+                            }
+                        )
                     if dependency_document_ids:
                         sample_metadata[CORRECTION_DOCUMENT_IDS_METADATA_KEY] = list(
                             dependency_document_ids
@@ -2972,13 +3076,19 @@ class GenerationService:
                         evidence=sample_evidence,
                         coverage_units=[goal, *sample_unit_ids],
                         status=DatasetStatus.NEEDS_REVIEW,
+                        output_mode=ConversationMode(request.output_mode),
+                        conversation=conversation,
                         provenance=GenerationProvenance(
                             graph_version=f'evidence-sha256:{_evidence_digest(graph_evidence)}',
                             scenario_snapshot_id=f'{snapshot.scenario_id}:{snapshot.snapshot_version}',
                             model_id=self.model_id,
                             prompt_version=prompt_version,
-                            generator_version=self.generator_version,
-                            schema_version='dataset.sample.v2',
+                            generator_version=generator_version,
+                            schema_version=(
+                                MULTI_TURN_SAMPLE_SCHEMA_VERSION
+                                if request.output_mode == 'multi_turn'
+                                else 'dataset.sample.v2'
+                            ),
                             generation_stages=generation_stages,
                         ),
                         metadata=sample_metadata,
@@ -3047,6 +3157,127 @@ class GenerationService:
                     task.task_id, TaskStatus.FAILED, current.progress, _safe_error(error)
                 )
             raise
+
+    async def _generate_multi_turn_dialogue(
+        self,
+        *,
+        request: GenerationRequest,
+        scope: str,
+        question: str,
+        question_evidence: list[EvidenceRef],
+        answer_evidence: list[EvidenceRef],
+        scenario_context: str,
+        scenario_evidence: list[EvidenceRef],
+        think_template: str | None,
+        think_prompt_version: str | None,
+        answer_prompt_version: str,
+        stage_parameters: dict[str, Any],
+    ) -> _MultiTurnDialogue:
+        """Build the ordered default agent-style assistant turns.
+
+        The initial user question is emitted once. Each following assistant
+        turn re-retrieves against the same graph scope using the previous
+        answer as context, carries the ordered prior turns into both the think
+        and answer prompts, and keeps the immutable scenario snapshot fixed.
+        No additional user turn is synthesized, even when clarification is
+        enabled, and no tool is executed.
+        """
+
+        cumulative_graph_evidence = _merge_evidence_sources(question_evidence, answer_evidence)
+        turns: list[DatasetConversationTurn] = [
+            DatasetConversationTurn(
+                turn_index=0,
+                turn_id='turn-0',
+                role=ConversationTurnRole.USER,
+                question=question,
+                evidence=_merge_evidence_sources(question_evidence, scenario_evidence),
+                depends_on=[],
+            )
+        ]
+        retrieved_evidence_count = 0
+        total_turns = request.multi_turn_assistant_turns
+        for assistant_number in range(1, total_turns + 1):
+            self._check_cancelled()
+            turn_index = len(turns)
+            is_final = assistant_number == total_turns
+            phase: Literal['intermediate', 'final'] = 'final' if is_final else 'intermediate'
+            if assistant_number > 1:
+                previous_answer = turns[-1].answer
+                if previous_answer is None:
+                    raise ValueError('multi-turn previous assistant answer is missing')
+                retrieval_query = f'{question}\n{previous_answer}'
+                retrieved = await self._retrieve(scope, retrieval_query, limit=12)
+                self._check_cancelled()
+                retrieved_evidence_count += len(retrieved)
+                cumulative_graph_evidence = _merge_evidence_sources(
+                    cumulative_graph_evidence, retrieved
+                )
+            turn_evidence = _merge_evidence_sources(cumulative_graph_evidence, scenario_evidence)
+            evidence_context = _evidence_context(cumulative_graph_evidence)
+            think: str | None = None
+            think_provenance: GenerationStageProvenance | None = None
+            if request.include_think:
+                if think_template is None or think_prompt_version is None:
+                    raise ValueError('think template and version are required when enabled')
+                think_prompt = _multi_turn_turn_prompt(
+                    think_template,
+                    question=question,
+                    scenario=scenario_context,
+                    evidence=evidence_context,
+                    previous_turns=turns,
+                    turn_index=turn_index,
+                    phase=phase,
+                )
+                think = (await self.llm_call(think_prompt)).strip()
+                if not think:
+                    raise ValueError('multi-turn think-generation model returned empty content')
+                self._check_cancelled()
+                think_provenance = GenerationStageProvenance(
+                    model_id=self.model_id,
+                    prompt_version=think_prompt_version,
+                    parameters=dict(stage_parameters),
+                )
+            answer_prompt = _multi_turn_turn_prompt(
+                request.answer_template,
+                question=question,
+                scenario=scenario_context,
+                evidence=evidence_context,
+                previous_turns=turns,
+                turn_index=turn_index,
+                phase=phase,
+                think=think,
+            )
+            answer = (await self.llm_call(answer_prompt)).strip()
+            if not answer:
+                raise ValueError('multi-turn answer-generation model returned empty content')
+            self._check_cancelled()
+            turns.append(
+                DatasetConversationTurn(
+                    turn_index=turn_index,
+                    turn_id=f'turn-{turn_index}',
+                    role=ConversationTurnRole.ASSISTANT,
+                    think=think,
+                    answer=answer,
+                    evidence=turn_evidence,
+                    depends_on=list(range(turn_index)),
+                    think_provenance=think_provenance,
+                    answer_provenance=GenerationStageProvenance(
+                        model_id=self.model_id,
+                        prompt_version=answer_prompt_version,
+                        parameters=dict(stage_parameters),
+                    ),
+                )
+            )
+        final_turn = turns[-1]
+        if final_turn.answer is None:
+            raise ValueError('multi-turn final answer is missing')
+        return _MultiTurnDialogue(
+            turns=turns,
+            graph_evidence=cumulative_graph_evidence,
+            retrieved_evidence_count=retrieved_evidence_count,
+            final_think=final_turn.think,
+            final_answer=final_turn.answer,
+        )
 
     async def _retrieve(self, group_id: str, query: str, *, limit: int) -> list[EvidenceRef]:
         evidence: list[EvidenceRef] = []
@@ -3929,6 +4160,54 @@ def _question_similarity(left: _QuestionSignature, right: _QuestionSignature) ->
     # overlap collapses, while the caller's guards keep distinct facts apart.
     sequence_overlap = SequenceMatcher(None, left.text, right.text, autojunk=False).ratio()
     return max(bigram_overlap, sequence_overlap)
+
+
+@dataclass(frozen=True)
+class _MultiTurnDialogue:
+    turns: list[DatasetConversationTurn]
+    graph_evidence: list[EvidenceRef]
+    retrieved_evidence_count: int
+    final_think: str | None
+    final_answer: str
+
+
+def _multi_turn_turn_prompt(
+    template: str,
+    *,
+    question: str,
+    scenario: str,
+    evidence: str,
+    previous_turns: list[DatasetConversationTurn],
+    turn_index: int,
+    phase: Literal['intermediate', 'final'],
+    think: str | None = None,
+) -> str:
+    prompt = _template_prompt(template, question, scenario, evidence, think=think)
+    previous_messages: list[dict[str, Any]] = []
+    for turn in previous_turns:
+        message: dict[str, Any] = {
+            'turn_index': turn.turn_index,
+            'role': turn.role.value,
+        }
+        if turn.question is not None:
+            message['question'] = turn.question
+        if turn.think is not None:
+            message['think'] = turn.think
+        if turn.answer is not None:
+            message['answer'] = turn.answer
+        if turn.content is not None:
+            message['content'] = turn.content
+        previous_messages.append(message)
+    if previous_messages:
+        prompt += '\n先前对话（按顺序）：\n' + json.dumps(previous_messages, ensure_ascii=False)
+    if phase == 'final':
+        prompt += f'\n多轮任务：当前为第 {turn_index} 轮最终 assistant 回答。请给出最终回答。'
+    else:
+        prompt += (
+            f'\n多轮任务：当前为第 {turn_index} 轮 assistant 中间回应。'
+            '请给出阶段性回应，不要结束任务。'
+        )
+    return prompt
 
 
 def _enabled_think_template_values(request: GenerationRequest) -> tuple[str, str]:
