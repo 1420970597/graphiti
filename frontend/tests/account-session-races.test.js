@@ -1,32 +1,10 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import test from 'node:test'
 
-import {
-  beginDialogOperation,
-  createDialogOperationState,
-  invalidateDialogOperation,
-  isCurrentDialogOperation,
-  settleDialogOperation,
-} from '../src/dialog-operation-state.js'
-import {
-  beginRequest,
-  createRequestState,
-  invalidateRequest,
-  isCurrentRequest,
-} from '../src/request-state.js'
-import { PASSWORD_MAX_LENGTH, PASSWORD_MIN_LENGTH, textLimitError } from '../src/input-limits.js'
-import { formatUserFacingError } from '../src/user-facing-errors.js'
-
-const mainSource = readFileSync(new URL('../src/main.jsx', import.meta.url), 'utf8')
-
-function flowBody(startMarker, endMarker) {
-  const start = mainSource.indexOf(startMarker)
-  const end = mainSource.indexOf(endMarker, start + startMarker.length)
-  assert.ok(start >= 0, `missing start marker: ${startMarker}`)
-  assert.ok(end > start, `missing end marker: ${endMarker}`)
-  return mainSource.slice(start, end)
-}
+import { createAccountSessionActions } from '../src/account-session-actions.js'
+import { createDialogOperationState } from '../src/dialog-operation-state.js'
+import { PASSWORD_MAX_LENGTH } from '../src/input-limits.js'
+import { createRequestState, invalidateRequest } from '../src/request-state.js'
 
 function deferred() {
   let resolve
@@ -52,46 +30,45 @@ function createRevokeHarness() {
       return call.promise
     },
   }
-  const body = flowBody('async function revokeOwnSession(', 'async function revokeOtherSessions(')
-  const revokeOwnSession = new Function(
-    'sessionEpoch', 'sessionAction', 'sessionActionOperation',
-    'beginDialogOperation', 'isCurrentDialogOperation', 'settleDialogOperation',
-    'setSessionAction', 'accountApi', 'logout', 'reloadSessions', 'notify',
-    'formatUserFacingError',
-    `${body}\nreturn revokeOwnSession`,
-  )(
+  const actions = createAccountSessionActions({
     sessionEpoch,
-    '',
-    sessionActionOperation,
-    beginDialogOperation,
-    isCurrentDialogOperation,
-    settleDialogOperation,
-    (value) => events.push(value ? `set:${value}` : 'clear'),
+    sessionsRequest: { current: createRequestState() },
+    pageRef: { current: 'account' },
+    tokenPresent: true,
+    shouldLoadAccountSessions: () => {
+      events.push('reload')
+      return false
+    },
+    normalizeSessionList: (value) => value.sessions,
     accountApi,
-    () => events.push('logout'),
-    () => events.push('reload'),
-    (variant, text) => events.push(`notify:${variant}:${text}`),
-    formatUserFacingError,
-  )
+    setSessions: () => {},
+    setSessionsState: () => {},
+    setSessionAction: (value) => events.push(value ? `set:${value}` : 'clear'),
+    sessionActionOperation,
+    passwordOperation: { current: createDialogOperationState() },
+    setPasswordState: () => {},
+    logout: () => events.push('logout'),
+    notify: (variant, text) => events.push(`notify:${variant}:${text}`),
+  })
   return {
     events,
     revokeCalls,
     sessionEpoch,
-    revoke: (session) => revokeOwnSession(session),
+    revoke: (session) => actions.revokeOwnSession(session),
   }
 }
 
-function createPasswordHarness() {
+function createPasswordHarness(values = {
+  current_password: 'dummy-current-password',
+  new_password: 'dummy-new-password-123',
+  confirm_password: 'dummy-new-password-123',
+}) {
   const passwordOperation = { current: createDialogOperationState() }
   const sessionEpoch = { current: 1 }
   const events = []
   const changeCalls = []
   const form = {
-    values: {
-      current_password: 'dummy-current-password',
-      new_password: 'dummy-new-password-123',
-      confirm_password: 'dummy-new-password-123',
-    },
+    values,
     reset() {
       events.push('reset')
     },
@@ -112,33 +89,33 @@ function createPasswordHarness() {
       return this.values[name] ?? null
     }
   }
-  const body = flowBody('async function changeOwnPassword(', 'async function reloadGenerationTemplates(')
-  const changeOwnPassword = new Function(
-    'sessionEpoch', 'passwordOperation', 'beginDialogOperation', 'isCurrentDialogOperation',
-    'settleDialogOperation', 'setPasswordState', 'accountApi', 'reloadSessions', 'FormData',
-    'textLimitError', 'PASSWORD_MIN_LENGTH', 'PASSWORD_MAX_LENGTH', 'formatUserFacingError',
-    `${body}\nreturn changeOwnPassword`,
-  )(
+  const actions = createAccountSessionActions({
     sessionEpoch,
-    passwordOperation,
-    beginDialogOperation,
-    isCurrentDialogOperation,
-    settleDialogOperation,
-    (value) => events.push(`state:${value.saving ? 'saving' : value.error ? `error:${value.error}` : value.success ? `success:${value.success}` : 'idle'}`),
+    sessionsRequest: { current: createRequestState() },
+    pageRef: { current: 'account' },
+    tokenPresent: true,
+    shouldLoadAccountSessions: () => {
+      events.push('reload')
+      return false
+    },
+    normalizeSessionList: (value) => value.sessions,
     accountApi,
-    () => events.push('reload'),
-    FakeFormData,
-    textLimitError,
-    PASSWORD_MIN_LENGTH,
-    PASSWORD_MAX_LENGTH,
-    formatUserFacingError,
-  )
+    setSessions: () => {},
+    setSessionsState: () => {},
+    setSessionAction: () => {},
+    sessionActionOperation: { current: createDialogOperationState() },
+    passwordOperation,
+    setPasswordState: (value) => events.push(`state:${value.saving ? 'saving' : value.error ? `error:${value.error}` : value.success ? `success:${value.success}` : 'idle'}`),
+    logout: () => {},
+    notify: () => {},
+    FormDataImpl: FakeFormData,
+  })
   const event = { preventDefault() {}, currentTarget: form }
   return {
     events,
     changeCalls,
     sessionEpoch,
-    submit: () => changeOwnPassword(event),
+    submit: () => actions.changeOwnPassword(event),
   }
 }
 
@@ -156,37 +133,32 @@ function createSessionsReadHarness() {
       return call.promise
     },
   }
-  const body = flowBody('function reloadSessions(', 'async function revokeOwnSession(')
-  const reloadSessions = new Function(
-    'sessionEpoch', 'sessionsRequest', 'pageRef', 'tokenPresent',
-    'shouldLoadAccountSessions', 'beginRequest', 'isCurrentRequest', 'invalidateRequest',
-    'setSessions', 'setSessionsState', 'normalizeSessionList', 'accountApi',
-    'formatUserFacingError',
-    `${body}\nreturn reloadSessions`,
-  )(
+  const actions = createAccountSessionActions({
     sessionEpoch,
     sessionsRequest,
     pageRef,
-    true,
-    ({ page, tokenPresent }) => page === 'account' && Boolean(tokenPresent),
-    beginRequest,
-    isCurrentRequest,
-    invalidateRequest,
-    (value) => applied.push(value),
-    (value) => {
+    tokenPresent: true,
+    shouldLoadAccountSessions: ({ page, tokenPresent }) => page === 'account' && Boolean(tokenPresent),
+    normalizeSessionList: (value) => value.sessions,
+    accountApi,
+    setSessions: (value) => applied.push(value),
+    setSessionsState: (value) => {
       if (value.error) errors.push(value.error)
     },
-    (value) => value.sessions,
-    accountApi,
-    formatUserFacingError,
-  )
+    setSessionAction: () => {},
+    sessionActionOperation: { current: createDialogOperationState() },
+    passwordOperation: { current: createDialogOperationState() },
+    setPasswordState: () => {},
+    logout: () => {},
+    notify: () => {},
+  })
   return {
     pageRef,
     listCalls,
     applied,
     errors,
     sessionEpoch,
-    reloadSessions,
+    reloadSessions: actions.reloadSessions,
     invalidate() {
       invalidateRequest(sessionsRequest.current)
     },
@@ -219,6 +191,19 @@ test('a late revoke failure and finally cannot notify or reset the new session a
   harness.revokeCalls[1].resolve(null)
   await next
   assert.deepEqual(harness.events, ['set:session-a', 'set:session-b', 'reload', 'clear'])
+})
+
+test('an active revoke failure reports a localized danger message', async () => {
+  const harness = createRevokeHarness()
+  const pending = harness.revoke({ session_id: 'session-a', current: false })
+  harness.revokeCalls[0].reject(new Error('session not found'))
+  await pending
+
+  assert.deepEqual(harness.events, [
+    'set:session-a',
+    'notify:danger:撤销会话失败：未找到该会话，可能已过期或被撤销；请刷新会话列表后重试。',
+    'clear',
+  ])
 })
 
 test('duplicate revoke clicks are rejected synchronously before React re-renders', async () => {
@@ -255,6 +240,18 @@ test('a late password failure cannot overwrite the new account password state', 
   assert.deepEqual(harness.events, ['state:saving'])
 })
 
+test('an active password failure reports a localized prefix without raw backend text', async () => {
+  const harness = createPasswordHarness()
+  const pending = harness.submit()
+  harness.changeCalls[0].reject(new Error('current password is invalid'))
+  await pending
+
+  assert.deepEqual(harness.events, [
+    'state:saving',
+    'state:error:修改密码失败：当前密码不正确，请重新输入。',
+  ])
+})
+
 test('same-session password success still resets the form and reports success', async () => {
   const harness = createPasswordHarness()
   const pending = harness.submit()
@@ -268,6 +265,23 @@ test('same-session password success still resets the form and reports success', 
     'state:success:密码已更新，其他会话已撤销。',
     'reload',
   ])
+})
+
+test('password validation rejects an overlong new password before calling the API', async () => {
+  const oversized = 'x'.repeat(PASSWORD_MAX_LENGTH + 1)
+  const harness = createPasswordHarness({
+    current_password: 'dummy-current-password',
+    new_password: oversized,
+    confirm_password: oversized,
+  })
+  await harness.submit()
+
+  assert.equal(harness.changeCalls.length, 0)
+  assert.equal(harness.events.length, 1)
+  assert.match(
+    harness.events[0],
+    new RegExp(`^state:error:新密码最多 ${PASSWORD_MAX_LENGTH} 个字符`),
+  )
 })
 
 test('only the latest sessions read may settle, and navigation invalidates it', async () => {

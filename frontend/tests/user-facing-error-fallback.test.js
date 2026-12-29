@@ -172,28 +172,34 @@ test('known status and stage labels stay Chinese and unknown values never leak r
 test('workspace display paths use the centralized fallback and hide unknown status and stage values', () => {
   const mainSource = workspaceSource
   const errorsSource = readFileSync(new URL('../src/user-facing-errors.js', import.meta.url), 'utf8')
+  const accountSessionActionsSource = readFileSync(
+    new URL('../src/account-session-actions.js', import.meta.url),
+    'utf8',
+  )
 
   assert.match(errorsSource, /export function formatUserFacingError\(/)
   assert.match(errorsSource, /export function formatUserFacingStatus\(/)
   assert.match(errorsSource, /export function formatUserFacingStage\(/)
   assert.doesNotMatch(mainSource, /\$\{error\.message\}/)
   assert.doesNotMatch(mainSource, /error\.message\b/)
+  assert.doesNotMatch(accountSessionActionsSource, /\$\{error\.message\}/)
+  assert.doesNotMatch(accountSessionActionsSource, /error\.message\b/)
   assert.doesNotMatch(mainSource, /statusAppearance\[status\] \?\? \[status/)
   assert.doesNotMatch(mainSource, /JOB_STAGE_LABELS\[job\.stage\]/)
   assert.doesNotMatch(mainSource, /statusLabels\[detail\.(?:chunk_status|page_status)\] \?\?/)
   assert.doesNotMatch(mainSource, /statusLabels\[event\.event_type\] \?\? event\.stage/)
 
-  for (const [start, end, label] of [
-    ['async function saveUser(event)', 'async function toggleUserActive(user)', 'user management'],
-    ['function reloadSessions()', 'async function revokeOwnSession(', 'session loading'],
-    ['async function revokeOwnSession(', 'async function revokeOtherSessions(', 'session revocation'],
-    ['async function publishScenario(', 'async function submitScenarioForReview(', 'scenario publishing'],
-    ['async function submitScenarioForReview(', 'function openScenarioReview(', 'scenario review submission'],
+  for (const [source, start, end, label] of [
+    [mainSource, 'async function saveUser(event)', 'async function toggleUserActive(user)', 'user management'],
+    [accountSessionActionsSource, 'function reloadSessions()', 'async function revokeOwnSession(', 'session loading'],
+    [accountSessionActionsSource, 'async function revokeOwnSession(', 'async function revokeOtherSessions(', 'session revocation'],
+    [mainSource, 'async function publishScenario(', 'async function submitScenarioForReview(', 'scenario publishing'],
+    [mainSource, 'async function submitScenarioForReview(', 'function openScenarioReview(', 'scenario review submission'],
   ]) {
-    const bodyStart = mainSource.indexOf(start)
-    const bodyEnd = mainSource.indexOf(end, bodyStart + start.length)
+    const bodyStart = source.indexOf(start)
+    const bodyEnd = source.indexOf(end, bodyStart + start.length)
     assert.ok(bodyStart >= 0 && bodyEnd > bodyStart, `missing ${label} body`)
-    const body = mainSource.slice(bodyStart, bodyEnd)
+    const body = source.slice(bodyStart, bodyEnd)
     assert.ok(body.includes('formatUserFacingError('), `${label} must format failures`)
   }
 
