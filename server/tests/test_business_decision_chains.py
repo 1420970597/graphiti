@@ -538,6 +538,67 @@ def test_legacy_payload_reload_is_compatible_and_not_eligible(tmp_path) -> None:
         repository.close()
 
 
+def test_legacy_non_review_payload_with_malformed_review_metadata_loads(tmp_path) -> None:
+    repository = BusinessRepository(str(tmp_path / 'legacy-malformed-review.db'))
+    try:
+        chain_id = uuid4()
+        payload = {
+            'title': 'Legacy draft with malformed review metadata',
+            'description': 'Preserve chain content',
+            'graph_scope': SCOPE,
+            'status': 'draft',
+            'steps': [
+                {
+                    'step_id': 'legacy-step',
+                    'order_index': 0,
+                    'title': 'Legacy step',
+                    'entity_uuids': ['entity-1'],
+                    'edge_uuids': ['edge-1'],
+                }
+            ],
+            'entity_uuids': ['entity-1'],
+            'edge_uuids': ['edge-1'],
+            'metadata': {'source': 'legacy'},
+            'reviewer': 'stale-reviewer',
+            'reviewed_at': 'not-an-iso-datetime',
+            'reviewed_evidence_sha256': 'f' * 64,
+        }
+        _insert_legacy_chain_row(
+            repository,
+            chain_id=chain_id,
+            version=1,
+            status='draft',
+            payload=payload,
+        )
+
+        loaded = get_decision_chain(repository, chain_id, 1, graph_scope=SCOPE)
+        assert loaded is not None
+        assert loaded.status == DecisionChainStatus.DRAFT
+        assert loaded.title == 'Legacy draft with malformed review metadata'
+        assert loaded.description == 'Preserve chain content'
+        assert loaded.graph_scope == SCOPE
+        assert [step.step_id for step in loaded.steps] == ['legacy-step']
+        assert loaded.metadata == {'source': 'legacy'}
+        assert loaded.reviewer is None
+        assert loaded.reviewed_at is None
+        assert loaded.reviewed_evidence_sha256 is None
+        assert not decision_chain_eligible_for_generation(loaded)
+
+        # Read-time normalization must not rewrite the immutable persisted row.
+        row = repository._connection.execute(
+            'SELECT status, payload FROM decision_chains WHERE chain_id = ? AND version = 1',
+            (str(chain_id),),
+        ).fetchone()
+        assert row is not None
+        assert row['status'] == 'draft'
+        persisted = json.loads(row['payload'])
+        assert persisted['reviewer'] == 'stale-reviewer'
+        assert persisted['reviewed_at'] == 'not-an-iso-datetime'
+        assert persisted['reviewed_evidence_sha256'] == 'f' * 64
+    finally:
+        repository.close()
+
+
 def test_legacy_valid_review_is_preserved_and_mismatched_fingerprint_is_downgraded(
     tmp_path,
 ) -> None:

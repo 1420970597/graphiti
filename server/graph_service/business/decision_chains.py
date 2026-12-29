@@ -283,13 +283,12 @@ def _normalize_legacy_chain_payload(payload: dict[str, Any], row: sqlite3.Row) -
     reviewed_at = payload.get('reviewed_at')
     reviewed_sha = payload.get('reviewed_evidence_sha256')
 
-    # Clear review-only fields for non-review statuses.
+    # Clear review-only fields for non-review statuses so stale or malformed
+    # review metadata cannot prevent historical rows from loading.
     if not accepted_or_rejected:
+        payload['reviewer'] = None
+        payload['reviewed_at'] = None
         payload['reviewed_evidence_sha256'] = None
-        if not isinstance(reviewer, str) or not reviewer.strip():
-            payload['reviewer'] = None
-        if payload.get('reviewer') is None:
-            payload['reviewed_at'] = None
         return payload
 
     # Accepted/rejected rows require complete, trustworthy review metadata.
