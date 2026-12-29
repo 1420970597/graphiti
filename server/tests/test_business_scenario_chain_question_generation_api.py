@@ -234,7 +234,7 @@ async def test_question_generation_api_scope_and_corpus_visibility(
     assert state['calls'] == 1
 
     set_principal(
-        {BusinessRole.REVIEWER},
+        {BusinessRole.DATA_PREPARER},
         subject='limited',
         graph_scopes={GRAPH_SCOPE},
         corpus_ids=set(),
@@ -272,6 +272,20 @@ async def test_question_generation_api_scope_and_corpus_visibility(
     ).status_code == 403
     assert state['calls'] == 1
 
+    for role in (BusinessRole.REVIEWER, BusinessRole.READ_ONLY):
+        set_principal(
+            {role},
+            subject=role.value,
+            graph_scopes={GRAPH_SCOPE},
+            corpus_ids={CORPUS_ID},
+        )
+        denied = await client.post(
+            '/api/v1/question-generations',
+            params={'plan_id': plan_id, 'graph_scope': GRAPH_SCOPE},
+        )
+        assert denied.status_code == 403
+    assert state['calls'] == 1
+
     set_principal(
         {BusinessRole.DATA_ADMIN},
         subject='admin',
@@ -284,6 +298,11 @@ async def test_question_generation_api_scope_and_corpus_visibility(
             params={'graph_scope': GRAPH_SCOPE},
         )
     ).status_code == 200
+    for invalid_scope in ('   ', ' graph-a ', 'bad\nscope'):
+        malformed = await client.get(
+            '/api/v1/question-generations', params={'graph_scope': invalid_scope}
+        )
+        assert malformed.status_code == 422
 
     set_principal(
         {BusinessRole.REVIEWER},

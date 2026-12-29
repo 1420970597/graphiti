@@ -15,6 +15,7 @@ from graph_service.business.generation import (
     GenerationModelParameters,
     OpenAICompatibleGenerator,
 )
+from graph_service.business.graph_corrections import _require_scope
 from graph_service.business.provider_config import (
     PROVIDER_CONFIG_INVALID_ERROR,
     ProviderConfigInvalidError,
@@ -46,6 +47,20 @@ router = APIRouter(
 )
 
 
+def _validate_optional_graph_scope_query(
+    graph_scope: Annotated[str | None, Query(min_length=1, max_length=200)] = None,
+) -> str | None:
+    if graph_scope is None:
+        return None
+    try:
+        return _require_scope(graph_scope)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+OptionalGraphScopeQuery = Annotated[str | None, Depends(_validate_optional_graph_scope_query)]
+
+
 def _to_dict(result: QuestionGenerationResult) -> dict[str, Any]:
     return result.model_dump(mode='json')
 
@@ -72,17 +87,26 @@ def _configured_generator(settings: Any) -> tuple[OpenAICompatibleGenerator, Any
     return generator, provider_config, parameters
 
 
-@router.post('/chain-scenario-question-generations')
-@router.post('/scenario-chain-question-generations')
-@router.post('/question-generations')
+@router.post(
+    '/chain-scenario-question-generations',
+    dependencies=[Depends(require_roles('data_admin', 'data_preparer', 'system_admin'))],
+)
+@router.post(
+    '/scenario-chain-question-generations',
+    dependencies=[Depends(require_roles('data_admin', 'data_preparer', 'system_admin'))],
+)
+@router.post(
+    '/question-generations',
+    dependencies=[Depends(require_roles('data_admin', 'data_preparer', 'system_admin'))],
+)
 async def generate_questions_endpoint(
     repository: BusinessRepositoryDep,
     document_store: DocumentStoreDep,
     settings: ZepEnvDep,
     principal: BusinessPrincipalDep,
+    graph_scope: OptionalGraphScopeQuery,
     plan_id: Annotated[UUID | None, Query()] = None,
     pair_id: Annotated[UUID | None, Query()] = None,
-    graph_scope: Annotated[str | None, Query(min_length=1, max_length=200)] = None,
     force: Annotated[bool, Query()] = False,
 ) -> Any:
     if plan_id is None and pair_id is None:
@@ -152,7 +176,7 @@ async def get_question_generation_endpoint(
     document_store: DocumentStoreDep,
     principal: BusinessPrincipalDep,
     generation_id: Annotated[UUID, Path(...)],
-    graph_scope: Annotated[str | None, Query(min_length=1, max_length=200)] = None,
+    graph_scope: OptionalGraphScopeQuery,
 ) -> dict[str, Any]:
     result = get_question_generation(
         repository,
@@ -173,7 +197,7 @@ async def list_question_generations_endpoint(
     repository: BusinessRepositoryDep,
     document_store: DocumentStoreDep,
     principal: BusinessPrincipalDep,
-    graph_scope: Annotated[str | None, Query(min_length=1, max_length=200)] = None,
+    graph_scope: OptionalGraphScopeQuery,
     plan_id: Annotated[UUID | None, Query()] = None,
     pair_id: Annotated[UUID | None, Query()] = None,
     status: Annotated[str | None, Query()] = None,
@@ -214,7 +238,7 @@ async def get_pair_question_generation_endpoint(
     document_store: DocumentStoreDep,
     principal: BusinessPrincipalDep,
     pair_id: Annotated[UUID, Path(...)],
-    graph_scope: Annotated[str | None, Query(min_length=1, max_length=200)] = None,
+    graph_scope: OptionalGraphScopeQuery,
     plan_id: Annotated[UUID | None, Query()] = None,
 ) -> dict[str, Any]:
     if plan_id is None:
@@ -261,7 +285,7 @@ async def review_question_generation_endpoint(
     principal: BusinessPrincipalDep,
     generation_id: Annotated[UUID, Path(...)],
     request: QuestionGenerationReviewRequest,
-    graph_scope: Annotated[str | None, Query(min_length=1, max_length=200)] = None,
+    graph_scope: OptionalGraphScopeQuery,
 ) -> dict[str, Any]:
     try:
         updated = review_question_generation(
