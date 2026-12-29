@@ -509,10 +509,17 @@
       "id": "FR-18",
       "type": "functional",
       "title": "决策链路驱动的 GRPO 奖励数据",
-      "status": "planned",
-      "implementation": [],
-      "tests": [],
-      "gaps": "尚未实现链路派生 rubric、GRPO reward 关联与校验（TODO 7.9-7.11）；现有 rubric 为任务配置通用评分。"
+      "status": "partial",
+      "implementation": [
+        "business_core/datasets.py",
+        "server/graph_service/business/generation.py",
+        "server/graph_service/business/generation_router.py"
+      ],
+      "tests": [
+        "tests/business_core/test_datasets.py",
+        "server/tests/test_business_generation_api.py"
+      ],
+      "gaps": "已实现 GRPO `grpo.parquet.v9` 逐候选 reward 关联与读取校验（completion_id、prompt/prompt_id、rubric_id/version/hash、teacher_scoring provenance、显式 reward_status 以及对缺省/无效/失败评分不置零），教师评分流程持久化真实 provenance，历史 v8/v7 保持可读；仍缺链路派生 rubric（TODO 7.9）、教师奖励校准/人工一致性验证（TODO 7.11）；当前 rubric 仍为任务配置通用评分，reward 经 prompt_id 与采样级 evidence_sha256 关联证据，无逐 completion 独立证据副本。"
     },
     {
       "id": "AC-01",
@@ -1023,10 +1030,16 @@
       "id": "AC-19",
       "type": "acceptance",
       "title": "链路驱动的 GRPO 奖励数据",
-      "status": "planned",
-      "implementation": [],
-      "tests": [],
-      "gaps": "尚未实现链路派生 rubric 与 reward 关联/校验（TODO 7.9-7.11）。"
+      "status": "partial",
+      "implementation": [
+        "business_core/datasets.py",
+        "server/graph_service/business/generation.py"
+      ],
+      "tests": [
+        "tests/business_core/test_datasets.py",
+        "server/tests/test_business_generation_api.py"
+      ],
+      "gaps": "GRPO v9 已可验证每个有效 reward 的候选 completion、rubric 版本/哈希、逐维分数/理由、教师版本与 provenance、显式评分状态并拒绝无效/缺省奖励置零；仍缺 rubric 到问题隐含决策链路的可追溯派生（TODO 7.9）及教师奖励校准/人工复核比例（TODO 7.11）。"
     }
   ]
 }

@@ -21,6 +21,7 @@ from business_core.datasets import (
     GrpoExporter,
     RewardScore,
     Rubric,
+    read_grpo_parquet,
 )
 from business_core.documents import CHUNKING_STRATEGY_VERSION, EvidenceRef, SourceLocator
 from fastapi import FastAPI
@@ -4805,6 +4806,16 @@ async def test_teacher_scoring_uses_weighted_rubric_and_keeps_sample_in_review(
         'format': 0.6,
     }
     assert scored['completions'][0]['reward']['reward_model_version'] == 'test-model'
+    assert scored['completions'][0]['reward']['completion_id'] == 'candidate-a'
+    assert scored['completions'][1]['reward']['completion_id'] == 'candidate-b'
+    assert scored['completions'][0]['reward']['prompt_id'] == sample.sample_id
+    assert scored['completions'][0]['reward']['prompt'] == scored['completions'][1]['reward']['prompt']
+    assert scored['completions'][0]['reward']['rubric_id'] == 'rubric-v2'
+    assert scored['completions'][0]['reward']['rubric_version'] == 'rubric-v2'
+    assert len(scored['completions'][0]['reward']['rubric_hash']) == 64
+    assert scored['completions'][0]['reward']['teacher_scoring'] == scored['metadata']['teacher_scoring']
+    assert scored['completions'][0]['reward']['status'] == 'valid'
+    assert scored['completions'][0]['reward_status'] == 'valid'
     assert scored['metadata']['teacher_scoring']['actor'] == 'reviewer-1'
     assert scored['metadata']['teacher_scoring']['model_id'] == 'test-model'
     assert scored['metadata']['teacher_scoring']['rubric_version'] == 'rubric-v2'
@@ -4875,6 +4886,10 @@ async def test_teacher_scoring_uses_weighted_rubric_and_keeps_sample_in_review(
         'evidence': 0.9,
         'format': 0.8,
     }
+    assert approved_payload['completions'][0]['reward']['teacher_scoring'] == metadata['teacher_scoring']
+    exported_row = GrpoExporter.to_rows([DatasetSample.model_validate(approved_payload)])[0]
+    assert exported_row['completions'][0]['reward']['completion_id'] == 'candidate-a'
+    assert exported_row['completions'][0]['reward']['teacher_scoring'] == metadata['teacher_scoring']
 
 
 @pytest.mark.asyncio
@@ -5243,7 +5258,7 @@ async def test_review_and_exports_only_include_approved_samples(client, app_stat
     [
         ('alpaca', False, False, 'alpaca.single-turn.v4'),
         ('sharegpt', False, False, 'sharegpt.single-turn.v4'),
-        ('grpo', True, False, 'grpo.parquet.v8'),
+        ('grpo', True, False, 'grpo.parquet.v9'),
         ('dpo', False, True, 'dpo.preference.v5'),
         ('llamafactory_sft', False, False, 'llamafactory.sft.zip.v2'),
         ('llamafactory_dpo', False, True, 'llamafactory.dpo.zip.v2'),
@@ -6041,6 +6056,17 @@ async def test_grpo_and_dpo_exports_use_serializer_validation(client, app_state)
         'evidence': 0.92,
         'format': 0.84,
     }
+    exported_prompt = parquet_row['prompt']
+    for completion in parquet_row['completions']:
+        reward = completion['reward']
+        assert completion['reward_status'] == 'valid'
+        assert reward['completion_id'] == completion['completion_id']
+        assert reward['prompt'] == exported_prompt
+        assert reward['prompt_id'] == sample.sample_id
+        assert reward['rubric_id'] == sample.rubric.version
+        assert reward['rubric_version'] == sample.rubric.version
+        assert reward['teacher_scoring'] == sample.metadata['teacher_scoring']
+        assert reward['status'] == 'valid'
 
     grpo_export = await client.post(
         '/api/v1/datasets/export', json={'format': 'grpo', 'task_id': str(task.task_id)}
@@ -6050,8 +6076,13 @@ async def test_grpo_and_dpo_exports_use_serializer_validation(client, app_state)
     )
 
     assert grpo_export.status_code == 200
-    assert grpo_export.headers['x-dataset-schema-version'] == 'grpo.parquet.v8'
+    assert grpo_export.headers['x-dataset-schema-version'] == 'grpo.parquet.v9'
     assert grpo_export.content[:4] == b'PAR1'
+    exported_rows = read_grpo_parquet(grpo_export.content)
+    exported_reward = exported_rows[0]['completions'][0]['reward']
+    assert exported_reward['completion_id'] == 'completion-1'
+    assert exported_reward['prompt_id'] == sample.sample_id
+    assert exported_reward['teacher_scoring'] == sample.metadata['teacher_scoring']
     assert dpo_export.status_code == 200
     assert '较好答案'.encode() in dpo_export.content
     dpo_metadata = json.loads(dpo_export.content)['metadata']

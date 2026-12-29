@@ -1955,6 +1955,22 @@ async def score_sample(
 
     try:
         async with admission.hold_lease(ticket):
+            evidence_payload = json.dumps(
+                [reference.model_dump(mode='json') for reference in sample.evidence],
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(',', ':'),
+            )
+            evidence_sha256 = hashlib.sha256(evidence_payload.encode()).hexdigest()
+            scoring_recorded_at = utc_now().isoformat()
+            teacher_scoring = {
+                'actor': principal.subject,
+                'model_id': settings.model_name,
+                'prompt_version': 'teacher-score.v1',
+                'rubric_version': request.rubric.version,
+                'evidence_sha256': evidence_sha256,
+                'scored_at': scoring_recorded_at,
+            }
             updated = await score_candidates(
                 sample=sample,
                 request=request,
@@ -1964,25 +1980,11 @@ async def score_sample(
                     model_id=settings.model_name,
                 ),
                 reward_model_version=settings.model_name,
+                teacher_scoring=teacher_scoring,
             )
-            evidence_payload = json.dumps(
-                [reference.model_dump(mode='json') for reference in sample.evidence],
-                ensure_ascii=False,
-                sort_keys=True,
-                separators=(',', ':'),
-            )
-            evidence_sha256 = hashlib.sha256(evidence_payload.encode()).hexdigest()
-            scoring_recorded_at = utc_now().isoformat()
             updated.metadata = {
                 **updated.metadata,
-                'teacher_scoring': {
-                    'actor': principal.subject,
-                    'model_id': settings.model_name,
-                    'prompt_version': 'teacher-score.v1',
-                    'rubric_version': request.rubric.version,
-                    'evidence_sha256': evidence_sha256,
-                    'scored_at': scoring_recorded_at,
-                },
+                'teacher_scoring': teacher_scoring,
             }
             database = business_repository._connection
             with business_repository._lock, database:
