@@ -18,6 +18,12 @@ from graph_service.business.decision_chains import (
 )
 from graph_service.business.graph_review import relation_evidence_hash
 
+_MAX_CANDIDATE_EVIDENCE = 1024
+# Each relation copies its evidence (up to 256 references) onto its step. The
+# root evidence cap counts only unique references, so also cap aggregate
+# relation/step references at four times the unique-evidence limit.
+_MAX_CANDIDATE_TOTAL_EVIDENCE_REFERENCES = _MAX_CANDIDATE_EVIDENCE * 4
+
 
 class DecisionChainCandidateStepStatus(StrEnum):
     EXPLICIT = 'explicit'
@@ -251,6 +257,12 @@ class DecisionChainExtractionCandidate(DecisionChainCreate):
             and self.status != DecisionChainStatus.REJECTED
         ):
             raise ValueError('rejected review_state requires rejected candidate status')
+        step_evidence_references = sum(len(step.evidence) for step in self.steps)
+        if step_evidence_references > _MAX_CANDIDATE_TOTAL_EVIDENCE_REFERENCES:
+            raise ValueError(
+                'candidate step evidence must contain at most '
+                f'{_MAX_CANDIDATE_TOTAL_EVIDENCE_REFERENCES} total references'
+            )
         for step in self.steps:
             if (
                 step.status == DecisionChainCandidateStepStatus.EXPLICIT
@@ -297,7 +309,6 @@ _MAX_CANDIDATE_STEP_ID_LENGTH = 64
 _STEP_ID_HASH_LENGTH = 32
 _MAX_CANDIDATE_RELATIONS = 1024
 _MAX_CANDIDATE_STEP_RELATIONS = 4096
-_MAX_CANDIDATE_EVIDENCE = 1024
 _MAX_STEP_DESCRIPTION_LENGTH = 4000
 DECISION_CHAIN_CANDIDATE_PROVENANCE_KEY = 'decision_chain_candidate_provenance'
 _CANDIDATE_PROVENANCE_SCHEMA_VERSION = 1
@@ -351,6 +362,12 @@ def extract_decision_chain_candidate(
             )
     if metadata is not None and not isinstance(metadata, dict):
         raise TypeError('metadata must be a dictionary')
+    total_evidence_references = sum(len(relation.evidence) for relation in relations)
+    if total_evidence_references > _MAX_CANDIDATE_TOTAL_EVIDENCE_REFERENCES:
+        raise ValueError(
+            'relations must contain at most '
+            f'{_MAX_CANDIDATE_TOTAL_EVIDENCE_REFERENCES} total evidence references'
+        )
 
     scopes = {item.graph_scope for item in relations}
     if len(scopes) != 1 or resolved_scope not in scopes:

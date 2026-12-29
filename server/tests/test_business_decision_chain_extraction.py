@@ -699,6 +699,37 @@ def test_extraction_rejects_over_cap_relation_evidence_and_step_relation_inputs(
         )
 
 
+def test_extraction_bounds_aggregate_step_evidence_with_repeated_references() -> None:
+    shared_evidence = _evidence()
+    bounded_relations = [
+        _relation(edge_uuid=f'edge-{index}', evidence=[shared_evidence] * 256)
+        for index in range(16)
+    ]
+    candidate = extract_decision_chain_candidate(
+        graph_scope=SCOPE,
+        title='Chain',
+        relations=bounded_relations,
+        extraction_profile_version=1,
+        extraction_profile_hash='a' * 64,
+    )
+    assert len(candidate.steps) == 16
+    assert len(candidate.evidence) == 1
+    assert sum(len(step.evidence) for step in candidate.steps) == 4096
+
+    overflow_relations = [
+        _relation(edge_uuid=f'edge-{index}', evidence=[shared_evidence] * 256)
+        for index in range(17)
+    ]
+    with pytest.raises(ValueError, match='at most 4096 total evidence references'):
+        extract_decision_chain_candidate(
+            graph_scope=SCOPE,
+            title='Chain',
+            relations=overflow_relations,
+            extraction_profile_version=1,
+            extraction_profile_hash='a' * 64,
+        )
+
+
 def test_candidate_to_create_conversion_persists_loss_aware_round_trip(tmp_path) -> None:
     relations = [
         _relation(edge_uuid='edge-1', name='first'),

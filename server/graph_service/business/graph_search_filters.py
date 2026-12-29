@@ -23,7 +23,8 @@ class GraphSearchFilters:
         target_uuid: str,
         relation_name: str | None,
     ) -> bool:
-        return not (
-            (self.entity_uuid is not None and self.entity_uuid not in (source_uuid, target_uuid))
-            or (self.relation_type is not None and relation_name != self.relation_type)
-        )
+        if self.entity_uuid is not None and self.entity_uuid not in (source_uuid, target_uuid):
+            return False
+        if self.relation_type is not None and relation_name != self.relation_type:
+            return False
+        return True

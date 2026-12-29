@@ -34,15 +34,12 @@ class SystemSettingsSummary(BaseModel):
 
 def _summary(repository: BusinessRepository) -> SystemSettingsSummary:
     stored = repository.get_system_settings().get(SCENARIO_REVIEW_SEPARATION_SETTING)
-    updated_at = None if stored is None else stored['updated_at']
     return SystemSettingsSummary(
         scenario_review_separation=repository.scenario_review_separation_enabled(),
         scenario_review_separation_override=(
             None if stored is None else stored['value'] == SYSTEM_SETTING_ENABLED
         ),
-        scenario_review_separation_updated_at=(
-            datetime.fromisoformat(updated_at) if updated_at is not None else None
-        ),
+        scenario_review_separation_updated_at=(None if stored is None else stored['updated_at']),
         scenario_review_separation_updated_by=(None if stored is None else stored['updated_by']),
     )
 
