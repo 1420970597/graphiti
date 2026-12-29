@@ -126,7 +126,7 @@
 
 **场景字段证据**：`snapshot-fields.v2` 是当前生成标记：按排序键深度优先迭代遍历，字段路径按 `~0`/`~1` 转义并以 `scenario-field:{scenario_id}:{snapshot_version}:{path_sha256}` 标识；根值使用 JSON Pointer URI fragment `#`，空键子字段则是 `/`，两者不混淆。超过 64 层或下一字段路径超过 500 字符时停止下钻，在仍合法的精确路径上为剩余子树生成一条引用；excerpt 上限 2,000 字符并带 `…[truncated]` 标记，普通短值保持原 JSON 序列化。历史 `snapshot-fields.v1` 与无标记样本仍按原契约校验：完整、无界 excerpt、根路径 `/`；v1 要求引用全集，无标记样本保留历史子集兼容，未知标记版本明确拒绝。旧路径超限等不可验证情形返回校验错误而不是泄漏异常。生成、样本读取/审核、预览和导出共用同一套按版本分派的实现。
 
-**新增需求边界**：已实现 DecisionChain 契约与 SQLite append-only/versioned 持久化（稳定链路身份/版本、图谱范围、有序步骤、步骤关系/前置条件、实体/边 UUID、证据 locator、抽取配置版本/哈希、审核状态、修正依赖、范围隔离与 schema migration），见 `server/graph_service/business/decision_chains.py`、repository 与 `server/tests/test_business_decision_chains.py`；但链路抽取、人工审核闭环、金标指标、回归与链路到场景的 m×n 组合仍未实现。现有流程仍无多轮会话/轮次 schema、工具调用消息或澄清回合开关。现有 rubric 是任务方配置后由教师模型评分，不是由图谱决策链自动归纳出的准则。除已实现的 DecisionChain 契约与持久化外，其余均为本次补充的待实施能力，不得从现有单轮或通用评分测试推断已完成。
+**新增需求边界**：已实现 DecisionChain 契约与 SQLite append-only/versioned 持久化（稳定链路身份/版本、图谱范围、有序步骤、步骤关系/前置条件、实体/边 UUID、证据 locator、抽取配置版本/哈希、审核状态、修正依赖、范围隔离与 schema migration），见 `server/graph_service/business/decision_chains.py`、repository 与 `server/tests/test_business_decision_chains.py`；但链路抽取、人工审核闭环、金标指标、回归与链路到场景的 m×n 组合仍未实现。现有流程已有多轮 conversation/turn 契约、工具/澄清回合与版本化 ShareGPT/Alpaca 多轮导出及回读；GRPO/DPO/LLaMA-Factory 多轮映射或明确拒绝仍未全部完成。现有评分请求仍使用任务方配置的通用 rubric；链路派生版本化 rubric 契约、步骤/依赖/任务目标与 FR-18 基线维度映射、每条 criterion 证据/链路 step refs/权重/量表/阈值/版本来源、可选场景/模板来源版本 provenance、复核/失效/范围隔离与不可变持久化/API 已实现（TODO 7.9 契约、派生、持久化与 API 范围），但尚未接入教师评分请求、GRPO reward 强制关联或前端；`chain-rubric.v1` 的 1.0 权重与 0.7 阈值明确标记为待业务确认的 `provisional_default`，不是已签收政策。除已实现的 DecisionChain 契约与持久化外，其余均为本次补充的待实施能力，不得从现有单轮或通用评分测试推断已完成。
 
 **决策基线（待签收）**：首期覆盖范围固定为配置目标检索结果（`coverage_scope=configured_goal_retrieval_results`、`coverage_exhaustive=false`）：默认目标为 `scenario-relevant graph evidence`，覆盖单元限定为已验证图谱边关系类型与场景字段证据，仅输出配置目标候选的关系类型/主文档来源非穷尽清单。有界缺口迭代为可选策略 `coverage-iteration.v1`：显式轮次、万分位整数阈值、`question_count` 是入库样本上限（1–50）、候选尝试独立上限（默认 `question_count × 每目标轮次`）、跨轮次/历史去重与明确停止原因；不提供全图覆盖矩阵、主题/子图/场景类别维度或问题编辑锁定。rubric 由任务配置的版本化维度组成，要求 2–20 个唯一候选、归一权重、0–1 分数；教师评分只是建议信号，不替代人工审核。think/答案使用版本化模板注册表且仅启用已发布版本；样本须经 `reviewer`/`data_admin` 人工批准/拒绝后方可正式导出，DPO chosen/rejected 由审核者人工选择。
 
@@ -184,7 +184,7 @@
 
 ## 0.14 决策链路驱动的 GRPO rubric
 
-**当前状态**：已有版本化 rubric schema、外部 LLM 多候选评分、逐维分数/理由校验和评分摘要；现有评分使用任务配置的通用 rubric，没有决策链到准则的生成映射、会话级 completion 定义、reward 校准结果或具名人工抽样比例。
+**当前状态**：已有版本化 rubric schema、外部 LLM 多候选评分、逐维分数/理由校验和评分摘要；已实现链路派生版本化 rubric 契约（全部步骤/前置依赖/任务目标映射、证据支持/场景约束一致性/答案完整性/模板遵从基线维度、每条 criterion 可判定描述/适用证据/链路 step refs/权重/0–1 量表/阈值/版本来源、链路 ID/version/fingerprint 与可选场景/模板版本来源输入（场景快照必须有非空图谱范围，生成模板来源须 published + enabled，受限主体引用隐藏来源返回 404）、仅 accepted 且 review-valid/eligible 且 correction pinned revision 当前一致的链路可派生、稳定指纹、复核/失效、范围隔离、文档/修订依赖可见性（所有证据须 direct document_id，缺失/空 document store fail closed，维度适用证据去重后超过 512 条引用 fail closed 不静默截断；隐藏/过期证据返回 404/409 且不派生/变更）与在写入/复核事务内重验的不可变持久化/API，TODO 7.9 范围），但尚未接入教师评分请求或 GRPO completion reward 强制关联；`chain-rubric.v1` 权重/阈值为待业务确认的 `provisional_default`，仍无会话级 completion 正式 reward 定义、reward 校准结果或具名人工抽样比例。
 
 **待决策**：确认如何把链路步骤/依赖映射为可判定评分维度，教师模型可观察的证据输入，尺度/权重/合格阈值、同 prompt 候选组大小、完整多轮 trajectory 的评分粒度，以及缺失/格式异常/教师超时的处理方式。确定教师模型与评分 prompt 版本策略、人工抽样和校准指标；reward 是否只用于训练或也参与候选筛选，须明确区分。教师高分不能单独绕过事实证据与人工审核门禁。
 

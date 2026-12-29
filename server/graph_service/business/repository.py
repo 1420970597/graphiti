@@ -870,6 +870,56 @@ class BusinessRepository:
                     'ON generation_templates(template_kind, status, updated_at DESC)'
                 )
 
+                # Version 15: versioned decision-chain-derived rubric persistence.
+                applied = self._connection.execute(
+                    'SELECT 1 FROM schema_migrations WHERE version = 15'
+                ).fetchone()
+                if applied is None:
+                    self._connection.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS decision_chain_rubrics (
+                            rubric_id TEXT NOT NULL,
+                            version INTEGER NOT NULL CHECK (version >= 1),
+                            graph_scope TEXT NOT NULL,
+                            decision_chain_id TEXT NOT NULL,
+                            decision_chain_version INTEGER NOT NULL
+                                CHECK (decision_chain_version >= 1),
+                            corpus_scope TEXT NOT NULL,
+                            status TEXT NOT NULL,
+                            payload TEXT NOT NULL,
+                            created_at TEXT NOT NULL,
+                            updated_at TEXT NOT NULL,
+                            PRIMARY KEY (rubric_id, version)
+                        )
+                        """
+                    )
+                    self._connection.execute(
+                        """
+                        CREATE INDEX IF NOT EXISTS decision_chain_rubrics_chain
+                            ON decision_chain_rubrics(decision_chain_id, version)
+                        """
+                    )
+                    self._connection.execute(
+                        """
+                        CREATE TRIGGER IF NOT EXISTS immutable_decision_chain_rubrics_update
+                        BEFORE UPDATE ON decision_chain_rubrics BEGIN
+                            SELECT RAISE(ABORT, 'decision chain rubric versions are immutable');
+                        END
+                        """
+                    )
+                    self._connection.execute(
+                        """
+                        CREATE TRIGGER IF NOT EXISTS immutable_decision_chain_rubrics_delete
+                        BEFORE DELETE ON decision_chain_rubrics BEGIN
+                            SELECT RAISE(ABORT, 'decision chain rubric versions are immutable');
+                        END
+                        """
+                    )
+                    self._connection.execute(
+                        'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (15, ?)',
+                        (utc_now().isoformat(),),
+                    )
+
                 # Both the model-call and task actor-scope migrations rebuild
                 # their tables, dropping every index attached to the old table.
                 # Recreate every required index after migration for fresh and
