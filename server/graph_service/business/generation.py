@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import re
@@ -83,6 +82,20 @@ from pydantic import (
 )
 
 from graph_service.business.document_store import DocumentStore
+from graph_service.business.evidence_packages import (
+    EVIDENCE_PACKAGE_MISSING,
+    EvidencePackageError,
+    EvidencePackageSnapshot,
+    EvidencePackageStore,
+    attach_evidence_package,
+    build_evidence_package,
+    content_digest,
+    decode_evidence_package,
+    evidence_digest,
+    read_evidence_package_reference,
+    source_key,
+    validate_evidence_package_snapshot,
+)
 from graph_service.business.generation_diagnostics import (
     classify_generation_failure,
     diagnostic_for_failed_result,
@@ -1719,7 +1732,80 @@ class OpenAICompatibleGenerator:
 
 class DatasetSampleRepository:
     def __init__(self, business_repository: BusinessRepository) -> None:
+        self.business_repository = business_repository
         self.connection = business_repository._connection
+
+    def _validate_packages_for_insert(
+        self,
+        samples: list[DatasetSample],
+        evidence_packages: list[EvidencePackageSnapshot] | None,
+    ) -> list[EvidencePackageSnapshot]:
+        """Validate sample/package bindings inside the caller's transaction.
+
+        Legacy samples without package markers remain readable and insertable;
+        any sample carrying a package reference must have a matching immutable
+        snapshot whose canonical payload hash and generation inputs agree with
+        the persisted task and scenario snapshot.
+        """
+        package_by_sample: dict[str, EvidencePackageSnapshot] = {}
+        for snapshot in evidence_packages or []:
+            if not isinstance(snapshot, EvidencePackageSnapshot):
+                raise EvidencePackageError('evidence package snapshot is invalid')
+            decoded = decode_evidence_package(
+                snapshot.payload,
+                expected_sha256=snapshot.sha256,
+                schema_version=snapshot.package.schema_version,
+            )
+            if decoded.package != snapshot.package:
+                raise EvidencePackageError('evidence package snapshot is invalid')
+            sample_id = snapshot.package.sample_id
+            if sample_id in package_by_sample:
+                raise EvidencePackageError('evidence package snapshot is duplicated')
+            package_by_sample[sample_id] = snapshot
+        validated: list[EvidencePackageSnapshot] = []
+        store = EvidencePackageStore(self.connection)
+        for sample in samples:
+            reference = read_evidence_package_reference(sample)
+            snapshot = package_by_sample.get(sample.sample_id)
+            if reference is None:
+                if snapshot is not None:
+                    raise EvidencePackageError('evidence package does not match its sample')
+                if store.get_for_sample(sample.sample_id) is not None:
+                    raise EvidencePackageError('sample evidence package is missing')
+                continue
+            if snapshot is None:
+                raise EvidencePackageError(EVIDENCE_PACKAGE_MISSING)
+            if (
+                snapshot.package.package_id != reference.package_id
+                or snapshot.sha256 != reference.sha256
+                or snapshot.package.schema_version != reference.schema_version
+            ):
+                raise EvidencePackageError('sample evidence package reference is invalid')
+            try:
+                task_uuid = UUID(sample.task_id)
+                scenario_uuid = UUID(sample.scenario_id)
+                scenario_version = int(sample.scenario_version)
+            except (TypeError, ValueError) as error:
+                raise EvidencePackageError('sample evidence package binding is invalid') from error
+            task = self.business_repository.get_task(task_uuid)
+            scenario_snapshot = self.business_repository.get_snapshot(
+                scenario_uuid, scenario_version
+            )
+            if task is None or scenario_snapshot is None:
+                raise EvidencePackageError('sample evidence package binding is invalid')
+            errors = validate_evidence_package_snapshot(
+                snapshot,
+                sample=sample,
+                task=task,
+                scenario_snapshot=scenario_snapshot,
+            )
+            if errors:
+                raise EvidencePackageError(errors[0])
+            validated.append(snapshot)
+        extra_samples = set(package_by_sample).difference(sample.sample_id for sample in samples)
+        if extra_samples:
+            raise EvidencePackageError('evidence package does not match its sample')
+        return validated
 
     def create_many(
         self,
@@ -1729,6 +1815,7 @@ class DatasetSampleRepository:
         lease_token: str | None = None,
         result: GenerationResult | dict[str, Any] | None = None,
         before_persist: Callable[[], None] | None = None,
+        evidence_packages: list[EvidencePackageSnapshot] | None = None,
     ) -> None:
         if (job_id is None) != (lease_token is None):
             raise ValueError('job_id and lease_token must be supplied together')
@@ -1798,6 +1885,12 @@ class DatasetSampleRepository:
                             )
             if before_persist is not None:
                 before_persist()
+            validated_packages = self._validate_packages_for_insert(
+                samples, evidence_packages or []
+            )
+            package_store = EvidencePackageStore(self.connection)
+            for snapshot in validated_packages:
+                package_store.insert(snapshot, created_at=now)
             serialized_samples: list[tuple[DatasetSample, str]] = []
             for sample in samples:
                 payload = sample.model_dump_json()
@@ -1843,6 +1936,7 @@ class DatasetSampleRepository:
         result: GenerationResult | dict[str, Any],
         before_persist: Callable[[], None],
         audit: Callable[[DatasetSample], None] | None = None,
+        evidence_package: EvidencePackageSnapshot | None = None,
     ) -> DatasetSample:
         """Commit the one deterministic child of a return in a fenced transaction.
 
@@ -1906,6 +2000,44 @@ class DatasetSampleRepository:
                 'SELECT child_sample_id FROM dataset_sample_return_children WHERE return_id = ?',
                 (return_id,),
             ).fetchone()
+            validated_package: EvidencePackageSnapshot | None = None
+            if evidence_package is not None:
+                reference = read_evidence_package_reference(child)
+                if (
+                    reference is None
+                    or evidence_package.package.package_id != reference.package_id
+                    or evidence_package.sha256 != reference.sha256
+                    or evidence_package.package.sample_id != child.sample_id
+                    or evidence_package.package.task_id != child.task_id
+                ):
+                    raise ValueError(EVIDENCE_PACKAGE_MISSING)
+                try:
+                    decoded = decode_evidence_package(
+                        evidence_package.payload,
+                        expected_sha256=evidence_package.sha256,
+                        schema_version=evidence_package.package.schema_version,
+                    )
+                except EvidencePackageError as error:
+                    raise ValueError(str(error)) from error
+                if decoded.package != evidence_package.package:
+                    raise ValueError('sample evidence package is invalid')
+                task = self.business_repository.get_task(UUID(child.task_id))
+                scenario_snapshot = self.business_repository.get_snapshot(
+                    UUID(child.scenario_id), int(child.scenario_version)
+                )
+                if task is None or scenario_snapshot is None:
+                    raise ValueError('sample evidence package does not match its sample')
+                errors = validate_evidence_package_snapshot(
+                    evidence_package,
+                    sample=child,
+                    task=task,
+                    scenario_snapshot=scenario_snapshot,
+                )
+                if errors:
+                    raise ValueError(errors[0])
+                validated_package = evidence_package
+            elif read_evidence_package_reference(child) is not None:
+                raise ValueError(EVIDENCE_PACKAGE_MISSING)
             if existing is not None:
                 stored = self.connection.execute(
                     'SELECT payload FROM dataset_samples WHERE sample_id = ?',
@@ -1917,6 +2049,16 @@ class DatasetSampleRepository:
                     or stored['payload'] != child.model_dump_json()
                 ):
                     raise ValueError(SAMPLE_RETURN_REGENERATION_DIVERGENT_DETAIL)
+                if validated_package is not None:
+                    stored_package = EvidencePackageStore(self.connection).get_for_sample(
+                        expected_child_id
+                    )
+                    if (
+                        stored_package is None
+                        or stored_package.payload != validated_package.payload
+                        or stored_package.sha256 != validated_package.sha256
+                    ):
+                        raise ValueError(SAMPLE_RETURN_REGENERATION_DIVERGENT_DETAIL)
                 self.connection.commit()
                 return DatasetSample.model_validate_json(stored['payload'])
             payload = child.model_dump_json()
@@ -1943,6 +2085,8 @@ class DatasetSampleRepository:
                 'INSERT INTO dataset_samples VALUES (?, ?, ?, ?, ?, ?)',
                 (child.sample_id, child.task_id, child.status.value, payload, now, now),
             )
+            if validated_package is not None:
+                EvidencePackageStore(self.connection).insert(validated_package, created_at=now)
             self.connection.execute(
                 'INSERT INTO dataset_sample_return_children '
                 '(child_sample_id, return_id, created_at) VALUES (?, ?, ?)',
@@ -3256,6 +3400,7 @@ class GenerationService:
         attempt_limit = _candidate_attempt_limit(request)
         goal_stop_reasons: dict[str, set[str]] = {goal: set() for goal in goals}
         prepared: list[DatasetSample] = []
+        prepared_packages: list[EvidencePackageSnapshot] = []
         report_inspected_candidate_count = 0
         report_truncated_question_count = 0
         candidate_index = 0
@@ -4129,7 +4274,14 @@ class GenerationService:
                         ),
                         metadata=sample_metadata,
                     )
+                    package_snapshot = build_evidence_package(
+                        sample=sample,
+                        task=task,
+                        snapshot=snapshot,
+                    )
+                    sample = attach_evidence_package(sample, package_snapshot)
                     prepared.append(sample)
+                    prepared_packages.append(package_snapshot)
                     supported_counts[goal] += 1
                     self._progress(
                         'generating_answers',
@@ -4174,6 +4326,7 @@ class GenerationService:
                     else None
                 ),
                 before_persist=before_persist,
+                evidence_packages=prepared_packages,
             )
             self.business_repository.update_task(task.task_id, TaskStatus.REVIEW, 90)
             self._progress(
@@ -6460,21 +6613,15 @@ def _evidence_context(evidence: list[EvidenceRef]) -> str:
 
 
 def _content_digest(content: str) -> str:
-    return hashlib.sha256(content.encode()).hexdigest()
+    return content_digest(content)
 
 
 def _evidence_digest(evidence: list[EvidenceRef]) -> str:
-    canonical = json.dumps(
-        [item.model_dump(mode='json') for item in evidence],
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(',', ':'),
-    )
-    return hashlib.sha256(canonical.encode()).hexdigest()
+    return evidence_digest(evidence)
 
 
 def _source_key(reference: EvidenceRef) -> str:
-    return f'{reference.kind}:{reference.source_id}'
+    return source_key(reference)
 
 
 def _merge_evidence_sources(*groups: list[EvidenceRef]) -> list[EvidenceRef]:
