@@ -48,8 +48,8 @@ import { usePageImagePreview } from './usePageImagePreview.js'
 import { DEFAULT_DOCUMENT_UPLOAD_MAX_BYTES, formatDocumentFileSize, isSupportedDocumentFileName, normalizeDocumentMaxBytes, normalizeSupportedExtensions } from './document-formats.js'
 import { preserveReviewSampleSelection } from './review-sample-selection.js'
 
-import { SCENARIO_NAME_MAX_LENGTH, SCENARIO_NAME_REQUIRED_ERROR, SCENARIO_NAME_TOO_LONG_ERROR, isJsonObject, jsonValueType, parseScenarioNumberDraft, parseScenarioEditorJson, removeArrayItem, removeObjectField, renameObjectField, replaceArrayItem, replaceObjectField, validateScenarioName } from './scenario-editor-state.js'
-import { DOCUMENT_SEARCH_MAX_LENGTH, EXTRACTION_INSTRUCTIONS_MAX_LENGTH, GRAPH_SEARCH_QUERY_MAX_LENGTH, GRAPH_SCOPE_MAX_LENGTH, PASSWORD_MAX_LENGTH, PASSWORD_MIN_LENGTH, SAMPLE_SEARCH_MAX_LENGTH, SCENARIO_SEARCH_MAX_LENGTH, USERNAME_MAX_LENGTH, USERNAME_MIN_LENGTH, USER_SCOPE_INPUT_MAX_LENGTH, extractionProfileJsonHints, extractionProfileLimitError, nativeMaxLength, rubricHint, rubricLimitError, scoringCandidatesLimitError, textLimitError, unicodeLength, userScopeHint, userScopeLimitError } from './input-limits.js'
+import { SCENARIO_NAME_MAX_LENGTH, SCENARIO_NAME_REQUIRED_ERROR, SCENARIO_NAME_TOO_LONG_ERROR, isJsonObject, jsonValueType, parseScenarioNumberDraft, parseScenarioEditorJson, removeArrayItem, removeObjectField, renameObjectField, replaceArrayItem, replaceObjectField, scenarioEditorStructuredView, validateScenarioName } from './scenario-editor-state.js'
+import { DOCUMENT_SEARCH_MAX_LENGTH, EXTRACTION_INSTRUCTIONS_MAX_LENGTH, GRAPH_SEARCH_QUERY_MAX_LENGTH, GRAPH_SCOPE_MAX_LENGTH, PASSWORD_MAX_LENGTH, PASSWORD_MIN_LENGTH, SAMPLE_SEARCH_MAX_LENGTH, SCENARIO_FORCES_MAX_BYTES, SCENARIO_JSON_MAX_BYTES, SCENARIO_JSON_MAX_DEPTH, SCENARIO_JSON_MAX_NODES, SCENARIO_SEARCH_MAX_LENGTH, SCENARIO_STAGES_MAX_BYTES, USERNAME_MAX_LENGTH, USERNAME_MIN_LENGTH, USER_SCOPE_INPUT_MAX_LENGTH, extractionProfileJsonHints, extractionProfileLimitError, nativeMaxLength, rubricHint, rubricLimitError, scenarioJsonLimitError, scoringCandidatesLimitError, textLimitError, unicodeLength, userScopeHint, userScopeLimitError } from './input-limits.js'
 
 import { WorkspacePageContent, WorkspacePageErrorBoundary, WorkspaceRootErrorBoundary } from './WorkspaceErrorBoundary.jsx'
 import { WorkspaceToast } from './WorkspaceToast.jsx'
@@ -3544,6 +3544,18 @@ export function AppContent({ sessionEpoch }) {
       if (!source || Array.isArray(source) || typeof source !== 'object') {
         throw new Error('结构化来源必须是 JSON 对象')
       }
+      const jsonFields = [
+        ['初始态势 JSON', initialSituation, SCENARIO_JSON_MAX_BYTES],
+        ['兵力配置 JSON', forces, SCENARIO_FORCES_MAX_BYTES],
+        ['阶段配置 JSON', stages, SCENARIO_STAGES_MAX_BYTES],
+        ['参数 JSON', parameters, SCENARIO_JSON_MAX_BYTES],
+        ['计量单位 JSON', units, SCENARIO_JSON_MAX_BYTES],
+        ['结构化来源 JSON', source, SCENARIO_JSON_MAX_BYTES],
+      ]
+      for (const [fieldLabel, fieldValue, maxBytes] of jsonFields) {
+        const limitError = scenarioJsonLimitError(fieldValue, { label: fieldLabel, maxBytes })
+        if (limitError) throw new Error(limitError)
+      }
       values = {
         schema_version: String(form.get('schema_version') ?? 'scenario.template.v1').trim() || 'scenario.template.v1',
         name: scenarioName.value,
@@ -3699,28 +3711,53 @@ export function AppContent({ sessionEpoch }) {
 
   async function loadScenarioDiff(templateId, name, fromVersion, toVersion) {
     const epoch = sessionEpoch.current
+    const parseVersion = (value) => {
+      if (typeof value === 'number') return Number.isSafeInteger(value) ? value : null
+      if (typeof value === 'string' && /^[1-9]\d*$/.test(value)) {
+        const parsed = Number(value)
+        return Number.isSafeInteger(parsed) ? parsed : null
+      }
+      return null
+    }
+    const from = parseVersion(fromVersion)
+    const to = parseVersion(toVersion)
+    if (from === null || to === null || to < 2 || from >= to) {
+      setScenarioDiff({
+        templateId,
+        name,
+        fromVersion,
+        toVersion,
+        changes: [],
+        loading: false,
+        error: '版本信息无效，无法读取版本差异。',
+      })
+      return
+    }
     setScenarioDiff({
       templateId,
       name,
-      fromVersion,
-      toVersion,
+      fromVersion: from,
+      toVersion: to,
       changes: [],
       loading: true,
       error: '',
     })
     try {
-      const result = await scenariosApi.diff(templateId, fromVersion, toVersion)
+      const result = await scenariosApi.diff(templateId, from, to)
       if (sessionEpoch.current !== epoch) return
+      const changes = Array.isArray(result?.changes)
+        ? result.changes.filter((change) => change && typeof change === 'object' && !Array.isArray(change))
+        : []
       setScenarioDiff((current) => current?.templateId === templateId
-        && current.toVersion === toVersion
-        && current.fromVersion === fromVersion
-        ? { ...current, changes: result.changes ?? [], loading: false }
+        && current.toVersion === to
+        && current.fromVersion === from
+        ? { ...current, changes, loading: false }
         : current)
     } catch (error) {
       if (sessionEpoch.current !== epoch) return
       setScenarioDiff((current) => current?.templateId === templateId
-        && current.toVersion === toVersion
-        && current.fromVersion === fromVersion
+        && current.toVersion === to
+        && current.fromVersion === from
         ? { ...current, loading: false, error: formatUserFacingError(error) }
         : current)
     }
@@ -6632,16 +6669,31 @@ function MultiSelectField({ label, values, onValuesChange, options }) {
 }
 
 function ScenarioJsonField({ name, label, initialJson, shape }) {
-  const initial = parseScenarioEditorJson(initialJson, shape)
-  const [value, setValue] = useState(() => initial.valid ? initial.value : shape === 'object' ? {} : [])
-  const [raw, setRaw] = useState(initialJson)
+  const initialRaw = typeof initialJson === 'string'
+    ? initialJson
+    : initialJson == null
+      ? ''
+      : JSON.stringify(initialJson, null, 2) ?? ''
+  const initial = parseScenarioEditorJson(initialRaw, shape)
+  const initialView = initial.valid ? scenarioEditorStructuredView(initial.value) : null
+  const initialStructuredAvailable = Boolean(initialView?.available)
+  const initialNotice = initialStructuredAvailable
+    ? ''
+    : initial.valid
+      ? `当前 ${label} 包含超过 ${initialView.limit} 个 JSON 值，超过结构化编辑器展示上限；完整内容保留在高级 JSON 编辑中。`
+      : `当前 ${label} 无法安全展开为结构化字段；原始 JSON 内容保持不变，请展开高级 JSON 编辑检查或修正。`
+  const [value, setValue] = useState(() => initialStructuredAvailable ? initial.value : null)
+  const [raw, setRaw] = useState(initialRaw)
   const [jsonError, setJsonError] = useState(initial.error)
+  const [structuredNotice, setStructuredNotice] = useState(initialNotice)
   const [jsonRevision, setJsonRevision] = useState(0)
+  const maxJsonBytes = shape === 'forces' ? SCENARIO_FORCES_MAX_BYTES : SCENARIO_JSON_MAX_BYTES
 
   function updateStructuredValue(nextValue) {
     setValue(nextValue)
     setRaw(JSON.stringify(nextValue, null, 2))
     setJsonError('')
+    setStructuredNotice('')
   }
 
   function updateJson(event) {
@@ -6649,21 +6701,37 @@ function ScenarioJsonField({ name, label, initialJson, shape }) {
     const result = parseScenarioEditorJson(nextRaw, shape)
     setRaw(nextRaw)
     setJsonError(result.error)
-    if (result.valid) {
-      setValue(result.value)
-      setJsonRevision((revision) => revision + 1)
+    if (!result.valid) {
+      setValue(null)
+      setStructuredNotice(`当前 ${label} 无法安全展开为结构化字段；原始 JSON 内容保持不变，请展开高级 JSON 编辑检查或修正。`)
+      return
     }
+    const view = scenarioEditorStructuredView(result.value)
+    if (!view.available) {
+      setValue(null)
+      setStructuredNotice(`当前 ${label} 包含超过 ${view.limit} 个 JSON 值，超过结构化编辑器展示上限；完整内容保留在高级 JSON 编辑中。`)
+      return
+    }
+    setValue(result.value)
+    setStructuredNotice('')
+    setJsonRevision((revision) => revision + 1)
   }
 
   return <fieldset className="scenario-editor-group">
     <legend>{label}</legend>
     <input type="hidden" name={name} value={raw} readOnly />
-    {shape === 'object' && <ScenarioObjectFields key={jsonRevision} value={value} onChange={updateStructuredValue} label={label} />}
-    {shape === 'forces' && <ScenarioArrayFields key={jsonRevision} value={value} onChange={updateStructuredValue} label={label} forceItems />}
-    {shape === 'strings' && <ScenarioArrayFields key={jsonRevision} value={value} onChange={updateStructuredValue} label={label} stringItems />}
+    {value !== null && shape === 'object' && <ScenarioObjectFields key={jsonRevision} value={value} onChange={updateStructuredValue} label={label} />}
+    {value !== null && shape === 'forces' && <ScenarioArrayFields key={jsonRevision} value={value} onChange={updateStructuredValue} label={label} forceItems />}
+    {value !== null && shape === 'strings' && <ScenarioArrayFields key={jsonRevision} value={value} onChange={updateStructuredValue} label={label} stringItems />}
+    {structuredNotice && <Callout variant="warning" title="结构化编辑器不可用" description={structuredNotice} />}
     <details className="advanced-fields scenario-json-advanced">
       <summary>高级 JSON 编辑</summary>
-      <Field label={`${label} JSON`}><TextArea value={raw} onChange={updateJson} rows={5} spellCheck="false" aria-invalid={Boolean(jsonError)} /></Field>
+      <Field
+        label={`${label} JSON`}
+        hint={`最多 ${maxJsonBytes} 字节（UTF-8）、${SCENARIO_JSON_MAX_DEPTH} 层嵌套、${SCENARIO_JSON_MAX_NODES} 个 JSON 值；超限时仅保留原始文本，不在页面展开。`}
+      >
+        <TextArea value={raw} onChange={updateJson} rows={5} spellCheck="false" aria-invalid={Boolean(jsonError)} />
+      </Field>
       {jsonError && <Callout variant="danger" title="JSON 尚未应用" description={jsonError} />}
     </details>
   </fieldset>

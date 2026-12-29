@@ -16,6 +16,7 @@ let GraphReviewSourcePreview
 let GraphEvidenceExcerpt
 let GraphEvidenceSourceMeta
 let GRAPH_EVIDENCE_EXCERPT_LIMIT
+let GRAPH_EVIDENCE_LOCATOR_DISPLAY_LIMIT
 let classifyGraphEvidenceSourceError
 let formatBlockRangeLabel
 let formatCharRangeLabel
@@ -54,6 +55,7 @@ before(async () => {
     GraphEvidenceExcerpt,
     GraphEvidenceSourceMeta,
     GRAPH_EVIDENCE_EXCERPT_LIMIT,
+    GRAPH_EVIDENCE_LOCATOR_DISPLAY_LIMIT,
     classifyGraphEvidenceSourceError,
     formatBlockRangeLabel,
     formatCharRangeLabel,
@@ -175,6 +177,35 @@ test('many PDF locators keep compact summary and complete expanded rows across 6
     assert.ok(markup.includes(`块 ${count}`))
     assert.doesNotMatch(markup, /增强模型\s*(?:、|<\/li>)/)
   }
+})
+
+test('huge locator arrays summarize and render within bounds without argument spread errors', () => {
+  const count = 200_000
+  const locators = Array.from({ length: count }, (_, index) => ({
+    kind: index % 2 ? 'pdf_page' : 'paragraph',
+    block_start: index,
+    block_end: index,
+    page_start: index % 3 === 0 ? 1 : index % 3 === 1 ? 2 : 3,
+    page_end: index % 3 === 0 ? 1 : index % 3 === 1 ? 2 : 3,
+  }))
+  let summary
+  assert.doesNotThrow(() => {
+    summary = summarizeEvidenceLocators({ locators })
+  })
+  assert.equal(summary.count, count)
+  assert.equal(summary.pageRange.label, '第 1-3 页')
+  assert.equal(summary.rows.length, GRAPH_EVIDENCE_LOCATOR_DISPLAY_LIMIT)
+  assert.equal(summary.truncated, true)
+  assert.equal(summary.omittedRowCount, count - GRAPH_EVIDENCE_LOCATOR_DISPLAY_LIMIT)
+
+  const markup = renderToStaticMarkup(React.createElement(GraphEvidenceSourceMeta, {
+    title: 'Huge Manual',
+    locators,
+  }))
+  assert.match(markup, /查看 200000 个来源定位/)
+  assert.match(markup, /仅显示前 500 个来源定位/)
+  assert.match(markup, /其余 199500 个因展示上限未展开/)
+  assert.equal((markup.match(/<li>/g) || []).length, GRAPH_EVIDENCE_LOCATOR_DISPLAY_LIMIT)
 })
 
 test('single and empty locators render directly without disclosure or fabricated locations', () => {
