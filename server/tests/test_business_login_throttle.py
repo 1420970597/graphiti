@@ -67,6 +67,10 @@ class _Settings:
     def __init__(self, *, trust_proxy_headers: bool) -> None:
         self.business_trust_proxy_headers = trust_proxy_headers
         self.business_auth_token_ttl_seconds = 43200
+        self.business_session_cookie_name = 'graphiti_business_session'
+        self.business_csrf_cookie_name = 'graphiti_business_csrf'
+        self.business_session_cookie_secure = False
+        self.business_session_cookie_samesite = 'lax'
 
 
 @pytest_asyncio.fixture
