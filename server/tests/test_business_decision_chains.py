@@ -396,3 +396,126 @@ def test_legacy_database_migration(tmp_path) -> None:
         assert chain.version == 1
     finally:
         repository.close()
+
+
+def test_legacy_payload_reload_is_compatible_and_not_eligible(tmp_path) -> None:
+    import json
+    import uuid as _uuid
+
+    database_path = tmp_path / 'legacy-payload.db'
+    repository = BusinessRepository(str(database_path))
+    try:
+        chain_id = _uuid.uuid4()
+
+        # Minimal historical payload missing later optional fields.
+        minimal_payload = {
+            'title': 'Legacy minimal chain',
+            'graph_scope': SCOPE,
+        }
+        repository._connection.execute(
+            'INSERT INTO decision_chains '
+            '(chain_id, version, graph_scope, status, payload, created_at, updated_at) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?)',
+            (
+                str(chain_id),
+                1,
+                SCOPE,
+                'draft',
+                json.dumps(minimal_payload),
+                '2020-01-01T00:00:00+00:00',
+                '2020-01-01T00:00:00+00:00',
+            ),
+        )
+
+        # Historical accepted payload missing review metadata must not bypass review gate.
+        accepted_payload = {
+            'title': 'Legacy accepted chain',
+            'graph_scope': SCOPE,
+            'status': 'accepted',
+            'reviewer': 'reviewer-1',
+            'reviewed_at': '2020-01-01T00:00:00+00:00',
+            'entity_uuids': ['entity-1'],
+            'edge_uuids': ['edge-1'],
+            'evidence': None,
+            'steps': None,
+            'entity_uuids': ['entity-1'],
+        }
+        repository._connection.execute(
+            'INSERT INTO decision_chains '
+            '(chain_id, version, graph_scope, status, payload, created_at, updated_at) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?)',
+            (
+                str(chain_id),
+                2,
+                SCOPE,
+                'accepted',
+                json.dumps(accepted_payload),
+                '2020-01-01T00:00:00+00:00',
+                '2020-01-01T00:00:00+00:00',
+            ),
+        )
+        repository._connection.commit()
+
+        v1 = get_decision_chain(repository, chain_id, 1, graph_scope=SCOPE)
+        assert v1 is not None
+        assert v1.title == 'Legacy minimal chain'
+        assert v1.status == DecisionChainStatus.DRAFT
+        assert v1.steps == []
+        assert v1.evidence == []
+        assert v1.metadata == {}
+
+        v2 = get_decision_chain(repository, chain_id, 2, graph_scope=SCOPE)
+        assert v2 is not None
+        # Review metadata incomplete => downgraded, never eligible.
+        assert v2.status == DecisionChainStatus.NEEDS_REVIEW
+        assert v2.reviewed_evidence_sha256 is None
+        assert not decision_chain_review_is_valid(v2)
+
+        latest = get_decision_chain(repository, chain_id, graph_scope=SCOPE)
+        assert latest is not None
+        assert latest.version == 2
+    finally:
+        repository.close()
+
+
+def test_immutable_history_read_and_fingerprint_stability(tmp_path) -> None:
+    repository = BusinessRepository(str(tmp_path / 'history.db'))
+    try:
+        base = create_decision_chain(repository, _chain_create(), actor='tester')
+        reviewed = accept_decision_chain(
+            repository,
+            base,
+            reviewer='reviewer-1',
+            note='ok',
+            actor='tester',
+            expected_version=base.version,
+        )
+
+        first = get_decision_chain(repository, reviewed.chain_id, reviewed.version, graph_scope=SCOPE)
+        second = get_decision_chain(repository, reviewed.chain_id, reviewed.version, graph_scope=SCOPE)
+        assert first is not None and second is not None
+        assert first.model_dump(mode='json') == second.model_dump(mode='json')
+        assert decision_chain_evidence_fingerprint(first) == decision_chain_evidence_fingerprint(second)
+
+        from graph_service.business.decision_chains import get_decision_chain_versions
+
+        versions_a = get_decision_chain_versions(repository, reviewed.chain_id, graph_scope=SCOPE)
+        versions_b = get_decision_chain_versions(repository, reviewed.chain_id, graph_scope=SCOPE)
+        assert [v.version for v in versions_a] == [v.version for v in versions_b]
+        assert [decision_chain_evidence_fingerprint(v) for v in versions_a] == [
+            decision_chain_evidence_fingerprint(v) for v in versions_b
+        ]
+
+        # Immutable trigger still prevents mutation/deletion.
+        with pytest.raises(sqlite3.Error):
+            repository._connection.execute(
+                'UPDATE decision_chains SET payload = ? WHERE chain_id = ? AND version = ?',
+                ('{}', str(reviewed.chain_id), reviewed.version),
+            )
+        with pytest.raises(sqlite3.Error):
+            repository._connection.execute(
+                'DELETE FROM decision_chains WHERE chain_id = ? AND version = ?',
+                (str(reviewed.chain_id), reviewed.version),
+            )
+    finally:
+        repository.close()

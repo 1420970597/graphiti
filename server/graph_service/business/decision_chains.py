@@ -197,14 +197,119 @@ def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
 
 
-def _parse_chain(row: sqlite3.Row) -> DecisionChain:
-    payload = json.loads(row['payload'])
+_LEGACY_CHAIN_LIST_FIELDS = (
+    'steps',
+    'step_relations',
+    'entity_uuids',
+    'edge_uuids',
+    'evidence',
+    'correction_dependencies',
+)
+_LEGACY_CHAIN_STEP_LIST_FIELDS = (
+    'entity_uuids',
+    'edge_uuids',
+    'prerequisite_step_ids',
+    'evidence',
+    'correction_dependencies',
+)
+_LEGACY_CHAIN_LIST_DEFAULT = []
+_LEGACY_CHAIN_DICT_DEFAULT = {}
+
+
+def _normalize_legacy_chain_payload(payload: dict[str, Any], row: sqlite3.Row) -> dict[str, Any]:
+    """Normalize historical payloads so missing later optional fields still load.
+
+    Historical rows may predate optional fields or carry ``null`` where the
+    current schema expects a collection.  Normalization only fills defaults or
+    clears review metadata that can no longer be trusted; it never grants
+    generation eligibility to legacy data.
+    """
+
+    if not isinstance(payload, dict):
+        payload = {}
+
     payload.setdefault('chain_id', row['chain_id'])
     payload.setdefault('version', row['version'])
     payload.setdefault('graph_scope', row['graph_scope'])
     payload.setdefault('status', row['status'])
     payload.setdefault('created_at', row['created_at'])
     payload.setdefault('updated_at', row['updated_at'])
+
+    for field in _LEGACY_CHAIN_LIST_FIELDS:
+        if payload.get(field) is None:
+            payload[field] = list(_LEGACY_CHAIN_LIST_DEFAULT)
+    if payload.get('metadata') is None:
+        payload['metadata'] = dict(_LEGACY_CHAIN_DICT_DEFAULT)
+
+    steps = payload.get('steps')
+    if isinstance(steps, list):
+        for step in steps:
+            if isinstance(step, dict):
+                for field in _LEGACY_CHAIN_STEP_LIST_FIELDS:
+                    if step.get(field) is None:
+                        step[field] = []
+
+    # Drop an extraction profile hash that lacks its version.
+    if payload.get('extraction_profile_hash') is not None and payload.get(
+        'extraction_profile_version'
+    ) is None:
+        payload['extraction_profile_hash'] = None
+
+    status = payload.get('status')
+    status_value = status.value if hasattr(status, 'value') else status
+    if isinstance(status_value, str):
+        status_value = status_value.strip().lower()
+
+    accepted_or_rejected = status_value in ('accepted', 'rejected')
+
+    reviewer = payload.get('reviewer')
+    reviewed_at = payload.get('reviewed_at')
+    reviewed_sha = payload.get('reviewed_evidence_sha256')
+
+    # Clear review-only fields for non-review statuses.
+    if not accepted_or_rejected:
+        payload['reviewed_evidence_sha256'] = None
+        if reviewed_at is not None and (reviewer is None or not str(reviewer).strip()):
+            payload['reviewed_at'] = None
+        return payload
+
+    # Accepted/rejected rows require complete, trustworthy review metadata.
+    complete = (
+        isinstance(reviewer, str)
+        and reviewer.strip()
+        and reviewed_at is not None
+        and isinstance(reviewed_sha, str)
+        and len(reviewed_sha) == 64
+    )
+    if not complete:
+        payload['status'] = 'needs_review'
+        payload['reviewer'] = None
+        payload['reviewed_at'] = None
+        payload['reviewed_evidence_sha256'] = None
+        return payload
+
+    # Verify the stored fingerprint still matches the normalized chain.  If it
+    # does not, the legacy review cannot be trusted and is downgraded.
+    check_payload = dict(payload)
+    check_payload['status'] = 'needs_review'
+    check_payload['reviewed_evidence_sha256'] = None
+    try:
+        candidate = DecisionChain.model_validate(check_payload)
+        computed = decision_chain_evidence_fingerprint(candidate)
+    except Exception:
+        computed = None
+    if computed is None or computed != reviewed_sha:
+        payload['status'] = 'needs_review'
+        payload['reviewer'] = None
+        payload['reviewed_at'] = None
+        payload['reviewed_evidence_sha256'] = None
+
+    return payload
+
+
+def _parse_chain(row: sqlite3.Row) -> DecisionChain:
+    payload = json.loads(row['payload'])
+    payload = _normalize_legacy_chain_payload(payload, row)
     return DecisionChain.model_validate(payload)
 
 
