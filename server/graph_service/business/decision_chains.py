@@ -666,7 +666,31 @@ def _decision_chain_correction_dependencies_visible(
     )
     if dependency_document_ids is None:
         return False
+    evidence_refs = [
+        *(getattr(chain, 'evidence', None) or []),
+        *(
+            reference
+            for step in (getattr(chain, 'steps', None) or [])
+            for reference in (getattr(step, 'evidence', None) or [])
+        ),
+    ]
+    if allowed_corpus_ids is not None:
+        # Restricted readers need verifiable corpus provenance. Scenario-field
+        # evidence has no corpus, but a chain with no verifiable document still
+        # cannot be authorized below.
+        for reference in evidence_refs:
+            if getattr(reference, 'kind', None) == 'scenario_field':
+                continue
+            document_id = getattr(reference, 'document_id', None)
+            if (
+                not isinstance(document_id, str)
+                or not document_id.strip()
+                or document_id != document_id.strip()
+            ):
+                return False
     visible_ids = decision_chain_visible_document_ids(chain) | dependency_document_ids
+    if allowed_corpus_ids is not None and not visible_ids:
+        return False
     for document_id in visible_ids:
         try:
             document = document_store.get(document_id)

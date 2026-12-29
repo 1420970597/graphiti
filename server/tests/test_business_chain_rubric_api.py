@@ -648,3 +648,111 @@ async def test_hidden_correction_dependency_document_hides_rubric(
     )
     assert hidden_derive.status_code == 404
     assert _rubric_state(repository) == before
+
+
+@pytest.mark.asyncio
+async def test_unverifiable_evidence_denies_restricted_rubric_access(
+    client: AsyncClient,
+    repository: BusinessRepository,
+    document_store: FakeDocumentStore,
+) -> None:
+    graph_node_ref = EvidenceRef(kind='graph_node', source_id='entity-1')
+    payload = _chain_payload(title='No document evidence')
+    payload['steps'][0]['evidence'] = [graph_node_ref]
+    payload['steps'][1]['evidence'] = [graph_node_ref]
+    payload['evidence'] = [graph_node_ref]
+    chain = _accepted_chain(
+        repository,
+        title='No document evidence',
+        steps=payload['steps'],
+        evidence=payload['evidence'],
+    )
+    initial_state = _rubric_state(repository)
+
+    _set_principal(
+        {BusinessRole.DATA_PREPARER},
+        subject='restricted-preparer',
+        corpus_ids={CORPUS_ID},
+    )
+    hidden_derive = await client.post(
+        f'/api/v1/decision-chains/{chain.chain_id}/rubrics',
+        json={'corpus_scope': []},
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert hidden_derive.status_code == 404
+    assert _rubric_state(repository) == initial_state
+
+    _set_principal({BusinessRole.DATA_ADMIN}, subject='admin-1', corpus_ids=None)
+    derived = await client.post(
+        f'/api/v1/decision-chains/{chain.chain_id}/rubrics',
+        json={'corpus_scope': []},
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert derived.status_code == 200, derived.text
+    rubric_id = derived.json()['rubric_id']
+    before = _rubric_state(repository)
+
+    _set_principal(
+        {BusinessRole.REVIEWER},
+        subject='restricted-reviewer',
+        corpus_ids={CORPUS_ID},
+    )
+    assert (
+        await client.get(f'/api/v1/chain-rubrics/{rubric_id}', params={'graph_scope': GRAPH_SCOPE})
+    ).status_code == 404
+    assert (
+        await client.get(
+            f'/api/v1/decision-chains/{chain.chain_id}/rubrics',
+            params={'graph_scope': GRAPH_SCOPE},
+        )
+    ).status_code == 404
+    assert (
+        await client.get(
+            f'/api/v1/chain-rubrics/{rubric_id}/versions',
+            params={'graph_scope': GRAPH_SCOPE},
+        )
+    ).status_code == 404
+    assert (
+        await client.post(
+            f'/api/v1/chain-rubrics/{rubric_id}/review',
+            json={'action': 'accept', 'note': 'hidden', 'expected_version': 1},
+            params={'graph_scope': GRAPH_SCOPE},
+        )
+    ).status_code == 404
+    assert _rubric_state(repository) == before
+
+    graph_edge_ref = EvidenceRef(kind='graph_edge', source_id='edge-without-document')
+    episode_ref = EvidenceRef(kind='episode', source_id='episode-without-document')
+    document_chunk_ref = EvidenceRef(
+        kind='document_chunk', source_id='chunk-without-document'
+    )
+    mixed_payload = _chain_payload(title='Mixed document provenance')
+    mixed_payload['steps'][1]['evidence'] = [
+        graph_edge_ref,
+        episode_ref,
+        document_chunk_ref,
+    ]
+    mixed_payload['evidence'] = [
+        mixed_payload['steps'][0]['evidence'][0],
+        graph_edge_ref,
+        episode_ref,
+        document_chunk_ref,
+    ]
+    mixed_chain = _accepted_chain(
+        repository,
+        title='Mixed document provenance',
+        steps=mixed_payload['steps'],
+        evidence=mixed_payload['evidence'],
+    )
+    _set_principal(
+        {BusinessRole.DATA_PREPARER},
+        subject='restricted-preparer',
+        corpus_ids={CORPUS_ID},
+    )
+    mixed_hidden_derive = await client.post(
+        f'/api/v1/decision-chains/{mixed_chain.chain_id}/rubrics',
+        json={'corpus_scope': []},
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert mixed_hidden_derive.status_code == 404
+    assert _rubric_state(repository) == before
