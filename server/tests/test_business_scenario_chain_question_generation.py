@@ -1,11 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
+import sqlite3
+from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
-
 from business_core.documents import EvidenceRef, SourceLocator
+from fastapi import HTTPException
 
+from graph_service.business.auth import BusinessPrincipal, BusinessRole
 from graph_service.business.decision_chains import (
     DecisionChainCorrectionDependency,
     DecisionChainCreate,
@@ -24,30 +30,77 @@ from graph_service.business.scenario_chain_pairs import (
     CombinationPlanCreate,
     CombinationStatus,
     create_combination_plan,
-    get_scenario_chain_pair,
 )
 from graph_service.business.scenario_chain_question_generation import (
+    QUESTION_PROMPT_TEMPLATE,
+    QuestionGenerationConflictError,
+    QuestionGenerationNotFoundError,
     QuestionGenerationStatus,
+    QuestionReviewStatus,
     generate_question_for_pair,
+    generate_question_plan_report,
     generate_questions_for_plan,
+    get_question_generation,
     get_question_generation_by_pair,
+    list_question_generations,
+    question_prompt_template_sha256,
+    review_question_generation,
+    stable_question_generation_id,
+    validate_generated_question,
 )
 
 SCOPE = 'graph-a'
 OTHER_SCOPE = 'graph-b'
+CORPUS_ID = 'corpus-a'
+DOC_ID = 'doc-1'
+VALID_QUESTION = '根据当前场景与证据，应如何确定下一步行动？'
+
+
+class FakeDocumentStore:
+    def __init__(self, documents: list[SimpleNamespace]) -> None:
+        self.documents = {document.document_id: document for document in documents}
+        self.get_calls: list[str] = []
+
+    def get(self, document_id: str) -> SimpleNamespace | None:
+        self.get_calls.append(document_id)
+        return self.documents.get(document_id)
+
+
+def _document(
+    document_id: str = DOC_ID,
+    *,
+    graph_scope: str = SCOPE,
+    corpus_id: str = CORPUS_ID,
+    ingest_status: str = 'completed',
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        document_id=document_id,
+        group_id=graph_scope,
+        corpus_id=corpus_id,
+        ingest_status=ingest_status,
+    )
+
+
+def _document_store(**kwargs) -> FakeDocumentStore:
+    return FakeDocumentStore([_document(**kwargs)])
 
 
 def _locator() -> SourceLocator:
     return SourceLocator(kind='paragraph', block_start=0, block_end=1, char_start=0, char_end=10)
 
 
-def _evidence() -> EvidenceRef:
+def _evidence(
+    *,
+    source_id: str = 'chunk-1',
+    document_id: str = DOC_ID,
+    page: int = 1,
+) -> EvidenceRef:
     return EvidenceRef(
         kind='document_chunk',
-        source_id='chunk-1',
-        document_id='doc-1',
-        page_start=1,
-        page_end=1,
+        source_id=source_id,
+        document_id=document_id,
+        page_start=page,
+        page_end=page,
         source_locators=(_locator(),),
     )
 
@@ -62,17 +115,40 @@ def _eligible_chain_create(**overrides) -> DecisionChainCreate:
             {
                 'step_id': 's1',
                 'order_index': 0,
-                'title': 'step',
-                'evidence': [_evidence()],
+                'title': 'Assess situation',
+                'description': 'Assess the current situation',
+                'step_type': 'assessment',
+                'entity_uuids': ['entity-1'],
+                'edge_uuids': ['edge-1'],
+                'evidence': [_evidence(source_id='chunk-1', page=1)],
+            },
+            {
+                'step_id': 's2',
+                'order_index': 1,
+                'title': 'Issue order',
+                'description': 'Issue the operational order',
+                'step_type': 'action',
+                'prerequisite_step_ids': ['s1'],
+                'entity_uuids': ['entity-2'],
+                'edge_uuids': ['edge-1'],
+                'evidence': [_evidence(source_id='chunk-2', page=2)],
+            },
+        ],
+        'step_relations': [
+            {
+                'source_step_id': 's1',
+                'target_step_id': 's2',
+                'relation_type': 'prerequisite',
+                'required': True,
             }
         ],
-        'entity_uuids': ['entity-1'],
+        'entity_uuids': ['entity-1', 'entity-2'],
         'edge_uuids': ['edge-1'],
-        'evidence': [_evidence()],
+        'evidence': [_evidence(source_id='chunk-1', page=1)],
         'extraction_profile_version': 1,
         'extraction_profile_hash': 'a' * 64,
     }
-    gs = values.get('graph_scope', SCOPE)
+    gs = overrides.get('graph_scope', SCOPE)
     values['correction_dependencies'] = [
         DecisionChainCorrectionDependency(
             graph_scope=gs,
@@ -81,22 +157,14 @@ def _eligible_chain_create(**overrides) -> DecisionChainCreate:
         )
     ]
     values.update(overrides)
-    if 'graph_scope' in overrides:
-        values['correction_dependencies'] = [
-            DecisionChainCorrectionDependency(
-                graph_scope=overrides['graph_scope'],
-                edge_uuid='edge-1',
-                revision=2,
-            )
-        ]
     return DecisionChainCreate.model_validate(values)
 
 
-def _make_accepted_chain(repository, graph_scope=SCOPE):
+def _make_accepted_chain(repository, graph_scope: str = SCOPE):
     base = create_decision_chain(
         repository, _eligible_chain_create(graph_scope=graph_scope), actor='tester'
     )
-    reviewed = accept_decision_chain(
+    return accept_decision_chain(
         repository,
         base,
         reviewer='reviewer-1',
@@ -104,21 +172,24 @@ def _make_accepted_chain(repository, graph_scope=SCOPE):
         actor='tester',
         expected_version=base.version,
     )
-    return reviewed
 
 
-def _publish_template(repository, graph_scope=SCOPE):
-    from graph_service.business.models import ScenarioTemplateCreate, TemplateStatus
+def _make_draft_chain(repository, graph_scope: str = SCOPE):
+    return create_decision_chain(
+        repository, _eligible_chain_create(graph_scope=graph_scope), actor='tester'
+    )
 
+
+def _publish_template(repository, graph_scope: str = SCOPE):
     template = repository.create_template(
         ScenarioTemplateCreate(
-            name='Template',
-            description='',
-            initial_situation={},
-            forces=[],
-            objectives=[],
-            constraints=[],
-            parameters={},
+            name='Mountain operations template',
+            description='Template description',
+            initial_situation={'terrain': 'mountain'},
+            forces=[{'name': 'unit-a', 'strength': 2}],
+            objectives=['Secure the pass'],
+            constraints=['Stay within supply limits'],
+            parameters={'weather': 'clear'},
         )
     )
     repository.submit_template_for_review(template.template_id, template.version, actor='tester')
@@ -131,40 +202,498 @@ def _publish_template(repository, graph_scope=SCOPE):
     return template
 
 
-def _make_snapshot(repository, graph_scope=SCOPE) -> ScenarioSnapshot:
-    from graph_service.business.models import ScenarioInstanceCreate
-
+def _make_snapshot(repository, graph_scope: str = SCOPE) -> ScenarioSnapshot:
     template = _publish_template(repository, graph_scope=graph_scope)
     request = ScenarioInstanceCreate(
         template_id=template.template_id,
         template_version=template.version,
         graph_scope=graph_scope,
-        input_parameters={},
+        input_parameters={'weather': 'storm'},
         overrides={},
     )
     instance = repository.create_instance(request)
     return instance.snapshot
 
 
-def test_one_question_per_eligible_pair(tmp_path) -> None:
+def _plan(
+    repository,
+    chains,
+    snapshots,
+    *,
+    graph_scope: str = SCOPE,
+    budget: int | None = None,
+    principal: BusinessPrincipal | None = None,
+    document_store=None,
+):
+    request = CombinationPlanCreate(
+        graph_scope=graph_scope,
+        chains=[{'chain_id': chain.chain_id, 'version': chain.version} for chain in chains],
+        scenarios=[
+            {
+                'scenario_id': snapshot.scenario_id,
+                'snapshot_version': snapshot.snapshot_version,
+            }
+            for snapshot in snapshots
+        ],
+        budget=budget,
+    )
+    return create_combination_plan(
+        repository,
+        request,
+        actor='tester',
+        principal=principal,
+        document_store=document_store,
+    )
+
+
+def _principal(
+    *,
+    subject: str = 'broad',
+    roles: set[BusinessRole] | None = None,
+    graph_scopes: set[str] | None = None,
+    corpus_ids: set[str] | None = None,
+) -> BusinessPrincipal:
+    return BusinessPrincipal(
+        subject=subject,
+        roles=roles or {BusinessRole.REVIEWER},
+        graph_scopes={SCOPE} if graph_scopes is None else graph_scopes,
+        corpus_ids={CORPUS_ID} if corpus_ids is None else corpus_ids,
+    )
+
+
+def test_prompt_provenance_snapshots_and_validation_metadata(tmp_path) -> None:
     repository = BusinessRepository(str(tmp_path / 'business.db'))
     try:
         chain = _make_accepted_chain(repository)
         snapshot = _make_snapshot(repository)
-        request = CombinationPlanCreate(
-            graph_scope=SCOPE,
-            chains=[{'chain_id': chain.chain_id, 'version': chain.version}],
-            scenarios=[
-                {'scenario_id': snapshot.scenario_id, 'snapshot_version': snapshot.snapshot_version}
-            ],
-        )
-        plan = create_combination_plan(repository, request, actor='tester')
+        plan = _plan(repository, [chain], [snapshot])
         pair = plan.entries[0]
+        prompts: list[str] = []
 
         async def llm_call(prompt: str) -> str:
-            return 'What is the operational requirement for this scenario?'
+            prompts.append(prompt)
+            return VALID_QUESTION
 
-        results = asyncio.run(
+        result = asyncio.run(
+            generate_question_for_pair(
+                repository,
+                pair,
+                graph_scope=SCOPE,
+                document_store=_document_store(),
+                llm_call=llm_call,
+                model_id='test-model',
+                provider_base_url='https://llm.example/v1',
+                provider_config_fingerprint='f' * 64,
+                generation_parameters={'temperature': 0.2},
+                actor='tester',
+            )
+        )
+        assert result.status is QuestionGenerationStatus.SUCCEEDED
+        assert result.question == VALID_QUESTION
+        assert result.original_question == VALID_QUESTION
+        assert result.review_status is QuestionReviewStatus.NEEDS_REVIEW
+        assert result.export_eligible is False
+        assert result.validated is True
+        assert result.validation_errors == []
+        assert result.model_id == 'test-model'
+        assert result.provider_base_url == 'https://llm.example/v1'
+        assert result.provider_config_fingerprint == 'f' * 64
+        assert result.generation_parameters == {'temperature': 0.2}
+        assert result.prompt_template_id == 'chain-scenario-question'
+        assert result.prompt_template_version == 'v1'
+        assert result.prompt_template_sha256 == question_prompt_template_sha256()
+        assert result.prompt_template_snapshot == QUESTION_PROMPT_TEMPLATE
+        assert result.prompt_sha256 == hashlib.sha256(prompts[0].encode()).hexdigest()
+        assert result.generation_id == stable_question_generation_id(
+            graph_scope=SCOPE,
+            plan_id=plan.plan_id,
+            pair_id=pair.pair_id,
+            chain_id=chain.chain_id,
+            chain_version=chain.version,
+            chain_evidence_fingerprint=pair.chain_evidence_fingerprint,
+            scenario_id=snapshot.scenario_id,
+            scenario_snapshot_version=snapshot.snapshot_version,
+            scenario_content_hash=pair.scenario_content_hash,
+        )
+
+        prompt = prompts[0]
+        assert 'Assess situation' in prompt
+        assert 'Issue order' in prompt
+        assert 'prerequisite' in prompt
+        assert 's1' in prompt
+        assert 'chunk-1' in prompt
+        assert 'chunk-2' in prompt
+        assert 'Secure the pass' in prompt
+        assert 'storm' in prompt
+
+        assert result.chain_snapshot is not None
+        assert len(result.chain_snapshot['steps']) == 2
+        assert result.chain_snapshot['steps'][1]['prerequisite_step_ids'] == ['s1']
+        assert result.chain_snapshot['steps'][1]['evidence'][0]['source_id'] == 'chunk-2'
+        assert result.chain_snapshot['step_relations'][0]['relation_type'] == 'prerequisite'
+        assert result.chain_snapshot_sha256 is not None
+        assert len(result.chain_snapshot_sha256) == 64
+        assert result.scenario_snapshot is not None
+        assert result.scenario_snapshot['template_version'] == snapshot.template_version
+        assert result.scenario_snapshot['data']['initial_situation'] == {'terrain': 'mountain'}
+        assert result.scenario_snapshot['template']['name'] == 'Mountain operations template'
+        assert result.scenario_snapshot_sha256 is not None
+        assert result.scenario_template_id == snapshot.template_id
+        assert result.scenario_template_version == snapshot.template_version
+        assert result.scenario_template_sha256 == result.template_snapshot_sha256
+        assert result.template_snapshot is not None
+        assert result.template_snapshot['name'] == 'Mountain operations template'
+        assert result.template_snapshot_sha256 is not None
+        assert 'step:s1' in result.coverage_units
+        assert 'step:s2' in result.coverage_units
+        assert {item['source_id'] for item in result.evidence} == {'chunk-1', 'chunk-2'}
+
+        reloaded = get_question_generation(repository, result.generation_id, graph_scope=SCOPE)
+        assert reloaded is not None
+        assert reloaded.chain_snapshot == result.chain_snapshot
+        assert reloaded.review_status is QuestionReviewStatus.NEEDS_REVIEW
+        assert reloaded.export_eligible is False
+    finally:
+        repository.close()
+
+
+def test_idempotent_retry_and_concurrent_calls(tmp_path) -> None:
+    repository = BusinessRepository(str(tmp_path / 'business.db'))
+    try:
+        chain = _make_accepted_chain(repository)
+        snap1 = _make_snapshot(repository)
+        snap2 = _make_snapshot(repository)
+        plan = _plan(repository, [chain], [snap1, snap2])
+        pair1, pair2 = plan.entries
+        calls = {'n': 0}
+
+        async def llm_call(prompt: str) -> str:
+            calls['n'] += 1
+            return VALID_QUESTION
+
+        first = asyncio.run(
+            generate_question_for_pair(
+                repository,
+                pair1,
+                graph_scope=SCOPE,
+                llm_call=llm_call,
+                model_id='test-model',
+                actor='tester',
+            )
+        )
+        second = asyncio.run(
+            generate_question_for_pair(
+                repository,
+                pair1,
+                graph_scope=SCOPE,
+                llm_call=llm_call,
+                model_id='test-model',
+                actor='tester',
+            )
+        )
+        assert first.status is QuestionGenerationStatus.SUCCEEDED
+        assert second.status is QuestionGenerationStatus.SUCCEEDED
+        assert first.generation_id == second.generation_id
+        assert calls['n'] == 1
+
+        async_calls = {'n': 0}
+
+        async def concurrent_llm(prompt: str) -> str:
+            async_calls['n'] += 1
+            await asyncio.sleep(0.05)
+            return '如何在不超出补给限制的前提下完成下一步行动？'
+
+        async def run_concurrent():
+            return await asyncio.gather(
+                generate_question_for_pair(
+                    repository,
+                    pair2,
+                    graph_scope=SCOPE,
+                    llm_call=concurrent_llm,
+                    model_id='test-model',
+                    actor='tester',
+                ),
+                generate_question_for_pair(
+                    repository,
+                    pair2,
+                    graph_scope=SCOPE,
+                    llm_call=concurrent_llm,
+                    model_id='test-model',
+                    actor='tester',
+                ),
+            )
+
+        results = asyncio.run(run_concurrent())
+        assert async_calls['n'] == 1
+        assert all(result.status is QuestionGenerationStatus.SUCCEEDED for result in results)
+        assert results[0].generation_id == results[1].generation_id
+        rows = repository._connection.execute(
+            'SELECT COUNT(*) FROM chain_scenario_question_generations '
+            'WHERE plan_id = ? AND pair_id = ?',
+            (str(plan.plan_id), str(pair2.pair_id)),
+        ).fetchone()[0]
+        assert rows == 1
+
+        # A transient provider failure can be retried idempotently, while a
+        # forced regeneration keeps the original question and bumps revision.
+        async def failing_llm(prompt: str) -> str:
+            raise RuntimeError('provider down')
+
+        failed = asyncio.run(
+            generate_question_for_pair(
+                repository,
+                pair1,
+                graph_scope=SCOPE,
+                llm_call=failing_llm,
+                model_id='test-model',
+                actor='tester',
+                force=True,
+            )
+        )
+        assert failed.status is QuestionGenerationStatus.FAILED
+        retry_calls = {'n': 0}
+
+        async def retry_llm(prompt: str) -> str:
+            retry_calls['n'] += 1
+            return '应采取哪些措施以维持既定目标？'
+
+        retried = asyncio.run(
+            generate_question_for_pair(
+                repository,
+                pair1,
+                graph_scope=SCOPE,
+                llm_call=retry_llm,
+                model_id='test-model',
+                actor='tester',
+            )
+        )
+        assert retried.status is QuestionGenerationStatus.SUCCEEDED
+        assert retried.question == '应采取哪些措施以维持既定目标？'
+        assert retried.original_question == VALID_QUESTION
+        assert retried.generation_id == first.generation_id
+        assert retry_calls['n'] == 1
+    finally:
+        repository.close()
+
+
+def test_scope_and_corpus_visibility_enforced_on_reads_and_generation(tmp_path) -> None:
+    repository = BusinessRepository(str(tmp_path / 'business.db'))
+    try:
+        doc_store = _document_store()
+        chain = _make_accepted_chain(repository)
+        snapshot = _make_snapshot(repository)
+        broad = _principal(subject='broad', corpus_ids={CORPUS_ID})
+        narrow = _principal(subject='narrow', corpus_ids=set())
+        other_scope = _principal(
+            subject='other', graph_scopes={OTHER_SCOPE}, corpus_ids={CORPUS_ID}
+        )
+        plan = _plan(repository, [chain], [snapshot], principal=broad, document_store=doc_store)
+        pair = plan.entries[0]
+        assert pair.status is CombinationStatus.ELIGIBLE
+
+        calls = {'n': 0}
+
+        async def llm_call(prompt: str) -> str:
+            calls['n'] += 1
+            return VALID_QUESTION
+
+        with pytest.raises(QuestionGenerationNotFoundError):
+            asyncio.run(
+                generate_question_for_pair(
+                    repository,
+                    pair,
+                    graph_scope=SCOPE,
+                    principal=narrow,
+                    document_store=doc_store,
+                    llm_call=llm_call,
+                    model_id='test-model',
+                    actor='narrow',
+                )
+            )
+        assert calls['n'] == 0
+        assert (
+            repository._connection.execute(
+                'SELECT COUNT(*) FROM chain_scenario_question_generations'
+            ).fetchone()[0]
+            == 0
+        )
+        with pytest.raises(HTTPException) as scope_error:
+            asyncio.run(
+                generate_question_for_pair(
+                    repository,
+                    pair,
+                    graph_scope=SCOPE,
+                    principal=other_scope,
+                    document_store=doc_store,
+                    llm_call=llm_call,
+                    model_id='test-model',
+                    actor='other',
+                )
+            )
+        assert scope_error.value.status_code == 403
+
+        result = asyncio.run(
+            generate_question_for_pair(
+                repository,
+                pair,
+                graph_scope=SCOPE,
+                principal=broad,
+                document_store=doc_store,
+                llm_call=llm_call,
+                model_id='test-model',
+                actor='broad',
+            )
+        )
+        assert result.status is QuestionGenerationStatus.SUCCEEDED
+        assert calls['n'] == 1
+
+        assert (
+            get_question_generation(
+                repository,
+                result.generation_id,
+                graph_scope=SCOPE,
+                principal=narrow,
+                document_store=doc_store,
+            )
+            is None
+        )
+        assert (
+            get_question_generation_by_pair(
+                repository,
+                pair.pair_id,
+                plan_id=plan.plan_id,
+                graph_scope=SCOPE,
+                principal=narrow,
+                document_store=doc_store,
+            )
+            is None
+        )
+        assert (
+            list_question_generations(
+                repository,
+                graph_scope=SCOPE,
+                principal=narrow,
+                document_store=doc_store,
+            )
+            == []
+        )
+        # Omitting graph_scope derives the principal's allowed scopes instead
+        # of returning every scope in the ledger.
+        assert (
+            list_question_generations(
+                repository,
+                principal=narrow,
+                document_store=doc_store,
+            )
+            == []
+        )
+        assert (
+            get_question_generation(
+                repository,
+                result.generation_id,
+                graph_scope=SCOPE,
+                principal=broad,
+                document_store=doc_store,
+            )
+            is not None
+        )
+        assert (
+            len(
+                list_question_generations(
+                    repository,
+                    graph_scope=SCOPE,
+                    principal=broad,
+                    document_store=doc_store,
+                )
+            )
+            == 1
+        )
+
+        # The cached succeeded result must not be returned once corpus access
+        # is revoked, and generation must not call the provider again.
+        with pytest.raises(QuestionGenerationNotFoundError):
+            asyncio.run(
+                generate_question_for_pair(
+                    repository,
+                    pair,
+                    graph_scope=SCOPE,
+                    principal=narrow,
+                    document_store=doc_store,
+                    llm_call=llm_call,
+                    model_id='test-model',
+                    actor='narrow',
+                )
+            )
+        assert calls['n'] == 1
+    finally:
+        repository.close()
+
+
+def test_plan_report_reports_ineligible_and_budget_truncated_pairs(tmp_path) -> None:
+    repository = BusinessRepository(str(tmp_path / 'business.db'))
+    try:
+        chain_ok = _make_accepted_chain(repository)
+        chain_bad = _make_draft_chain(repository)
+        snap1 = _make_snapshot(repository)
+        snap2 = _make_snapshot(repository)
+        plan = _plan(repository, [chain_ok, chain_bad], [snap1, snap2], budget=1)
+        assert plan.total_combinations == 4
+        assert plan.schedulable_count == 1
+        statuses = [entry.status for entry in plan.entries]
+        assert statuses.count(CombinationStatus.ELIGIBLE) == 1
+        assert statuses.count(CombinationStatus.INELIGIBLE) == 2
+        assert statuses.count(CombinationStatus.BUDGET_TRUNCATED) == 1
+
+        calls = {'n': 0}
+
+        async def llm_call(prompt: str) -> str:
+            calls['n'] += 1
+            return VALID_QUESTION
+
+        report = asyncio.run(
+            generate_question_plan_report(
+                repository,
+                plan.plan_id,
+                graph_scope=SCOPE,
+                llm_call=llm_call,
+                model_id='test-model',
+                actor='tester',
+            )
+        )
+        assert calls['n'] == 1
+        assert report.total_combinations == 4
+        assert report.schedulable_count == 1
+        assert report.eligible_count == 1
+        assert report.succeeded_count == 1
+        assert report.failed_count == 3
+        assert report.ineligible_count == 2
+        assert report.budget_truncated_count == 1
+        assert report.coverage_exhaustive is False
+        assert report.non_exhaustive is True
+        assert len(report.results) == 4
+        assert len(report.pair_outcomes) == 4
+        assert len(report.failed_pair_ids) == 3
+        assert len(report.uncovered_pair_ids) == 3
+        assert report.failure_reasons
+        assert any('not accepted for generation' in reason for reason in report.failure_reasons)
+        assert any('budget' in reason for reason in report.failure_reasons)
+        failed = [
+            result for result in report.results if result.status is QuestionGenerationStatus.FAILED
+        ]
+        assert len(failed) == 3
+        for result in failed:
+            assert result.question is None
+            assert result.reason
+            assert result.review_status is QuestionReviewStatus.NOT_GENERATABLE
+            assert result.export_eligible is False
+        outcomes_by_pair = {outcome.pair_id: outcome for outcome in report.pair_outcomes}
+        for entry in plan.entries:
+            outcome = outcomes_by_pair[entry.pair_id]
+            assert outcome.combination_status is entry.status
+            if entry.status is not CombinationStatus.ELIGIBLE:
+                assert outcome.reason
+
+        listed = asyncio.run(
             generate_questions_for_plan(
                 repository,
                 plan.plan_id,
@@ -174,195 +703,505 @@ def test_one_question_per_eligible_pair(tmp_path) -> None:
                 actor='tester',
             )
         )
-        assert len(results) == 1
-        assert results[0].status == QuestionGenerationStatus.SUCCEEDED
-        assert results[0].question == 'What is the operational requirement for this scenario?'
-        assert results[0].pair_id == pair.pair_id
-    finally:
-        repository.close()
-
-
-def test_idempotency_retry(tmp_path) -> None:
-    repository = BusinessRepository(str(tmp_path / 'business.db'))
-    try:
-        chain = _make_accepted_chain(repository)
-        snapshot = _make_snapshot(repository)
-        request = CombinationPlanCreate(
-            graph_scope=SCOPE,
-            chains=[{'chain_id': chain.chain_id, 'version': chain.version}],
-            scenarios=[
-                {'scenario_id': snapshot.scenario_id, 'snapshot_version': snapshot.snapshot_version}
-            ],
-        )
-        plan = create_combination_plan(repository, request, actor='tester')
-        pair = plan.entries[0]
-
-        calls = {'n': 0}
-
-        async def llm_call(prompt: str) -> str:
-            calls['n'] += 1
-            return 'Q'
-
-        r1 = asyncio.run(
-            generate_question_for_pair(
-                repository, pair, graph_scope=SCOPE, llm_call=llm_call, model_id='m', actor='tester'
-            )
-        )
-        r2 = asyncio.run(
-            generate_question_for_pair(
-                repository, pair, graph_scope=SCOPE, llm_call=llm_call, model_id='m', actor='tester'
-            )
-        )
-        assert r1.status == QuestionGenerationStatus.SUCCEEDED
-        assert r2.status == QuestionGenerationStatus.SUCCEEDED
-        # idempotent: only one LLM call
+        assert len(listed) == 4
         assert calls['n'] == 1
-        assert get_question_generation_by_pair(repository, pair.pair_id, graph_scope=SCOPE) is not None
     finally:
         repository.close()
 
 
-def test_no_evidence_rejected(tmp_path) -> None:
-    repository = BusinessRepository(str(tmp_path / 'business.db'))
-    try:
-        # draft chain (no accepted review) -> ineligible
-        base = create_decision_chain(repository, _eligible_chain_create(), actor='tester')
-        # strip evidence by creating version with no evidence? Instead use a chain with empty evidence
-        from graph_service.business.decision_chains import DecisionChainCreate
-
-        empty = _eligible_chain_create()
-        empty.evidence = []
-        empty.steps[0].evidence = []
-        chain = create_decision_chain(repository, empty, actor='tester')
-        snapshot = _make_snapshot(repository)
-        request = CombinationPlanCreate(
-            graph_scope=SCOPE,
-            chains=[{'chain_id': chain.chain_id, 'version': chain.version}],
-            scenarios=[
-                {'scenario_id': snapshot.scenario_id, 'snapshot_version': snapshot.snapshot_version}
-            ],
-        )
-        plan = create_combination_plan(repository, request, actor='tester')
-        pair = plan.entries[0]
-        assert pair.status == CombinationStatus.INELIGIBLE
-
-        async def llm_call(prompt: str) -> str:
-            return 'Q'
-
-        result = asyncio.run(
-            generate_question_for_pair(
-                repository, pair, graph_scope=SCOPE, llm_call=llm_call, model_id='m', actor='tester'
-            )
-        )
-        assert result.status == QuestionGenerationStatus.FAILED
-    finally:
-        repository.close()
-
-
-def test_scope_denial(tmp_path) -> None:
+def test_generated_question_validation_rejects_invalid_and_duplicate(tmp_path) -> None:
     repository = BusinessRepository(str(tmp_path / 'business.db'))
     try:
         chain = _make_accepted_chain(repository)
-        snapshot = _make_snapshot(repository)
-        request = CombinationPlanCreate(
-            graph_scope=SCOPE,
-            chains=[{'chain_id': chain.chain_id, 'version': chain.version}],
-            scenarios=[
-                {'scenario_id': snapshot.scenario_id, 'snapshot_version': snapshot.snapshot_version}
-            ],
+        snap1 = _make_snapshot(repository)
+        snap2 = _make_snapshot(repository)
+        plan = _plan(repository, [chain], [snap1, snap2])
+        pair1, pair2 = plan.entries
+        responses = iter(
+            [
+                '答案：这是分析过程',
+                VALID_QUESTION,
+            ]
         )
-        plan = create_combination_plan(repository, request, actor='tester')
+
+        async def llm_call(prompt: str) -> str:
+            return next(responses)
+
+        invalid = asyncio.run(
+            generate_question_for_pair(
+                repository,
+                pair1,
+                graph_scope=SCOPE,
+                llm_call=llm_call,
+                model_id='test-model',
+                actor='tester',
+            )
+        )
+        assert invalid.status is QuestionGenerationStatus.FAILED
+        assert invalid.question is None
+        assert invalid.validated is False
+        assert invalid.validation_errors
+        assert invalid.review_status is QuestionReviewStatus.NOT_GENERATABLE
+        assert invalid.export_eligible is False
+        assert invalid.reason is not None
+        assert 'generated question validation failed' in invalid.reason
+
+        succeeded = asyncio.run(
+            generate_question_for_pair(
+                repository,
+                pair1,
+                graph_scope=SCOPE,
+                llm_call=llm_call,
+                model_id='test-model',
+                actor='tester',
+            )
+        )
+        assert succeeded.status is QuestionGenerationStatus.SUCCEEDED
+        assert succeeded.question == VALID_QUESTION
+
+        async def duplicate_llm(prompt: str) -> str:
+            return VALID_QUESTION
+
+        duplicate = asyncio.run(
+            generate_question_for_pair(
+                repository,
+                pair2,
+                graph_scope=SCOPE,
+                llm_call=duplicate_llm,
+                model_id='test-model',
+                actor='tester',
+            )
+        )
+        assert duplicate.status is QuestionGenerationStatus.FAILED
+        assert any('duplicate' in error for error in duplicate.validation_errors)
+        assert duplicate.review_status is QuestionReviewStatus.NOT_GENERATABLE
+        assert duplicate.export_eligible is False
+
+        assert validate_generated_question(VALID_QUESTION) == []
+        assert validate_generated_question('') == ['question must not be empty']
+        assert any(
+            'phrased as a question' in error
+            for error in validate_generated_question('不是问题的陈述。')
+        )
+    finally:
+        repository.close()
+
+
+def test_review_gating_edit_and_export_eligibility(tmp_path) -> None:
+    repository = BusinessRepository(str(tmp_path / 'business.db'))
+    try:
+        doc_store = _document_store()
+        broad = _principal(subject='broad', corpus_ids={CORPUS_ID})
+        chain = _make_accepted_chain(repository)
+        snapshot = _make_snapshot(repository)
+        plan = _plan(repository, [chain], [snapshot], principal=broad, document_store=doc_store)
         pair = plan.entries[0]
 
         async def llm_call(prompt: str) -> str:
-            return 'Q'
+            return VALID_QUESTION
 
-        # Request under a different scope should fail validation
-        result = asyncio.run(
+        generated = asyncio.run(
             generate_question_for_pair(
                 repository,
                 pair,
-                graph_scope=OTHER_SCOPE,
+                graph_scope=SCOPE,
+                principal=broad,
+                document_store=doc_store,
                 llm_call=llm_call,
-                model_id='m',
-                actor='tester',
+                model_id='test-model',
+                actor='broad',
             )
         )
-        assert result.status == QuestionGenerationStatus.FAILED
+        assert generated.status is QuestionGenerationStatus.SUCCEEDED
+        assert generated.export_eligible is False
+
+        approved = review_question_generation(
+            repository,
+            generated.generation_id,
+            decision='approved',
+            actor='reviewer-1',
+            reason='looks good',
+            expected_revision=generated.revision,
+            graph_scope=SCOPE,
+            principal=broad,
+            document_store=doc_store,
+        )
+        assert approved.review_status is QuestionReviewStatus.APPROVED
+        assert approved.export_eligible is True
+        assert approved.reviewed_by == 'reviewer-1'
+        assert approved.reviewed_at is not None
+        assert len(approved.review_history) == 1
+
+        with pytest.raises(QuestionGenerationConflictError):
+            review_question_generation(
+                repository,
+                generated.generation_id,
+                decision='approved',
+                actor='reviewer-1',
+                expected_revision=generated.revision,
+                graph_scope=SCOPE,
+                principal=broad,
+                document_store=doc_store,
+            )
+
+        edited_question = '如何在该山地场景和补给限制下完成既定目标？'
+        edited = review_question_generation(
+            repository,
+            generated.generation_id,
+            decision='approved',
+            actor='reviewer-2',
+            question=edited_question,
+            reason='clarified wording',
+            expected_revision=approved.revision,
+            graph_scope=SCOPE,
+            principal=broad,
+            document_store=doc_store,
+        )
+        assert edited.question == edited_question
+        assert edited.original_question == VALID_QUESTION
+        assert edited.review_status is QuestionReviewStatus.APPROVED
+        assert edited.export_eligible is True
+        assert edited.revision == approved.revision + 1
+        assert edited.review_history[-1].previous_question == VALID_QUESTION
+        assert edited.review_history[-1].new_question == edited_question
+
+        rejected = review_question_generation(
+            repository,
+            generated.generation_id,
+            decision='rejected',
+            actor='reviewer-2',
+            reason='evidence does not support wording',
+            expected_revision=edited.revision,
+            graph_scope=SCOPE,
+            principal=broad,
+            document_store=doc_store,
+        )
+        assert rejected.review_status is QuestionReviewStatus.REJECTED
+        assert rejected.export_eligible is False
+        assert rejected.review_reason == 'evidence does not support wording'
+
+        with pytest.raises(ValueError, match='reason'):
+            review_question_generation(
+                repository,
+                generated.generation_id,
+                decision='rejected',
+                actor='reviewer-2',
+                expected_revision=rejected.revision,
+                graph_scope=SCOPE,
+                principal=broad,
+                document_store=doc_store,
+            )
     finally:
         repository.close()
 
 
-def test_snapshot_drift(tmp_path) -> None:
+def test_review_rejects_failed_generation(tmp_path) -> None:
     repository = BusinessRepository(str(tmp_path / 'business.db'))
+    try:
+        chain = _make_draft_chain(repository)
+        snapshot = _make_snapshot(repository)
+        plan = _plan(repository, [chain], [snapshot])
+        pair = plan.entries[0]
+
+        async def llm_call(prompt: str) -> str:
+            return VALID_QUESTION
+
+        failed = asyncio.run(
+            generate_question_for_pair(
+                repository,
+                pair,
+                graph_scope=SCOPE,
+                llm_call=llm_call,
+                model_id='test-model',
+                actor='tester',
+            )
+        )
+        assert failed.status is QuestionGenerationStatus.FAILED
+        with pytest.raises(QuestionGenerationConflictError):
+            review_question_generation(
+                repository,
+                failed.generation_id,
+                decision='approved',
+                actor='reviewer-1',
+                graph_scope=SCOPE,
+            )
+    finally:
+        repository.close()
+
+
+def test_stale_pair_only_generation_schema_migrates_to_composite_key(tmp_path) -> None:
+    database_path = str(tmp_path / 'business.db')
+    repository = BusinessRepository(database_path)
     try:
         chain = _make_accepted_chain(repository)
         snapshot = _make_snapshot(repository)
-        request = CombinationPlanCreate(
-            graph_scope=SCOPE,
-            chains=[{'chain_id': chain.chain_id, 'version': chain.version}],
-            scenarios=[
-                {'scenario_id': snapshot.scenario_id, 'snapshot_version': snapshot.snapshot_version}
-            ],
-        )
-        plan = create_combination_plan(repository, request, actor='tester')
+        plan = _plan(repository, [chain], [snapshot])
         pair = plan.entries[0]
-
-        # mutate scenario snapshot by creating a new instance version? Instead, corrupt pair's hash by tampering not possible (immutable). 
-        # Test passes a mismatched scenario via direct pair copy with wrong hash.
-        from graph_service.business.scenario_chain_pairs import ScenarioChainPair
-
-        drifted = pair.model_copy(update={'scenario_content_hash': 'b' * 64})
-
-        async def llm_call(prompt: str) -> str:
-            return 'Q'
-
-        result = asyncio.run(
-            generate_question_for_pair(
-                repository, drifted, graph_scope=SCOPE, llm_call=llm_call, model_id='m', actor='tester'
-            )
-        )
-        assert result.status == QuestionGenerationStatus.FAILED
     finally:
         repository.close()
 
-
-def test_mixed_pair_outcomes(tmp_path) -> None:
-    repository = BusinessRepository(str(tmp_path / 'business.db'))
+    old_payload = {
+        'generation_id': str(uuid4()),
+        'pair_id': str(pair.pair_id),
+        'plan_id': str(plan.plan_id),
+        'graph_scope': SCOPE,
+        'chain_id': str(pair.chain_id),
+        'chain_version': pair.chain_version,
+        'chain_evidence_fingerprint': pair.chain_evidence_fingerprint,
+        'scenario_id': str(pair.scenario_id),
+        'scenario_snapshot_version': pair.scenario_snapshot_version,
+        'scenario_content_hash': pair.scenario_content_hash,
+        'status': 'failed',
+        'reason': 'legacy failed row',
+        'created_at': pair.created_at.isoformat(),
+        'updated_at': pair.created_at.isoformat(),
+    }
+    connection = sqlite3.connect(database_path)
     try:
-        chain_ok = _make_accepted_chain(repository)
-        # ineligible chain
-        chain_bad = create_decision_chain(repository, _eligible_chain_create(), actor='tester')
-        snap1 = _make_snapshot(repository)
-        snap2 = _make_snapshot(repository)
-        request = CombinationPlanCreate(
-            graph_scope=SCOPE,
-            chains=[
-                {'chain_id': chain_ok.chain_id, 'version': chain_ok.version},
-                {'chain_id': chain_bad.chain_id, 'version': chain_bad.version},
-            ],
-            scenarios=[
-                {'scenario_id': snap1.scenario_id, 'snapshot_version': snap1.snapshot_version},
-                {'scenario_id': snap2.scenario_id, 'snapshot_version': snap2.snapshot_version},
-            ],
-        )
-        plan = create_combination_plan(repository, request, actor='tester')
-
-        async def llm_call(prompt: str) -> str:
-            return 'Q'
-
-        results = asyncio.run(
-            generate_questions_for_plan(
-                repository,
-                plan.plan_id,
-                graph_scope=SCOPE,
-                llm_call=llm_call,
-                model_id='m',
-                actor='tester',
+        connection.execute('DROP TABLE chain_scenario_question_generations')
+        connection.execute(
+            """
+            CREATE TABLE chain_scenario_question_generations (
+                generation_id TEXT NOT NULL PRIMARY KEY,
+                pair_id TEXT NOT NULL,
+                plan_id TEXT NOT NULL,
+                graph_scope TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (pair_id) REFERENCES scenario_chain_pairs (pair_id)
             )
+            """
         )
-        # only eligible pairs generated (2 from the accepted chain)
-        assert len(results) == 2
-        assert all(r.status == QuestionGenerationStatus.SUCCEEDED for r in results)
+        connection.execute('PRAGMA foreign_keys = OFF')
+        connection.execute(
+            'INSERT INTO chain_scenario_question_generations '
+            '(generation_id, pair_id, plan_id, graph_scope, payload, status, created_at, updated_at) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+            (
+                old_payload['generation_id'],
+                old_payload['pair_id'],
+                old_payload['plan_id'],
+                old_payload['graph_scope'],
+                json.dumps(old_payload),
+                old_payload['status'],
+                old_payload['created_at'],
+                old_payload['updated_at'],
+            ),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    migrated = BusinessRepository(database_path)
+    try:
+        fk_rows = [
+            row
+            for row in migrated._connection.execute(
+                'PRAGMA foreign_key_list(chain_scenario_question_generations)'
+            ).fetchall()
+            if row['table'] == 'scenario_chain_pairs'
+        ]
+        fk_rows.sort(key=lambda row: row['seq'])
+        assert [row['from'] for row in fk_rows] == ['plan_id', 'pair_id']
+        assert [row['to'] for row in fk_rows] == ['plan_id', 'pair_id']
+        unique_indexes = []
+        for index_row in migrated._connection.execute(
+            'PRAGMA index_list(chain_scenario_question_generations)'
+        ).fetchall():
+            if not index_row['unique']:
+                continue
+            index_name = index_row['name']
+            unique_indexes.append(
+                [
+                    column['name']
+                    for column in sorted(
+                        migrated._connection.execute(
+                            f'PRAGMA index_info({index_name!r})'
+                        ).fetchall(),
+                        key=lambda column: column['seqno'],
+                    )
+                ]
+            )
+        assert ['plan_id', 'pair_id'] in unique_indexes
+        row = migrated._connection.execute(
+            'SELECT generation_id, review_status FROM chain_scenario_question_generations'
+        ).fetchone()
+        assert row['generation_id'] == old_payload['generation_id']
+        assert row['review_status'] == 'needs_review'
+        with pytest.raises(sqlite3.IntegrityError):
+            migrated._connection.execute(
+                'INSERT INTO chain_scenario_question_generations '
+                '(generation_id, plan_id, pair_id, graph_scope, payload, status, review_status, '
+                'created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                (
+                    str(uuid4()),
+                    str(pair.plan_id),
+                    str(pair.pair_id),
+                    SCOPE,
+                    json.dumps(old_payload),
+                    'failed',
+                    'needs_review',
+                    pair.created_at.isoformat(),
+                    pair.created_at.isoformat(),
+                ),
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            migrated._connection.execute(
+                'INSERT INTO chain_scenario_question_generations '
+                '(generation_id, plan_id, pair_id, graph_scope, payload, status, review_status, '
+                'created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                (
+                    str(uuid4()),
+                    str(pair.plan_id),
+                    str(uuid4()),
+                    SCOPE,
+                    json.dumps(old_payload),
+                    'failed',
+                    'needs_review',
+                    pair.created_at.isoformat(),
+                    pair.created_at.isoformat(),
+                ),
+            )
+    finally:
+        migrated.close()
+
+
+def test_legacy_pair_and_generation_tables_migrate_together(tmp_path) -> None:
+    database_path = str(tmp_path / 'business.db')
+    repository = BusinessRepository(database_path)
+    try:
+        chain = _make_accepted_chain(repository)
+        snapshot = _make_snapshot(repository)
+        plan = _plan(repository, [chain], [snapshot])
+        pair = plan.entries[0]
     finally:
         repository.close()
+
+    legacy_generation_id = str(uuid4())
+    legacy_payload = {
+        'generation_id': legacy_generation_id,
+        'pair_id': str(pair.pair_id),
+        'plan_id': str(plan.plan_id),
+        'graph_scope': SCOPE,
+        'chain_id': str(pair.chain_id),
+        'chain_version': pair.chain_version,
+        'chain_evidence_fingerprint': pair.chain_evidence_fingerprint,
+        'scenario_id': str(pair.scenario_id),
+        'scenario_snapshot_version': pair.scenario_snapshot_version,
+        'scenario_content_hash': pair.scenario_content_hash,
+        'status': 'failed',
+        'reason': 'legacy failed row',
+        'created_at': pair.created_at.isoformat(),
+        'updated_at': pair.created_at.isoformat(),
+    }
+    connection = sqlite3.connect(database_path)
+    try:
+        connection.execute('PRAGMA foreign_keys = OFF')
+        for trigger in (
+            'immutable_scenario_chain_pairs_update',
+            'immutable_scenario_chain_pairs_delete',
+            'immutable_question_generation_identity_update',
+        ):
+            connection.execute(f'DROP TRIGGER IF EXISTS {trigger}')
+        connection.execute('DROP TABLE chain_scenario_question_generations')
+        connection.execute(
+            'ALTER TABLE scenario_chain_pairs RENAME TO scenario_chain_pairs_current'
+        )
+        connection.execute(
+            """
+            CREATE TABLE scenario_chain_pairs (
+                pair_id TEXT NOT NULL PRIMARY KEY,
+                plan_id TEXT NOT NULL,
+                graph_scope TEXT NOT NULL,
+                chain_id TEXT NOT NULL,
+                chain_version INTEGER NOT NULL,
+                scenario_id TEXT NOT NULL,
+                scenario_snapshot_version INTEGER NOT NULL,
+                payload TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (plan_id) REFERENCES combination_plans (plan_id)
+            )
+            """
+        )
+        connection.execute(
+            'INSERT INTO scenario_chain_pairs '
+            '(pair_id, plan_id, graph_scope, chain_id, chain_version, scenario_id, '
+            'scenario_snapshot_version, payload, created_at) '
+            'SELECT pair_id, plan_id, graph_scope, chain_id, chain_version, scenario_id, '
+            'scenario_snapshot_version, payload, created_at FROM scenario_chain_pairs_current'
+        )
+        connection.execute('DROP TABLE scenario_chain_pairs_current')
+        connection.execute(
+            """
+            CREATE TABLE chain_scenario_question_generations (
+                generation_id TEXT NOT NULL PRIMARY KEY,
+                pair_id TEXT NOT NULL,
+                plan_id TEXT NOT NULL,
+                graph_scope TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (pair_id) REFERENCES scenario_chain_pairs (pair_id)
+            )
+            """
+        )
+        connection.execute(
+            'INSERT INTO chain_scenario_question_generations '
+            '(generation_id, pair_id, plan_id, graph_scope, payload, status, created_at, updated_at) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+            (
+                legacy_generation_id,
+                str(pair.pair_id),
+                str(plan.plan_id),
+                SCOPE,
+                json.dumps(legacy_payload),
+                'failed',
+                pair.created_at.isoformat(),
+                pair.created_at.isoformat(),
+            ),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    migrated = BusinessRepository(database_path)
+    try:
+        pair_pk = [
+            row['name']
+            for row in sorted(
+                (
+                    row
+                    for row in migrated._connection.execute(
+                        'PRAGMA table_info(scenario_chain_pairs)'
+                    )
+                    if row['pk']
+                ),
+                key=lambda row: row['pk'],
+            )
+        ]
+        assert pair_pk == ['plan_id', 'pair_id']
+        fk_rows = [
+            row
+            for row in migrated._connection.execute(
+                'PRAGMA foreign_key_list(chain_scenario_question_generations)'
+            ).fetchall()
+            if row['table'] == 'scenario_chain_pairs'
+        ]
+        fk_rows.sort(key=lambda row: row['seq'])
+        assert [row['from'] for row in fk_rows] == ['plan_id', 'pair_id']
+        assert [row['to'] for row in fk_rows] == ['plan_id', 'pair_id']
+        row = migrated._connection.execute(
+            'SELECT generation_id, review_status FROM chain_scenario_question_generations'
+        ).fetchone()
+        assert row['generation_id'] == legacy_generation_id
+        assert row['review_status'] == 'needs_review'
+        legacy_table = migrated._connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+            "AND name = 'legacy_chain_scenario_question_generations'"
+        ).fetchone()
+        assert legacy_table is None
+    finally:
+        migrated.close()
