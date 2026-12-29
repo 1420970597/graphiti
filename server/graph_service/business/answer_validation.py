@@ -583,8 +583,6 @@ def _is_heading_line(line: str, contract: TemplateContract) -> bool:
     stripped = line.strip()
     if not stripped:
         return True
-    if _MARKDOWN_HEADING_PATTERN.match(stripped) is not None:
-        return True
     normalized = _normalize_section_label(stripped)
     required_labels = {
         _normalize_section_label(label)

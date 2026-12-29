@@ -309,6 +309,44 @@ def test_colon_ended_prose_is_not_exempt_from_citation_coverage():
     assert validation['citations']['valid'] is False
 
 
+def test_unmatched_markdown_heading_is_still_an_uncited_claim():
+    validation = validate_generated_answer(
+        answer=('结论：实体甲与实体乙存在关系 [graph_edge:edge-1]。\n## 敌方将在夜间转移'),
+        template='[[required_sections: 结论]]\n必须引用证据。',
+        template_version='answer-v1',
+        question='事实是什么？',
+        scenario_context='{}',
+        evidence=_evidence(),
+        scenario_evidence_version='snapshot-fields.v2',
+        **_scenario_binding_kwargs(),
+    )
+
+    assert validation['status'] == 'needs_review'
+    messages = [issue['message'] for issue in validation['issues']]
+    assert any(
+        'answer claim 2 has no supporting evidence citation' in message for message in messages
+    )
+    assert validation['evidence_support']['unsupported_claim_count'] == 1
+    assert validation['citations']['valid'] is False
+
+
+def test_required_markdown_section_heading_remains_exempt():
+    validation = validate_generated_answer(
+        answer='## 结论\n\n实体甲与实体乙存在关系 [graph_edge:edge-1]。',
+        template='## 结论\n必须引用证据。',
+        template_version='answer-v1',
+        question='事实是什么？',
+        scenario_context='{}',
+        evidence=_evidence(),
+        scenario_evidence_version='snapshot-fields.v2',
+        **_scenario_binding_kwargs(),
+    )
+
+    assert validation['status'] == 'passed', validation['issues']
+    assert validation['evidence_support']['claim_count'] == 1
+    assert validation['evidence_support']['unsupported_claim_count'] == 0
+
+
 def test_single_citation_does_not_cover_multiple_sentences_on_same_line():
     validation = validate_generated_answer(
         answer='结论：实体甲与实体乙存在关系 [graph_edge:edge-1]。敌方将在夜间转移。',
