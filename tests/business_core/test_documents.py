@@ -9,6 +9,7 @@ from business_core.documents import (
     DocumentChunk,
     DocumentSourceBlock,
     PageContent,
+    PdfLayoutItem,
     SourceLocator,
     _aligned_suffix_start,
     _grapheme_boundaries,
@@ -171,6 +172,98 @@ def test_pdf_chapter_headings_keep_existing_section_levels() -> None:
         ('第一章 总则', '第一节 范围'),
         ('第二章 术语',),
     ]
+
+
+def test_single_page_pdf_short_notice_is_not_cover_boilerplate() -> None:
+    scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
+    regions = ('通知', '请于周五前提交材料', '联系人：办公室')
+    pages = [PageContent(document_id='notice', page_number=1, text='\n\n'.join(regions))]
+
+    blocks = source_blocks_from_pages(pages)
+    chunks = chunk_pages(pages, scope=scope, parser_version='pdf-v1')
+
+    assert [block.text for block in blocks] == list(regions)
+    assert all(block.block_type != 'boilerplate' for block in blocks)
+    assert chunks
+    chunk_text = '\n'.join(chunk.text for chunk in chunks)
+    assert all(region in chunk_text for region in regions)
+
+
+def test_single_page_pdf_ordinary_prose_is_not_cover_boilerplate() -> None:
+    scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
+    regions = (
+        'INTRODUCTION',
+        'This short memo explains the review process. It is ordinary prose.',
+        'CONCLUSION',
+    )
+    pages = [
+        PageContent(document_id='memo', page_number=1, text_blocks=regions),
+    ]
+
+    blocks = source_blocks_from_pages(pages)
+    chunks = chunk_pages(pages, scope=scope, parser_version='pdf-v1')
+
+    assert all(block.block_type != 'boilerplate' for block in blocks)
+    assert chunks
+    assert any('ordinary prose' in chunk.text for chunk in chunks)
+
+
+def test_multi_page_pdf_cover_page_remains_boilerplate() -> None:
+    scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
+    pages = [
+        PageContent(
+            document_id='book',
+            page_number=1,
+            text_blocks=('Book Title', 'Author Name', 'Publisher'),
+        ),
+        PageContent(
+            document_id='book',
+            page_number=2,
+            text_blocks=('Chapter One', 'This is the body of the book.'),
+        ),
+    ]
+
+    blocks = source_blocks_from_pages(pages)
+    chunks = chunk_pages(pages, scope=scope, parser_version='pdf-v1')
+
+    first_page_blocks = [block for block in blocks if block.locator.page_start == 1]
+    assert first_page_blocks
+    assert all(block.block_type == 'boilerplate' for block in first_page_blocks)
+    assert any(
+        block.locator.page_start == 2 and block.text == 'This is the body of the book.'
+        for block in blocks
+    )
+    assert chunks
+    assert all(chunk.page_start == chunk.page_end == 2 for chunk in chunks)
+
+
+def test_multi_page_pdf_cover_followed_only_by_whitespace_is_not_boilerplate() -> None:
+    scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
+    pages = [
+        PageContent(
+            document_id='book',
+            page_number=1,
+            text_blocks=('Book Title', 'Author Name', 'Publisher'),
+        ),
+        PageContent(
+            document_id='book',
+            page_number=2,
+            text=' \n\t ',
+            image_description='   ',
+            text_blocks=('', '   '),
+            layout_regions=('', ' \t '),
+            layout_items=(PdfLayoutItem(kind='text', text='   '),),
+        ),
+    ]
+
+    blocks = source_blocks_from_pages(pages)
+    chunks = chunk_pages(pages, scope=scope, parser_version='pdf-v1')
+
+    first_page_blocks = [block for block in blocks if block.locator.page_start == 1]
+    assert first_page_blocks
+    assert all(block.block_type != 'boilerplate' for block in first_page_blocks)
+    assert chunks
+    assert any('Book Title' in chunk.text for chunk in chunks)
 
 
 def test_chunk_profile_preview_digest_binds_source_and_both_profiles() -> None:
