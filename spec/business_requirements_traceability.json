@@ -302,7 +302,9 @@
         "frontend/src/main.jsx",
         "frontend/src/DocumentExportPolicy.jsx",
         "frontend/src/DocumentDeletionRequest.jsx",
-        "server/graph_service/business/graph_corrections.py"
+        "server/graph_service/business/graph_corrections.py",
+        "server/graph_service/business/governance.py",
+        "server/graph_service/business/governance_router.py"
       ],
       "tests": [
         "server/tests/test_business_generation_api.py",
@@ -321,9 +323,10 @@
         "server/tests/test_business_corrected_evidence.py",
         "server/tests/test_business_graph_ranking.py",
         "frontend/tests/export-filters.test.js",
-        "frontend/tests/document-deletion-request.test.js"
+        "frontend/tests/document-deletion-request.test.js",
+        "server/tests/test_business_governance_status.py"
       ],
-      "gaps": "已有审核筛选、导出预检、来源策略、manifest、到期/撤销归档与修订依赖校验；服务端导出筛选按任务、样本 ID 与闭区间、场景快照、覆盖单元、语料库、图谱范围和显式 `review_status` 组合，列表规范化排序并写入 manifest，`review_status` 仅接受 `approved` 且选择层与持久化前复核固定 approved，交集、无匹配、非法状态与跨语料拒绝回归见 `server/tests/test_business_export_integrity.py` 与 `server/tests/test_business_generation_api.py`；前端审核状态选择与样本 ID 范围输入仍待补齐；LLaMA-Factory SFT/DPO v2 包装仅含 `data.jsonl` 与 `dataset_info.json`，`metadata_json` 保存导出元数据白名单追溯列且不入训练，旧 `data.json` 包可由项目读取器回读；独立离线容器以合成夹具经 LLaMA-Factory 0.9.5 官方接口实读分词 SFT/DPO 与 think 开/关四组通过（v1 异构同键元数据在官方加载 Arrow 转换失败），正式训练规模与真实已审批样本未验收；已补合成导出边界回归（空集、批次/工作集/产物字节上限与 UTF-8 计量、六格式中文/emoji 往返、单轮/think 开关、审核过滤与证据/provenance，见 `server/tests/test_business_export_boundaries.py`）；`business-api` 已启动/周期执行导出过期清理和有界保留 sweep（导出产物 BLOB 到期清空、已归档 manifest 按 `BUSINESS_EXPORT_MANIFEST_RETENTION_DAYS` 归档、终态任务行/载荷/幂等别名按 `BUSINESS_JOB_RETENTION_DAYS` 归档删除，失败隔离重试、并发安全，审计只追加不自动删除/轮转，回归见 `server/tests/test_business_retention.py` 与 `server/tests/test_business_retention_scheduler.py`）；仍缺批量审核、正式规模导出、归档文件自动轮转/磁盘告警及正式审批责任人验收，需业务方指定审批责任人。退回重生成已实现两层后端：不可变退回锚点与强修订，以及由退回记录派生的有界专用任务/单个作业、冻结清单逐字节复核、只重生成 think/answer 的 worker、最终事务内子样本与子血统/结果/审计提交；真实 ASGI/SQLite 回归见 `server/tests/test_business_sample_regeneration.py`，OpenUI、批量审核与运维重试界面仍未实现。"
+      "gaps": "已有审核筛选、导出预检、来源策略、manifest、到期/撤销归档与修订依赖校验；服务端导出筛选按任务、样本 ID 与闭区间、场景快照、覆盖单元、语料库、图谱范围和显式 `review_status` 组合，列表规范化排序并写入 manifest，`review_status` 仅接受 `approved` 且选择层与持久化前复核固定 approved，交集、无匹配、非法状态与跨语料拒绝回归见 `server/tests/test_business_export_integrity.py` 与 `server/tests/test_business_generation_api.py`；前端审核状态选择与样本 ID 范围输入仍待补齐；LLaMA-Factory SFT/DPO v2 包装仅含 `data.jsonl` 与 `dataset_info.json`，`metadata_json` 保存导出元数据白名单追溯列且不入训练，旧 `data.json` 包可由项目读取器回读；独立离线容器以合成夹具经 LLaMA-Factory 0.9.5 官方接口实读分词 SFT/DPO 与 think 开/关四组通过（v1 异构同键元数据在官方加载 Arrow 转换失败），正式训练规模与真实已审批样本未验收；已补合成导出边界回归（空集、批次/工作集/产物字节上限与 UTF-8 计量、六格式中文/emoji 往返、单轮/think 开关、审核过滤与证据/provenance，见 `server/tests/test_business_export_boundaries.py`）；`business-api` 已启动/周期执行导出过期清理和有界保留 sweep（导出产物 BLOB 到期清空、已归档 manifest 按 `BUSINESS_EXPORT_MANIFEST_RETENTION_DAYS` 归档、终态任务行/载荷/幂等别名按 `BUSINESS_JOB_RETENTION_DAYS` 归档删除，失败隔离重试、并发安全，审计只追加不自动删除/轮转，回归见 `server/tests/test_business_retention.py` 与 `server/tests/test_business_retention_scheduler.py`）；仍缺批量审核、正式规模导出、归档文件自动轮转/磁盘告警及正式审批责任人验收，需业务方指定审批责任人。退回重生成已实现两层后端：不可变退回锚点与强修订，以及由退回记录派生的有界专用任务/单个作业、冻结清单逐字节复核、只重生成 think/answer 的 worker、最终事务内子样本与子血统/结果/审计提交；真实 ASGI/SQLite 回归见 `server/tests/test_business_sample_regeneration.py`，OpenUI、批量审核与运维重试界面仍未实现。已新增只读治理披露接口 `GET /api/v1/governance/status`，在角色与语料/图谱范围过滤下公开文档、场景、图谱范围和导出记录，包含文档待审核删除意向及来源匹配、场景/图谱范围 `not_tracked`、导出 active/expired/revoked 与载荷可用/归档状态，不含原因、操作者、存储路径或正文，旧库只读不建表；回归见 `server/tests/test_business_governance_status.py`，仍不执行删除。治理披露对场景 `source` 及导出来源文档版本/场景快照哈希只投影显式安全字段白名单并丢弃未知或嵌套私有键，嵌套凭据回归见 `server/tests/test_business_governance_status.py`。"
     },
     {
       "id": "FR-11",
@@ -976,7 +979,9 @@
         "server/graph_service/business/source_policy.py",
         "frontend/src/main.jsx",
         "frontend/src/DocumentExportPolicy.jsx",
-        "server/graph_service/business/graph_corrections.py"
+        "server/graph_service/business/graph_corrections.py",
+        "server/graph_service/business/governance.py",
+        "server/graph_service/business/governance_router.py"
       ],
       "tests": [
         "tests/business_core/test_datasets.py",
@@ -993,9 +998,10 @@
         "server/tests/test_business_page_enrichment_regressions.py",
         "server/tests/test_business_corrected_evidence.py",
         "server/tests/test_business_graph_api.py",
-        "frontend/tests/export-filters.test.js"
+        "frontend/tests/export-filters.test.js",
+        "server/tests/test_business_governance_status.py"
       ],
-      "gaps": "已有来源/授权/使用声明贯穿解析到内置四种导出及 LLaMA-Factory SFT/DPO v2 ZIP 包装（`metadata_json` 保留导出元数据白名单追溯列且不入训练，GRPO v8 类型化 locator 保留 DOCX 部件路径/角色且历史 v7 产物仍可读）；预检与正式导出重验样本声明、证据与修订依赖，已存归档下载仅检查归档范围、禁用来源、撤销/到期与文件哈希，来源禁用联动归档撤销；六种格式导出往返保留证据字段与 provenance 且拒绝空白证据/来源/provenance 的合成边界回归见 `server/tests/test_business_export_boundaries.py`，独立离线合成夹具经 LLaMA-Factory 0.9.5 官方四组实读分词通过，正式训练规模与真实已审批样本未验收；文档级删除请求仅实现待审核意向登记与有范围状态读取，不执行删除；定时保留 sweep 永不清除或轮转追加式哈希链 `audit_events`，只读 `archive-audit` 保留完整哈希链字段，`verify-audit`/`export-audit`/`verify-audit-export`/`checkpoint-audit` 与 `audit_integrity.py` 提供只读链/触发器校验、自包含导出、离线校验及外部检查点与截断/整链重写检测，篡改回归见 `server/tests/test_business_audit_integrity.py`；审计长期轮转/备份及独立检查点存储/外部锚定仍由运维策略负责，无签名密钥/WORM/自动告警处置；仍缺处理副本删除、业务批准的保留期限/审计自动轮转、归档文件轮转与磁盘告警、审核/批准执行和正式审批责任人，需业务与合规确认。"
+      "gaps": "已有来源/授权/使用声明贯穿解析到内置四种导出及 LLaMA-Factory SFT/DPO v2 ZIP 包装（`metadata_json` 保留导出元数据白名单追溯列且不入训练，GRPO v8 类型化 locator 保留 DOCX 部件路径/角色且历史 v7 产物仍可读）；预检与正式导出重验样本声明、证据与修订依赖，已存归档下载仅检查归档范围、禁用来源、撤销/到期与文件哈希，来源禁用联动归档撤销；六种格式导出往返保留证据字段与 provenance 且拒绝空白证据/来源/provenance 的合成边界回归见 `server/tests/test_business_export_boundaries.py`，独立离线合成夹具经 LLaMA-Factory 0.9.5 官方四组实读分词通过，正式训练规模与真实已审批样本未验收；文档级删除请求仅实现待审核意向登记与有范围状态读取，不执行删除；定时保留 sweep 永不清除或轮转追加式哈希链 `audit_events`，只读 `archive-audit` 保留完整哈希链字段，`verify-audit`/`export-audit`/`verify-audit-export`/`checkpoint-audit` 与 `audit_integrity.py` 提供只读链/触发器校验、自包含导出、离线校验及外部检查点与截断/整链重写检测，篡改回归见 `server/tests/test_business_audit_integrity.py`；审计长期轮转/备份及独立检查点存储/外部锚定仍由运维策略负责，无签名密钥/WORM/自动告警处置；仍缺处理副本删除、业务批准的保留期限/审计自动轮转、归档文件轮转与磁盘告警、审核/批准执行和正式审批责任人，需业务与合规确认。统一只读披露接口 `GET /api/v1/governance/status` 在 RBAC/语料/图谱过滤下公开文档、场景、图谱范围及导出的来源与使用声明和当前可追踪删除状态，不返回原因、操作者、路径或正文，回归见 `server/tests/test_business_governance_status.py`；场景/图谱范围尚无删除流程，导出仅披露生命周期状态。治理披露对场景 `source` 及导出来源文档版本/场景快照哈希只投影显式安全字段白名单并丢弃未知或嵌套私有键，嵌套凭据回归见 `server/tests/test_business_governance_status.py`。"
     },
     {
       "id": "AC-15",
