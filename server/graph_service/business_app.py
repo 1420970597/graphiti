@@ -25,6 +25,7 @@ from graph_service.business.credential_validation import (
     provider_placeholder_setting_names,
     raise_for_fatal_placeholder_settings,
 )
+from graph_service.business.decision_chain_router import router as decision_chain_router
 from graph_service.business.documents_router import get_document_store
 from graph_service.business.documents_router import router as documents_router
 from graph_service.business.exports import DatasetExportRepository
@@ -129,6 +130,7 @@ app.include_router(business_router)
 app.include_router(documents_router)
 app.include_router(generation_router)
 app.include_router(jobs_router)
+app.include_router(decision_chain_router)
 app.include_router(graph_router)
 app.include_router(source_policy_router)
 app.include_router(source_deletion_router)

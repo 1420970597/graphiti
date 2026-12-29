@@ -464,13 +464,18 @@
       "implementation": [
         "server/graph_service/business/decision_chains.py",
         "server/graph_service/business/repository.py",
-        "server/graph_service/business/decision_chain_extraction.py"
+        "server/graph_service/business/decision_chain_extraction.py",
+        "server/graph_service/business/decision_chain_router.py"
       ],
       "tests": [
         "server/tests/test_business_decision_chains.py",
-        "server/tests/test_business_decision_chain_extraction.py"
+        "server/tests/test_business_decision_chain_extraction.py",
+        "server/tests/test_business_decision_chain_merge_atomic.py",
+        "server/tests/test_business_decision_chain_review.py",
+        "server/tests/test_business_decision_chain_split_merge.py",
+        "server/tests/test_business_decision_chain_workflow_api.py"
       ],
-      "gaps": "已实现 DecisionChain 契约与 SQLite append-only/versioned 持久化、范围隔离、schema migration；新增 TODO 4.13 契约子集：verified relation 输入、ordered candidate steps、explicit/inferred/missing/conflict 状态及一致性校验、graph scope/EvidenceRef provenance、extraction profile version/hash、candidate review state、确定性抽取、scope isolation、provenance preservation、fail-closed generation eligibility gate（校验候选/步骤状态、推断/缺失/冲突标记、证据复核状态与已验证来源，不因状态或指纹改写放行）以及保留候选专有 provenance 的 DecisionChainCreate 显式转换/持久化路径（server/graph_service/business/decision_chain_extraction.py）。链路语义准确性、审核闭环、金标指标、m×n 组合与 API/UI 仍未实现（TODO 4.13 剩余、4.14-4.16、5.9-5.11）。"
+      "gaps": "已实现 DecisionChain 契约与 SQLite append-only/versioned 持久化、范围隔离、schema migration；新增 TODO 4.13 契约子集：verified relation 输入、ordered candidate steps、explicit/inferred/missing/conflict 状态及一致性校验、graph scope/EvidenceRef provenance、extraction profile version/hash、candidate review state、确定性抽取、scope isolation、provenance preservation、fail-closed generation eligibility gate（校验候选/步骤状态、推断/缺失/冲突标记、证据复核状态与已验证来源，不因状态或指纹改写放行）以及保留候选专有 provenance 的 DecisionChainCreate 显式转换/持久化路径（server/graph_service/business/decision_chain_extraction.py）；TODO 4.14 部分：链路级复核指纹与 review validity、append-only 版本失效/历史、审核接受/拒绝、拆分/合并/还原版本、依赖文档可见性过滤、生成资格门禁与 `/api/v1/decision-chains` 审核 API。链路语义准确性、完整生成/导出接入、金标指标、m×n 组合、前端交互与浏览器验收仍待完成（TODO 4.14 剩余、4.15-4.16、5.9-5.11）。"
     },
     {
       "id": "FR-16",

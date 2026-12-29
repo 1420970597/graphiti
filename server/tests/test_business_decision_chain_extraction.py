@@ -783,7 +783,11 @@ def test_candidate_to_create_conversion_persists_loss_aware_round_trip(tmp_path)
 
     repository = BusinessRepository(str(tmp_path / 'business.db'))
     try:
-        persisted = create_decision_chain(repository, request, actor='tester')
+        with pytest.raises(ValueError, match='cannot be created directly'):
+            create_decision_chain(repository, request, actor='tester')
+        persisted = create_decision_chain(
+            repository, request, actor='tester', allow_review_state=True
+        )
         assert persisted.status == DecisionChainStatus.ACCEPTED
         assert persisted.reviewed_evidence_sha256 == request.reviewed_evidence_sha256
         assert decision_chain_review_is_valid(persisted) is True
