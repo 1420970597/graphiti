@@ -18,6 +18,7 @@ from business_core.datasets import (
 )
 from business_core.documents import CHUNKING_STRATEGY_VERSION, EvidenceRef
 from fastapi import HTTPException
+from pydantic import ValidationError
 from test_business_generation_api import (
     EPISODE_ID,
     FILE_HASH,
@@ -594,6 +595,284 @@ async def test_corpus_filter_selects_whole_samples_only_when_all_source_corpora_
             'chunking_strategy_version': CHUNKING_STRATEGY_VERSION,
         },
     ]
+
+
+@pytest.mark.asyncio
+async def test_export_filters_compose_deterministically_and_are_recorded_in_manifest(
+    export_state,
+):
+    target = approved_sample(
+        str(export_state.task.task_id), snapshot=export_state.snapshot
+    ).model_copy(
+        update={
+            'sample_id': 'filter-range-b',
+            'question': '目标筛选问题。',
+            'answer': '目标筛选答案。',
+            'coverage_units': ['unit-alpha', 'shared'],
+        }
+    )
+    other_coverage = target.model_copy(
+        update={
+            'sample_id': 'filter-range-c',
+            'question': '覆盖单元不匹配的问题。',
+            'answer': '覆盖单元不匹配的答案。',
+            'coverage_units': ['unit-beta'],
+        }
+    )
+    draft = target.model_copy(
+        update={
+            'sample_id': 'filter-range-b2',
+            'question': '草稿问题不可导出。',
+            'answer': '草稿答案不可导出。',
+            'status': DatasetStatus.DRAFT,
+            'review_reason': None,
+        }
+    )
+    below_range = target.model_copy(
+        update={
+            'sample_id': 'filter-range-a',
+            'question': '范围外问题。',
+            'answer': '范围外答案。',
+        }
+    )
+    other_snapshot, other_task = _scenario_snapshot_and_task(
+        export_state, {'situation': '另一场景'}
+    )
+    other_task_sample = approved_sample(
+        str(other_task.task_id), snapshot=other_snapshot
+    ).model_copy(
+        update={
+            'sample_id': 'filter-range-d',
+            'question': '其他任务快照问题。',
+            'answer': '其他任务快照答案。',
+            'coverage_units': ['unit-alpha', 'shared'],
+        }
+    )
+    for sample in (target, other_coverage, below_range, other_task_sample):
+        save_supported_reviews_for_sample(export_state.repository, sample)
+    export_state.samples.create_many(
+        [target, other_coverage, draft, below_range, other_task_sample]
+    )
+
+    request = ExportRequest(
+        format='alpaca',
+        task_id=str(export_state.task.task_id),
+        sample_ids=[target.sample_id, draft.sample_id, other_coverage.sample_id],
+        sample_id_start='filter-range-b',
+        sample_id_end='filter-range-d',
+        review_status='approved',
+        scenario_id=export_state.snapshot.scenario_id,
+        scenario_snapshot_version=export_state.snapshot.snapshot_version,
+        coverage_units=['unit-alpha', 'shared'],
+        corpus_ids=['books'],
+    )
+    reordered = ExportRequest(
+        format='alpaca',
+        task_id=str(export_state.task.task_id),
+        sample_ids=[other_coverage.sample_id, draft.sample_id, target.sample_id],
+        sample_id_start='filter-range-b',
+        sample_id_end='filter-range-d',
+        review_status='approved',
+        scenario_id=export_state.snapshot.scenario_id,
+        scenario_snapshot_version=export_state.snapshot.snapshot_version,
+        coverage_units=['shared', 'unit-alpha'],
+        corpus_ids=['books'],
+    )
+    assert reordered.model_dump() == request.model_dump()
+
+    result = await preview(export_state, request)
+    response = await formal_export(export_state, request)
+    replay = await formal_export(export_state, reordered)
+
+    assert result.matching_approved_sample_count == 1
+    assert result.eligible_sample_count == 1
+    assert result.invalid_sample_count == 0
+    assert response.status_code == 200
+    assert replay.headers['x-dataset-export-id'] == response.headers['x-dataset-export-id']
+    record = json.loads(bytes(response.body))
+    assert record['metadata']['sample_id'] == target.sample_id
+    body = bytes(response.body).decode()
+    assert '草稿问题不可导出' not in body
+    assert '覆盖单元不匹配的问题' not in body
+    assert '其他任务快照问题' not in body
+    manifest = export_state.exports.list()[0]
+    assert manifest.sample_ids == [target.sample_id]
+    assert manifest.filters['task_id'] == str(export_state.task.task_id)
+    assert manifest.filters['status'] == 'approved'
+    assert manifest.filters['review_status'] == 'approved'
+    assert manifest.filters['sample_ids'] == sorted(
+        [target.sample_id, draft.sample_id, other_coverage.sample_id]
+    )
+    assert manifest.filters['sample_id_start'] == 'filter-range-b'
+    assert manifest.filters['sample_id_end'] == 'filter-range-d'
+    assert manifest.filters['scenario_id'] == str(export_state.snapshot.scenario_id)
+    assert manifest.filters['scenario_snapshot_version'] == (export_state.snapshot.snapshot_version)
+    assert manifest.filters['coverage_units'] == ['shared', 'unit-alpha']
+    assert manifest.filters['corpus_ids'] == ['books']
+    assert manifest.validation['approved_only'] is True
+
+
+@pytest.mark.asyncio
+async def test_export_sample_range_and_explicit_ids_no_match(export_state):
+    sample = approved_sample(
+        str(export_state.task.task_id), snapshot=export_state.snapshot
+    ).model_copy(update={'sample_id': 'filter-range-b'})
+    save_supported_reviews_for_sample(export_state.repository, sample)
+    export_state.samples.create_many([sample])
+    request = export_request(
+        export_state,
+        sample_ids=[sample.sample_id],
+        sample_id_start='filter-range-c',
+        sample_id_end='filter-range-d',
+    )
+
+    result = await preview(export_state, request)
+    with pytest.raises(HTTPException) as error:
+        await formal_export(export_state, request)
+
+    assert result.matching_approved_sample_count == 0
+    assert result.eligible_sample_count == 0
+    assert result.sample_issues == []
+    assert error.value.status_code == 422
+    assert error.value.detail == 'no approved samples match the export filter'
+    assert export_state.exports.list() == []
+
+
+@pytest.mark.parametrize(
+    'updates',
+    [
+        {'sample_id_start': 'z', 'sample_id_end': 'a'},
+        {'sample_id_start': '   '},
+        {'sample_id_end': 'x' * 501},
+    ],
+    ids=['reversed-range', 'blank-start', 'oversized-end'],
+)
+def test_export_request_rejects_invalid_sample_range(updates):
+    with pytest.raises(ValidationError):
+        ExportRequest(format='alpaca', **updates)
+
+
+@pytest.mark.parametrize(
+    'review_status',
+    ['draft', 'needs_review', 'rejected', 'not-a-status'],
+)
+def test_export_request_rejects_non_approved_or_unknown_review_status(review_status):
+    with pytest.raises(ValidationError, match='review_status'):
+        ExportRequest(format='alpaca', review_status=review_status)
+
+
+@pytest.mark.asyncio
+async def test_export_review_status_approved_excludes_unapproved_samples_even_when_requested(
+    export_state,
+):
+    approved = approved_sample(
+        str(export_state.task.task_id), snapshot=export_state.snapshot
+    ).model_copy(
+        update={
+            'sample_id': 'review-status-approved',
+            'question': '已批准问题。',
+            'answer': '已批准答案。',
+        }
+    )
+    unapproved = [
+        approved.model_copy(
+            update={
+                'sample_id': 'review-status-draft',
+                'question': '草稿问题不可导出。',
+                'answer': '草稿答案不可导出。',
+                'status': DatasetStatus.DRAFT,
+                'review_reason': None,
+            }
+        ),
+        approved.model_copy(
+            update={
+                'sample_id': 'review-status-needs-review',
+                'question': '待审问题不可导出。',
+                'answer': '待审答案不可导出。',
+                'status': DatasetStatus.NEEDS_REVIEW,
+                'review_reason': None,
+            }
+        ),
+        approved.model_copy(
+            update={
+                'sample_id': 'review-status-rejected',
+                'question': '拒绝问题不可导出。',
+                'answer': '拒绝答案不可导出。',
+                'status': DatasetStatus.REJECTED,
+                'review_reason': '拒绝原因。',
+            }
+        ),
+    ]
+    save_supported_reviews_for_sample(export_state.repository, approved)
+    export_state.samples.create_many([approved, *unapproved])
+    request = export_request(
+        export_state,
+        review_status='approved',
+        sample_ids=[sample.sample_id for sample in [approved, *unapproved]],
+    )
+
+    result = await preview(export_state, request)
+    response = await formal_export(export_state, request)
+
+    assert result.matching_approved_sample_count == 1
+    assert result.eligible_sample_count == 1
+    assert response.status_code == 200
+    record = json.loads(bytes(response.body))
+    assert record['metadata']['sample_id'] == approved.sample_id
+    body = bytes(response.body).decode()
+    for sample in unapproved:
+        assert sample.question not in body
+        assert sample.answer not in body
+    manifest = export_state.exports.list()[0]
+    assert manifest.sample_ids == [approved.sample_id]
+    assert manifest.filters['review_status'] == 'approved'
+    assert manifest.validation['approved_only'] is True
+
+    unapproved_only = export_request(
+        export_state,
+        review_status='approved',
+        sample_ids=[sample.sample_id for sample in unapproved],
+    )
+    empty_preview = await preview(export_state, unapproved_only)
+    with pytest.raises(HTTPException) as error:
+        await formal_export(export_state, unapproved_only)
+
+    assert empty_preview.matching_approved_sample_count == 0
+    assert error.value.status_code == 422
+    assert error.value.detail == 'no approved samples match the export filter'
+    assert len(export_state.exports.list()) == 1
+
+
+@pytest.mark.asyncio
+async def test_export_corpus_filter_denies_unassigned_corpus_scope(export_state):
+    persist_valid_sample(export_state)
+    restricted = export_state.principal.model_copy(update={'corpus_ids': {'books'}})
+    for corpus_ids in (['other-corpus'], ['books', 'other-corpus']):
+        request = export_request(export_state, corpus_ids=corpus_ids)
+        with pytest.raises(HTTPException) as denied_preview:
+            await preview_dataset_export(
+                request,
+                export_state.samples,
+                export_state.repository,
+                export_state.documents,
+                restricted,
+                export_state.graphiti,
+            )
+        with pytest.raises(HTTPException) as denied_export:
+            await export_dataset(
+                request,
+                export_state.samples,
+                export_state.repository,
+                export_state.documents,
+                export_state.exports,
+                restricted,
+                export_state.graphiti,
+            )
+        assert denied_preview.value.status_code == 403
+        assert denied_export.value.status_code == 403
+        assert denied_preview.value.detail == 'corpus scope is not assigned'
+        assert denied_export.value.detail == 'corpus scope is not assigned'
+    assert export_state.exports.list() == []
 
 
 @pytest.mark.asyncio

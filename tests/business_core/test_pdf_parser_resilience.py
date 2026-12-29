@@ -8,7 +8,12 @@ import pymupdf
 import pytest
 
 from business_core import parsers as parsers_module
-from business_core.documents import PageContent
+from business_core.documents import (
+    CorpusScope,
+    PageContent,
+    chunk_pages,
+    source_blocks_from_pages,
+)
 from business_core.parsers import PdfEncryptionError, PyMuPdfPageParser
 
 
@@ -289,26 +294,51 @@ def test_render_page_isolates_text_failure_and_returns_a_real_image(
     assert has_visual_content is False
 
 
-def test_small_bordered_table_is_recognized() -> None:
+def _small_bordered_table_pdf(rows: list[list[str]]) -> bytes:
     document = pymupdf.open()
     page = document.new_page()
     x0, y0, width, height = 72, 72, 80, 24
-    for row in range(2):
-        for column in range(2):
+    for row, cells in enumerate(rows):
+        for column, cell in enumerate(cells):
             page.insert_text(
                 (x0 + column * width + 4, y0 + row * height + 16),
-                f'R{row}C{column}',
+                cell,
             )
-    for row in range(3):
+    for row in range(len(rows) + 1):
         page.draw_line((x0, y0 + row * height), (x0 + 2 * width, y0 + row * height))
-    for column in range(3):
-        page.draw_line((x0 + column * width, y0), (x0 + column * width, y0 + 2 * height))
+    for column in range(len(rows[0]) + 1):
+        page.draw_line((x0 + column * width, y0), (x0 + column * width, y0 + len(rows) * height))
     content = document.tobytes()
     document.close()
+    return content
+
+
+def test_small_bordered_table_is_recognized() -> None:
+    content = _small_bordered_table_pdf([['R0C0', 'R0C1'], ['R1C0', 'R1C1']])
 
     pages = PyMuPdfPageParser().parse(content, document_id='small-table')
 
     assert any(item.kind == 'table_row' for item in pages[0].layout_items)
+
+
+def test_small_bordered_table_does_not_emit_phantom_empty_header_column() -> None:
+    content = _small_bordered_table_pdf([['Name', 'Value'], ['alpha', '42']])
+
+    pages = PyMuPdfPageParser().parse(content, document_id='small-table-phantom-header')
+
+    table_rows = [item for item in pages[0].layout_items if item.kind == 'table_row']
+    assert [item.text for item in table_rows] == ['alpha | 42']
+    assert ': ' not in table_rows[0].text
+    assert ' |  | ' not in table_rows[0].text
+    blocks = source_blocks_from_pages(pages)
+    assert [block.text for block in blocks if block.block_type == 'table_row'] == ['alpha | 42']
+    chunks = chunk_pages(
+        pages,
+        scope=CorpusScope(corpus_id='corpus', group_id='group', display_name='Corpus'),
+        parser_version='pymupdf-structure-v3',
+    )
+    assert any('alpha | 42' in chunk.text for chunk in chunks)
+    assert all(': ' not in chunk.text and ' |  | ' not in chunk.text for chunk in chunks)
 
 
 class _FakeRow:
@@ -327,7 +357,8 @@ class _FakeTable:
 
 
 class _FakeTableFinder:
-    tables = [_FakeTable()]
+    def __init__(self, tables: list[_FakeTable] | None = None) -> None:
+        self.tables = [_FakeTable()] if tables is None else tables
 
 
 class _FakeLayoutPage:
@@ -355,6 +386,83 @@ def test_mismatched_table_rows_are_not_silently_truncated() -> None:
     visible_text = [*text_blocks, *(item.text for item in layout_items)]
     assert any('Row one text' in value for value in visible_text)
     assert any('Row two text' in value for value in visible_text)
+
+
+class _ConfiguredFakeTable(_FakeTable):
+    def __init__(self, headers: list[str], extracted_rows: list[list[str]]) -> None:
+        self.header = SimpleNamespace(names=headers)
+        self._extracted_rows = extracted_rows
+        self.rows = [
+            _FakeRow((0.0, index * 10.0, 100.0, (index + 1) * 10.0))
+            for index in range(len(extracted_rows))
+        ]
+
+    def extract(self) -> list[list[str]]:
+        return [list(row) for row in self._extracted_rows]
+
+
+class _ConfiguredTableLayoutPage(_FakeLayoutPage):
+    def __init__(self, table: _ConfiguredFakeTable) -> None:
+        self._table = table
+
+    def find_tables(self) -> _FakeTableFinder:
+        return _FakeTableFinder([self._table])
+
+
+@pytest.mark.parametrize(
+    ('headers', 'extracted_rows', 'expected'),
+    [
+        (
+            ['Name', '', 'Value'],
+            [['Name', '', 'Value'], ['alpha', '', '42']],
+            ['alpha | 42'],
+        ),
+        (
+            ['Name', ''],
+            [['Name', ''], ['alpha', '42']],
+            ['alpha | 42'],
+        ),
+        (
+            ['Name', 'Value'],
+            [['Name', 'Value'], ['alpha']],
+            ['alpha'],
+        ),
+        (
+            ['Name', 'Value'],
+            [['Name', 'Value'], ['alpha', '42', 'extra']],
+            ['alpha | 42 | extra'],
+        ),
+        (
+            ['', ''],
+            [['', ''], ['alpha', 'beta']],
+            ['alpha | beta'],
+        ),
+    ],
+)
+def test_malformed_table_headers_fall_back_to_plain_text_rows(
+    headers: list[str], extracted_rows: list[list[str]], expected: list[str]
+) -> None:
+    _, layout_items = parsers_module._extract_pdf_layout(
+        _ConfiguredTableLayoutPage(_ConfiguredFakeTable(headers, extracted_rows)),
+        'fallback text',
+    )
+
+    assert [item.text for item in layout_items if item.kind == 'table_row'] == expected
+
+
+def test_aligned_table_headers_still_label_cells() -> None:
+    page = _ConfiguredTableLayoutPage(
+        _ConfiguredFakeTable(
+            ['Name', 'Value'],
+            [['Name', 'Value'], ['alpha', '42']],
+        )
+    )
+
+    _, layout_items = parsers_module._extract_pdf_layout(page, 'fallback text')
+
+    assert [item.text for item in layout_items if item.kind == 'table_row'] == [
+        'Name: alpha | Value: 42'
+    ]
 
 
 class _CountingLock:
