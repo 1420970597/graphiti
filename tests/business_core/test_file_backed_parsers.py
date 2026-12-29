@@ -13,11 +13,14 @@ import pytest
 from business_core import document_formats
 from business_core import parsers as parsers_module
 from business_core.document_formats import (
+    EMPTY_DOCUMENT_ERROR,
     DocumentParseError,
+    EmptyDocumentError,
     ParsedTextDocument,
     parse_text_document,
     parse_text_document_file,
 )
+from business_core.documents import DocumentSourceBlock, SourceLocator
 from business_core.parsers import PyMuPdfPageParser
 
 
@@ -321,6 +324,16 @@ def test_file_backed_text_and_custom_adapters_preserve_byte_contract(
             content_type='text/plain',
             text_encoding='utf-8',
             parser_version='custom-format-v1',
+            source_blocks=(
+                DocumentSourceBlock(
+                    block_id='custom-doc:txt:0',
+                    document_id=document_id,
+                    block_type='paragraph',
+                    text='Custom paragraph.',
+                    sequence=0,
+                    locator=SourceLocator(kind='paragraph', block_start=0, block_end=0),
+                ),
+            ),
         )
 
     monkeypatch.setattr(document_formats, 'DOCUMENT_FORMAT_ADAPTERS', {'.custom': parse_custom})
@@ -329,6 +342,66 @@ def test_file_backed_text_and_custom_adapters_preserve_byte_contract(
 
     assert seen == [(b'custom staged bytes', 'custom-doc')]
     assert parsed.source_format == 'txt'
+
+
+def test_file_backed_empty_and_whitespace_documents_use_shared_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for file_name, payload in (
+        ('empty.txt', b''),
+        ('spaces.md', b' \t\r\n'),
+        ('unicode.html', '\u00a0\u2003\u3000\n'.encode()),
+        ('empty-body.html', b'<html><body></body></html>'),
+    ):
+        path = tmp_path / file_name
+        path.write_bytes(payload)
+        with pytest.raises(EmptyDocumentError) as exc_info:
+            parse_text_document_file(file_name, path, document_id='synthetic-doc')
+        assert str(exc_info.value) == EMPTY_DOCUMENT_ERROR
+
+    empty_docx_xml = (
+        b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        b'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        b'<w:body><w:sectPr/></w:body></w:document>'
+    )
+    empty_docx_path = tmp_path / 'empty.docx'
+    empty_docx_path.write_bytes(_docx_package([('word/document.xml', empty_docx_xml)]))
+    with pytest.raises(EmptyDocumentError) as exc_info:
+        parse_text_document_file('empty.docx', empty_docx_path, document_id='synthetic-doc')
+    assert str(exc_info.value) == EMPTY_DOCUMENT_ERROR
+
+    doc_path = tmp_path / 'empty.doc'
+    doc_path.write_bytes(bytes.fromhex('D0CF11E0A1B11AE1') + b'synthetic legacy document')
+    monkeypatch.setattr(document_formats.shutil, 'which', lambda _name: '/usr/bin/antiword')
+    monkeypatch.setattr(
+        document_formats,
+        '_run_antiword',
+        lambda _executable, _path: (' \u3000\t\r\n'.encode(), b'', 0),
+    )
+    with pytest.raises(EmptyDocumentError) as exc_info:
+        parse_text_document_file('empty.doc', doc_path, document_id='synthetic-doc')
+    assert str(exc_info.value) == EMPTY_DOCUMENT_ERROR
+
+
+def test_file_backed_custom_adapter_cannot_return_empty_source_blocks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    custom_path = tmp_path / 'empty.custom'
+    custom_path.write_bytes(b'custom staged bytes')
+
+    def parse_custom(content: bytes, document_id: str):
+        del content, document_id
+        return ParsedTextDocument(
+            source_format='custom',
+            content_type='application/x-custom',
+            parser_version='custom-format-v1',
+        )
+
+    monkeypatch.setattr(document_formats, 'DOCUMENT_FORMAT_ADAPTERS', {'.custom': parse_custom})
+
+    with pytest.raises(EmptyDocumentError) as exc_info:
+        parse_text_document_file('empty.custom', custom_path, document_id='custom-doc')
+    assert str(exc_info.value) == EMPTY_DOCUMENT_ERROR
 
 
 def test_file_backed_parser_maps_invalid_custom_adapter_result(
