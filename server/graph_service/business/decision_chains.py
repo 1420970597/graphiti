@@ -493,28 +493,74 @@ def _get_latest_chain(repository: BusinessRepository, chain_id: UUID) -> Decisio
 
 
 
+_CANDIDATE_STEP_FINGERPRINT_FIELDS = (
+    'status',
+    'source_edge_uuids',
+    'missing_dependencies',
+    'conflict_reasons',
+    'inferred',
+    'source_fact',
+    'evidence_review',
+)
+
+
+def _fingerprint_enum_value(value: Any) -> Any:
+    return getattr(value, 'value', value)
+
+
+_MISSING_FINGERPRINT_FIELD = object()
+
+
+def _candidate_fingerprint_fields(chain: DecisionChainData) -> dict[str, Any]:
+    fields: dict[str, Any] = {}
+    review_state: Any = getattr(chain, 'review_state', _MISSING_FINGERPRINT_FIELD)
+    if review_state is not _MISSING_FINGERPRINT_FIELD:
+        fields['status'] = _fingerprint_enum_value(chain.status)
+        fields['review_state'] = _fingerprint_enum_value(review_state)
+    source_relation_edge_uuids: Any = getattr(
+        chain, 'source_relation_edge_uuids', _MISSING_FINGERPRINT_FIELD
+    )
+    if source_relation_edge_uuids is not _MISSING_FINGERPRINT_FIELD:
+        fields['source_relation_edge_uuids'] = list(source_relation_edge_uuids)
+    return fields
+
+
+def _step_fingerprint_payload(step: Any) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        'step_id': step.step_id,
+        'order_index': step.order_index,
+        'title': step.title,
+        'description': step.description,
+        'step_type': step.step_type,
+        'entity_uuids': sorted(step.entity_uuids),
+        'edge_uuids': sorted(step.edge_uuids),
+        'prerequisite_step_ids': list(step.prerequisite_step_ids),
+        'evidence': [ref.model_dump(mode='json') for ref in step.evidence],
+        'correction_dependencies': [
+            dep.model_dump(mode='json') for dep in step.correction_dependencies
+        ],
+    }
+    for field in _CANDIDATE_STEP_FINGERPRINT_FIELDS:
+        if not hasattr(step, field):
+            continue
+        value = getattr(step, field)
+        if field in {'source_edge_uuids', 'missing_dependencies', 'conflict_reasons'}:
+            payload[field] = list(value)
+        elif field == 'evidence_review':
+            payload[field] = (
+                value.model_dump(mode='json') if value is not None else None
+            )
+        else:
+            payload[field] = _fingerprint_enum_value(value)
+    return payload
+
+
 def decision_chain_evidence_fingerprint(chain: DecisionChainData) -> str:
     payload = {
         'graph_scope': chain.graph_scope,
         'title': chain.title,
         'description': chain.description,
-        'steps': [
-            {
-                'step_id': step.step_id,
-                'order_index': step.order_index,
-                'title': step.title,
-                'description': step.description,
-                'step_type': step.step_type,
-                'entity_uuids': sorted(step.entity_uuids),
-                'edge_uuids': sorted(step.edge_uuids),
-                'prerequisite_step_ids': list(step.prerequisite_step_ids),
-                'evidence': [ref.model_dump(mode='json') for ref in step.evidence],
-                'correction_dependencies': [
-                    dep.model_dump(mode='json') for dep in step.correction_dependencies
-                ],
-            }
-            for step in chain.steps
-        ],
+        'steps': [_step_fingerprint_payload(step) for step in chain.steps],
         'step_relations': [
             relation.model_dump(mode='json') for relation in chain.step_relations
         ],
@@ -527,6 +573,7 @@ def decision_chain_evidence_fingerprint(chain: DecisionChainData) -> str:
         'extraction_profile_version': chain.extraction_profile_version,
         'extraction_profile_hash': chain.extraction_profile_hash,
         'metadata': chain.model_dump(mode='json', include={'metadata'})['metadata'],
+        **_candidate_fingerprint_fields(chain),
     }
     return hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(',', ':')).encode('utf-8')
