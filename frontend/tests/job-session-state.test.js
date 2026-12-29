@@ -629,19 +629,27 @@ test('job list, polling, cancellation, and tracked submissions use session epoch
   assert.match(listEffectLead, /const epoch = sessionEpoch\.current/)
   assert.match(listEffectLead, /if \(!tokenPresent \|\| !identity\) return undefined/)
 
-  const pollStart = mainSource.indexOf('async function pollJobs()')
+  const pollStart = mainSource.indexOf('const pollController = createBoundedPollController')
   const pollEffectStart = mainSource.lastIndexOf('useEffect(', pollStart)
-  const pollEnd = mainSource.indexOf('}, [tokenPresent, activeJobKey])', pollStart)
+  const pollEnd = mainSource.indexOf('}, [tokenPresent, hasActiveJobs])', pollStart)
   assert.ok(pollStart > 0 && pollEnd > pollStart)
   const pollBlock = mainSource.slice(pollEffectStart, pollEnd)
   assert.match(pollBlock, /const epoch = sessionEpoch\.current/)
   assert.match(pollBlock, /isCurrentSessionRequest\(active, epoch, sessionEpoch\.current\)/)
+  assert.match(pollBlock, /createBoundedPollController\(/)
+  assert.match(pollBlock, /maxConcurrency: JOB_POLL_MAX_CONCURRENCY/)
+  assert.match(pollBlock, /maxBackoffMs: JOB_POLL_MAX_BACKOFF_MS/)
+  assert.match(pollBlock, /watchDocumentVisibility\(/)
   assert.match(pollBlock, /jobSession\.beginPoll\(/)
   assert.match(pollBlock, /jobSession\.applyPollResponse\(/)
   assert.match(pollBlock, /jobSession\.applyPollError\(/)
   assert.ok(
-    pollBlock.indexOf('if (!isCurrent()) return')
-      < pollBlock.indexOf('jobSession.applyPollResponse'),
+    pollBlock.indexOf('if (!isCurrent()) return\n        if (!pollRequest) return\n        jobSession.applyPollResponse')
+      >= 0,
+  )
+  assert.ok(
+    pollBlock.indexOf('if (!isCurrent()) return\n        if (!pollRequest) return\n        jobSession.applyPollError')
+      >= 0,
   )
   assert.ok((pollBlock.match(/if \(!isCurrent\(\)\) return/g) ?? []).length >= 2)
 

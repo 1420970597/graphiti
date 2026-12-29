@@ -40,6 +40,7 @@ import { batchReviewTargets, classifyBatchReviewError, createEmptyBatchReviewSta
 import { INGESTION_STAGE_LABELS, resolveIngestionDiagnostic } from './ingestion-diagnostics.js'
 import { formatExportFailure, formatExportPreparationFailure, formatExportPreviewWarnings, formatExportSampleIssue, formatIngestionFailureToast, formatIngestionSubmitFailure, formatLoginFailure, formatSessionVerificationFailure, isSessionCredentialRejection } from './user-facing-errors.js'
 import { clearLegacyJobStorage, clearSessionBrowserData, createJobSession, isActiveJob, isCurrentSessionEpoch, isCurrentSessionRequest } from './job-session-state.js'
+import { JOB_EVENT_POLL_INTERVAL_MS, JOB_EVENT_POLL_MAX_BACKOFF_MS, JOB_EVENT_POLL_REQUEST_TIMEOUT_MS, JOB_POLL_INTERVAL_MS, JOB_POLL_MAX_BACKOFF_MS, JOB_POLL_MAX_CONCURRENCY, JOB_POLL_REQUEST_TIMEOUT_MS, createBoundedPollController, isDocumentVisible, watchDocumentVisibility } from './job-polling.js'
 import { bindExtractionProfileResponse, copyExtractionProfileHash, createEmptyExtractionProfileDraft, extractionProfileCopyContextKey, finishExtractionProfileSave, getExtractionProfileSave, isCurrentExtractionProfileRequest, isExtractionProfileMetaCurrent, parseExtractionProfileDraft, prepareExtractionProfileSubmit, resolveExtractionProfileSaveSettlement, shortenExtractionProfileHash, summarizeExtractionProfile, withExtractionProfileError } from './graph-extraction-profile.js'
 import { CHUNK_STRATEGY_OPTIONS, DEFAULT_CHUNK_STRATEGY_VERSION, buildChunkProfileApplyPayload, chunkProfileRequestKey, createChunkPreviewContext, isCurrentChunkProfileRequest, normalizeChunkStrategyVersion, parseChunkProfileForm, preserveChunkProfileWrite, resolveInitialChunkStrategyVersion } from './chunkProfileState.js'
 import { ChunkLengthStatus, ChunkPreviewSummary, buildChunkPreviewModel, chunkPageSlice, filterChunkEntries, formatChunkStrategyLabel, formatChunkTargetLabel, truncateUnicode } from './ChunkPreviewSummary.jsx'
@@ -153,7 +154,6 @@ const statusAppearance = {
 
 const PAGE_ENRICHMENT_JOB_TYPE = 'page_enrichment'
 const MAX_PAGE_ENRICHMENT_BATCH = 500
-const JOB_POLL_INTERVAL_MS = 5000
 const GRAPH_SCOPE_OPTIONS_ID = 'graph-scope-options'
 const GRAPH_ENTITY_FILTER_OPTIONS_ID = 'graph-entity-filter-options'
 const GRAPH_RELATION_TYPE_FILTER_OPTIONS_ID = 'graph-relation-type-filter-options'
@@ -816,7 +816,10 @@ export function JobEventDetails({ job }) {
   const [error, setError] = useState('')
   const loadedOlderRef = useRef(false)
   const jobIdRef = useRef(job.job_id)
+  const jobRef = useRef(job)
+  const eventPollRef = useRef(null)
   jobIdRef.current = job.job_id
+  jobRef.current = job
 
   useEffect(() => {
     loadedOlderRef.current = false
@@ -828,46 +831,63 @@ export function JobEventDetails({ job }) {
   useEffect(() => {
     if (!isOpen) return undefined
     let active = true
-    let requestPending = false
-    let timer
-
-    async function refreshEvents() {
-      if (requestPending) return
-      requestPending = true
-      try {
-        const result = await jobsApi.events(job.job_id, JOB_EVENTS_PAGE_SIZE)
-        if (active) {
-          setEvents((current) => mergeJobEvents(current, result))
-          const metadata = readJobEventsMetadata(result)
-          if (metadata && !loadedOlderRef.current) {
-            setPage({
-              total: metadata.total,
-              hasMore: metadata.hasMore,
-              nextBeforeEventId: metadata.nextBeforeEventId,
-            })
-          } else if (metadata && metadata.total !== null) {
-            setPage((current) => ({ ...current, total: metadata.total }))
-          }
-          setError('')
+    let allowPoll = true
+    let controller
+    controller = createBoundedPollController({
+      getKeys: () => (allowPoll ? [job.job_id] : []),
+      poll: (jobId, options) => jobsApi.events(jobId, JOB_EVENTS_PAGE_SIZE, options),
+      canPoll: () => active,
+      isVisible: () => isDocumentVisible(),
+      intervalMs: JOB_EVENT_POLL_INTERVAL_MS,
+      maxBackoffMs: JOB_EVENT_POLL_MAX_BACKOFF_MS,
+      timeoutMs: JOB_EVENT_POLL_REQUEST_TIMEOUT_MS,
+      onResult: (jobId, result) => {
+        if (!active || jobIdRef.current !== jobId) return
+        setEvents((current) => mergeJobEvents(current, result))
+        const metadata = readJobEventsMetadata(result)
+        if (metadata && !loadedOlderRef.current) {
+          setPage({
+            total: metadata.total,
+            hasMore: metadata.hasMore,
+            nextBeforeEventId: metadata.nextBeforeEventId,
+          })
+        } else if (metadata && metadata.total !== null) {
+          setPage((current) => ({ ...current, total: metadata.total }))
         }
-      } catch (requestError) {
-        if (active) setError(requestError.message)
-      } finally {
-        requestPending = false
-        if (active) {
-          setLoading(false)
-          if (isActiveJob(job)) timer = setTimeout(refreshEvents, 10000)
-        }
-      }
+        setError('')
+        setLoading(false)
+        if (!isActiveJob(jobRef.current)) allowPoll = false
+      },
+      onError: (jobId, requestError) => {
+        if (!active || jobIdRef.current !== jobId) return
+        setError(requestError?.message || '读取任务记录失败')
+        setLoading(false)
+        if (!isActiveJob(jobRef.current)) allowPoll = false
+      },
+    })
+    eventPollRef.current = {
+      retry() {
+        if (!active) return false
+        allowPoll = true
+        setError('')
+        setLoading(true)
+        return controller.retry(job.job_id)
+      },
     }
-
+    const stopWatchingVisibility = watchDocumentVisibility((visible) => controller.setVisible(visible))
     setLoading(true)
-    refreshEvents()
+    controller.start()
     return () => {
       active = false
-      clearTimeout(timer)
+      stopWatchingVisibility()
+      controller.stop()
+      eventPollRef.current = null
     }
   }, [isOpen, job.job_id, job.status])
+
+  function retryEvents() {
+    eventPollRef.current?.retry?.()
+  }
 
   async function loadOlderEvents() {
     if (loadingOlder || !page.hasMore || page.nextBeforeEventId === null) return
@@ -903,7 +923,10 @@ export function JobEventDetails({ job }) {
   return <details className="job-event-details" onToggle={(event) => setIsOpen(event.currentTarget.open)}>
     <summary>查看处理记录 / 查看日志</summary>
     {loading && events.length === 0 && <div className="job-event-state">正在读取…</div>}
-    {error && <div className="job-event-state job-event-error">读取失败：{error}</div>}
+    {error && <div className="job-event-state job-event-error">
+      <span>读取失败：{error}</span>
+      <Button variant="tertiary" size="small" type="button" onClick={retryEvents}>重试读取</Button>
+    </div>}
     {!loading && !error && events.length === 0 && <div className="job-event-state">暂无记录</div>}
     {events.length > 0 && <ol className="job-event-list">
       {events.map((event) => <li key={event.event_id}>
@@ -921,7 +944,7 @@ export function JobEventDetails({ job }) {
   </details>
 }
 
-function JobProgress({ job, document = null, onCancel, canCancel = true }) {
+export function JobProgress({ job, document = null, onCancel, canCancel = true, onRetryPoll }) {
   const ingestionDiagnostic = job.job_type === 'document_ingest' && job.error
     ? resolveIngestionDiagnostic({ document, job })
     : null
@@ -948,7 +971,10 @@ function JobProgress({ job, document = null, onCancel, canCancel = true }) {
     />}
     {!ingestionDiagnostic && !generationDiagnostic && (job.error || job.pollError) && <div className="error-note">{job.error || job.pollError}</div>}
     {['document_ingest', PAGE_ENRICHMENT_JOB_TYPE].includes(job.job_type) && <JobEventDetails job={job} />}
-    {isActiveJob(job) && canCancel && <div className="job-progress-actions"><Button variant="secondary" size="small" iconLeft={<X size={14} />} disabled={job.cancellationSaving || job.cancellation_requested} onClick={() => onCancel(job)}>{job.cancellation_requested ? '等待取消…' : job.cancellationSaving ? '正在取消…' : '取消任务'}</Button></div>}
+    {isActiveJob(job) && ((job.pollError && typeof onRetryPoll === 'function') || canCancel) && <div className="job-progress-actions">
+      {job.pollError && typeof onRetryPoll === 'function' && <Button variant="tertiary" size="small" type="button" iconLeft={<RefreshCw size={14} />} onClick={() => onRetryPoll(job)}>重试读取状态</Button>}
+      {canCancel && <Button variant="secondary" size="small" iconLeft={<X size={14} />} disabled={job.cancellationSaving || job.cancellation_requested} onClick={() => onCancel(job)}>{job.cancellation_requested ? '等待取消…' : job.cancellationSaving ? '正在取消…' : '取消任务'}</Button>}
+    </div>}
   </div>
 }
 
@@ -1045,6 +1071,7 @@ export function DocumentListRow({
   onOpenDetails,
   onIngest,
   onCancelJob,
+  onRetryPoll,
 }) {
   const unresolved = document.unresolved_pages ?? []
   const documentJobs = (Array.isArray(jobs) ? jobs : []).filter((job) => (
@@ -1072,7 +1099,7 @@ export function DocumentListRow({
     <TableCell>{document.corpus_id}<div className="secondary-text">{document.group_id}</div></TableCell>
     <TableCell>{documentSourceFormatLabel(document.source_format)}<div className="secondary-text">{documentContentCount(document)}</div></TableCell>
     <TableCell>{document.chunk_count}</TableCell>
-    <TableCell>{!activeIngestJob && <StatusTag status={status} />}{unresolved.length > 0 && <div className="secondary-text">{unresolved.length} 页待识别</div>}{activeIngestJob && <JobProgress job={activeIngestJob} document={document} onCancel={onCancelJob} canCancel={canWrite} />}{!activeIngestJob && terminalIngestJob && <JobEventDetails job={terminalIngestJob} />}{ingestionDiagnostic
+    <TableCell>{!activeIngestJob && <StatusTag status={status} />}{unresolved.length > 0 && <div className="secondary-text">{unresolved.length} 页待识别</div>}{activeIngestJob && <JobProgress job={activeIngestJob} document={document} onCancel={onCancelJob} onRetryPoll={onRetryPoll} canCancel={canWrite} />}{!activeIngestJob && terminalIngestJob && <JobEventDetails job={terminalIngestJob} />}{ingestionDiagnostic
       ? <IngestionFailureDiagnostics diagnostic={ingestionDiagnostic} documentId={document.document_id} jobId={ingestionDiagnosticJob?.job_id} />
       : document.ingest_error && <div className="error-note">{document.ingest_error}</div>}</TableCell>
     <TableCell className="row-actions">
@@ -1330,6 +1357,7 @@ export function AppContent({ sessionEpoch }) {
   const [jobHistoryPage, setJobHistoryPage] = useState({ offset: 0, total: null, nextOffset: null })
   const [jobHistoryState, setJobHistoryState] = useState({ loading: false, error: '' })
   const jobHistoryRequest = useRef(createRequestState())
+  const jobPollRef = useRef(null)
   // Authoritative job store for this session: it applies every server response
   // synchronously (so late list snapshots reconcile against newer poll/enqueue
   // records) and owns the one terminal side effect per tracked job.
@@ -1654,41 +1682,54 @@ export function AppContent({ sessionEpoch }) {
   }, [tokenPresent, identityKey])
 
   const activeJobKey = jobs.filter(isActiveJob).map((job) => job.job_id).join(',')
+  const hasActiveJobs = Boolean(activeJobKey)
 
   useEffect(() => {
-    if (!tokenPresent || !activeJobKey) return undefined
+    if (!tokenPresent || !hasActiveJobs) return undefined
     let active = true
-    let polling = false
     const epoch = sessionEpoch.current
     const isCurrent = () => isCurrentSessionRequest(active, epoch, sessionEpoch.current)
 
-    async function pollJobs() {
-      if (polling || !isCurrent()) return
-      polling = true
-      try {
-        const pending = jobSession.getJobs().filter(isActiveJob)
-        await Promise.all(pending.map(async (tracked) => {
-          const pollRequest = jobSession.beginPoll(tracked.job_id)
-          try {
-            const latest = await jobsApi.get(tracked.job_id)
-            if (!isCurrent()) return
-            jobSession.applyPollResponse(tracked.job_id, latest, pollRequest.seq)
-          } catch (error) {
-            if (!isCurrent()) return
-            jobSession.applyPollError(pollRequest, error.message)
-          }
-        }))
-      } finally {
-        polling = false
-      }
-    }
-
-    pollJobs()
-    const timer = window.setInterval(pollJobs, JOB_POLL_INTERVAL_MS)
+    const pollController = createBoundedPollController({
+      getKeys: () => jobSession.getJobs().filter(isActiveJob).map((job) => job.job_id),
+      canPoll: isCurrent,
+      isVisible: () => isDocumentVisible(),
+      getSessionEpoch: () => epoch,
+      poll: (jobId, options) => jobsApi.get(jobId, options),
+      onStart: (jobId) => {
+        if (!isCurrent()) return null
+        return jobSession.beginPoll(jobId)
+      },
+      onResult: (jobId, latest, pollRequest) => {
+        if (!isCurrent()) return
+        if (!pollRequest) return
+        jobSession.applyPollResponse(jobId, latest, pollRequest.seq)
+      },
+      onError: (jobId, error, pollRequest) => {
+        if (!isCurrent()) return
+        if (!pollRequest) return
+        jobSession.applyPollError(pollRequest, error?.message || '读取任务状态失败')
+      },
+      intervalMs: JOB_POLL_INTERVAL_MS,
+      maxConcurrency: JOB_POLL_MAX_CONCURRENCY,
+      maxBackoffMs: JOB_POLL_MAX_BACKOFF_MS,
+      timeoutMs: JOB_POLL_REQUEST_TIMEOUT_MS,
+    })
+    jobPollRef.current = pollController
+    const stopWatchingVisibility = watchDocumentVisibility((visible) => pollController.setVisible(visible))
+    pollController.start()
     return () => {
       active = false
-      window.clearInterval(timer)
+      stopWatchingVisibility()
+      pollController.stop()
+      if (jobPollRef.current === pollController) jobPollRef.current = null
     }
+  }, [tokenPresent, hasActiveJobs])
+
+  useEffect(() => {
+    if (!tokenPresent || !activeJobKey) return undefined
+    jobPollRef.current?.sync()
+    return undefined
   }, [tokenPresent, activeJobKey])
 
   useEffect(() => {
@@ -2858,6 +2899,11 @@ export function AppContent({ sessionEpoch }) {
       if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return
       jobSession.settleCancel(cancelRequest, { error })
     }
+  }
+
+  function retryJobPoll(job) {
+    if (!job?.job_id) return
+    jobPollRef.current?.retry(job.job_id)
   }
 
   async function refreshDocumentDetails(documentId = documentDetailId) {
@@ -5865,6 +5911,7 @@ export function AppContent({ sessionEpoch }) {
     page,
     refreshDocumentDetails,
     reloadDocuments,
+    retryJobPoll,
     reloadExtractionProfile,
     rerunGraphSearch,
     searchGraph,
@@ -5957,6 +6004,7 @@ export function AppContent({ sessionEpoch }) {
     publishedTemplates,
     refreshGenerationTasks,
     reloadGenerationTemplates,
+    retryJobPoll,
     samples,
     saveGenerationTemplate,
     scenarioInstanceFormState,
@@ -7015,6 +7063,7 @@ export function DocumentDetailView({
   onRefresh,
   enrichmentJobs,
   onCancelJob,
+  onRetryPoll,
   onEnrichPages,
   onLoadPageImage,
   canWrite = false,
@@ -7545,7 +7594,7 @@ export function DocumentDetailView({
       {enrichmentError && <Callout variant="danger" title="批量识别未提交" description={enrichmentError} />}
       {activeJobs.map((job) => <div className="page-enrichment-job" key={job.job_id}>
         <div className="page-enrichment-job-title"><strong>页面视觉识别任务</strong><span>{job.page_numbers?.length ?? job.result?.page_numbers?.length ?? 0} 页 · {job.job_id}</span></div>
-        <JobProgress job={job} onCancel={onCancelJob} canCancel={canWrite} />
+        <JobProgress job={job} onCancel={onCancelJob} onRetryPoll={onRetryPoll} canCancel={canWrite} />
       </div>)}
       {latestFailedJob && <Callout variant="danger" title="最近的识别任务失败" description={`${latestFailedJob.error || '服务端未提供错误详情'}${latestFailedJob.page_numbers?.length ? `（请求页码 ${latestFailedJob.page_numbers.join('、')}）` : ''}`} />}
       {ingestionLocked && <Callout variant="warning" title="页面不可重新识别" description="图谱摄取已经开始，服务端不再接受页面内容变更，以免来源证据与已写入图谱不一致。" />}

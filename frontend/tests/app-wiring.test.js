@@ -1315,12 +1315,14 @@ test('generation page wires published template selection and the management libr
 
 test('the active-job poll dispatches terminal handling once and stops polling', async (t) => {
   const harness = await renderApp(t)
-  const intervals = []
-  window.setInterval = (fn, ms) => {
-    intervals.push({ fn, ms })
-    return intervals.length
+  const timeouts = []
+  window.setTimeout = (fn, ms) => {
+    timeouts.push({ fn, ms, cleared: false })
+    return timeouts.length
   }
-  window.clearInterval = () => {}
+  window.clearTimeout = (id) => {
+    if (timeouts[id - 1]) timeouts[id - 1].cleared = true
+  }
   const running = {
     job_id: 'job-doc',
     job_type: 'document_ingest',
@@ -1349,16 +1351,25 @@ test('the active-job poll dispatches terminal handling once and stops polling', 
   harness.flushEffects()
   await flushPromises()
   await flushPromises()
+  const documentListCallsBeforePoll = documentListCalls
+  harness.flushEffects()
+  await flushPromises()
+  await flushPromises()
   harness.flushEffects()
 
-  assert.equal(intervals.length, 1, 'an active job starts the poll interval')
-  assert.equal(intervals[0].ms, 5000)
   assert.deepEqual(pollCalls, ['job-doc'], 'the effect polls immediately')
-  assert.equal(documentListCalls, 1, 'terminal handling reloads documents once')
-
-  intervals[0].fn()
-  await flushPromises()
-  assert.deepEqual(pollCalls, ['job-doc'], 'the cleared poll no longer runs')
+  assert.equal(
+    documentListCalls,
+    documentListCallsBeforePoll + 1,
+    'terminal handling reloads documents once',
+  )
+  assert.deepEqual(
+    timeouts
+      .filter((timer) => !timer.cleared && timer.ms >= 5000)
+      .map((timer) => timer.ms),
+    [],
+    'terminal job leaves no poll timer',
+  )
   harness.unmount()
 })
 

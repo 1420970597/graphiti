@@ -5,6 +5,7 @@ import { createHookHarness, findElement, textOf } from './helpers/hook-harness.j
 
 let vite
 let JobEventDetails
+let JobProgress
 let jobsApi
 let withJobEventsMetadata
 
@@ -26,7 +27,7 @@ before(async () => {
     server: { middlewareMode: true, watch: null, hmr: false },
     ssr: { noExternal: ['@openuidev/react-ui'] },
   })
-  ;({ JobEventDetails } = await vite.ssrLoadModule('/src/main.jsx'))
+  ;({ JobEventDetails, JobProgress } = await vite.ssrLoadModule('/src/main.jsx'))
   ;({ jobsApi } = await vite.ssrLoadModule('/src/api.js'))
   ;({ withJobEventsMetadata } = await vite.ssrLoadModule('/src/job-pagination.js'))
 })
@@ -51,6 +52,65 @@ function event(eventId, eventType = 'progress') {
     occurred_at: '2026-01-02T03:04:05Z',
   }
 }
+
+test('JobProgress turns a failed status poll into an actionable retry control', () => {
+  const retried = []
+  const job = {
+    job_id: 'job-poll-error',
+    job_type: 'document_ingest',
+    status: 'running',
+    progress: 20,
+    pollError: '请求超时，请稍后重试',
+  }
+  const harness = createHookHarness(JobProgress, {
+    job,
+    canCancel: false,
+    onRetryPoll: (target) => retried.push(target.job_id),
+  })
+  const retry = findElement(harness.tree, (element) => (
+    typeof element.props?.onClick === 'function' && textOf(element).includes('重试读取状态')
+  ))
+  assert.ok(retry, 'a poll failure exposes a retry action')
+  assert.match(textOf(harness.tree), /请求超时，请稍后重试/)
+  retry.props.onClick()
+  assert.deepEqual(retried, ['job-poll-error'])
+  harness.unmount()
+})
+
+test('job event details surface a failed read and let the user retry immediately', async () => {
+  const calls = []
+  jobsApi.events = async (jobId, limit, options = {}) => {
+    calls.push({ jobId, limit, beforeEventId: options.beforeEventId ?? null })
+    if (calls.length === 1) throw new Error('offline')
+    return withJobEventsMetadata([event(1, 'succeeded')], {
+      total: 1,
+      limit: 10,
+      hasMore: false,
+      nextBeforeEventId: null,
+    })
+  }
+
+  const harness = createHookHarness(JobEventDetails, {
+    job: { job_id: 'job-1', job_type: 'document_ingest', status: 'succeeded' },
+  })
+  const details = findElement(harness.tree, (element) => element.type === 'details')
+  details.props.onToggle({ currentTarget: { open: true } })
+  await flushPromises()
+
+  assert.equal(calls.length, 1)
+  assert.match(textOf(harness.tree), /读取失败：offline/)
+  const retry = findElement(harness.tree, (element) => (
+    typeof element.props?.onClick === 'function' && textOf(element).includes('重试读取')
+  ))
+  assert.ok(retry, 'failed event read exposes a retry action')
+
+  retry.props.onClick()
+  await flushPromises()
+  assert.equal(calls.length, 2)
+  assert.doesNotMatch(textOf(harness.tree), /读取失败：offline/)
+  assert.match(textOf(harness.tree), /已完成/)
+  harness.unmount()
+})
 
 test('job event details surface truncation and load older pages with the cursor', async () => {
   const calls = []
