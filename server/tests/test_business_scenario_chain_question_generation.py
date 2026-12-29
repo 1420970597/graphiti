@@ -1508,6 +1508,98 @@ def test_question_generation_migration_uses_version_15_with_reserved_ledger(tmp_
         reopened.close()
 
 
+def test_stacked_ledger_through_version_12_preserves_actor_migration_and_applies_15(
+    tmp_path,
+) -> None:
+    database_path = str(tmp_path / 'stacked.db')
+    stacked = {
+        9: '2026-01-01T00:00:09+00:00',
+        10: '2026-01-01T00:00:10+00:00',
+        11: '2026-01-01T00:00:11+00:00',
+        12: '2026-01-01T00:00:12+00:00',
+    }
+    connection = sqlite3.connect(database_path)
+    try:
+        connection.execute(
+            'CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)'
+        )
+        connection.executemany(
+            'INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)',
+            [(version, applied_at) for version, applied_at in stacked.items()],
+        )
+        connection.execute(
+            """
+            CREATE TABLE business_model_call_admissions (
+                admission_id TEXT PRIMARY KEY,
+                idempotency_key TEXT UNIQUE,
+                actor_subject TEXT NOT NULL,
+                operation TEXT NOT NULL,
+                request_hash TEXT NOT NULL,
+                resource_ref TEXT NOT NULL,
+                status TEXT NOT NULL,
+                outcome TEXT,
+                lease_token TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            'INSERT INTO business_model_call_admissions '
+            '(admission_id, idempotency_key, actor_subject, operation, request_hash, '
+            'resource_ref, status, outcome, lease_token, created_at, updated_at, expires_at) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            (
+                'old-admission',
+                'shared-key',
+                'actor-a',
+                'question_generation',
+                'a' * 64,
+                'resource',
+                'completed',
+                '{}',
+                'token',
+                '2026-01-01T00:00:00+00:00',
+                '2026-01-01T00:00:00+00:00',
+                '2026-01-02T00:00:00+00:00',
+            ),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    repository = BusinessRepository(database_path)
+    try:
+        migrations = repository._connection.execute(
+            'SELECT version, applied_at FROM schema_migrations ORDER BY version'
+        ).fetchall()
+        assert [row['version'] for row in migrations] == [*range(1, 13), 15]
+        applied = {row['version']: row['applied_at'] for row in migrations}
+        for version, applied_at in stacked.items():
+            assert applied[version] == applied_at
+        assert 13 not in applied
+        assert 14 not in applied
+        assert 15 in applied
+        admissions_sql = repository._connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' "
+            "AND name = 'business_model_call_admissions'"
+        ).fetchone()['sql']
+        assert 'idempotency_key TEXT UNIQUE' in admissions_sql
+        assert (
+            repository._connection.execute(
+                'SELECT COUNT(*) FROM business_model_call_admissions'
+            ).fetchone()[0]
+            == 1
+        )
+        assert repository._connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+            "AND name = 'chain_scenario_question_generations'"
+        ).fetchone()
+    finally:
+        repository.close()
+
+
 def test_legacy_pair_and_generation_tables_migrate_together(tmp_path) -> None:
     database_path = str(tmp_path / 'business.db')
     repository = BusinessRepository(database_path)
