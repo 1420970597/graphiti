@@ -19,7 +19,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal, TypeVar
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from business_core.documents import SourceLocator
 
@@ -1925,6 +1925,13 @@ class GoldChainStepAnnotation(BaseModel):
         'unreviewed'
     )
 
+    @field_validator('prerequisite_step_ids')
+    @classmethod
+    def validate_unique_prerequisites(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        if len(set(value)) != len(value):
+            raise ValueError('prerequisite step ids must be unique')
+        return value
+
 
 class GoldChainAnnotation(BaseModel):
     model_config = ConfigDict(frozen=True, extra='forbid')
@@ -1989,6 +1996,14 @@ class ChainGoldSet(BaseModel):
             raise ValueError('reviewed_at cannot precede created_at')
         if self.status == 'reviewed' and not any(example.chains for example in self.examples):
             raise ValueError('reviewed gold sets require at least one chain annotation')
+        if not self.graph_scope.strip():
+            raise ValueError('graph_scope must not be blank')
+        if self.graph_snapshot_id is not None and not self.graph_snapshot_id.strip():
+            raise ValueError('graph_snapshot_id must not be blank')
+        if self.status == 'reviewed' and self.graph_snapshot_id is None:
+            raise ValueError('reviewed gold sets require graph_snapshot_id')
+        if any(not reviewer.strip() for reviewer in self.reviewed_by):
+            raise ValueError('reviewed_by entries must not be blank')
         documents = {document.document_id: document for document in self.source_documents}
         if len(documents) != len(self.source_documents):
             raise ValueError('source document ids must be unique')
@@ -2035,6 +2050,12 @@ class ChainGoldSet(BaseModel):
                         for item in step.prerequisite_step_ids
                     ):
                         raise ValueError('chain prerequisites must precede dependent steps')
+                prerequisite_endpoint_pairs = {
+                    (prerequisite, step.step_id)
+                    for step in chain.steps
+                    for prerequisite in step.prerequisite_step_ids
+                }
+                relation_endpoint_pairs: set[tuple[str, str]] = set()
                 for relation in chain.step_relations:
                     if (
                         relation.source_step_id not in step_ids
@@ -2051,6 +2072,16 @@ class ChainGoldSet(BaseModel):
                         raise ValueError(
                             'chain prerequisite relations must point from earlier to later steps'
                         )
+                    endpoint_pair = (relation.source_step_id, relation.target_step_id)
+                    if (
+                        endpoint_pair in relation_endpoint_pairs
+                        or endpoint_pair in prerequisite_endpoint_pairs
+                    ):
+                        raise ValueError(
+                            f'chain {chain.chain_id} has duplicate or conflicting '
+                            f'step relation endpoints: {endpoint_pair[0]}->{endpoint_pair[1]}'
+                        )
+                    relation_endpoint_pairs.add(endpoint_pair)
                 for locator in chain.evidence:
                     if locator.file_sha256 not in allowed_hashes:
                         raise ValueError(
@@ -2193,6 +2224,27 @@ def _chain_step_key(chain_key: str, step_id: str) -> tuple[str, str]:
     return (chain_key, step_id)
 
 
+def _iter_predicted_step_relations(
+    prediction: ChainPrediction,
+) -> list[tuple[str, str, str, bool]]:
+    result: list[tuple[str, str, str, bool]] = []
+    for item in prediction.step_relations:
+        if isinstance(item, (tuple, list)):
+            if len(item) >= 2:
+                relation_type = str(item[2]) if len(item) >= 3 else 'prerequisite'
+                required = bool(item[3]) if len(item) >= 4 else True
+                result.append((str(item[0]), str(item[1]), relation_type, required))
+        else:
+            source = getattr(item, 'source_step_id', None)
+            target = getattr(item, 'target_step_id', None)
+            if source is None or target is None:
+                continue
+            relation_type = str(getattr(item, 'relation_type', 'prerequisite'))
+            required = bool(getattr(item, 'required', True))
+            result.append((str(source), str(target), relation_type, required))
+    return result
+
+
 def _normalize_predicted_step_relations(
     prediction: ChainPrediction,
 ) -> list[tuple[str, str, bool]]:
@@ -2202,24 +2254,58 @@ def _normalize_predicted_step_relations(
     ``relation_type == 'prerequisite'`` are prerequisites. ``required`` is preserved
     so optional and required relations are not conflated.
     """
-    result: list[tuple[str, str, bool]] = []
-    for item in prediction.step_relations:
-        if isinstance(item, (tuple, list)):
-            if len(item) >= 2:
-                relation_type = str(item[2]) if len(item) >= 3 else 'prerequisite'
-                required = bool(item[3]) if len(item) >= 4 else True
-                if relation_type == 'prerequisite':
-                    result.append((str(item[0]), str(item[1]), required))
-        else:
-            source = getattr(item, 'source_step_id', None)
-            target = getattr(item, 'target_step_id', None)
-            if source is None or target is None:
-                continue
-            relation_type = getattr(item, 'relation_type', 'prerequisite')
-            required = getattr(item, 'required', True)
-            if relation_type == 'prerequisite':
-                result.append((str(source), str(target), bool(required)))
-    return result
+    return [
+        (source, target, required)
+        for source, target, relation_type, required in _iter_predicted_step_relations(prediction)
+        if relation_type == 'prerequisite'
+    ]
+
+
+def _validate_chain_example_prediction(
+    example_id: str,
+    prediction: ChainExamplePrediction,
+) -> None:
+    chain_ids: set[str] = set()
+    for chain in prediction.chains:
+        if chain.chain_id in chain_ids:
+            raise ValueError(
+                f'duplicate predicted chain id {chain.chain_id} in example {example_id}'
+            )
+        chain_ids.add(chain.chain_id)
+        step_ids: set[str] = set()
+        order_indices: set[int] = set()
+        for step in chain.steps:
+            if step.step_id in step_ids:
+                raise ValueError(
+                    f'duplicate predicted step id {step.step_id} in chain {chain.chain_id}'
+                )
+            step_ids.add(step.step_id)
+            if step.order_index in order_indices:
+                raise ValueError(
+                    f'predicted step order_index values must be unique in chain {chain.chain_id}'
+                )
+            order_indices.add(step.order_index)
+            if len(set(step.prerequisite_step_ids)) != len(step.prerequisite_step_ids):
+                raise ValueError(
+                    f'duplicate predicted prerequisite step ids in step {step.step_id}'
+                )
+        prerequisite_endpoint_pairs = {
+            (prerequisite, step.step_id)
+            for step in chain.steps
+            for prerequisite in step.prerequisite_step_ids
+        }
+        relation_endpoint_pairs: set[tuple[str, str]] = set()
+        for source, target, _relation_type, _required in _iter_predicted_step_relations(chain):
+            endpoint_pair = (source, target)
+            if (
+                endpoint_pair in relation_endpoint_pairs
+                or endpoint_pair in prerequisite_endpoint_pairs
+            ):
+                raise ValueError(
+                    f'chain {chain.chain_id} has duplicate or conflicting predicted '
+                    f'step relation endpoints: {source}->{target}'
+                )
+            relation_endpoint_pairs.add(endpoint_pair)
 
 
 def evaluate_chain_gold_set(
@@ -2230,6 +2316,10 @@ def evaluate_chain_gold_set(
     modality: str | None = None,
     scope: str | None = None,
 ) -> VersionedChainEvaluationReport:
+    if gold_set.status != 'reviewed':
+        raise ValueError('evaluation requires a manually reviewed gold set')
+    if gold_set.graph_snapshot_id is None or not gold_set.graph_snapshot_id.strip():
+        raise ValueError('evaluation requires a pinned graph_snapshot_id')
     selected_examples = [
         example
         for example in gold_set.examples
@@ -2237,6 +2327,16 @@ def evaluate_chain_gold_set(
         and (modality is None or example.modality == modality)
         and (scope is None or example.scope == scope)
     ]
+    if not selected_examples:
+        raise ValueError('evaluation selection does not match any gold set examples')
+    selected_example_ids = {example.example_id for example in selected_examples}
+    if set(predictions_by_example) != selected_example_ids:
+        raise ValueError('predictions must be provided for exactly the selected examples')
+    for example in selected_examples:
+        _validate_chain_example_prediction(
+            example.example_id,
+            predictions_by_example[example.example_id],
+        )
 
     gold_chain_keys: list[tuple[str, str]] = []
     gold_step_keys: list[tuple[str, str, str]] = []
@@ -2260,7 +2360,7 @@ def evaluate_chain_gold_set(
     evaluated_chains_for_order = 0
 
     for example in selected_examples:
-        prediction = predictions_by_example.get(example.example_id, ChainExamplePrediction())
+        prediction = predictions_by_example[example.example_id]
         # gold
         for chain in example.chains:
             chain_key = (example.example_id, chain.chain_id)

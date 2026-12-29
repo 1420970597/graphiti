@@ -465,23 +465,35 @@
         "server/graph_service/business/decision_chains.py",
         "server/graph_service/business/repository.py",
         "server/graph_service/business/decision_chain_extraction.py",
+        "server/graph_service/business/decision_chain_router.py",
         "business_core/graph_evaluation.py"
       ],
       "tests": [
         "server/tests/test_business_decision_chains.py",
         "server/tests/test_business_decision_chain_extraction.py",
+        "server/tests/test_business_decision_chain_merge_atomic.py",
+        "server/tests/test_business_decision_chain_review.py",
+        "server/tests/test_business_decision_chain_split_merge.py",
+        "server/tests/test_business_decision_chain_workflow_api.py",
         "tests/business_core/test_graph_evaluation.py"
       ],
-      "gaps": "已实现 DecisionChain 契约与 SQLite append-only/versioned 持久化、范围隔离、schema migration；新增 TODO 4.13 契约子集：verified relation 输入、ordered candidate steps、explicit/inferred/missing/conflict 状态、graph scope/EvidenceRef provenance、extraction profile version/hash、candidate review state、确定性抽取、scope isolation、provenance preservation、generation eligibility gate（server/graph_service/business/decision_chain_extraction.py）。链路语义准确性、审核闭环、m×n 组合与 API/UI 仍未实现（TODO 4.13 剩余、4.14、5.9-5.11）。TODO 4.15 部分：business_core/graph_evaluation.py 新增 versioned ChainGoldSet schema、分层样例、有序 gold steps/前置关系、graph scope/snapshot、annotation protocol/review metadata、immutable save/load/hash，以及 evaluate_chain_gold_set 确定性指标（chain/step P/R/F1、顺序、前置条件、证据 provenance coverage/来源完整覆盖/精确定位）；证据 locator 覆盖仅表示 provenance coverage，不表示语义蕴含，human-reviewed support/entailment 为标注字段，不从 locator 重叠推断。真实领域复核金标与校准仍待完成。TODO 4.16 已验证链路兼容/确定性回归范围：schema/migration（含 legacy database migration 与 legacy payload 缺少后续可选字段时从 SQLite row 读取兼容，accepted/rejected 缺失 review metadata 时降级为 needs_review，不绕过 review gate）、scope isolation（graph_scope 读取/列表隔离与跨 scope 拒绝）、evidence/correction dependency invalidation（fingerprint 与 correction dependency revision 失效、内容编辑失效）、历史链路兼容（immutable 历史版本读取与指纹稳定性、版本历史重复读取一致）、determinism（候选排序与 gold-set hash/持久化）。旧数据不会因此获得生成资格。FR-15 overall 仍为 partial：未完成语义准确率/真实金标/正式审核闭环。"
+      "gaps": "已实现 DecisionChain 契约与 SQLite append-only/versioned 持久化、范围隔离、schema migration；新增 TODO 4.13 契约子集：verified relation 输入、ordered candidate steps、explicit/inferred/missing/conflict 状态及一致性校验、graph scope/EvidenceRef provenance、extraction profile version/hash、candidate review state、确定性抽取、scope isolation、provenance preservation、fail-closed generation eligibility gate（校验候选/步骤状态、推断/缺失/冲突标记、证据复核状态与已验证来源，不因状态或指纹改写放行）以及保留候选专有 provenance 的 DecisionChainCreate 显式转换/持久化路径（server/graph_service/business/decision_chain_extraction.py）；TODO 4.14 部分：链路级复核指纹与 review validity、append-only 版本失效/历史、审核接受/拒绝、拆分/合并/还原版本、依赖文档可见性过滤、生成资格门禁与 `/api/v1/decision-chains` 审核 API。TODO 4.15 部分：business_core/graph_evaluation.py 新增 versioned ChainGoldSet schema、分层样例、有序 gold steps/前置关系、graph scope/snapshot、annotation protocol/review metadata、immutable save/load/hash，以及 evaluate_chain_gold_set 确定性指标（仅接受人工复核且固定 graph_snapshot_id 的金标集，拒绝空白 scope/snapshot/reviewer、重复前置 ID 与重复/冲突关系端点，要求非空选择、完整预测示例键及唯一预测链路/步骤 ID、顺序索引和关系端点；计算 chain/step P/R/F1、顺序、前置条件、证据 provenance coverage/来源完整覆盖/精确定位）；证据 locator 覆盖仅表示 provenance coverage，不表示语义蕴含，human-reviewed support/entailment 为标注字段，不从 locator 重叠推断。真实领域复核金标与校准、链路语义准确性、完整生成/导出接入、m×n 组合、前端交互与浏览器验收仍待完成（TODO 4.14 剩余、5.9-5.11）。TODO 4.16 部分：schema/migration（含 legacy database migration 与 legacy payload 缺失或为 null 的后续可选字段、状态/评审元数据规范化，accepted/rejected 缺失或不匹配 review metadata/fingerprint 时降级为 needs_review，不绕过 review gate）、scope isolation（graph_scope 读取/列表隔离与跨 scope 拒绝）、evidence/correction dependency invalidation（fingerprint、correction dependency revision 与内容编辑失效）、历史链路兼容（immutable 历史版本读取与指纹稳定性、版本历史重复读取一致）、determinism（候选排序与 gold-set hash/持久化）。旧数据不会因此获得生成资格；FR-15 overall 仍为 partial：未完成语义准确率、真实金标与正式审核闭环。"
     },
     {
       "id": "FR-16",
       "type": "functional",
       "title": "链路—场景组合问题生成",
-      "status": "planned",
-      "implementation": [],
-      "tests": [],
-      "gaps": "尚未实现 m×n 候选组合规划、组合生成与覆盖报告（TODO 5.9-5.11）；不得宣称完全覆盖。"
+      "status": "partial",
+      "implementation": [
+        "server/graph_service/business/scenario_chain_pairs.py",
+        "server/graph_service/business/scenario_chain_combination_router.py",
+        "server/graph_service/business/repository.py"
+      ],
+      "tests": [
+        "server/tests/test_business_scenario_chain_combinations.py",
+        "server/tests/test_business_traceability.py"
+      ],
+      "gaps": "已实现 TODO 5.9 第一片：m×n 候选组合规划契约、服务、SQLite 不可变持久化与 API（稳定组合 ID、链路/场景/图谱版本固定、组合总数、处理状态、失败原因、预算截断留痕、可排程数量、非穷尽/覆盖信息）；证据不足与不可用组合显式保留，scope 隔离与信任边界校验。未实现 LLM 问题生成（5.10）、组合级覆盖/部分失败编排（5.11）、前端与完整覆盖。"
     },
     {
       "id": "FR-17",
@@ -954,10 +966,15 @@
       "id": "AC-16",
       "type": "acceptance",
       "title": "链路—场景 m×n 组合生成",
-      "status": "planned",
-      "implementation": [],
-      "tests": [],
-      "gaps": "尚未实现 m×n 候选组合规划、组合生成、状态/失败原因与覆盖报告（TODO 5.9-5.11）。"
+      "status": "partial",
+      "implementation": [
+        "server/graph_service/business/scenario_chain_pairs.py",
+        "server/graph_service/business/scenario_chain_combination_router.py"
+      ],
+      "tests": [
+        "server/tests/test_business_scenario_chain_combinations.py"
+      ],
+      "gaps": "已实现 m×n 候选组合规划、状态/失败原因、预算截断留痕；组合生成、完整覆盖报告仍待 5.10-5.11。"
     },
     {
       "id": "AC-17",

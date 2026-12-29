@@ -42,6 +42,9 @@ from graph_service.business.request_body_limit import BusinessRequestBodyLimitMi
 from graph_service.business.request_limits import BUSINESS_REQUEST_LIMIT_ERROR_TYPE
 from graph_service.business.router import get_business_repository
 from graph_service.business.router import router as business_router
+from graph_service.business.scenario_chain_combination_router import (
+    router as scenario_chain_combination_router,
+)
 from graph_service.business.source_deletion import ensure_source_deletion_schema
 from graph_service.business.source_deletion_router import (
     INVALID_DELETION_REQUEST_DETAIL,
@@ -131,6 +134,7 @@ app.include_router(documents_router)
 app.include_router(generation_router)
 app.include_router(jobs_router)
 app.include_router(decision_chain_router)
+app.include_router(scenario_chain_combination_router)
 app.include_router(graph_router)
 app.include_router(source_policy_router)
 app.include_router(source_deletion_router)
