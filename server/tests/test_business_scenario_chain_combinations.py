@@ -8,6 +8,7 @@ import pytest
 from business_core.documents import EvidenceRef, SourceLocator
 from pydantic import ValidationError
 
+from graph_service.business.auth import BusinessPrincipal, BusinessRole
 from graph_service.business.decision_chains import (
     DecisionChainCorrectionDependency,
     DecisionChainCreate,
@@ -23,6 +24,7 @@ from graph_service.business.models import (
 )
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.scenario_chain_pairs import (
+    CORRECTION_DEPENDENCIES_NOT_VISIBLE_REASON,
     MAX_COMBINATION_PLAN_PAIRS,
     CombinationPlanCreate,
     CombinationStatus,
@@ -788,5 +790,41 @@ def test_pagination_filters_visibility_before_limit_and_offset(tmp_path) -> None
         listed_page2 = list_combination_plans(repository, graph_scope=SCOPE, limit=2, offset=2)
         assert len(listed_page2) == 1
         assert {p.plan_id for p in listed + listed_page2} == {p.plan_id for p in plans}
+    finally:
+        repository.close()
+
+
+def test_non_admin_service_caller_without_document_store_cannot_schedule_hidden_dependency(
+    tmp_path,
+) -> None:
+    repository = BusinessRepository(str(tmp_path / 'business.db'))
+    try:
+        chain = _make_accepted_chain(repository)
+        snapshot = _make_snapshot(repository)
+        request = CombinationPlanCreate(
+            graph_scope=SCOPE,
+            chains=[{'chain_id': chain.chain_id, 'version': chain.version}],
+            scenarios=[
+                {'scenario_id': snapshot.scenario_id, 'snapshot_version': snapshot.snapshot_version}
+            ],
+        )
+        principal = BusinessPrincipal(
+            subject='narrow-service-caller',
+            roles={BusinessRole.DATA_PREPARER},
+            graph_scopes={SCOPE},
+            corpus_ids={'inaccessible-corpus'},
+        )
+        plan = create_combination_plan(
+            repository,
+            request,
+            principal=principal,
+            actor=principal.subject,
+        )
+        assert plan.total_combinations == 1
+        assert plan.schedulable_count == 0
+        entry = plan.entries[0]
+        assert entry.status == CombinationStatus.INELIGIBLE
+        assert entry.scheduled is False
+        assert entry.blocked_reason == CORRECTION_DEPENDENCIES_NOT_VISIBLE_REASON
     finally:
         repository.close()

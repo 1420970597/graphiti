@@ -447,10 +447,14 @@ def create_combination_plan(
             raise ValueError('decision chain graph scope mismatch')
         fingerprint = decision_chain_evidence_fingerprint(chain)
         blocked = _chain_blocked_reason(chain)
-        # Correction dependency visibility must be checked even when the chain
-        # has another blocking reason so a hidden chain never exposes its
-        # acceptance/review state to a caller without corpus access.
-        if document_store is not None and not decision_chain_correction_dependencies_visible(
+        # Correction dependency visibility must be checked whenever caller
+        # corpus visibility applies, even if document_store is omitted (the
+        # shared helper fails closed for a corpus allowlist without a store).
+        # Check it even when the chain has another blocking reason so a hidden
+        # chain never exposes its acceptance/review state to a caller without
+        # corpus access.
+        visibility_applies = principal is not None or allowed_corpus_ids is not None
+        if visibility_applies and not decision_chain_correction_dependencies_visible(
             chain,
             repository=repository,
             document_store=document_store,
