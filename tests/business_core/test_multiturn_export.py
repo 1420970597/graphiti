@@ -625,6 +625,76 @@ def test_sharegpt_multi_turn_tool_pairing_and_explicit_provenance_roundtrip() ->
         read_sharegpt_jsonl(json.dumps(missing_provenance, ensure_ascii=False))
 
 
+@pytest.mark.parametrize(
+    ('field_name', 'mutate'),
+    [
+        (
+            'schema_version',
+            lambda record: record['conversations'][3].__setitem__('schema_version', 'lookup.v2'),
+        ),
+        (
+            'call_index',
+            lambda record: record['conversations'][3].__setitem__('call_index', 1),
+        ),
+        (
+            'step_id',
+            lambda record: record['conversations'][3].__setitem__('step_id', 'other-step'),
+        ),
+        (
+            'decision_chain_step_ids',
+            lambda record: record['conversations'][3].__setitem__(
+                'decision_chain_step_ids', ['chain-step-2']
+            ),
+        ),
+        (
+            'step_id',
+            lambda record: record['conversations'][2].__setitem__('step_id', 'other-step'),
+        ),
+        (
+            'decision_chain_step_ids',
+            lambda record: record['conversations'][2].__setitem__(
+                'decision_chain_step_ids', ['chain-step-2']
+            ),
+        ),
+        (
+            'step_id',
+            lambda record: record['conversations'][4].__setitem__('step_id', 'lookup-step'),
+        ),
+        (
+            'decision_chain_step_ids',
+            lambda record: record['conversations'][4].__setitem__(
+                'decision_chain_step_ids', ['chain-step-1']
+            ),
+        ),
+        (
+            'step_id',
+            lambda record: (
+                record['metadata']['conversation']['steps'][1].__setitem__('step_id', 'final-alt'),
+                record['metadata']['conversation']['turns'][3].__setitem__('step_id', 'final-alt'),
+            ),
+        ),
+        (
+            'decision_chain_step_ids',
+            lambda record: (
+                record['metadata']['conversation']['steps'][1].__setitem__(
+                    'decision_chain_step_ids', ['chain-step-1']
+                ),
+                record['metadata']['conversation']['turns'][3].__setitem__(
+                    'decision_chain_step_ids', ['chain-step-1']
+                ),
+            ),
+        ),
+    ],
+)
+def test_sharegpt_multi_turn_reader_rejects_tool_and_assistant_binding_drift(
+    field_name: str, mutate: Any
+) -> None:
+    record = _export_record(_tool_sample())
+    mutate(record)
+    with pytest.raises(DatasetValidationError, match=field_name):
+        read_sharegpt_jsonl(json.dumps(record, ensure_ascii=False))
+
+
 def test_sharegpt_multi_turn_clarification_turn_and_source_roundtrip() -> None:
     sample = _clarification_sample()
     record = _export_record(sample)

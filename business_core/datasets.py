@@ -3702,6 +3702,17 @@ def _sharegpt_tool_call_payload(call: ConversationToolCall) -> dict[str, Any]:
     return payload
 
 
+def _sharegpt_turn_binding_fields(turn: DatasetConversationTurn) -> dict[str, Any]:
+    """Return explicit step and decision-chain bindings for one message."""
+
+    bindings: dict[str, Any] = {}
+    if turn.step_id is not None:
+        bindings['step_id'] = turn.step_id
+    if turn.decision_chain_step_ids:
+        bindings['decision_chain_step_ids'] = list(turn.decision_chain_step_ids)
+    return bindings
+
+
 def _sharegpt_multi_turn_messages(
     conversation: DatasetConversation,
     *,
@@ -3716,9 +3727,9 @@ def _sharegpt_multi_turn_messages(
     conversation does not already start with a system turn; otherwise the
     conversation system turn stays the single leading system message and the
     instruction remains in record metadata. Every turn is represented in order
-    with no flattening: tool calls/results keep their pairing and explicit
-    result provenance, clarification user turns keep trigger/source metadata,
-    and assistant text renders the explicit think block only when requested.
+    with no flattening: step/decision-chain bindings, tool calls/results with
+    pairing and explicit result provenance, clarification trigger/source
+    metadata, and assistant text with the explicit think block when requested.
     """
 
     messages: list[dict[str, Any]] = []
@@ -3734,17 +3745,17 @@ def _sharegpt_multi_turn_messages(
         turn_context = f'{context} turn {turn.turn_id}'
         if turn.role is ConversationTurnRole.SYSTEM:
             assert turn.content is not None
-            messages.append(
-                {
-                    'from': 'system',
-                    'value': _require_marker_free(
-                        turn.content, context=turn_context, field='system content'
-                    ),
-                }
-            )
+            message = {
+                'from': 'system',
+                'value': _require_marker_free(
+                    turn.content, context=turn_context, field='system content'
+                ),
+            }
+            message.update(_sharegpt_turn_binding_fields(turn))
+            messages.append(message)
         elif turn.role is ConversationTurnRole.USER:
             assert turn.question is not None
-            message: dict[str, Any] = {
+            message = {
                 'from': 'human',
                 'value': _require_marker_free(
                     turn.question, context=turn_context, field='question'
@@ -3758,6 +3769,7 @@ def _sharegpt_multi_turn_messages(
                 message['user_source'] = turn.user_source.model_dump(mode='json', exclude_none=True)
             if turn.clarification_trigger_id is not None:
                 message['clarification_trigger_id'] = turn.clarification_trigger_id
+            message.update(_sharegpt_turn_binding_fields(turn))
             messages.append(message)
         elif turn.role is ConversationTurnRole.ASSISTANT:
             message = {
@@ -3772,6 +3784,7 @@ def _sharegpt_multi_turn_messages(
                 ]
             if turn.clarification_trigger_id is not None:
                 message['clarification_trigger_id'] = turn.clarification_trigger_id
+            message.update(_sharegpt_turn_binding_fields(turn))
             messages.append(message)
         else:
             assert turn.role is ConversationTurnRole.TOOL
@@ -3788,10 +3801,8 @@ def _sharegpt_multi_turn_messages(
                     if turn.tool_result_source is not None
                     else None
                 ),
-                'decision_chain_step_ids': list(turn.decision_chain_step_ids),
             }
-            if turn.step_id is not None:
-                message['step_id'] = turn.step_id
+            message.update(_sharegpt_turn_binding_fields(turn))
             messages.append(message)
     return messages
 
@@ -3863,23 +3874,13 @@ def _sharegpt_message_mismatch_reason(actual: Any, expected: list[dict[str, Any]
     for position, (got, want) in enumerate(zip(actual, expected, strict=True)):
         if not isinstance(got, dict):
             return f'turn {position} must be an object'
-        if got.get('from') != want.get('from'):
-            return f'turn {position} role must be {want.get("from")}'
-        for key in (
-            'tool_calls',
-            'tool_call_id',
-            'tool_name',
-            'tool_result_source',
-            'clarification',
-            'user_source',
-            'clarification_trigger_id',
-        ):
-            if (key in got or key in want) and got.get(key) != want.get(key):
+        for key in sorted(set(got) | set(want)):
+            if key not in got:
+                return f'turn {position} missing field {key}'
+            if key not in want:
+                return f'turn {position} unexpected field {key}'
+            if got[key] != want[key]:
                 return f'turn {position} {key} does not match the canonical conversation'
-        if got.get('value') != want.get('value'):
-            return f'turn {position} value does not match the canonical conversation'
-        if set(got) != set(want):
-            return f'turn {position} fields do not match the canonical conversation'
     return 'message content does not match the canonical conversation'
 
 
