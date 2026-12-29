@@ -557,6 +557,7 @@ function createGenerationHarness() {
     buildCoverageIterationRequest: () => ({ }),
     parseMultiTurnJsonField: () => [],
     textLimitError: () => '',
+    formatUserFacingError: (error) => error?.message ?? String(error),
     GRAPH_SCOPE_MAX_LENGTH: 200,
     window: { confirm: () => true },
     sessionEpoch,
@@ -606,27 +607,25 @@ function createGenerationHarness() {
     ${body}
     return createGenerationTask
   }`)(context)
-  const form = {
-    values: {
-      graph_scope: 'scope-a',
-      question_count: '5',
-      coverage_goals: 'Synthetic goal',
-      think_template: 'Think template',
-      think_template_version: 'think.v1',
-      answer_template: 'Answer template',
-      answer_template_version: 'answer.v1',
-      instruction: '',
-      decision_chain_id: '',
-      decision_chain_version: '',
-      scenario_chain_pair_id: '',
-      multi_turn_assistant_turns: '2',
-      multi_turn_steps: '[]',
-      multi_turn_tools: '[]',
-      clarification_triggers: '[]',
-      coverage_max_rounds: '2',
-      coverage_threshold_percent: '100',
-      coverage_max_attempts: '',
-    },
+  const formValues = {
+    graph_scope: 'scope-a',
+    question_count: '5',
+    coverage_goals: 'Synthetic goal',
+    think_template: 'Think template',
+    think_template_version: 'think.v1',
+    answer_template: 'Answer template',
+    answer_template_version: 'answer.v1',
+    instruction: '',
+    decision_chain_id: '',
+    decision_chain_version: '',
+    scenario_chain_pair_id: '',
+    multi_turn_assistant_turns: '2',
+    multi_turn_steps: '[]',
+    multi_turn_tools: '[]',
+    clarification_triggers: '[]',
+    coverage_max_rounds: '2',
+    coverage_threshold_percent: '100',
+    coverage_max_attempts: '',
   }
   return {
     context,
@@ -638,7 +637,10 @@ function createGenerationHarness() {
     generationOperation,
     generationSnapshots,
     sessionEpoch,
-    submit: () => createGenerationTask({ preventDefault() {}, currentTarget: form }),
+    submit: (overrides = {}) => createGenerationTask({
+      preventDefault() {},
+      currentTarget: { values: { ...formValues, ...overrides } },
+    }),
     setGenerationSaving: (value) => {
       generationSaving = value
       events.push(`saving:${value}`)
@@ -647,7 +649,7 @@ function createGenerationHarness() {
   }
 }
 
-test('generation submit rejects duplicate clicks and reuses stable idempotency keys', async () => {
+test('generation submit rejects duplicate clicks and rotates snapshot/task identity after success', async () => {
   const harness = createGenerationHarness()
   const first = harness.submit()
   const second = harness.submit()
@@ -658,7 +660,23 @@ test('generation submit rejects duplicate clicks and reuses stable idempotency k
   await flush()
   assert.equal(harness.taskCalls.length, 1)
   const taskKey = harness.taskCalls[0].request.idempotency_key
-  assert.match(taskKey, /^generation-task:[0-9a-f]{16}$/)
+  assert.equal(taskKey, stableIdempotencyKey('generation-task', {
+    task_type: 'dataset_generation',
+    scenario_id: 'scenario-1',
+    scenario_snapshot_version: 1,
+    graph_scope: 'scope-a',
+    request: {
+      question_count: 5,
+      coverage_goals: ['Synthetic goal'],
+      instruction: '',
+      include_think: true,
+      output_mode: 'single_turn',
+      think_template: 'Think template',
+      think_template_version: 'think.v1',
+      answer_template: 'Answer template',
+      answer_template_version: 'answer.v1',
+    },
+  }))
 
   harness.taskCalls[0].pending.resolve({ task_id: 'task-1' })
   await flush()
@@ -671,19 +689,105 @@ test('generation submit rejects duplicate clicks and reuses stable idempotency k
   assert.equal(harness.tracked.length, 1)
   assert.equal(harness.generationSaving, false)
   assert.equal(harness.generationOperation.current.active, null)
+  assert.equal(harness.generationSnapshots.current.size, 0, 'a successful enqueue releases the retry snapshot cache')
 
   const repeat = harness.submit()
-  assert.equal(harness.snapshotCalls.length, 1, 'same form reuses its cached snapshot')
+  assert.equal(harness.snapshotCalls.length, 2, 'a later intentional submission creates a fresh snapshot')
+  harness.snapshotCalls[1].pending.resolve({ scenario_id: 'scenario-2', snapshot_version: 1 })
+  await flush()
+  assert.equal(harness.taskCalls.length, 2)
+  assert.equal(harness.taskCalls[1].request.scenario_id, 'scenario-2')
+  const secondTaskKey = harness.taskCalls[1].request.idempotency_key
+  assert.notEqual(secondTaskKey, taskKey)
+  harness.taskCalls[1].pending.resolve({ task_id: 'task-2' })
+  await flush()
+  assert.equal(harness.generateCalls.length, 2)
+  assert.equal(harness.generateCalls[1].taskId, 'task-2')
+  assert.match(harness.generateCalls[1].idempotencyKey, /^generation-task-2:[0-9a-f]{16}$/)
+  assert.notEqual(harness.generateCalls[1].idempotencyKey, generateKey)
+  harness.generateCalls[1].pending.resolve({ job_id: 'job-2' })
+  await repeat
+  assert.equal(harness.tracked.length, 2)
+  assert.equal(harness.generationSnapshots.current.size, 0)
+})
+
+test('an uncertain generation retry reuses the same snapshot and task identity', async () => {
+  const harness = createGenerationHarness()
+  const first = harness.submit()
+  harness.snapshotCalls[0].pending.resolve({ scenario_id: 'scenario-1', snapshot_version: 1 })
+  await flush()
+  assert.equal(harness.taskCalls.length, 1)
+  const taskKey = harness.taskCalls[0].request.idempotency_key
+
+  harness.taskCalls[0].pending.resolve({ task_id: 'task-1' })
+  await flush()
+  assert.equal(harness.generateCalls.length, 1)
+  const generateKey = harness.generateCalls[0].idempotencyKey
+  harness.generateCalls[0].pending.reject(new Error('synthetic uncertain network timeout'))
+  await first
+  assert.equal(harness.generationSnapshots.current.size, 1)
+  assert.equal(harness.tracked.length, 0)
+  assert.ok(harness.events.some((event) => event.startsWith('error:')))
+
+  const retry = harness.submit()
+  assert.equal(harness.snapshotCalls.length, 1)
   await flush()
   assert.equal(harness.taskCalls.length, 2)
   assert.equal(harness.taskCalls[1].request.idempotency_key, taskKey)
   assert.equal(harness.taskCalls[1].request.scenario_id, 'scenario-1')
+  assert.equal(harness.taskCalls[1].request.scenario_snapshot_version, 1)
   harness.taskCalls[1].pending.resolve({ task_id: 'task-1' })
   await flush()
   assert.equal(harness.generateCalls.length, 2)
+  assert.equal(harness.generateCalls[1].taskId, 'task-1')
   assert.equal(harness.generateCalls[1].idempotencyKey, generateKey)
   harness.generateCalls[1].pending.resolve({ job_id: 'job-1' })
-  await repeat
+  await retry
+  assert.equal(harness.tracked.length, 1)
+  assert.equal(harness.generationSnapshots.current.size, 0)
+})
+
+test('snapshot cache eviction uses a new task key for a new snapshot instead of conflicting', async () => {
+  const harness = createGenerationHarness()
+  const original = harness.submit()
+  harness.snapshotCalls[0].pending.resolve({ scenario_id: 'scenario-original', snapshot_version: 1 })
+  await flush()
+  const originalTaskKey = harness.taskCalls[0].request.idempotency_key
+  harness.taskCalls[0].pending.resolve({ task_id: 'task-original' })
+  await flush()
+  harness.generateCalls[0].pending.reject(new Error('synthetic uncertain generate failure'))
+  await original
+  assert.equal(harness.generationSnapshots.current.size, 1)
+
+  for (let index = 0; index < 20; index += 1) {
+    const other = harness.submit({ instruction: `other-${index}` })
+    harness.snapshotCalls.at(-1).pending.resolve({
+      scenario_id: `scenario-other-${index}`,
+      snapshot_version: 1,
+    })
+    await flush()
+    harness.taskCalls.at(-1).pending.reject(new Error('synthetic task failure'))
+    await other
+  }
+  assert.equal(harness.generationSnapshots.current.size, 20)
+
+  const retry = harness.submit()
+  assert.equal(harness.snapshotCalls.length, 22)
+  harness.snapshotCalls.at(-1).pending.resolve({
+    scenario_id: 'scenario-original-retry',
+    snapshot_version: 1,
+  })
+  await flush()
+  const retryTaskCall = harness.taskCalls.at(-1)
+  assert.equal(retryTaskCall.request.scenario_id, 'scenario-original-retry')
+  assert.notEqual(retryTaskCall.request.idempotency_key, originalTaskKey)
+  retryTaskCall.pending.resolve({ task_id: 'task-original-retry' })
+  await flush()
+  assert.equal(harness.generateCalls.at(-1).taskId, 'task-original-retry')
+  harness.generateCalls.at(-1).pending.resolve({ job_id: 'job-original-retry' })
+  await retry
+  assert.equal(harness.tracked.length, 1)
+  assert.ok(harness.generationSnapshots.current.size <= 20)
 })
 
 test('a generation response after remount is ignored but its snapshot is reused on retry', async () => {
@@ -707,6 +811,7 @@ test('a generation response after remount is ignored but its snapshot is reused 
   harness.generateCalls[0].pending.resolve({ job_id: 'job-1' })
   await retry
   assert.equal(harness.tracked.length, 1)
+  assert.equal(harness.generationSnapshots.current.size, 0)
 })
 
 test('reset and navigation paths invalidate in-flight mutation operations', () => {

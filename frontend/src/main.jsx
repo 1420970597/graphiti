@@ -4680,7 +4680,6 @@ export function AppContent({ sessionEpoch }) {
       generation: generationRequest,
     }
     const submissionSignature = stableIdempotencyKey('generation-submission', submissionPayload)
-    const taskIdempotencyKey = stableIdempotencyKey('generation-task', submissionPayload)
     const modeDescription = generationMultiTurn ? '多轮训练样本' : '单轮训练样本'
     if (!window.confirm(
       `即将基于已发布的场景「${template.name} v${template.version}」创建不可变快照，并在图谱范围「${graphScope}」内调用已配置的外部模型生成 ${questionCount} 条${modeDescription}。` +
@@ -4723,6 +4722,13 @@ export function AppContent({ sessionEpoch }) {
       const snapshot = await snapshotPromise
       if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return
       if (!isCurrentOperation()) return
+      const taskIdempotencyKey = stableIdempotencyKey('generation-task', {
+        task_type: 'dataset_generation',
+        scenario_id: snapshot.scenario_id,
+        scenario_snapshot_version: snapshot.snapshot_version,
+        graph_scope: graphScope,
+        request: generationRequest,
+      })
       task = await generationApi.createTask({
         task_type: 'dataset_generation',
         scenario_id: snapshot.scenario_id,
@@ -4739,6 +4745,13 @@ export function AppContent({ sessionEpoch }) {
         scenario_snapshot_version: snapshot.snapshot_version,
         ...generationRequest,
       }, stableIdempotencyKey(`generation-${task.task_id}`, generationRequest))
+      // The enqueue succeeded (or replayed an idempotent job), so this
+      // snapshot is no longer an uncertain retry. Release it so a later
+      // intentional submission of the same form creates a new snapshot/task
+      // instead of replaying this one forever.
+      if (generationSnapshots.current.get(submissionSignature) === snapshotPromise) {
+        generationSnapshots.current.delete(submissionSignature)
+      }
       if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return
       if (!isCurrentOperation()) return
       trackJob(accepted, { snapshot, graphScope }, requestSeq)
