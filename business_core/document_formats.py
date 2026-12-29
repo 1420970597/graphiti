@@ -541,7 +541,7 @@ class _StructuredHtmlParser(HTMLParser):
         {'applet', 'caption', 'html', 'marquee', 'object', 'table', 'td', 'th', 'template'}
     )
     _BUTTON_SCOPE_BARRIERS = _DEFAULT_SCOPE_BARRIERS | {'button'}
-    _LIST_ITEM_SCOPE_BARRIERS = _DEFAULT_SCOPE_BARRIERS | {'ol', 'ul'}
+    _LIST_ITEM_SCOPE_BARRIERS = _DEFAULT_SCOPE_BARRIERS | {'menu', 'ol', 'ul'}
     _VOID_TAGS = {
         'area',
         'base',

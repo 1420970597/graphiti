@@ -1468,6 +1468,10 @@ def test_html_excludes_script_style_and_hidden_content() -> None:
             '<li>Visible item</ul>',
             [('list_item', 'Visible item')],
         ),
+        (
+            '<ul><li hidden><menu><li>Secret menu item</menu><li>Visible sibling item</ul>',
+            [('list_item', 'Visible sibling item')],
+        ),
     ],
 )
 def test_html_hidden_subtrees_closed_by_optional_end_tags_do_not_swallow_visible_text(
