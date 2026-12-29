@@ -205,10 +205,11 @@
         "server/tests/test_business_generation_evidence_race.py",
         "server/tests/test_business_query_vectors.py",
         "server/tests/test_business_generation_coverage_review.py",
+        "server/tests/test_business_generation_stop_policy.py",
         "frontend/tests/generation-results-state.test.js",
         "frontend/tests/recent-job-display.test.js"
       ],
-      "gaps": "已有目标覆盖诊断、重复/无证据统计、停止原因、证据检索扩展、零样本失败处理，以及仅基于配置目标候选证据的关系类型与主文档来源候选/已覆盖/未覆盖清单（确定排序、受既有候选上限约束、非穷尽，旧结果兼容）；TODO 5.8 回归见 `server/tests/test_business_generation_coverage_review.py`（覆盖矩阵分桶与计数、停止原因、去重/证据支持与人工审核门禁）；覆盖仅限配置目标且非穷尽。仍缺全图覆盖矩阵、主题/子图/场景类别维度、数据稀疏/无来源区域分析、问题编辑锁定与完整人工审核界面。"
+      "gaps": "已有目标覆盖诊断、重复/无证据统计、停止原因、证据检索扩展、零样本失败处理，以及仅基于配置目标候选证据的关系类型与主文档来源候选/已覆盖/未覆盖清单（确定排序、受既有候选上限约束、非穷尽，旧结果兼容）；TODO 5.8 回归见 `server/tests/test_business_generation_coverage_review.py`（覆盖矩阵分桶与计数、停止原因、去重/证据支持与人工审核门禁）；新增可插拔确定性相似度策略（`question-similarity.v1`，默认保守字符二元组/序列过滤）、无原文 `duplicate_report`（重复/格式过滤/不可回答标记）与 `termination` 终止记录（预算/覆盖/重试/质量/人工停止，人工取消将记录幂等写入终态 `cancelled` 事件 `detail` 且保持末事件语义），回归见 `server/tests/test_business_generation_stop_policy.py`；确定性字面相似度不等同语义相似度或多样性评测；覆盖仅限配置目标且非穷尽。仍缺全图覆盖矩阵、主题/子图/场景类别维度、数据稀疏/无来源区域分析、问题编辑锁定与完整人工审核界面。"
     },
     {
       "id": "FR-07",
@@ -708,10 +709,11 @@
         "server/tests/test_business_generation_finalization.py",
         "server/tests/test_business_worker.py",
         "server/tests/test_business_generation_coverage_review.py",
+        "server/tests/test_business_generation_stop_policy.py",
         "frontend/tests/generation-results-state.test.js",
         "frontend/tests/recent-job-display.test.js"
       ],
-      "gaps": "已有固定场景快照覆盖诊断、重复/无证据统计、停止原因、证据扩展、零样本失败处理及配置目标候选证据的关系类型/主文档来源清单（非穷尽、旧结果兼容）；有界覆盖缺口迭代（显式可选策略、万分位阈值、轮次/候选上限、跨轮次与历史范围去重、取消与旧请求重放）已实现并有合成测试；TODO 5.8 回归见 `server/tests/test_business_generation_coverage_review.py`；覆盖仅限配置目标且非穷尽，不代表人工接受。仍缺全图覆盖矩阵、主题/子图/场景类别维度、真实语料与人工验收，需业务确认覆盖口径。"
+      "gaps": "已有固定场景快照覆盖诊断、重复/无证据统计、停止原因、证据扩展、零样本失败处理及配置目标候选证据的关系类型/主文档来源清单（非穷尽、旧结果兼容）；有界覆盖缺口迭代（显式可选策略、万分位阈值、轮次/候选上限、跨轮次与历史范围去重、取消与旧请求重放）及可插拔确定性相似度策略、无原文重复/格式/不可回答报告、`termination` 终止记录（含人工停止记录写入终态 `cancelled` 事件 `detail`）已实现并有合成测试；回归见 `server/tests/test_business_generation_coverage_review.py` 与 `server/tests/test_business_generation_stop_policy.py`；覆盖仅限配置目标且非穷尽，字面相似度不等同语义评测，不代表人工接受。仍缺全图覆盖矩阵、主题/子图/场景类别维度、真实语料与人工验收，需业务确认覆盖口径。"
     },
     {
       "id": "AC-06",

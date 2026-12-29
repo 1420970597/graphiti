@@ -2742,6 +2742,9 @@ async def test_generation_reports_no_usable_questions_with_matched_and_unmatched
         'question_generation_call_count',
         'candidate_attempt_count',
         'candidate_attempt_limit',
+        'question_similarity',
+        'duplicate_report',
+        'termination',
     }
     assert set(dumped['coverage'][0]) == {
         'goal',
@@ -3578,7 +3581,17 @@ async def test_generation_endpoint_enqueues_scoped_single_turn_pipeline(client, 
     assert cancelled.status_code == 200
     assert cancelled.json()['status'] == 'cancelled'
     assert repository.get_task(task.task_id).status is TaskStatus.CANCELLED
-    assert api_app.state.job_queue.get(job_id).domain_reconciled is True
+    queue = api_app.state.job_queue
+    assert queue.get(job_id).domain_reconciled is True
+    job_events = queue.list_events(job_id)
+    assert job_events[-1].event_type == 'cancelled'
+    termination = job_events[-1].detail
+    assert termination is not None
+    assert termination['category'] == 'manual_stop'
+    assert termination['reason'] == 'manual_stop'
+    assert termination['manual_stop'] is True
+    assert termination['question_budget'] == 1
+    assert termination['max_rounds_per_goal'] == 1
 
 
 def enqueue_generation_for_task(queue: SQLiteJobQueue, task: Any) -> Any:
@@ -6969,6 +6982,7 @@ def test_generation_request_identity_omits_default_policy_and_binds_configured_p
     request = generation_request(snapshot)
     legacy_payload = generation_request_identity_payload(request)
     assert 'coverage_iteration' not in legacy_payload
+    assert 'question_similarity' not in legacy_payload
     assert 'output_mode' not in legacy_payload
     assert 'multi_turn_assistant_turns' not in legacy_payload
     assert 'clarification_enabled' not in legacy_payload
@@ -6979,6 +6993,7 @@ def test_generation_request_identity_omits_default_policy_and_binds_configured_p
         if key
         not in {
             'coverage_iteration',
+            'question_similarity',
             'output_mode',
             'multi_turn_assistant_turns',
             'clarification_enabled',
@@ -7047,6 +7062,9 @@ def test_stored_legacy_generation_result_defaults_iteration_fields():
     assert restored.coverage[0].generation_rounds == 0
     assert restored.coverage[0].candidate_attempt_count == 0
     assert restored.coverage[0].coverage_threshold_met is False
+    assert restored.question_similarity is None
+    assert restored.duplicate_report is None
+    assert restored.termination is None
 
 
 @pytest.mark.asyncio
@@ -7939,6 +7957,7 @@ async def test_generation_one_pass_keeps_historical_prompt_and_stage_metadata(ap
     request = generation_request(snapshot).model_copy(update={'question_count': 2})
     payload = generation_request_identity_payload(request)
     assert 'coverage_iteration' not in payload
+    assert 'question_similarity' not in payload
     assert 'output_mode' not in payload
     assert 'multi_turn_assistant_turns' not in payload
     assert 'clarification_enabled' not in payload
@@ -7949,6 +7968,7 @@ async def test_generation_one_pass_keeps_historical_prompt_and_stage_metadata(ap
         if key
         not in {
             'coverage_iteration',
+            'question_similarity',
             'output_mode',
             'multi_turn_assistant_turns',
             'clarification_enabled',

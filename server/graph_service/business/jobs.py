@@ -2549,6 +2549,60 @@ class SQLiteJobQueue:
             )
         return self.get(job_id)
 
+    def record_generation_termination(
+        self,
+        job_id: UUID | str,
+        termination: dict[str, Any],
+        *,
+        lease_token: str | None = None,
+        replace: bool = False,
+    ) -> JobEvent:
+        """Store the structured manual-stop record on the cancelled job event.
+
+        The record is content-free JSON supplied by the generation service or by
+        the cancellation reconciliation path. The terminal ``cancelled`` event
+        stays the last event for the job. It is idempotent per job, so a rich
+        service checkpoint record (``replace=True``) can supersede the generic
+        fallback while a generic reconciliation call never overwrites the rich
+        record. A cancelled row retains its fenced lease token, allowing the
+        service callback to record after the queue transitioned the job.
+        """
+
+        if not isinstance(termination, dict):
+            raise ValueError('generation termination must be a JSON object')
+        detail_json = _canonical_json(termination)
+        if len(detail_json.encode('utf-8')) > 32_768:
+            raise ValueError('generation termination is too large')
+        with self._transaction() as connection:
+            row = self._get_row(connection, job_id)
+            if row['job_type'] != GENERATION_JOB_TYPE:
+                raise ValueError('generation termination requires a dataset_generation job')
+            if lease_token is not None and row['lease_token'] != lease_token:
+                raise LeaseLostError('job lease token does not match')
+            if row['status'] != JobStatus.CANCELLED.value:
+                raise ValueError('generation termination requires a cancelled job')
+            cancelled_event = connection.execute(
+                'SELECT * FROM business_job_events '
+                "WHERE job_id = ? AND event_type = 'cancelled' "
+                'ORDER BY event_id DESC LIMIT 1',
+                (row['job_id'],),
+            ).fetchone()
+            if cancelled_event is None:
+                raise ValueError('cancelled job has no terminal cancellation event')
+            if cancelled_event['detail'] and not replace:
+                return self._event_from_row(cancelled_event)
+            connection.execute(
+                'UPDATE business_job_events SET detail = ? WHERE event_id = ?',
+                (detail_json, cancelled_event['event_id']),
+            )
+            updated = connection.execute(
+                'SELECT * FROM business_job_events WHERE event_id = ?',
+                (cancelled_event['event_id'],),
+            ).fetchone()
+        if updated is None:
+            raise JobNotFoundError('job event not found')
+        return self._event_from_row(updated)
+
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
         with self._lock:
