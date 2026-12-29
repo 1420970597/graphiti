@@ -178,14 +178,15 @@
         "data_owner",
         "architecture_owner"
       ],
-      "decision": "First release accepts PDF, DOC, DOCX, TXT, Markdown, HTML and HTM through an extension registry, explicitly rejects unknown formats, and applies no source/rights/type admission gate while preserving declared source, authorization, usage and language metadata. The code-enforced per-file limit of 512 MiB (with a 513 MiB web-proxy request allowance for registration) is the first-release operational cap, not a business-approved corpus scale. PDFs retain page and block locators and page-level OCR/visual enrichment; non-PDF formats retain structural block or document-relative locators without fabricating page numbers. Region-level bounding-box citation, full-book OCR/visual accuracy targets and language/scan-ratio coverage are not guaranteed in first release; unresolved images must be marked rather than described as fact.",
+      "decision": "First release accepts PDF, DOC, DOCX, TXT, Markdown, HTML and HTM through an extension registry, explicitly rejects unknown formats, and applies no source/rights/type admission gate while preserving declared source, authorization, usage and language metadata. The code-enforced per-file limit of 512 MiB (with a 513 MiB web-proxy request allowance for registration) is the first-release operational cap, not a business-approved corpus scale. PDFs retain page and block locators and page-level OCR/visual enrichment; accepted image/chart/caption descriptions carry bounded normalized region locators, model ID and page-vision-regions-v1 version, per-description confidence and rendered-page PNG SHA-256 source hash, with scope/visibility filtered reads. Region coordinates are model-reported; region-cropped model input, real-model localization accuracy, full-book OCR/visual accuracy targets and language/scan-ratio coverage are not guaranteed in first release, and unresolved images must be marked rather than described as fact.",
       "acceptance_criteria": [
         "Format registration, parsing, locator and source-snapshot tests pass for every supported format.",
         "Upload proxy and API admission tests enforce the 512/513 MiB boundary without buffering unbounded requests.",
-        "PDF page-level enrichment and original-file hash checks pass, and unsupported formats or unresolved visual content fail explicitly rather than silently inventing evidence."
+        "PDF page-level enrichment and original-file hash checks pass, and unsupported formats or unresolved visual content fail explicitly rather than silently inventing evidence.",
+        "Accepted page visual descriptions preserve bounded region locators, model id/version, per-description confidence and rendered-page source hash, and scope-filtered reads hide unauthorized documents (fake-model/PDF service and API tests without real model calls)."
       ],
       "deferred": [
-        "Region-level visual citation and full scanned-PDF OCR accuracy acceptance remain open.",
+        "Real-model region-localization accuracy, region-cropped visual understanding, full scanned-PDF OCR/visual accuracy acceptance and human visual acceptance remain open.",
         "Actual user original DOC/DOCX/HTML acceptance samples, language mix, scan ratio and corpus-size targets require business/data-owner confirmation.",
         "EPUB, RTF, ODT, PPTX and other formats are not admitted until an adapter and locator tests exist."
       ],
@@ -194,14 +195,19 @@
         "business_core/parsers.py",
         "server/graph_service/business/documents_router.py",
         "server/graph_service/business/page_enrichment.py",
-        "spec/business_deployment.md"
+        "spec/business_deployment.md",
+        "business_core/documents.py",
+        "server/graph_service/business/document_store.py",
+        "server/graph_service/business/page_enrichment_work.py"
       ],
       "tests": [
         "tests/business_core/test_document_formats.py",
         "tests/business_core/test_documents.py",
         "tests/business_core/test_real_pdf_corpus.py",
         "server/tests/test_business_documents_api.py",
-        "server/tests/test_business_pdf_visual_detection.py"
+        "server/tests/test_business_pdf_visual_detection.py",
+        "tests/business_core/test_page_visual_descriptions.py",
+        "server/tests/test_business_visual_descriptions.py"
       ],
       "requirement_refs": [
         "FR-01",

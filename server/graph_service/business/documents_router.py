@@ -31,7 +31,9 @@ from business_core.documents import (
     DocumentManifest,
     DocumentSourceBlock,
     PageContent,
+    PageRegionLocator,
     SourceFormat,
+    VisualDescriptionKind,
     build_chunk_diagnostics,
     build_document_integrity_report,
     chunk_profile_preview_sha256,
@@ -167,7 +169,10 @@ from graph_service.business.model_admission import (
     model_request_hash,
 )
 from graph_service.business.owned_work import await_owned_work as _await_owned_work
-from graph_service.business.page_enrichment import OpenAICompatiblePageEnricher
+from graph_service.business.page_enrichment import (
+    OpenAICompatiblePageEnricher,
+    validate_page_enrichment_result,
+)
 from graph_service.business.provider_config import (
     PROVIDER_CONFIG_INVALID_ERROR,
     ProviderConfigInvalidError,
@@ -541,6 +546,22 @@ class DocumentIngestionResult(DocumentSummary):
     entity_count: int
     relationship_count: int
     count_scope: Literal['current_attempt'] = 'current_attempt'
+
+
+class PageVisualDescriptionRecord(BaseModel):
+    """Scope-qualified accepted visual description returned by the read API."""
+
+    document_id: str = Field(min_length=1, max_length=200)
+    corpus_id: str = Field(min_length=1, max_length=200)
+    group_id: str = Field(min_length=1, max_length=200)
+    page_number: int = Field(ge=1)
+    kind: VisualDescriptionKind
+    description: str = Field(min_length=1, max_length=4_000)
+    region: PageRegionLocator
+    model_id: str = Field(min_length=1, max_length=200)
+    model_version: str = Field(min_length=1, max_length=100)
+    confidence: float = Field(ge=0, le=1)
+    source_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
 
 
 class PageEnrichmentJobsRequest(BaseModel):
@@ -1161,6 +1182,47 @@ async def list_documents(
     return [DocumentSummary.model_validate(summary) for summary in summaries]
 
 
+@router.get('/visual-descriptions', response_model=list[PageVisualDescriptionRecord])
+async def list_visual_descriptions(
+    repository: DocumentStoreDep,
+    principal: BusinessPrincipalDep,
+    corpus_id: str | None = Query(default=None, max_length=200),
+    group_id: str | None = Query(default=None, max_length=200),
+    document_id: str | None = Query(default=None, max_length=200),
+    page_number: int | None = Query(default=None, ge=1),
+    kind: Annotated[VisualDescriptionKind | None, Query()] = None,
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+) -> list[PageVisualDescriptionRecord]:
+    """List accepted visual descriptions only for documents visible to the caller."""
+
+    if corpus_id is not None:
+        require_corpus_scope(principal, corpus_id)
+    if group_id is not None:
+        require_graph_scope(principal, group_id)
+    if principal.can_access_all_scopes:
+        corpus_ids = None
+        group_ids = None
+    else:
+        corpus_ids = set(principal.corpus_ids or set())
+        group_ids = set(principal.graph_scopes or set())
+        if not corpus_ids or not group_ids:
+            return []
+    records = await run_in_threadpool(
+        repository.list_visual_descriptions,
+        corpus_id=corpus_id,
+        corpus_ids=corpus_ids,
+        group_id=group_id,
+        group_ids=group_ids,
+        document_id=document_id,
+        page_number=page_number,
+        kind=kind,
+        limit=limit,
+        offset=offset,
+    )
+    return [PageVisualDescriptionRecord.model_validate(record) for record in records]
+
+
 @router.get('/documents/{document_id}', response_model=DocumentResponse)
 async def get_document(
     document_id: str, repository: DocumentStoreDep, principal: BusinessPrincipalDep
@@ -1484,6 +1546,13 @@ async def enrich_document_page(
                         page_png=page_png,
                         has_embedded_images=has_embedded_images or not extracted_text.strip(),
                     )
+                )
+                validate_page_enrichment_result(
+                    result,
+                    document_id=document_id,
+                    page_number=page_number,
+                    model_id=settings.model_name,
+                    page_png=page_png,
                 )
             except Exception as error:
                 previous_page = document.pages[page_number - 1]

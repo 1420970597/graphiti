@@ -162,6 +162,15 @@
 - **自动化证据：** 解析器回归验证四色象限区域、90/180/270 度旋转、裁剪框偏移、非法输入、像素上限、页码/加密和整页渲染不变。路由回归覆盖 PNG 与私有缓存头、区域图与整页图不同、旋转页、裁剪页、非法矩形、越权、缺页、摘要不符且不回显摘要/存储键，并验证区域请求前后文档元数据不变。前端在 PDF 来源视图增加区域输入、应用/重置和陈旧响应守卫。
 - **验收边界：** 以上为合成 PDF 的解析器、路由和前端行为测试，不是真实语料、区域级 OCR 或来源引用验收，不产生证据框，也不改变 OCR、抽取提示、图谱或媒体编辑。未进行真实浏览器交互核验；整页与区域渲染现在共用 8M 像素预算，超过预算的页面会被明确拒绝或标记失败，而不是静默渲染。
 
+### 5.9 页面视觉描述区域来源契约（TODO 3.4 部分）
+
+- **数据契约：** `PageContent` 新增 `visual_descriptions`（同页最多 32 条 `PageVisualDescription`）、`enrichment_model_version` 与 `image_source_sha256`。每条已接受描述包含 `kind`（`image`/`chart`/`caption`）、非空描述文本、`region`（`left/top/right/bottom` 均为 `[0,1]` 有限数字且 `left < right`、`top < bottom`）、`model_id`、`model_version`、逐条 `confidence`（`[0,1]` 且拒绝 bool/NaN/无穷）与 `source_sha256`（64 位小写十六进制）。旧 `PageContent` 默认序列化省略三个新字段，旧记录不重填；旧版仅返回 `image_description` 的模型响应兼容生成一条 `kind=image` 的整页 `[0,0,1,1]` 区域记录。聚合 `image_description` 仍进入来源块/分块文本。
+- **模型响应与拒绝：** 视觉提示词要求返回 `ocr_text`、顶层 `confidence` 与 `visual_descriptions` 列表；结构化项经严格类型/边界/文本长度/置信度校验，任一项非法或超过条数上限时整次响应拒绝（该页按失败处理，不持久化部分接受记录）。模型 ID/版本固定记录为配置模型与提示/契约版本 `page-vision-regions-v1`；`source_sha256` 为送入模型的整页渲染 PNG 字节 SHA-256。
+- **同步/队列写入：** 同步单页增强与后台批量增强在持久化前校验结果文档/页码、配置模型 ID、每条描述的模型 ID，以及结果/描述的来源哈希与本次渲染 PNG 摘要一致；不匹配按页失败处理，不保存已接受描述。
+- **范围/可见性过滤：** `GET /api/v1/visual-descriptions` 支持 `corpus_id`、`group_id`、`document_id`、`page_number`、`kind`、`limit`、`offset` 筛选，重用文档语料/图谱范围权限（显式越权筛选返回 403，受限账号未授权范围记录不返回），SQL 先按存储载荷中的范围字段过滤再只投影匹配的已接受描述，并跳过无效载荷；无会话返回 401。文档详情中的页面记录沿用既有语料/图谱范围与身份校验。
+- **自动化证据：** `tests/business_core/test_page_visual_descriptions.py` 覆盖坐标/置信度/哈希/条数边界、旧记录序列化兼容与页面/描述模型/版本/来源哈希一致性；`server/tests/test_business_visual_descriptions.py` 使用合成 PDF 与内存假模型响应/假传递函数覆盖结构化接受、旧响应整页回填、非法响应拒绝、同步与批量持久化、渲染 PNG 与来源哈希一致性、哈希/模型不匹配拒绝、`DocumentStore` 范围筛选/无效记录跳过及 `GET /api/v1/visual-descriptions` 权限/筛选/参数校验。全部回归不调用真实模型或网络服务。
+- **验收边界：** 这是合成假模型与合成 PDF 的服务/API 契约验证，不是真实视觉模型区域定位质量、区域裁剪后的视觉理解、全书图表语料或人工视觉验收。当前仍向模型发送整页 PNG，区域坐标由模型自报并按边界校验，未按区域单独裁剪送模或逐区域比对图像内容；文档详情前端仍只展示聚合 `image_description`，旧记录不回填新字段。
+
 **导出边界回归（TODO 8.12，`5a5459e0`）**
 
 - **合成夹具与容器验证：** `server/tests/test_business_export_boundaries.py`（23 项）覆盖空 approved 选择（预览 0/正式导出 422 无归档）、draft/needs_review/rejected 不进入导出、仅 approved 计入 `MAX_EXPORT_SAMPLES` 精确/超限批次（超限 413）、产物字节按 UTF-8 而非字符计数、六种格式中文/emoji 原文往返且 JSONL/ZIP 未转义、ShareGPT 单轮 human/gpt 与多轮/额外字段拒绝、六种格式 `include_think` 开/关、空/无定位/空白 source_id 证据及空白 provenance/生成阶段 provenance 在预检报告无效且正式导出 422。共享 `validate_sample` 现在在序列化前拒绝空白证据/来源字段和 provenance，避免落到最终产物校验 500；`tests/business_core/test_datasets.py` 增加对应 adapter/空 JSONL 读取回归。定向容器运行：新模块 23 passed，导出四模块合计 145 passed，`tests/business_core/test_datasets.py` 308 passed；同代码 `5a5459e0` 全量容器（`--network none`、无 Neo4j/FalkorDB/Neptune）server `tests -m "not integration"` 1718 passed/1 skipped，`tests/business_core`（除 datasets）371 passed/1 skipped/4 deselected；根 Ruff/Pyright（配置范围及 `business_core/datasets.py` 定向）与新测试/变更文件 Ruff/Pyright 通过，traceability 校验通过。仅合成夹具，不代表正式训练规模、真实大批次或外部目标框架验收；第 2 节固定快照记录不覆盖该提交。

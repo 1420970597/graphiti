@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import heapq
 import json
+import math
 import re
 import unicodedata
 from bisect import bisect_left, bisect_right
@@ -41,6 +42,9 @@ ChunkingStrategyVersion = Literal[
 ]
 CHUNKING_STRATEGY_VERSION: ChunkingStrategyVersion = 'recursive-boundaries-v3'
 SENTENCE_FIRST_CHUNKING_STRATEGY_VERSION: ChunkingStrategyVersion = 'recursive-sentence-first-v2'
+VisualDescriptionKind = Literal['image', 'chart', 'caption']
+VISUAL_DESCRIPTION_KINDS: tuple[VisualDescriptionKind, ...] = ('image', 'chart', 'caption')
+MAX_VISUAL_DESCRIPTIONS_PER_PAGE = 32
 # Versions that render the deepest fitting section-path suffix in chunk prefixes.
 # Earlier identifiers keep their historical top-level-only prefix for replay.
 _NESTED_SECTION_PREFIX_STRATEGY_VERSIONS: frozenset[str] = frozenset(
@@ -174,6 +178,77 @@ class PdfLayoutItem(BaseModel):
         return self
 
 
+class PageRegionLocator(BaseModel):
+    """A bounded normalized display rectangle within one PDF page.
+
+    Coordinates are fractions of the displayed page rectangle in ``[0, 1]``
+    with a top-left origin, matching the protected page-image preview contract.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    left: float = Field(ge=0, le=1)
+    top: float = Field(ge=0, le=1)
+    right: float = Field(ge=0, le=1)
+    bottom: float = Field(ge=0, le=1)
+
+    @field_validator('left', 'top', 'right', 'bottom', mode='before')
+    @classmethod
+    def validate_coordinate(cls, value: object) -> float:
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            raise ValueError('region coordinates must be finite numbers in [0,1]')
+        try:
+            coordinate = float(value)
+        except OverflowError:
+            raise ValueError('region coordinates must be finite numbers in [0,1]') from None
+        if not math.isfinite(coordinate) or not 0 <= coordinate <= 1:
+            raise ValueError('region coordinates must be finite numbers in [0,1]')
+        return coordinate
+
+    @model_validator(mode='after')
+    def validate_order(self) -> PageRegionLocator:
+        if not self.left < self.right or not self.top < self.bottom:
+            raise ValueError('region must satisfy left < right and top < bottom')
+        return self
+
+
+class PageVisualDescription(BaseModel):
+    """Accepted image, chart or caption description with page-region provenance."""
+
+    model_config = ConfigDict(frozen=True)
+
+    kind: VisualDescriptionKind
+    description: str = Field(min_length=1, max_length=4_000)
+    region: PageRegionLocator
+    model_id: str = Field(min_length=1, max_length=200)
+    model_version: str = Field(min_length=1, max_length=100)
+    confidence: float = Field(ge=0, le=1)
+    source_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
+
+    @field_validator('description', 'model_id', 'model_version', mode='before')
+    @classmethod
+    def normalize_required_text(cls, value: object) -> str:
+        if not isinstance(value, str):
+            raise ValueError('value must be a string')
+        normalized = value.replace('\x00', '').strip()
+        if not normalized:
+            raise ValueError('field must not be blank')
+        return normalized
+
+    @field_validator('confidence', mode='before')
+    @classmethod
+    def validate_confidence(cls, value: object) -> float:
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            raise ValueError('confidence must be a finite number between 0 and 1')
+        try:
+            confidence = float(value)
+        except OverflowError:
+            raise ValueError('confidence must be a finite number between 0 and 1') from None
+        if not math.isfinite(confidence) or not 0 <= confidence <= 1:
+            raise ValueError('confidence must be a finite number between 0 and 1')
+        return confidence
+
+
 class PageContent(BaseModel):
     """Page-level parser output, including OCR and image interpretation state."""
 
@@ -187,6 +262,11 @@ class PageContent(BaseModel):
     image_status: Literal['not_applicable', 'completed', 'failed', 'unresolved'] = 'not_applicable'
     image_description: str = ''
     enrichment_model_id: str | None = Field(default=None, max_length=200)
+    enrichment_model_version: str | None = Field(default=None, max_length=100)
+    image_source_sha256: str | None = Field(default=None, pattern=r'^[0-9a-f]{64}$')
+    visual_descriptions: tuple[PageVisualDescription, ...] = Field(
+        default=(), max_length=MAX_VISUAL_DESCRIPTIONS_PER_PAGE
+    )
     layout_regions: tuple[str, ...] = ()
     text_blocks: tuple[str, ...] = ()
     layout_items: tuple[PdfLayoutItem, ...] = ()
@@ -195,6 +275,39 @@ class PageContent(BaseModel):
     @classmethod
     def normalize_text(cls, value: str) -> str:
         return value.replace('\x00', '').strip()
+
+    @model_validator(mode='after')
+    def validate_visual_description_provenance(self) -> PageContent:
+        if self.visual_descriptions:
+            if self.enrichment_model_id is not None and any(
+                description.model_id != self.enrichment_model_id
+                for description in self.visual_descriptions
+            ):
+                raise ValueError('visual descriptions must match page enrichment model')
+            if self.enrichment_model_version is not None and any(
+                description.model_version != self.enrichment_model_version
+                for description in self.visual_descriptions
+            ):
+                raise ValueError('visual descriptions must match page enrichment model version')
+            if self.image_source_sha256 is not None and any(
+                description.source_sha256 != self.image_source_sha256
+                for description in self.visual_descriptions
+            ):
+                raise ValueError('visual descriptions must match page image source hash')
+        return self
+
+    @model_serializer(mode='wrap')
+    def _serialize(self, handler: SerializerFunctionWrapHandler):
+        # Keep legacy page payloads byte-stable by omitting new fields at defaults.
+        data = handler(self)
+        if isinstance(data, dict):
+            if not self.visual_descriptions:
+                data.pop('visual_descriptions', None)
+            if self.enrichment_model_version is None:
+                data.pop('enrichment_model_version', None)
+            if self.image_source_sha256 is None:
+                data.pop('image_source_sha256', None)
+        return data
 
 
 class DocumentIntegrityReport(BaseModel):

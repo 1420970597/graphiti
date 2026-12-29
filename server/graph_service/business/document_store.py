@@ -18,6 +18,7 @@ from business_core.documents import (
     DocumentManifest,
     DocumentSourceBlock,
     PageContent,
+    PageVisualDescription,
     build_document_integrity_report,
     chunk_profile_preview_sha256,
     chunk_source_blocks,
@@ -1173,6 +1174,7 @@ class DocumentStore:
         *,
         corpus_ids: set[str] | None,
         group_ids: set[str] | None,
+        group_id: str | None = None,
         search: str | None = None,
     ) -> tuple[str, list[object]] | None:
         clauses: list[str] = [_VALID_DOCUMENT_PAYLOAD_SQL]
@@ -1182,6 +1184,9 @@ class DocumentStore:
         if corpus_id:
             clauses.append(f'{corpus_payload} = ?')
             parameters.append(corpus_id)
+        if group_id:
+            clauses.append(f'{group_payload} = ?')
+            parameters.append(group_id)
         if corpus_ids is not None:
             if not corpus_ids:
                 return None
@@ -1508,6 +1513,141 @@ class DocumentStore:
                 }
             )
         return summaries
+
+    def list_visual_descriptions(
+        self,
+        *,
+        corpus_id: str | None = None,
+        corpus_ids: set[str] | None = None,
+        group_id: str | None = None,
+        group_ids: set[str] | None = None,
+        document_id: str | None = None,
+        page_number: int | None = None,
+        kind: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        """List accepted visual descriptions from documents visible in the caller scope.
+
+        Scope filters run against the stored payload before only the matching
+        visual-description objects are projected, so hidden documents and
+        non-matching records are not hydrated or returned.
+        """
+
+        if limit < 1:
+            raise ValueError('limit must be positive')
+        if offset < 0:
+            raise ValueError('offset must be non-negative')
+        filter_sql = self._document_scope_filter(
+            corpus_id,
+            corpus_ids=corpus_ids,
+            group_id=group_id,
+            group_ids=group_ids,
+        )
+        if filter_sql is None:
+            return []
+        where, parameters = filter_sql
+        clauses = [where.removeprefix(' WHERE ')]
+        query_parameters: list[object] = list(parameters)
+        if document_id is not None:
+            clauses.append(f'{_document_payload_text_sql("document_id")} = ?')
+            query_parameters.append(document_id)
+        if page_number is not None:
+            clauses.append(
+                "page.type = 'object' AND json_type(page.value, '$.page_number') = 'integer' "
+                "AND json_extract(page.value, '$.page_number') = ?"
+            )
+            query_parameters.append(page_number)
+        if kind is not None:
+            clauses.append(
+                "description.type = 'object' AND json_extract(description.value, '$.kind') = ?"
+            )
+            query_parameters.append(kind)
+        document_id_payload = _document_payload_text_sql('document_id')
+        corpus_id_payload = _document_payload_text_sql('corpus_id')
+        group_id_payload = _document_payload_text_sql('group_id')
+        query = f"""
+            SELECT
+                {document_id_payload} AS document_id,
+                {corpus_id_payload} AS corpus_id,
+                {group_id_payload} AS group_id,
+                CASE
+                    WHEN page.type = 'object'
+                     AND json_type(page.value, '$.page_number') = 'integer'
+                    THEN json_extract(page.value, '$.page_number')
+                END AS page_number,
+                description.value AS description_payload
+            FROM business_documents
+            JOIN json_each(
+                CASE
+                    WHEN json_valid(payload) THEN
+                        CASE
+                            WHEN json_type(payload) = 'object'
+                             AND json_type(payload, '$.pages') = 'array'
+                            THEN payload
+                            ELSE '{{"pages":[]}}'
+                        END
+                    ELSE '{{"pages":[]}}'
+                END,
+                '$.pages'
+            ) AS page
+            JOIN json_each(
+                CASE
+                    WHEN page.type = 'object' THEN
+                        CASE
+                            WHEN json_type(page.value, '$.visual_descriptions') = 'array'
+                            THEN page.value
+                            ELSE '{{"visual_descriptions":[]}}'
+                        END
+                    ELSE '{{"visual_descriptions":[]}}'
+                END,
+                '$.visual_descriptions'
+            ) AS description
+            WHERE {' AND '.join(clauses)}
+                AND page.type = 'object'
+                AND description.type = 'object'
+                AND json_type(page.value, '$.document_id') = 'text'
+                AND json_extract(page.value, '$.document_id') = {document_id_payload}
+            ORDER BY business_documents.created_at DESC,
+                business_documents.document_id DESC,
+                page_number ASC,
+                CAST(description.key AS INTEGER) ASC
+            LIMIT ? OFFSET ?
+        """
+        with self._lock:
+            rows = self._connection.execute(
+                query,
+                [*query_parameters, limit, offset],
+            ).fetchall()
+        records: list[dict[str, Any]] = []
+        for row in rows:
+            page_value = row['page_number']
+            if (
+                not isinstance(page_value, int)
+                or isinstance(page_value, bool)
+                or page_value < 1
+                or not isinstance(row['document_id'], str)
+                or not isinstance(row['corpus_id'], str)
+                or not isinstance(row['group_id'], str)
+            ):
+                continue
+            try:
+                payload = json.loads(row['description_payload'])
+                if not isinstance(payload, dict):
+                    continue
+                description = PageVisualDescription.model_validate(payload)
+            except (TypeError, ValueError):
+                continue
+            records.append(
+                {
+                    'document_id': row['document_id'],
+                    'corpus_id': row['corpus_id'],
+                    'group_id': row['group_id'],
+                    'page_number': page_value,
+                    **description.model_dump(mode='json'),
+                }
+            )
+        return records
 
     def set_ingest_status(
         self,

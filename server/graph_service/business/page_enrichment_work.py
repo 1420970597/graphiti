@@ -27,7 +27,10 @@ from graph_service.business.document_store import (
 )
 from graph_service.business.jobs import JobCancelledError, LeaseLostError
 from graph_service.business.owned_work import await_owned_work
-from graph_service.business.page_enrichment import OpenAICompatiblePageEnricher
+from graph_service.business.page_enrichment import (
+    OpenAICompatiblePageEnricher,
+    validate_page_enrichment_result,
+)
 
 MAX_PAGE_ENRICHMENT_CONCURRENCY = 4
 PAGE_ENRICHMENT_PERSIST_BATCH_SIZE = 25
@@ -116,10 +119,13 @@ async def enrich_document_pages_work(
                     )
                 )
             )
-            if result.document_id != document_id or result.page_number != page_number:
-                raise ValueError('vision result does not match the requested document page')
-            if result.enrichment_model_id != model_id:
-                raise ValueError('vision result is missing configured model provenance')
+            validate_page_enrichment_result(
+                result,
+                document_id=document_id,
+                page_number=page_number,
+                model_id=model_id,
+                page_png=page_png,
+            )
             check_cancelled()
         except (JobCancelledError, LeaseLostError):
             raise
