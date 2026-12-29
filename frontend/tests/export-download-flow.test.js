@@ -215,6 +215,6 @@ test('renders visible warning and disables submit using the shared availability 
   const exportsView = mainSource.slice(exportsStart, exportsEnd)
   assert.match(exportsView, /const currentExportAvailability = resolveDatasetExportAvailability\(currentExportPreview\)/)
   assert.match(exportsView, /currentExportPreview && !currentExportAvailability\.canDownload && <Callout variant="warning" title=\{currentExportAvailability\.title\} description=\{currentExportAvailability\.description\} \/>/)
-  assert.match(exportsView, /type="submit" disabled=\{exportState\.loading \|\| exportPreviewState\.loading \|\| sampleState\.loading \|\| !currentExportAvailability\.canDownload\}/)
+  assert.match(exportsView, /type="submit" disabled=\{exportState\.loading \|\| exportPreviewState\.loading \|\| exportOptionsState\.loading \|\| !currentExportAvailability\.canDownload\}/)
   assert.doesNotMatch(exportsView, /DatasetExportSubmissionControls|performDatasetExport/)
 })

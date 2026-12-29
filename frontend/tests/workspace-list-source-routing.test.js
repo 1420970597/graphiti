@@ -10,8 +10,10 @@ import test from 'node:test'
 import { createRequestState, beginRequest, isCurrentRequest } from '../src/request-state.js'
 import {
   DEFAULT_PAGE_SIZE,
+  OVERVIEW_DOCUMENT_WINDOW_SIZE,
   pageRequestKey,
   probePageSize,
+  readListMetadata,
   splitProbedPage,
 } from '../src/pagination.js'
 import { preserveReviewSampleSelection } from '../src/review-sample-selection.js'
@@ -53,7 +55,7 @@ function normalizeSampleList(value) {
 
 function createDocumentPageHarness() {
   const state = {
-    documentPage: { offset: 0, hasMore: false },
+    documentPage: { offset: 0, hasMore: false, total: null },
     documentCorpus: '',
     documentSearch: 'needle',
     documents: [],
@@ -72,7 +74,7 @@ function createDocumentPageHarness() {
       return request.promise
     },
   }
-  const body = flowBody('function reloadDocuments(', 'function reloadAllDocuments(')
+  const body = flowBody('function reloadDocuments(', 'function reloadOverviewDocuments(')
   const build = () => new Function(
     'documentPage',
     'documentCorpus',
@@ -86,6 +88,7 @@ function createDocumentPageHarness() {
     'splitProbedPage',
     'DEFAULT_PAGE_SIZE',
     'normalizeRecordList',
+    'readListMetadata',
     'documentsApi',
     'setDocumentState',
     'setDocumentPage',
@@ -109,6 +112,7 @@ function createDocumentPageHarness() {
     splitProbedPage,
     DEFAULT_PAGE_SIZE,
     normalizeRecordList,
+    readListMetadata,
     documentsApi,
     (value) => { state.documentState = value },
     (value) => { state.documentPage = value },
@@ -130,7 +134,7 @@ function createDocumentPageHarness() {
   }
 }
 
-function createAllDocumentsHarness() {
+function createOverviewDocumentsHarness() {
   const state = {
     documents: [],
     documentPageItems: [],
@@ -138,22 +142,18 @@ function createAllDocumentsHarness() {
     listCalls: [],
     listArguments: [],
   }
-  const pageRef = { current: 'overview' }
   const sessionEpoch = { current: 1 }
   const documentAllRequest = createRequestState()
   const documentsApi = {
-    list: (corpus) => {
+    list: (corpus, options, requestOptions) => {
       const request = deferred()
       state.listCalls.push(request)
-      state.listArguments.push(corpus)
+      state.listArguments.push({ corpus, options, requestOptions })
       return request.promise
     },
   }
-  const body = flowBody('function reloadAllDocuments(', 'function refreshDocumentsForCurrentView(')
-  const reloadAllDocuments = new Function(
-    'pageRef',
-    'documentCorpus',
-    'pageRequestKey',
+  const body = flowBody('function reloadOverviewDocuments(', 'function reloadDocumentStats(')
+  const reloadOverviewDocuments = new Function(
     'beginRequest',
     'isCurrentRequest',
     'documentAllRequest',
@@ -162,12 +162,10 @@ function createAllDocumentsHarness() {
     'documentsApi',
     'setDocuments',
     'normalizeRecordList',
+    'OVERVIEW_DOCUMENT_WINDOW_SIZE',
     'formatUserFacingError',
-    `${body}\nreturn reloadAllDocuments`,
+    `${body}\nreturn reloadOverviewDocuments`,
   )(
-    pageRef,
-    '',
-    pageRequestKey,
     beginRequest,
     isCurrentRequest,
     { current: documentAllRequest },
@@ -176,10 +174,11 @@ function createAllDocumentsHarness() {
     documentsApi,
     (value) => { state.documents = value },
     normalizeRecordList,
+    OVERVIEW_DOCUMENT_WINDOW_SIZE,
     formatUserFacingError,
   )
   return {
-    reloadAllDocuments,
+    reloadOverviewDocuments,
     get documents() { return state.documents },
     get documentPageItems() { return state.documentPageItems },
     get listCalls() { return state.listCalls },
@@ -303,7 +302,7 @@ test('a documents page response never replaces the full document list', async ()
     corpus: '',
     options: { search: 'needle', limit: DEFAULT_PAGE_SIZE + 1, offset: 0 },
   })
-  assert.deepEqual(harness.documentPage, { offset: 0, hasMore: true })
+  assert.deepEqual(harness.documentPage, { offset: 0, hasMore: true, total: null })
 })
 
 test('a late document page for an older search cannot settle', async () => {
@@ -321,15 +320,17 @@ test('a late document page for an older search cannot settle', async () => {
   assert.deepEqual(harness.documentPageItems, [{ document_id: 'new-search' }])
 })
 
-test('the overview and export readers still load the full document list', async () => {
-  const harness = createAllDocumentsHarness()
-  harness.reloadAllDocuments()
+test('the overview reader loads only a bounded recent document window', async () => {
+  const harness = createOverviewDocumentsHarness()
+  harness.reloadOverviewDocuments()
   harness.listCalls[0].resolve([{ document_id: 'doc-a' }, { document_id: 'doc-b' }])
   await flush()
 
   assert.deepEqual(harness.documents.map((item) => item.document_id), ['doc-a', 'doc-b'])
   assert.deepEqual(harness.documentPageItems, [])
-  assert.equal(harness.listArguments[0], '')
+  assert.equal(harness.listArguments[0].corpus, '')
+  assert.equal(harness.listArguments[0].options.limit, OVERVIEW_DOCUMENT_WINDOW_SIZE)
+  assert.equal(harness.listArguments[0].requestOptions.signal instanceof AbortSignal, true)
 })
 
 test('a review page never overwrites export samples and sends the search to the API', async () => {

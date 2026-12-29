@@ -239,7 +239,7 @@ test('document upload, page enrichment, ingest, and generation queue progress st
   assert.match(mainSource, /activeJobs\.map\(\(job\) => <div className="page-enrichment-job"/)
   assert.match(mainSource, /<strong>页面视觉识别任务<\/strong>/)
 
-  const ingestBody = sourceBetween('async function ingestDocument(document)', 'async function refreshGenerationTasks()')
+  const ingestBody = sourceBetween('async function ingestDocument(document)', 'async function refreshGenerationTasks(')
   assert.doesNotMatch(ingestBody, /notify\('success'|入图任务已排队|文档图谱入库任务已排队/)
   assert.ok(ingestBody.includes("notify('danger', '当前账号无文档图谱入库权限。')"))
   assert.ok(ingestBody.includes("notify('danger', formatIngestionSubmitFailure(error))"))
@@ -300,7 +300,9 @@ test('background terminal completions and actionable permission or failure toast
   assert.match(terminalBody, /refreshDocumentDetails\(job\.document_id\)/)
   const refreshDocumentsBody = sourceBetween('function refreshDocumentsForCurrentView()', 'function reloadUsers()')
   assert.match(refreshDocumentsBody, /pageRef\.current === 'documents'[\s\S]*reloadDocuments\(\)/)
-  assert.match(refreshDocumentsBody, /pageRef\.current === 'overview' \|\| pageRef\.current === 'exports'[\s\S]*reloadAllDocuments\(\)/)
+  assert.match(refreshDocumentsBody, /pageRef\.current === 'overview'[\s\S]*reloadOverviewDocuments\(\)/)
+  assert.match(refreshDocumentsBody, /pageRef\.current === 'overview'[\s\S]*reloadDocumentStats\(\)/)
+  assert.match(refreshDocumentsBody, /pageRef\.current === 'exports'[\s\S]*reloadExportOptions\(\)/)
 
   const cancelBody = sourceBetween('async function cancelJob(job)', 'async function refreshDocumentDetails(')
   assert.ok(cancelBody.includes("notify('danger', '当前账号无取消任务权限。')"))

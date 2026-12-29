@@ -719,7 +719,7 @@ test('business error paths use localized helpers while preserving session, toast
   const ingestBody = sourceBetween(
     mainSource,
     'async function ingestDocument(document)',
-    'async function refreshGenerationTasks()',
+    'async function refreshGenerationTasks(',
   )
   assert.ok(ingestBody.includes("notify('danger', formatIngestionSubmitFailure(error))"))
   assert.doesNotMatch(ingestBody, /图谱入库失败：\$\{error\.message\}/)

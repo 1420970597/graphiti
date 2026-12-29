@@ -5,7 +5,7 @@ import secrets
 from datetime import datetime
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response, status
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationInfo, field_validator
 
@@ -499,8 +499,24 @@ async def change_own_password(
     response_model=list[UserSummary],
     dependencies=[Depends(require_roles('system_admin'))],
 )
-async def list_users(user_store: UserStoreDep) -> list[UserSummary]:
-    users = await run_in_threadpool(user_store.list_users)
+async def list_users(
+    user_store: UserStoreDep,
+    response: Response,
+    limit: int | None = Query(default=None, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+) -> list[UserSummary]:
+    users, total = await run_in_threadpool(
+        user_store.list_users_page,
+        limit=limit,
+        offset=offset,
+    )
+    response.headers['X-Total-Count'] = str(total)
+    response.headers['X-Offset'] = str(offset)
+    if limit is not None:
+        response.headers['X-Limit'] = str(limit)
+    next_offset = offset + len(users)
+    if next_offset < total:
+        response.headers['X-Next-Offset'] = str(next_offset)
     return [UserSummary.model_validate(user) for user in users]
 
 

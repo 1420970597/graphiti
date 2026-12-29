@@ -19,6 +19,7 @@ import { accountApi, authApi, datasetsApi, documentsApi, generationApi, generati
 import { DocumentExportPolicy } from './DocumentExportPolicy.jsx'
 import { DocumentDeletionRequest } from './DocumentDeletionRequest.jsx'
 import { formatDisplayDate, formatDisplayDateTime, formatDisplayTime } from './date-format.js'
+import { formatDetailPageNumbers } from './detail-page-numbers.js'
 
 import { GraphEvidenceSourceMeta } from './GraphEvidenceSource.jsx'
 import { isRelationCorrectionStale, relationCorrectionState, selectGraphRelationAfterSearch } from './GraphEndpointCorrection.jsx'
@@ -72,7 +73,8 @@ import {
 } from './workspace-history.js'
 import { buildScenarioInstanceRequest, canInstantiateScenario, createScenarioInstanceFormState, createScenarioInstantiationTarget, describeScenarioInstantiationResult, diffScenarioInstance, scenarioTemplateKey, syncScenarioInstanceFormState, updateScenarioInstanceFormDraft, validateScenarioInstantiationScope } from './scenario-instance-state.js'
 import { canIngestDocument, countPendingReviewStatusCounts, documentDisplayStatus, isActionableIngestFailure, summarizeOverviewWork } from './overview-work-queue.js'
-import { DEFAULT_PAGE_SIZE, EXPORT_HISTORY_PAGE_SIZE, mergeTaskSampleCounts, pageRangeLabel, pageRequestKey, previousPageOffset, probePageSize, splitProbedPage } from './pagination.js'
+import { DEFAULT_PAGE_SIZE, EXPORT_HISTORY_PAGE_SIZE, EXPORT_OPTION_LIMIT, OVERVIEW_DOCUMENT_WINDOW_SIZE, TEMPLATE_LIBRARY_LIMIT, USERS_PAGE_SIZE, mergeTaskSampleCounts, pageRangeLabel, pageRequestKey, previousPageOffset, probePageSize, readListMetadata, splitProbedPage } from './pagination.js'
+import { emptyExportOptions, exportOptionTruncationSummary, normalizeExportFilterOptions } from './export-options.js'
 import { JOB_EVENTS_PAGE_SIZE, JOB_HISTORY_PAGE_SIZE, mergeJobEvents, readJobEventsMetadata, readJobListMetadata } from './job-pagination.js'
 import { GENERATION_UNAVAILABLE_TEXT, buildCoverageIterationRequest, buildGenerationTaskRequest, describeGenerationCoverageInventory, describeGenerationUncoveredCoverageUnits, parseMultiTurnJsonField, resolveGenerationRestoreAction, shouldLoadGenerationInstantiation } from './generation-results-state.js'
 import { emptyGenerationTemplateForm, generationTemplateFormFromVersion, generationTemplateKey as generationTemplateKeyOf, publishedGenerationTemplates as selectPublishedGenerationTemplates, validateGenerationTemplateForm } from './generation-template-state.js'
@@ -1182,15 +1184,16 @@ export function AppContent({ sessionEpoch }) {
   const [scenarioReviewError, setScenarioReviewError] = useState('')
   const [scenarioReviewSaving, setScenarioReviewSaving] = useState(false)
   const [scenarioDiff, setScenarioDiff] = useState(null)
-  // Full authorized document list for the overview and export filters.
+  // Bounded recent-document window for overview rows and job labels. The
+  // overview metrics come from the server document stats aggregation.
   const [documents, setDocuments] = useState([])
-  // The documents workspace reads one page at a time; it must not overwrite the
-  // full list that the overview metrics and export scope options depend on.
   const [documentPageItems, setDocumentPageItems] = useState([])
   const [documentState, setDocumentState] = useState({ loading: false, error: '' })
-  const [documentPage, setDocumentPage] = useState({ offset: 0, hasMore: false })
+  const [documentPage, setDocumentPage] = useState({ offset: 0, hasMore: false, total: null })
   const documentListRequest = useRef(createRequestState())
   const documentAllRequest = useRef(createRequestState())
+  const documentStatsRequest = useRef(createRequestState())
+  const [documentStatsState, setDocumentStatsState] = useState({ loading: false, error: '', stats: null })
   const [overviewStats, setOverviewStats] = useState({ loading: false, error: '', pendingReviewCount: null })
   const [documentSearch, setDocumentSearch] = useState('')
   const [documentCorpus, setDocumentCorpus] = useState('')
@@ -1268,6 +1271,7 @@ export function AppContent({ sessionEpoch }) {
   const [loginError, setLoginError] = useState('')
   const [users, setUsers] = useState([])
   const [usersState, setUsersState] = useState({ loading: false, error: '' })
+  const [usersPage, setUsersPage] = useState({ offset: 0, total: null, nextOffset: null, hasMore: false })
   const usersRequest = useRef(createRequestState())
   const [userDialog, setUserDialog] = useState(null)
   const [userSaving, setUserSaving] = useState(false)
@@ -1298,6 +1302,7 @@ export function AppContent({ sessionEpoch }) {
   const [generationTemplateNotice, setGenerationTemplateNotice] = useState('')
   const [generationTasks, setGenerationTasks] = useState([])
   const [generationTaskState, setGenerationTaskState] = useState({ loading: false, error: '' })
+  const [generationTaskPage, setGenerationTaskPage] = useState({ offset: 0, total: null, nextOffset: null, hasMore: false })
   const [generationTaskDetail, setGenerationTaskDetail] = useState(emptyGenerationTaskDetail)
   const generationTasksRequest = useRef(createRequestState())
   const generationTaskDetailRequest = useRef(createRequestState())
@@ -1377,6 +1382,8 @@ export function AppContent({ sessionEpoch }) {
   const [exportState, setExportState] = useState({ loading: false, error: '', fileName: '', schemaVersion: '', cancelled: false })
   const [exportPreview, setExportPreview] = useState(null)
   const [exportPreviewState, setExportPreviewState] = useState({ loading: false, error: '', cancelled: false })
+  const [exportOptions, setExportOptions] = useState(emptyExportOptions)
+  const [exportOptionsState, setExportOptionsState] = useState({ loading: false, error: '' })
   const [exportHistory, setExportHistory] = useState([])
   const [exportHistoryState, setExportHistoryState] = useState({
     loading: false,
@@ -1767,6 +1774,12 @@ export function AppContent({ sessionEpoch }) {
   }, [page, tokenPresent])
 
   useEffect(() => {
+    if (page !== 'overview' || !tokenPresent) return undefined
+    reloadDocumentStats()
+    return () => { invalidateRequest(documentStatsRequest.current) }
+  }, [page, tokenPresent])
+
+  useEffect(() => {
     if (page !== 'generation' || !tokenPresent) return undefined
     reloadGenerationTemplates()
     return () => {
@@ -1983,21 +1996,29 @@ export function AppContent({ sessionEpoch }) {
     setExportPreview(null)
     setExportPreviewState({ loading: false, error: '', cancelled: false })
     setExportState({ loading: false, error: '', fileName: '', schemaVersion: '', cancelled: false })
-    setSampleState({ loading: true, error: '' })
-    const samplesController = new AbortController()
-    samplesApi.list({}, { signal: samplesController.signal }).then((result) => {
-      if (active && !samplesController.signal.aborted) {
-        setSamples(normalizeSampleList(result))
-        setSampleState({ loading: false, error: '' })
+    setExportOptions(emptyExportOptions())
+    setExportOptionsState({ loading: true, error: '' })
+    const optionsController = new AbortController()
+    datasetsApi.exportOptions({
+      limit: EXPORT_OPTION_LIMIT,
+      signal: optionsController.signal,
+    }).then((result) => {
+      if (active && !optionsController.signal.aborted) {
+        setExportOptions(normalizeExportFilterOptions(result))
+        setExportOptionsState({ loading: false, error: '' })
       }
     }).catch((error) => {
-      if (active && !samplesController.signal.aborted && !isAbortError(error)) {
-        setSampleState({ loading: false, error: formatUserFacingError(error, { prefix: '读取可导出样本失败' }) })
+      if (active && !optionsController.signal.aborted && !isAbortError(error)) {
+        setExportOptionsState({
+          loading: false,
+          error: formatUserFacingError(error, { prefix: '读取导出筛选聚合失败' }),
+        })
       }
     })
     return () => {
       active = false
-      samplesController.abort()
+      optionsController.abort()
+      invalidateRequest(sampleListRequest.current)
       exportPreviewRequest.current += 1
       const previewController = exportPreviewController.current
       exportPreviewController.current = null
@@ -2025,7 +2046,7 @@ export function AppContent({ sessionEpoch }) {
   useEffect(() => {
     if (page !== 'documents' || !tokenPresent) return undefined
     // A corpus or search switch restarts at the first page.
-    setDocumentPage({ offset: 0, hasMore: false })
+    setDocumentPage({ offset: 0, hasMore: false, total: null })
     const timer = window.setTimeout(() => {
       reloadDocuments(0)
     }, documentSearch.trim() ? 250 : 0)
@@ -2036,17 +2057,18 @@ export function AppContent({ sessionEpoch }) {
   }, [page, documentCorpus, documentSearch, tokenPresent])
 
   useEffect(() => {
-    if ((page !== 'overview' && page !== 'exports') || !tokenPresent) return undefined
-    // The overview summarizes every registered document and the export form
-    // derives its scope options from them, so those pages keep the full list.
-    reloadAllDocuments()
+    if (page !== 'overview' || !tokenPresent) return undefined
+    // Only the bounded recent-document window is loaded; totals come from
+    // the server document stats aggregation.
+    reloadOverviewDocuments()
     return () => { invalidateRequest(documentAllRequest.current) }
-  }, [page, documentCorpus, tokenPresent])
+  }, [page, tokenPresent])
 
   useEffect(() => {
     if (!shouldLoadSettingsUsers({ page, tokenPresent, identity })) {
       invalidateRequest(usersRequest.current)
       setUsers([])
+      setUsersPage({ offset: 0, total: null, nextOffset: null, hasMore: false })
       return undefined
     }
     let active = true
@@ -2060,9 +2082,16 @@ export function AppContent({ sessionEpoch }) {
       { sessionEpoch: sessionEpoch.current, key },
     )
     setUsersState({ loading: true, error: '' })
-    usersApi.list({ signal: controller.signal }).then((result) => {
+    usersApi.list({ limit: USERS_PAGE_SIZE, offset: 0, signal: controller.signal }).then((result) => {
       if (isCurrent()) {
+        const metadata = readListMetadata(result)
         setUsers(normalizeUserList(result))
+        setUsersPage({
+          offset: 0,
+          total: metadata?.total ?? null,
+          nextOffset: metadata?.nextOffset ?? null,
+          hasMore: metadata?.hasMore ?? false,
+        })
         setUsersState({ loading: false, error: '' })
       }
     }).catch((error) => {
@@ -2208,9 +2237,10 @@ export function AppContent({ sessionEpoch }) {
       offset,
     }, { signal: controller.signal }).then((result) => {
       if (!isCurrent()) return
+      const metadata = readListMetadata(result)
       const { items, hasMore } = splitProbedPage(normalizeRecordList(result), DEFAULT_PAGE_SIZE)
       setDocumentPageItems(items)
-      setDocumentPage({ offset, hasMore })
+      setDocumentPage({ offset, hasMore, total: metadata?.total ?? null })
       setDocumentState({ loading: false, error: '' })
     }).catch((error) => {
       if (isCurrent()) {
@@ -2219,9 +2249,8 @@ export function AppContent({ sessionEpoch }) {
     })
   }
 
-  function reloadAllDocuments() {
-    const corpus = pageRef.current === 'exports' ? '' : documentCorpus.trim()
-    const key = pageRequestKey({ filter: corpus, offset: 0 })
+  function reloadOverviewDocuments() {
+    const key = 'overview-documents'
     const controller = new AbortController()
     const request = beginRequest(documentAllRequest.current, {
       sessionEpoch: sessionEpoch.current,
@@ -2235,7 +2264,9 @@ export function AppContent({ sessionEpoch }) {
       { sessionEpoch: sessionEpoch.current, key },
     )
     setDocumentState({ loading: true, error: '' })
-    documentsApi.list(corpus, {}, { signal: controller.signal }).then((result) => {
+    documentsApi.list('', {
+      limit: OVERVIEW_DOCUMENT_WINDOW_SIZE,
+    }, { signal: controller.signal }).then((result) => {
       if (!isCurrent()) return
       setDocuments(normalizeRecordList(result))
       setDocumentState({ loading: false, error: '' })
@@ -2246,22 +2277,52 @@ export function AppContent({ sessionEpoch }) {
     })
   }
 
+  function reloadDocumentStats() {
+    const epoch = sessionEpoch.current
+    const key = 'overview-document-stats'
+    const controller = new AbortController()
+    const request = beginRequest(documentStatsRequest.current, { sessionEpoch: epoch, key, controller })
+    if (!request) return
+    const isCurrent = () => !controller.signal.aborted && isCurrentRequest(
+      documentStatsRequest.current,
+      request,
+      { sessionEpoch: sessionEpoch.current, key },
+    )
+    setDocumentStatsState((current) => ({ loading: true, error: '', stats: current.stats }))
+    documentsApi.stats({ signal: controller.signal }).then((stats) => {
+      if (!isCurrent()) return
+      setDocumentStatsState({ loading: false, error: '', stats })
+    }).catch((error) => {
+      if (isCurrent() && !isAbortError(error)) {
+        setDocumentStatsState({ loading: false, error: error.message, stats: null })
+      }
+    })
+  }
+
   function refreshDocumentsForCurrentView() {
     if (pageRef.current === 'documents') {
       reloadDocuments()
-    } else if (pageRef.current === 'overview' || pageRef.current === 'exports') {
-      reloadAllDocuments()
+    } else if (pageRef.current === 'overview') {
+      reloadOverviewDocuments()
+      reloadDocumentStats()
+    } else if (pageRef.current === 'exports') {
+      reloadExportOptions()
     }
   }
 
   function reloadUsers() {
+    const requested = typeof arguments[0] === 'number' ? arguments[0] : undefined
+    const offset = Number.isInteger(requested) && requested >= 0
+      ? requested
+      : usersPage.offset
     if (resolveSettingsAccess(identity) !== 'granted') {
       invalidateRequest(usersRequest.current)
       setUsers([])
+      setUsersPage({ offset: 0, total: null, nextOffset: null, hasMore: false })
       return
     }
     const epoch = sessionEpoch.current
-    const key = 'users'
+    const key = pageRequestKey({ offset })
     const controller = new AbortController()
     const request = beginRequest(usersRequest.current, { sessionEpoch: epoch, key, controller })
     const isCurrent = () => !controller.signal.aborted && isCurrentRequest(
@@ -2270,9 +2331,16 @@ export function AppContent({ sessionEpoch }) {
       { sessionEpoch: sessionEpoch.current, key },
     )
     setUsersState({ loading: true, error: '' })
-    usersApi.list({ signal: controller.signal }).then((result) => {
+    usersApi.list({ limit: USERS_PAGE_SIZE, offset, signal: controller.signal }).then((result) => {
       if (!isCurrent()) return
+      const metadata = readListMetadata(result)
       setUsers(normalizeUserList(result))
+      setUsersPage({
+        offset,
+        total: metadata?.total ?? null,
+        nextOffset: metadata?.nextOffset ?? null,
+        hasMore: metadata?.hasMore ?? false,
+      })
       setUsersState({ loading: false, error: '' })
     }).catch((error) => {
       if (isCurrent() && !isAbortError(error)) {
@@ -2465,28 +2533,44 @@ export function AppContent({ sessionEpoch }) {
     }
     generationTemplateController.current = controller
     const requestId = ++generationTemplateRequest.current
-    setTemplateState({ loading: true, error: '' })
-    setGenerationTemplateRegistryState({ loading: true, error: '' })
+    setTemplateState({ loading: true, error: '', total: null, truncated: false })
+    setGenerationTemplateRegistryState({ loading: true, error: '', total: null, truncated: false })
     const [scenarioResult, generationTemplateResult] = await Promise.allSettled([
-      scenariosApi.list('', 'published', { signal: controller.signal }),
-      generationTemplatesApi.list({ limit: 500 }, { signal: controller.signal }),
+      scenariosApi.list('', 'published', {
+        limit: TEMPLATE_LIBRARY_LIMIT,
+        signal: controller.signal,
+      }),
+      generationTemplatesApi.list({ limit: TEMPLATE_LIBRARY_LIMIT }, { signal: controller.signal }),
     ])
     if (generationTemplateRequest.current !== requestId) return
     if (scenarioResult.status === 'fulfilled') {
-      const items = scenarioResult.value?.items ?? []
+      const rawItems = Array.isArray(scenarioResult.value?.items) ? scenarioResult.value.items : []
+      const items = rawItems.slice(0, TEMPLATE_LIBRARY_LIMIT)
+      const total = Number.isInteger(scenarioResult.value?.total) && scenarioResult.value.total >= items.length
+        ? scenarioResult.value.total
+        : items.length
       setPublishedTemplates(items)
       setGenerationTemplateKey((current) => items.some((item) => `${item.template_id}:${item.version}` === current)
         ? current
         : items[0] ? `${items[0].template_id}:${items[0].version}` : '')
-      setTemplateState({ loading: false, error: '' })
+      setTemplateState({ loading: false, error: '', total, truncated: total > items.length })
     } else {
       const error = scenarioResult.reason
-      setTemplateState({ loading: false, error: formatUserFacingError(error, { prefix: '读取已发布场景失败' }) })
+      setTemplateState({
+        loading: false,
+        error: formatUserFacingError(error, { prefix: '读取已发布场景失败' }),
+        total: null,
+        truncated: false,
+      })
     }
     if (generationTemplateResult.status === 'fulfilled') {
-      const items = Array.isArray(generationTemplateResult.value?.items)
+      const rawItems = Array.isArray(generationTemplateResult.value?.items)
         ? generationTemplateResult.value.items
         : []
+      const items = rawItems.slice(0, TEMPLATE_LIBRARY_LIMIT)
+      const total = Number.isInteger(generationTemplateResult.value?.total) && generationTemplateResult.value.total >= items.length
+        ? generationTemplateResult.value.total
+        : items.length
       setGenerationTemplates(items)
       const published = selectPublishedGenerationTemplates(items)
       const availableKeys = (kind) => new Set(
@@ -2496,12 +2580,19 @@ export function AppContent({ sessionEpoch }) {
       const answerKeys = availableKeys('answer')
       setGenerationThinkTemplateKey((current) => (thinkKeys.has(current) ? current : 'custom'))
       setGenerationAnswerTemplateKey((current) => (answerKeys.has(current) ? current : 'custom'))
-      setGenerationTemplateRegistryState({ loading: false, error: '' })
+      setGenerationTemplateRegistryState({
+        loading: false,
+        error: '',
+        total,
+        truncated: total > items.length,
+      })
     } else {
       const error = generationTemplateResult.reason
       setGenerationTemplateRegistryState({
         loading: false,
         error: formatUserFacingError(error, { prefix: '读取生成模板失败' }),
+        total: null,
+        truncated: false,
       })
     }
   }
@@ -4125,8 +4216,14 @@ export function AppContent({ sessionEpoch }) {
   }
 
   async function refreshGenerationTasks() {
+    const requested = arguments[0] && typeof arguments[0] === 'object'
+      ? arguments[0].offset
+      : undefined
+    const offset = Number.isInteger(requested) && requested >= 0
+      ? requested
+      : generationTaskPage.offset
     const epoch = sessionEpoch.current
-    const key = 'generation-tasks'
+    const key = pageRequestKey({ offset })
     const controller = new AbortController()
     const request = beginRequest(generationTasksRequest.current, {
       sessionEpoch: epoch,
@@ -4141,17 +4238,28 @@ export function AppContent({ sessionEpoch }) {
     setGenerationTaskState({ loading: true, error: '' })
     try {
       const [tasks, counts] = await Promise.all([
-        generationApi.listTasks({ signal: controller.signal }),
+        generationApi.listTasks({ limit: DEFAULT_PAGE_SIZE, offset, signal: controller.signal }),
         samplesApi.counts({}, { signal: controller.signal }),
       ])
       if (!isCurrent()) return
+      const metadata = readListMetadata(tasks)
       const records = mergeTaskSampleCounts(tasks, counts?.by_task)
       setGenerationTasks(records)
+      setGenerationTaskPage({
+        offset,
+        total: metadata?.total ?? null,
+        nextOffset: metadata?.nextOffset ?? null,
+        hasMore: metadata?.hasMore ?? false,
+      })
       setGenerationTaskState({ loading: false, error: '' })
     } catch (error) {
       if (!isCurrent() || isAbortError(error)) return
       setGenerationTaskState({ loading: false, error: formatUserFacingError(error, { prefix: '读取任务失败' }) })
     }
+  }
+
+  async function loadGenerationTaskPage(offset) {
+    return refreshGenerationTasks({ offset })
   }
 
   async function openGenerationTaskDetails(taskId) {
@@ -4427,25 +4535,38 @@ export function AppContent({ sessionEpoch }) {
       })
       return
     }
-    const key = pageRequestKey({ filter: 'all', offset: 0 })
+    return reloadExportOptions()
+  }
+
+  async function reloadExportOptions() {
+    const epoch = sessionEpoch.current
+    const key = 'export-options'
     const controller = new AbortController()
     const request = beginRequest(sampleListRequest.current, { sessionEpoch: epoch, key, controller })
-    if (!request) return
+    if (!request) return null
     const isCurrent = () => !controller.signal.aborted && isCurrentRequest(
       sampleListRequest.current,
       request,
       { sessionEpoch: sessionEpoch.current, key },
     )
-    setSampleState({ loading: true, error: '' })
+    setExportOptionsState({ loading: true, error: '' })
     try {
-      const result = await samplesApi.list({ status: '' }, { signal: controller.signal })
-      if (!isCurrent()) return
-      setSamples(normalizeSampleList(result))
-      setSampleState({ loading: false, error: '' })
+      const result = await datasetsApi.exportOptions({
+        limit: EXPORT_OPTION_LIMIT,
+        signal: controller.signal,
+      })
+      if (!isCurrent()) return null
+      setExportOptions(normalizeExportFilterOptions(result))
+      setExportOptionsState({ loading: false, error: '' })
+      return result
     } catch (error) {
       if (isCurrent() && !isAbortError(error)) {
-        setSampleState({ loading: false, error: formatUserFacingError(error, { prefix: '读取样本失败' }) })
+        setExportOptionsState({
+          loading: false,
+          error: formatUserFacingError(error, { prefix: '读取导出筛选聚合失败' }),
+        })
       }
+      return null
     }
   }
 
@@ -5289,6 +5410,7 @@ export function AppContent({ sessionEpoch }) {
     generationTemplateController.current = null
     invalidateRequest(generationTasksRequest.current)
     invalidateRequest(generationTaskDetailRequest.current)
+    invalidateRequest(documentStatsRequest.current)
     invalidateRequest(usersRequest.current)
     invalidateRequest(systemSettingsRequest.current)
     generationSnapshotRequest.current += 1
@@ -5330,7 +5452,8 @@ export function AppContent({ sessionEpoch }) {
     setDocuments([])
     setDocumentPageItems([])
     setDocumentState({ loading: false, error: '' })
-    setDocumentPage({ offset: 0, hasMore: false })
+    setDocumentPage({ offset: 0, hasMore: false, total: null })
+    setDocumentStatsState({ loading: false, error: '', stats: null })
     setDocumentSearch('')
     setDocumentCorpus('')
     setDocumentCorpusInput('')
@@ -5371,6 +5494,7 @@ export function AppContent({ sessionEpoch }) {
     setDocumentError('')
     setUsers([])
     setUsersState({ loading: false, error: '' })
+    setUsersPage({ offset: 0, total: null, nextOffset: null, hasMore: false })
     setUserDialog(null)
     setUserSaving(false)
     setUserError('')
@@ -5399,6 +5523,7 @@ export function AppContent({ sessionEpoch }) {
     setGenerationTemplateNotice('')
     setGenerationTasks([])
     setGenerationTaskState({ loading: false, error: '' })
+    setGenerationTaskPage({ offset: 0, total: null, nextOffset: null, hasMore: false })
     closeGenerationTaskDetails()
     setGenerationSaving(false)
     setGenerationError('')
@@ -5450,6 +5575,8 @@ export function AppContent({ sessionEpoch }) {
     setExportState({ loading: false, error: '', fileName: '', schemaVersion: '', cancelled: false })
     setExportPreview(null)
     setExportPreviewState({ loading: false, error: '', cancelled: false })
+    setExportOptions(emptyExportOptions())
+    setExportOptionsState({ loading: false, error: '' })
     setExportHistory([])
     setExportHistoryState({ loading: false, error: '', refreshError: '', actionId: '' })
     setExportHistoryPage({ offset: 0, hasMore: false })
@@ -5494,17 +5621,23 @@ export function AppContent({ sessionEpoch }) {
       documents: scopedDocuments,
       jobs,
       pendingReviewCount: overviewStats.pendingReviewCount ?? 0,
+      documentStats: documentStatsState.stats,
     })
+    const documentMetricsLoading = documentState.loading || documentStatsState.loading
+    const documentMetricsError = documentState.error || documentStatsState.error
+    const totalDocumentCount = Number.isInteger(documentStatsState.stats?.total)
+      ? documentStatsState.stats.total
+      : null
     return (
       <>
         <PageHeader eyebrow="工作区" title="工作台" />
         <div className="metric-grid overview-metrics">
           <button className="metric metric-action" type="button" onClick={() => navigate('documents')}>
             <span>可入图文档 <ArrowRight size={15} aria-hidden="true" /></span>
-            <strong>{documentState.loading ? '…' : documentState.error ? '—' : queue.documentsReadyForIngestion}</strong>
+            <strong>{documentMetricsLoading ? '…' : documentMetricsError ? '—' : queue.documentsReadyForIngestion}</strong>
             <small>打开文档处理</small>
           </button>
-          {!documentState.loading && !documentState.error && queue.documentsFailedIngestion > 0 && (
+          {!documentMetricsLoading && !documentMetricsError && queue.documentsFailedIngestion > 0 && (
             <button className="metric metric-action metric-danger" type="button" onClick={() => navigate('documents')}>
               <span>入库失败文档 <ArrowRight size={15} aria-hidden="true" /></span>
               <strong>{queue.documentsFailedIngestion}</strong>
@@ -5513,7 +5646,7 @@ export function AppContent({ sessionEpoch }) {
           )}
           <button className="metric metric-action" type="button" onClick={() => navigate('documents')}>
             <span>待识别页面 <ArrowRight size={15} aria-hidden="true" /></span>
-            <strong>{documentState.loading ? '…' : documentState.error ? '—' : queue.unresolvedPageCount}</strong>
+            <strong>{documentMetricsLoading ? '…' : documentMetricsError ? '—' : queue.unresolvedPageCount}</strong>
             <small>打开文档处理</small>
           </button>
           <div className="metric">
@@ -5528,10 +5661,21 @@ export function AppContent({ sessionEpoch }) {
           </button>
         </div>
         {documentState.error && <Callout variant="warning" title="文档服务暂不可用" description={documentState.error} />}
+        {documentStatsState.error && <Callout variant="warning" title="文档统计暂不可用" description={documentStatsState.error} />}
         {overviewStats.error && <Callout variant="warning" title="工作区统计暂不可用" description={overviewStats.error} />}
         <div className="overview-grid">
           <section className="panel">
-            <div className="panel-heading"><div><h2>最近文档</h2></div><Button variant="tertiary" size="small" onClick={() => navigate('documents')} iconRight={<ArrowRight size={15} />}>查看文档</Button></div>
+            <div className="panel-heading">
+              <div>
+                <h2>最近文档</h2>
+                <p>{documentState.loading
+                  ? '正在读取最近文档窗口…'
+                  : totalDocumentCount !== null
+                    ? `显示最近 ${Math.min(4, scopedDocuments.length)} 条 / 共 ${totalDocumentCount} 份可见文档${totalDocumentCount > documents.length ? `（服务端窗口已加载 ${documents.length} 份）` : ''}`
+                    : '按服务端稳定排序返回'}</p>
+              </div>
+              <Button variant="tertiary" size="small" onClick={() => navigate('documents')} iconRight={<ArrowRight size={15} />}>查看文档</Button>
+            </div>
             <OverviewRecentDocuments
               documents={scopedDocuments}
               jobs={jobs}
@@ -5677,6 +5821,14 @@ export function AppContent({ sessionEpoch }) {
           </TableRow>)}
           {!usersState.loading && !usersState.error && users.length === 0 && <EmptyRow colSpan={6}>暂无用户</EmptyRow>}
         </DataTable>
+        <div className="table-footer">
+          <span>{pageRangeLabel({ offset: usersPage.offset, itemCount: users.length, total: usersPage.total })}{usersPage.total !== null && usersPage.total > users.length ? ' · 分页显示' : ''}</span>
+          <div className="page-navigation">
+            <Button variant="secondary" size="small" disabled={usersPage.offset === 0 || usersState.loading} onClick={() => reloadUsers(previousPageOffset({ offset: usersPage.offset, pageSize: USERS_PAGE_SIZE }))}>上一页</Button>
+            <Button variant="secondary" size="small" disabled={!usersPage.hasMore || usersState.loading} onClick={() => reloadUsers(usersPage.nextOffset ?? usersPage.offset + USERS_PAGE_SIZE)}>下一页</Button>
+          </div>
+          <span>仅系统管理员可查看账户与角色</span>
+        </div>
       </section>
       <section className="panel page-panel">
         <div className="panel-heading"><div><h2>场景审核四眼原则</h2><p className="secondary-text">控制场景模板版本能否由提交人自己审核。默认关闭，保存后立即对新的审核决定生效。</p></div><IconButton icon={<RefreshCw size={15} />} aria-label="刷新四眼原则设置" title="刷新四眼原则设置" variant="secondary" onClick={reloadSystemSettings} /></div>
@@ -5953,6 +6105,7 @@ export function AppContent({ sessionEpoch }) {
     generationSnapshotState,
     generationTab,
     generationTaskDetail,
+    generationTaskPage,
     generationTaskState,
     generationTasks,
     generationTemplateAction,
@@ -5972,6 +6125,7 @@ export function AppContent({ sessionEpoch }) {
     identity,
     jobs,
     loadGenerationSnapshot,
+    loadGenerationTaskPage,
     loadMoreGenerationTaskSamples,
     mutateGenerationTemplate,
     navigate,
@@ -6015,10 +6169,9 @@ export function AppContent({ sessionEpoch }) {
     PageHeader,
     changeExportFilter,
     currentDatasetExportRequest,
-    deriveExportFilterOptions,
-    documentState,
-    documents,
     downloadExportRecord,
+    exportOptions,
+    exportOptionsState,
     exportCorpusIds,
     exportCoverageUnits,
     exportDataset,
@@ -6041,7 +6194,6 @@ export function AppContent({ sessionEpoch }) {
     exportState,
     exportTaskId,
     exportTrainerOnly,
-    filterApprovedExportSamples,
     getWorkspaceCapabilities,
     identity,
     includeThink,
@@ -6054,8 +6206,6 @@ export function AppContent({ sessionEpoch }) {
     reloadSamples,
     resolveDatasetExportAvailability,
     revokeExportRecord,
-    sampleState,
-    samples,
     selectCurrentExportPreview,
     selectedExportManifest,
     setExportCorpusIds,
@@ -7576,10 +7726,10 @@ export function DocumentDetailView({
         <Tag size="sm" variant={structureComplete ? 'success' : 'warning'} text={structureComplete ? '页码结构完整' : '需要检查'} />
       </div>
       <div className="document-integrity-findings">
-        <div><strong>缺失页码</strong><span>{missingPages.length ? missingPages.join('、') : '无'}</span></div>
-        <div><strong>重复文本页</strong><span>{duplicateTextPages.length ? duplicateTextPages.join('、') : '无'}</span></div>
-        <div><strong>文本为空</strong><span>{emptyTextPages.length ? emptyTextPages.join('、') : '无'}</span></div>
-        <div><strong>未完成视觉识别</strong><span>{unresolvedVisualPages.length ? unresolvedVisualPages.join('、') : '无'}</span></div>
+        <div><strong>缺失页码</strong><span>{formatDetailPageNumbers(missingPages)}</span></div>
+        <div><strong>重复文本页</strong><span>{formatDetailPageNumbers(duplicateTextPages)}</span></div>
+        <div><strong>文本为空</strong><span>{formatDetailPageNumbers(emptyTextPages)}</span></div>
+        <div><strong>未完成视觉识别</strong><span>{formatDetailPageNumbers(unresolvedVisualPages)}</span></div>
         <div><strong>含视觉内容</strong><span>{integrity.visual_pages?.length ?? 0} 页</span></div>
       </div>
     </section>}
