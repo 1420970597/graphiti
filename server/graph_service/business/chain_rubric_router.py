@@ -29,6 +29,7 @@ from graph_service.business.chain_rubrics import (
     list_decision_chain_rubrics,
     reject_chain_rubric,
 )
+from graph_service.business.decision_chain_router import GraphScopeQuery
 from graph_service.business.decision_chains import (
     decision_chain_correction_dependencies_visible,
     decision_chain_eligible_for_generation,
@@ -115,11 +116,12 @@ class ChainRubricInvalidateRequest(BaseModel):
         return self
 
 
-def _chain_visible(chain, document_store, principal, graph_scope: str) -> bool:
+def _chain_visible(chain, repository, document_store, principal, graph_scope: str) -> bool:
     allowed = None if principal.can_access_all_scopes else (principal.corpus_ids or set())
     return bool(
         decision_chain_correction_dependencies_visible(
             chain,
+            repository=repository,
             document_store=document_store,
             graph_scope=graph_scope,
             allowed_corpus_ids=allowed,
@@ -129,7 +131,9 @@ def _chain_visible(chain, document_store, principal, graph_scope: str) -> bool:
 
 def _require_visible_chain(repository, chain_id, graph_scope, document_store, principal):
     chain = get_decision_chain(repository, chain_id, graph_scope=graph_scope)
-    if chain is None or not _chain_visible(chain, document_store, principal, graph_scope):
+    if chain is None or not _chain_visible(
+        chain, repository, document_store, principal, graph_scope
+    ):
         raise HTTPException(status_code=404, detail='decision chain not found')
     return chain
 
@@ -176,7 +180,7 @@ def _rubric_visible(
     )
     if chain is None:
         return False
-    return _chain_visible(chain, document_store, principal, graph_scope)
+    return _chain_visible(chain, repository, document_store, principal, graph_scope)
 
 
 def _require_visible_rubric(
@@ -219,7 +223,7 @@ async def derive_decision_chain_rubric_endpoint(
     repository: BusinessRepositoryDep,
     principal: BusinessPrincipalDep,
     document_store: DocumentStoreDep,
-    graph_scope: Annotated[str, Query(min_length=1, max_length=200)],
+    graph_scope: GraphScopeQuery,
 ) -> dict[str, Any]:
     require_graph_scope(principal, graph_scope)
     if request.decision_chain_version is None:
@@ -231,7 +235,9 @@ async def derive_decision_chain_rubric_endpoint(
             request.decision_chain_version,
             graph_scope=graph_scope,
         )
-        if chain is None or not _chain_visible(chain, document_store, principal, graph_scope):
+        if chain is None or not _chain_visible(
+            chain, repository, document_store, principal, graph_scope
+        ):
             raise HTTPException(status_code=404, detail='decision chain version not found')
     if not decision_chain_eligible_for_generation(chain):
         raise HTTPException(
@@ -291,7 +297,7 @@ async def list_decision_chain_rubrics_endpoint(
     repository: BusinessRepositoryDep,
     principal: BusinessPrincipalDep,
     document_store: DocumentStoreDep,
-    graph_scope: Annotated[str, Query(min_length=1, max_length=200)],
+    graph_scope: GraphScopeQuery,
 ) -> list[dict[str, Any]]:
     require_graph_scope(principal, graph_scope)
     allowed = None if principal.can_access_all_scopes else set(principal.corpus_ids or set())
@@ -315,7 +321,7 @@ async def get_chain_rubric_endpoint(
     repository: BusinessRepositoryDep,
     principal: BusinessPrincipalDep,
     document_store: DocumentStoreDep,
-    graph_scope: Annotated[str, Query(min_length=1, max_length=200)],
+    graph_scope: GraphScopeQuery,
     version: Annotated[int | None, Query(ge=1)] = None,
 ) -> dict[str, Any]:
     require_graph_scope(principal, graph_scope)
@@ -336,7 +342,7 @@ async def list_chain_rubric_versions_endpoint(
     repository: BusinessRepositoryDep,
     principal: BusinessPrincipalDep,
     document_store: DocumentStoreDep,
-    graph_scope: Annotated[str, Query(min_length=1, max_length=200)],
+    graph_scope: GraphScopeQuery,
 ) -> list[dict[str, Any]]:
     require_graph_scope(principal, graph_scope)
     allowed = None if principal.can_access_all_scopes else set(principal.corpus_ids or set())
@@ -364,7 +370,7 @@ async def review_chain_rubric_endpoint(
     repository: BusinessRepositoryDep,
     principal: BusinessPrincipalDep,
     document_store: DocumentStoreDep,
-    graph_scope: Annotated[str, Query(min_length=1, max_length=200)],
+    graph_scope: GraphScopeQuery,
 ) -> dict[str, Any]:
     require_graph_scope(principal, graph_scope)
     rubric = _require_visible_rubric(repository, rubric_id, graph_scope, document_store, principal)
@@ -410,7 +416,7 @@ async def invalidate_chain_rubric_endpoint(
     repository: BusinessRepositoryDep,
     principal: BusinessPrincipalDep,
     document_store: DocumentStoreDep,
-    graph_scope: Annotated[str, Query(min_length=1, max_length=200)],
+    graph_scope: GraphScopeQuery,
 ) -> dict[str, Any]:
     require_graph_scope(principal, graph_scope)
     rubric = _require_visible_rubric(repository, rubric_id, graph_scope, document_store, principal)

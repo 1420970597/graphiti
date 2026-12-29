@@ -1229,30 +1229,49 @@ def create_chain_rubric(
     return _insert_chain_rubric(repository, rubric, actor=actor)
 
 
+def _is_chain_rubric_version_conflict(error: sqlite3.IntegrityError) -> bool:
+    error_name = getattr(error, 'sqlite_errorname', '')
+    if error_name not in {'SQLITE_CONSTRAINT_PRIMARYKEY', 'SQLITE_CONSTRAINT_UNIQUE'}:
+        return False
+    message = str(error).lower()
+    return (
+        'decision_chain_rubrics.rubric_id' in message
+        and 'decision_chain_rubrics.version' in message
+    )
+
+
 def _insert_chain_rubric(
     repository: BusinessRepository, rubric: ChainRubric, *, actor: str
 ) -> ChainRubric:
     with repository._lock:
         repository._connection.execute('BEGIN IMMEDIATE')
         try:
-            repository._connection.execute(
-                'INSERT INTO decision_chain_rubrics '
-                '(rubric_id, version, graph_scope, decision_chain_id, decision_chain_version, '
-                'corpus_scope, status, payload, created_at, updated_at) '
-                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-                (
-                    str(rubric.rubric_id),
-                    rubric.version,
-                    rubric.graph_scope,
-                    str(rubric.decision_chain_id),
-                    rubric.decision_chain_version,
-                    json.dumps(rubric.corpus_scope, ensure_ascii=False, separators=(',', ':')),
-                    rubric.status.value,
-                    rubric.model_dump_json(),
-                    rubric.created_at.isoformat(),
-                    rubric.updated_at.isoformat(),
-                ),
-            )
+            try:
+                repository._connection.execute(
+                    'INSERT INTO decision_chain_rubrics '
+                    '(rubric_id, version, graph_scope, decision_chain_id, '
+                    'decision_chain_version, corpus_scope, status, payload, created_at, '
+                    'updated_at) '
+                    'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                    (
+                        str(rubric.rubric_id),
+                        rubric.version,
+                        rubric.graph_scope,
+                        str(rubric.decision_chain_id),
+                        rubric.decision_chain_version,
+                        json.dumps(rubric.corpus_scope, ensure_ascii=False, separators=(',', ':')),
+                        rubric.status.value,
+                        rubric.model_dump_json(),
+                        rubric.created_at.isoformat(),
+                        rubric.updated_at.isoformat(),
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                if not _is_chain_rubric_version_conflict(exc):
+                    raise
+                raise ChainRubricVersionConflictError(
+                    'chain rubric version already exists'
+                ) from exc
             repository.record_audit(
                 actor=actor,
                 action='decision_chain_rubric_version_created',
@@ -1270,9 +1289,6 @@ def _insert_chain_rubric(
                 },
             )
             repository._connection.commit()
-        except sqlite3.IntegrityError as exc:
-            repository._connection.rollback()
-            raise ChainRubricVersionConflictError('chain rubric version already exists') from exc
         except Exception:
             repository._connection.rollback()
             raise

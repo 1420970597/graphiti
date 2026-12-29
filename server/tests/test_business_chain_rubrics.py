@@ -387,6 +387,12 @@ def test_persistence_version_scope_isolation_review_and_immutability(tmp_path) -
             == []
         )
 
+        with pytest.raises(ChainRubricVersionConflictError):
+            create_chain_rubric(
+                repository,
+                derived.model_copy(update={'rubric_id': stored.rubric_id}),
+                actor='tester',
+            )
         with pytest.raises(sqlite3.Error):
             repository._connection.execute(
                 'UPDATE decision_chain_rubrics SET payload = ? WHERE rubric_id = ? AND version = ?',

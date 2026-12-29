@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import AsyncIterator, Iterator
+from uuid import uuid4
 
 import pytest
 import pytest_asyncio
@@ -17,6 +18,7 @@ from test_business_graph_correction_api import (
 import graph_service.business.chain_rubrics as chain_rubrics_module
 from graph_service.business.auth import BusinessRole, get_business_principal
 from graph_service.business.documents_router import get_document_store
+from graph_service.business.graph_corrections import save_correction
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.router import get_business_repository
 from graph_service.business_app import app
@@ -468,3 +470,191 @@ async def test_chain_rubric_derivation_accepts_valid_large_evidence_chain(
     )
     assert controlled.status_code == 422
     assert controlled.json() == {'detail': 'chain rubric derivation request is invalid'}
+
+
+@pytest.mark.asyncio
+async def test_chain_rubric_routes_accept_visible_correction_dependency_chain(
+    client: AsyncClient, repository: BusinessRepository
+) -> None:
+    doc_one, _ = make_source_fixture('doc-1', f'{CORPUS_ID}:doc-1:0', 'first text')
+    doc_two, _ = make_source_fixture('doc-2', f'{CORPUS_ID}:doc-2:0', 'second text')
+    configure_api(
+        edges=[], episodes=[], documents=[doc_one, doc_two], roles={BusinessRole.DATA_ADMIN}
+    )
+    save_correction(
+        repository,
+        graph_scope=GRAPH_SCOPE,
+        edge_uuid='edge-1',
+        expected_revision=0,
+        raw_evidence_sha256='b' * 64,
+        source_node_uuid='entity-1',
+        target_node_uuid='entity-2',
+        action='merge',
+        endpoint='source',
+        target_uuid='entity-1-merged',
+        merge_document_ids=('doc-1',),
+        actor='admin-1',
+        reason='merge correction dependency',
+    )
+    body = _chain_body()
+    dependency = {
+        'graph_scope': GRAPH_SCOPE,
+        'edge_uuid': 'edge-1',
+        'revision': 1,
+    }
+    body['correction_dependencies'] = [dependency]
+    body['steps'][0]['correction_dependencies'] = [dependency]
+    created = await client.post(
+        '/api/v1/decision-chains', json=body, params={'graph_scope': GRAPH_SCOPE}
+    )
+    assert created.status_code == 200, created.text
+    chain_id = created.json()['chain_id']
+
+    detail = await client.get(
+        f'/api/v1/decision-chains/{chain_id}', params={'graph_scope': GRAPH_SCOPE}
+    )
+    assert detail.status_code == 200, detail.text
+    reviewed_chain = await client.post(
+        f'/api/v1/decision-chains/{chain_id}/review',
+        json={'action': 'accept', 'note': 'ok', 'expected_version': 1},
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert reviewed_chain.status_code == 200, reviewed_chain.text
+    eligible = await client.get(
+        f'/api/v1/decision-chains/{chain_id}/eligible',
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert eligible.status_code == 200
+    assert eligible.json()['eligible'] is True
+
+    derived = await client.post(
+        f'/api/v1/decision-chains/{chain_id}/rubrics',
+        json={},
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert derived.status_code == 200, derived.text
+    rubric_id = derived.json()['rubric_id']
+    listed = await client.get(
+        f'/api/v1/decision-chains/{chain_id}/rubrics',
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert listed.status_code == 200
+    assert [item['rubric_id'] for item in listed.json()] == [rubric_id]
+    fetched = await client.get(
+        f'/api/v1/chain-rubrics/{rubric_id}', params={'graph_scope': GRAPH_SCOPE}
+    )
+    assert fetched.status_code == 200, fetched.text
+    versions = await client.get(
+        f'/api/v1/chain-rubrics/{rubric_id}/versions',
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert versions.status_code == 200
+    assert [item['version'] for item in versions.json()] == [1]
+    reviewed = await client.post(
+        f'/api/v1/chain-rubrics/{rubric_id}/review',
+        json={'action': 'accept', 'note': 'ok', 'expected_version': 1},
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert reviewed.status_code == 200, reviewed.text
+    assert reviewed.json()['version'] == 2
+    invalidated = await client.post(
+        f'/api/v1/chain-rubrics/{rubric_id}/invalidate',
+        json={'reason': 'changed', 'expected_version': 2},
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert invalidated.status_code == 200, invalidated.text
+    assert invalidated.json()['version'] == 3
+
+
+@pytest.mark.asyncio
+async def test_chain_rubric_routes_reject_malformed_graph_scope(client: AsyncClient) -> None:
+    configure_api(edges=[], episodes=[], documents=[], roles={BusinessRole.DATA_ADMIN})
+    chain_id = uuid4()
+    rubric_id = uuid4()
+    routes = [
+        ('post', f'/api/v1/decision-chains/{chain_id}/rubrics', {}),
+        ('get', f'/api/v1/decision-chains/{chain_id}/rubrics', None),
+        ('get', f'/api/v1/chain-rubrics/{rubric_id}', None),
+        ('get', f'/api/v1/chain-rubrics/{rubric_id}/versions', None),
+        (
+            'post',
+            f'/api/v1/chain-rubrics/{rubric_id}/review',
+            {'action': 'accept', 'note': 'ok', 'expected_version': 1},
+        ),
+        (
+            'post',
+            f'/api/v1/chain-rubrics/{rubric_id}/invalidate',
+            {'reason': 'changed', 'expected_version': 1},
+        ),
+    ]
+    malformed_scopes = [
+        ('   ', 'graph_scope must be a non-blank string'),
+        ('bad\x7fscope', 'graph_scope contains invalid characters'),
+    ]
+    for scope, expected_detail in malformed_scopes:
+        for method, path, body in routes:
+            kwargs: dict = {'params': {'graph_scope': scope}}
+            if body is not None:
+                kwargs['json'] = body
+            response = await getattr(client, method)(path, **kwargs)
+            assert response.status_code == 422, (path, scope, response.text)
+            assert response.json() == {'detail': expected_detail}
+            assert 'Traceback' not in response.text
+
+
+@pytest.mark.asyncio
+async def test_chain_rubric_derive_sanitizes_audit_integrity_failure(
+    client: AsyncClient,
+    repository: BusinessRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    doc_one, _ = make_source_fixture('doc-1', f'{CORPUS_ID}:doc-1:0', 'first text')
+    doc_two, _ = make_source_fixture('doc-2', f'{CORPUS_ID}:doc-2:0', 'second text')
+    configure_api(
+        edges=[], episodes=[], documents=[doc_one, doc_two], roles={BusinessRole.DATA_ADMIN}
+    )
+    created = await client.post(
+        '/api/v1/decision-chains', json=_chain_body(), params={'graph_scope': GRAPH_SCOPE}
+    )
+    assert created.status_code == 200, created.text
+    chain_id = created.json()['chain_id']
+    reviewed = await client.post(
+        f'/api/v1/decision-chains/{chain_id}/review',
+        json={'action': 'accept', 'note': 'ok', 'expected_version': 1},
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert reviewed.status_code == 200, reviewed.text
+
+    original_record_audit = repository.record_audit
+
+    def fail_after_audit(*args, **kwargs):
+        if kwargs.get('action') == 'decision_chain_rubric_version_created':
+            original_record_audit(*args, **kwargs)
+            raise sqlite3.IntegrityError('RAW_AUDIT_INTEGRITY_MARKER')
+        return original_record_audit(*args, **kwargs)
+
+    monkeypatch.setattr(repository, 'record_audit', fail_after_audit)
+    async with AsyncClient(
+        transport=ASGITransport(app=app, raise_app_exceptions=False),
+        base_url='http://test',
+    ) as failure_client:
+        response = await failure_client.post(
+            f'/api/v1/decision-chains/{chain_id}/rubrics',
+            json={},
+            params={'graph_scope': GRAPH_SCOPE},
+        )
+    assert response.status_code == 500
+    assert 'RAW_AUDIT_INTEGRITY_MARKER' not in response.text
+    assert 'IntegrityError' not in response.text
+    assert 'Traceback' not in response.text
+    assert (
+        repository._connection.execute('SELECT COUNT(*) FROM decision_chain_rubrics').fetchone()[0]
+        == 0
+    )
+    assert (
+        repository._connection.execute(
+            'SELECT COUNT(*) FROM audit_events '
+            "WHERE action = 'decision_chain_rubric_version_created'"
+        ).fetchone()[0]
+        == 0
+    )
