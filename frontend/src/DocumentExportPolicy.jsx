@@ -66,6 +66,7 @@ export function DocumentExportPolicy({
   const reasonId = useId()
   const requestRef = useRef(0)
   const saveRequestRef = useRef(0)
+  const savingRef = useRef(false)
   const mountedRef = useRef(true)
   const [policy, setPolicy] = useState(providedMatches ? providedPolicy : null)
   const [draftEnabled, setDraftEnabled] = useState(
@@ -85,12 +86,14 @@ export function DocumentExportPolicy({
       mountedRef.current = false
       requestRef.current += 1
       saveRequestRef.current += 1
+      savingRef.current = false
     }
   }, [])
 
   useEffect(() => {
     const requestId = ++requestRef.current
     saveRequestRef.current += 1
+    savingRef.current = false
     setSaveState({ saving: false, error: '' })
     setReason('')
     if (!targetDocumentId) {
@@ -138,7 +141,7 @@ export function DocumentExportPolicy({
 
   async function submitPolicy(event) {
     event.preventDefault()
-    if (!canEditPolicy || !targetDocumentId || !policy || saveState.saving) return
+    if (!canEditPolicy || !targetDocumentId || !policy || saveState.saving || savingRef.current) return
     let payload
     try {
       payload = buildDocumentExportPolicyUpdate({
@@ -161,6 +164,7 @@ export function DocumentExportPolicy({
       if (!confirmed) return
     }
     const requestId = ++saveRequestRef.current
+    savingRef.current = true
     setSaveState({ saving: true, error: '' })
     try {
       const saver = api?.updateExportPolicy ?? documentsApi.updateExportPolicy
@@ -179,6 +183,10 @@ export function DocumentExportPolicy({
           fallback: '保存导出策略失败，请稍后重试；如持续失败，请联系管理员。',
         }),
       })
+    } finally {
+      if (mountedRef.current && saveRequestRef.current === requestId) {
+        savingRef.current = false
+      }
     }
   }
 

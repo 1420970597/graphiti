@@ -36,6 +36,7 @@ import { IngestionFailureDiagnostics } from './IngestionFailureDiagnostics.jsx'
 import { GenerationFailureDiagnostics } from './GenerationFailureDiagnostics.jsx'
 import { resolveGenerationDiagnostic } from './generation-diagnostics.js'
 import { beginDialogOperation, createDialogOperationState, invalidateDialogOperation, isCurrentDialogOperation, settleDialogOperation } from './dialog-operation-state.js'
+import { stableIdempotencyKey } from './idempotency-key.js'
 import { beginRequest, createRequestState, invalidateRequest, isCurrentRequest, settleRequest } from './request-state.js'
 import { batchReviewTargets, classifyBatchReviewError, createEmptyBatchReviewState, mergeReviewTokens, pruneBatchReviewSelection, summarizeBatchReviewOutcomes, upsertSampleRows } from './batch-review.js'
 import { resolveIngestionDiagnostic } from './ingestion-diagnostics.js'
@@ -1163,6 +1164,8 @@ export function AppContent({ sessionEpoch }) {
   const [scenarioDialog, setScenarioDialog] = useState(null)
   const [scenarioSaving, setScenarioSaving] = useState(false)
   const scenarioSaveOperation = useRef(createDialogOperationState())
+  const scenarioActionOperation = useRef(createDialogOperationState())
+  const scenarioReviewOperation = useRef(createDialogOperationState())
   const [scenarioError, setScenarioError] = useState('')
   const [scenarioNameError, setScenarioNameError] = useState('')
   const scenarioNameInput = useRef(null)
@@ -1238,6 +1241,7 @@ export function AppContent({ sessionEpoch }) {
   const [graphReviewEvidenceState, setGraphReviewEvidenceState] = useState({ loading: false, error: '' })
   const [graphReviewSourceStates, setGraphReviewSourceStates] = useState({})
   const graphReviewRequest = useRef(0)
+  const graphReviewOperation = useRef(createDialogOperationState())
   const graphSearchRequest = useRef(0)
   const graphSearchController = useRef(null)
   const graphSearchKey = useRef('')
@@ -1259,6 +1263,7 @@ export function AppContent({ sessionEpoch }) {
   const [documentFormatsLoading, setDocumentFormatsLoading] = useState(false)
   const [documentFormatsError, setDocumentFormatsError] = useState('')
   const [ingestSubmittingIds, setIngestSubmittingIds] = useState(() => new Set())
+  const ingestSubmittingRef = useRef(new Set())
   const [documentError, setDocumentError] = useState('')
   const [documentCorpusIdError, setDocumentCorpusIdError] = useState('')
   const [documentGraphScopeIdError, setDocumentGraphScopeIdError] = useState('')
@@ -1275,11 +1280,14 @@ export function AppContent({ sessionEpoch }) {
   const usersRequest = useRef(createRequestState())
   const [userDialog, setUserDialog] = useState(null)
   const [userSaving, setUserSaving] = useState(false)
+  const userSaveOperation = useRef(createDialogOperationState())
+  const userToggleOperation = useRef(createDialogOperationState())
   const [userError, setUserError] = useState('')
   const [systemSettings, setSystemSettings] = useState(null)
   const [systemSettingsState, setSystemSettingsState] = useState({ loading: false, error: '' })
   const systemSettingsRequest = useRef(createRequestState())
   const [systemSettingsSaving, setSystemSettingsSaving] = useState(false)
+  const systemSettingsOperation = useRef(createDialogOperationState())
   const [systemSettingsError, setSystemSettingsError] = useState('')
   const [systemSettingsSuccess, setSystemSettingsSuccess] = useState('')
   const [sessions, setSessions] = useState([])
@@ -1296,6 +1304,9 @@ export function AppContent({ sessionEpoch }) {
   const [generationTemplateDialog, setGenerationTemplateDialog] = useState(null)
   const [generationTemplateForm, setGenerationTemplateForm] = useState(() => emptyGenerationTemplateForm())
   const [generationTemplateSaving, setGenerationTemplateSaving] = useState(false)
+  const generationTemplateSaveOperation = useRef(createDialogOperationState())
+  const generationTemplateActionOperation = useRef(createDialogOperationState())
+  const generationTemplateReviewOperation = useRef(createDialogOperationState())
   const [generationTemplateError, setGenerationTemplateError] = useState('')
   const [generationTemplateAction, setGenerationTemplateAction] = useState('')
   const [generationTemplateReviewNote, setGenerationTemplateReviewNote] = useState('')
@@ -1307,6 +1318,8 @@ export function AppContent({ sessionEpoch }) {
   const generationTasksRequest = useRef(createRequestState())
   const generationTaskDetailRequest = useRef(createRequestState())
   const [generationSaving, setGenerationSaving] = useState(false)
+  const generationOperation = useRef(createDialogOperationState())
+  const generationSnapshots = useRef(new Map())
   const [generationError, setGenerationError] = useState('')
   const [generationFailure, setGenerationFailure] = useState(null)
   const [generationResult, setGenerationResult] = useState(null)
@@ -1407,9 +1420,12 @@ export function AppContent({ sessionEpoch }) {
   const sampleScoreRequest = React.useRef(0)
   const sampleScoreController = React.useRef(null)
   const sampleScoreIdempotency = React.useRef({ signature: '', key: '' })
+  const sampleScoreOperation = useRef(createDialogOperationState())
+  const sampleReviewOperation = useRef(createDialogOperationState())
   const exportPreviewRequest = React.useRef(0)
   const exportPreviewController = React.useRef(null)
   const exportController = React.useRef(null)
+  const exportOperation = useRef(createDialogOperationState())
   const [scoreCancelled, setScoreCancelled] = useState(false)
   const generationTemplateRequest = React.useRef(0)
   const generationTemplateController = React.useRef(null)
@@ -1489,6 +1505,16 @@ export function AppContent({ sessionEpoch }) {
       }
     }
   }, [page, documentTab, tokenPresent])
+
+  useEffect(() => {
+    if (page !== 'documents' || !tokenPresent) return undefined
+    return () => {
+      if (graphReviewOperation.current.active) {
+        invalidateDialogOperation(graphReviewOperation.current)
+        setGraphReviewSaving(false)
+      }
+    }
+  }, [page, tokenPresent])
 
   useEffect(() => {
     if (!tokenPresent || graphScopeManual.current) return
@@ -1732,6 +1758,28 @@ export function AppContent({ sessionEpoch }) {
 
   useEffect(() => {
     if (page !== 'scenarios' || !tokenPresent) return undefined
+    return () => {
+      if (scenarioSaveOperation.current.active) {
+        invalidateDialogOperation(scenarioSaveOperation.current)
+        setScenarioSaving(false)
+      }
+      if (scenarioActionOperation.current.active) {
+        invalidateDialogOperation(scenarioActionOperation.current)
+        setScenarioAction('')
+      }
+      if (scenarioReviewOperation.current.active) {
+        invalidateDialogOperation(scenarioReviewOperation.current)
+        setScenarioReviewSaving(false)
+      }
+      if (scenarioInstantiateOperation.current.active) {
+        invalidateDialogOperation(scenarioInstantiateOperation.current)
+        setScenarioInstantiateTarget((current) => current ? { ...current, saving: false } : current)
+      }
+    }
+  }, [page, tokenPresent])
+
+  useEffect(() => {
+    if (page !== 'scenarios' || !tokenPresent) return undefined
     let active = true
     setScenarioState({ loading: true, error: '' })
     const timer = window.setTimeout(() => {
@@ -1788,6 +1836,22 @@ export function AppContent({ sessionEpoch }) {
       generationTemplateController.current = null
       if (controller && !controller.signal.aborted) {
         try { controller.abort() } catch { /* best effort */ }
+      }
+      if (generationOperation.current.active) {
+        invalidateDialogOperation(generationOperation.current)
+        setGenerationSaving(false)
+      }
+      if (generationTemplateSaveOperation.current.active) {
+        invalidateDialogOperation(generationTemplateSaveOperation.current)
+        setGenerationTemplateSaving(false)
+      }
+      if (generationTemplateActionOperation.current.active) {
+        invalidateDialogOperation(generationTemplateActionOperation.current)
+        setGenerationTemplateAction('')
+      }
+      if (generationTemplateReviewOperation.current.active) {
+        invalidateDialogOperation(generationTemplateReviewOperation.current)
+        setGenerationTemplateSaving(false)
       }
     }
   }, [page, tokenPresent])
@@ -1942,6 +2006,8 @@ export function AppContent({ sessionEpoch }) {
       try { previousScoreController.abort() } catch { /* best effort */ }
     }
     sampleScoreIdempotency.current = { signature: '', key: '' }
+    invalidateDialogOperation(sampleScoreOperation.current)
+    invalidateDialogOperation(sampleReviewOperation.current)
     setScoreCancelled(false)
     setSelectedSample(null)
     setPreferenceSelection(createEmptyPreferenceSelection())
@@ -1981,6 +2047,8 @@ export function AppContent({ sessionEpoch }) {
       controller.abort()
       sampleDetailRequest.current += 1
       sampleScoreRequest.current += 1
+      invalidateDialogOperation(sampleScoreOperation.current)
+      invalidateDialogOperation(sampleReviewOperation.current)
       const scoreController = sampleScoreController.current
       sampleScoreController.current = null
       if (scoreController && !scoreController.signal.aborted) {
@@ -2030,6 +2098,10 @@ export function AppContent({ sessionEpoch }) {
       if (exportRequestController && !exportRequestController.signal.aborted) {
         try { exportRequestController.abort() } catch { /* best effort */ }
       }
+      if (exportOperation.current.active) {
+        invalidateDialogOperation(exportOperation.current)
+        setExportState({ loading: false, error: '', fileName: '', schemaVersion: '', cancelled: false })
+      }
     }
   }, [page, tokenPresent])
 
@@ -2062,6 +2134,21 @@ export function AppContent({ sessionEpoch }) {
     // the server document stats aggregation.
     reloadOverviewDocuments()
     return () => { invalidateRequest(documentAllRequest.current) }
+  }, [page, tokenPresent])
+
+  useEffect(() => {
+    if (page !== 'settings' || !tokenPresent) return undefined
+    return () => {
+      if (userSaveOperation.current.active || userToggleOperation.current.active) {
+        invalidateDialogOperation(userSaveOperation.current)
+        invalidateDialogOperation(userToggleOperation.current)
+        setUserSaving(false)
+      }
+      if (systemSettingsOperation.current.active) {
+        invalidateDialogOperation(systemSettingsOperation.current)
+        setSystemSettingsSaving(false)
+      }
+    }
   }, [page, tokenPresent])
 
   useEffect(() => {
@@ -2384,12 +2471,20 @@ export function AppContent({ sessionEpoch }) {
       return
     }
     const epoch = sessionEpoch.current
+    const operation = beginDialogOperation(systemSettingsOperation.current, epoch)
+    if (!operation) return
+    const isCurrentOperation = () => isCurrentDialogOperation(
+      systemSettingsOperation.current,
+      operation,
+      sessionEpoch.current,
+    )
     setSystemSettingsSaving(true)
     setSystemSettingsError('')
     setSystemSettingsSuccess('')
     try {
       const result = await systemSettingsApi.update({ scenario_review_separation: enabled })
       if (sessionEpoch.current !== epoch) return
+      if (!isCurrentOperation()) return
       setSystemSettings(normalizeSystemSettings(result))
       setSystemSettingsSuccess(
         enabled
@@ -2398,9 +2493,12 @@ export function AppContent({ sessionEpoch }) {
       )
     } catch (error) {
       if (sessionEpoch.current !== epoch) return
+      if (!isCurrentOperation()) return
       setSystemSettingsError(formatUserFacingError(error, { prefix: '保存四眼原则设置失败' }))
     } finally {
-      if (sessionEpoch.current === epoch) setSystemSettingsSaving(false)
+      if (settleDialogOperation(systemSettingsOperation.current, operation, sessionEpoch.current)) {
+        if (sessionEpoch.current === epoch) setSystemSettingsSaving(false)
+      }
     }
   }
 
@@ -2411,18 +2509,20 @@ export function AppContent({ sessionEpoch }) {
       setSessionsState({ loading: false, error: '' })
       return
     }
+    const controller = new AbortController()
     const request = beginRequest(sessionsRequest.current, {
       sessionEpoch: sessionEpoch.current,
       key: pageRef.current,
+      controller,
     })
     // Compare against the live page as well: a read that started on the
     // account page may not settle after navigation (or in another session).
-    const isCurrentRead = () => isCurrentRequest(sessionsRequest.current, request, {
+    const isCurrentRead = () => !controller.signal.aborted && isCurrentRequest(sessionsRequest.current, request, {
       sessionEpoch: sessionEpoch.current,
       key: pageRef.current,
     })
     setSessionsState({ loading: true, error: '' })
-    accountApi.listSessions().then((result) => {
+    accountApi.listSessions({ signal: controller.signal }).then((result) => {
       if (!isCurrentRead()) return
       setSessions(normalizeSessionList(result))
       setSessionsState({ loading: false, error: '' })
@@ -2602,6 +2702,9 @@ export function AppContent({ sessionEpoch }) {
       setGenerationTemplateError('当前账号无生成模板管理权限。')
       return
     }
+    invalidateDialogOperation(generationTemplateSaveOperation.current)
+    invalidateDialogOperation(generationTemplateReviewOperation.current)
+    setGenerationTemplateSaving(false)
     setGenerationTemplateForm(emptyGenerationTemplateForm())
     setGenerationTemplateReviewNote('')
     setGenerationTemplateError('')
@@ -2614,6 +2717,9 @@ export function AppContent({ sessionEpoch }) {
       setGenerationTemplateError('当前账号无生成模板管理权限。')
       return
     }
+    invalidateDialogOperation(generationTemplateSaveOperation.current)
+    invalidateDialogOperation(generationTemplateReviewOperation.current)
+    setGenerationTemplateSaving(false)
     setGenerationTemplateForm(generationTemplateFormFromVersion(template))
     setGenerationTemplateReviewNote('')
     setGenerationTemplateError('')
@@ -2626,6 +2732,9 @@ export function AppContent({ sessionEpoch }) {
       setGenerationTemplateError('当前账号无生成模板审核权限。')
       return
     }
+    invalidateDialogOperation(generationTemplateSaveOperation.current)
+    invalidateDialogOperation(generationTemplateReviewOperation.current)
+    setGenerationTemplateSaving(false)
     setGenerationTemplateForm(emptyGenerationTemplateForm())
     setGenerationTemplateReviewNote('')
     setGenerationTemplateError('')
@@ -2635,6 +2744,8 @@ export function AppContent({ sessionEpoch }) {
 
   function closeGenerationTemplateDialog() {
     if (generationTemplateSaving) return
+    invalidateDialogOperation(generationTemplateSaveOperation.current)
+    invalidateDialogOperation(generationTemplateReviewOperation.current)
     setGenerationTemplateDialog(null)
     setGenerationTemplateError('')
   }
@@ -2655,6 +2766,13 @@ export function AppContent({ sessionEpoch }) {
       return
     }
     const epoch = sessionEpoch.current
+    const operation = beginDialogOperation(generationTemplateSaveOperation.current, epoch)
+    if (!operation) return
+    const isCurrentSave = () => isCurrentDialogOperation(
+      generationTemplateSaveOperation.current,
+      operation,
+      sessionEpoch.current,
+    )
     setGenerationTemplateSaving(true)
     setGenerationTemplateError('')
     setGenerationTemplateNotice('')
@@ -2666,19 +2784,24 @@ export function AppContent({ sessionEpoch }) {
           generationTemplateDialog.template.version,
         )
         if (sessionEpoch.current !== epoch) return
+        if (!isCurrentSave()) return
         setGenerationTemplateNotice('已创建新的草稿版本；提交审核并发布启用后才会出现在生成任务选项中。')
       } else {
         await generationTemplatesApi.create(validation.value)
         if (sessionEpoch.current !== epoch) return
+        if (!isCurrentSave()) return
         setGenerationTemplateNotice('已创建草稿模板；提交审核并发布启用后才会出现在生成任务选项中。')
       }
       setGenerationTemplateDialog(null)
       await reloadGenerationTemplates()
     } catch (error) {
       if (sessionEpoch.current !== epoch) return
+      if (!isCurrentSave()) return
       setGenerationTemplateError(formatUserFacingError(error, { prefix: '生成模板操作失败' }))
     } finally {
-      if (sessionEpoch.current === epoch) setGenerationTemplateSaving(false)
+      if (settleDialogOperation(generationTemplateSaveOperation.current, operation, sessionEpoch.current)) {
+        if (sessionEpoch.current === epoch) setGenerationTemplateSaving(false)
+      }
     }
   }
 
@@ -2691,8 +2814,15 @@ export function AppContent({ sessionEpoch }) {
     if (action === 'disable' && !window.confirm(
       `停用「${template.name}」v${template.version} 后，新生成任务将不能选择该版本；已有任务与样本的固定快照不受影响。`,
     )) return
-    const key = `${generationTemplateKeyOf(template)}:${action}`
     const epoch = sessionEpoch.current
+    const operation = beginDialogOperation(generationTemplateActionOperation.current, epoch)
+    if (!operation) return
+    const isCurrentAction = () => isCurrentDialogOperation(
+      generationTemplateActionOperation.current,
+      operation,
+      sessionEpoch.current,
+    )
+    const key = `${generationTemplateKeyOf(template)}:${action}`
     setGenerationTemplateAction(key)
     setGenerationTemplateError('')
     setGenerationTemplateNotice('')
@@ -2709,6 +2839,7 @@ export function AppContent({ sessionEpoch }) {
         throw new Error('不支持的模板操作。')
       }
       if (sessionEpoch.current !== epoch) return
+      if (!isCurrentAction()) return
       const notice = {
         submit: '已提交审核。',
         publish: '已发布并启用该模板版本。',
@@ -2719,9 +2850,12 @@ export function AppContent({ sessionEpoch }) {
       await reloadGenerationTemplates()
     } catch (error) {
       if (sessionEpoch.current !== epoch) return
+      if (!isCurrentAction()) return
       setGenerationTemplateError(formatUserFacingError(error, { prefix: '生成模板操作失败' }))
     } finally {
-      if (sessionEpoch.current === epoch) setGenerationTemplateAction('')
+      if (settleDialogOperation(generationTemplateActionOperation.current, operation, sessionEpoch.current)) {
+        if (sessionEpoch.current === epoch) setGenerationTemplateAction('')
+      }
     }
   }
 
@@ -2738,20 +2872,31 @@ export function AppContent({ sessionEpoch }) {
       return
     }
     const epoch = sessionEpoch.current
+    const operation = beginDialogOperation(generationTemplateReviewOperation.current, epoch)
+    if (!operation) return
+    const isCurrentReview = () => isCurrentDialogOperation(
+      generationTemplateReviewOperation.current,
+      operation,
+      sessionEpoch.current,
+    )
     setGenerationTemplateSaving(true)
     setGenerationTemplateError('')
     setGenerationTemplateNotice('')
     try {
       await generationTemplatesApi.review(template.template_id, template.version, { approved, note })
       if (sessionEpoch.current !== epoch) return
+      if (!isCurrentReview()) return
       setGenerationTemplateDialog(null)
       setGenerationTemplateNotice(approved ? '审核通过；由数据管理员发布启用后可用于新任务。' : '已拒绝该模板版本并记录审核意见。')
       await reloadGenerationTemplates()
     } catch (error) {
       if (sessionEpoch.current !== epoch) return
+      if (!isCurrentReview()) return
       setGenerationTemplateError(formatUserFacingError(error, { prefix: '生成模板操作失败' }))
     } finally {
-      if (sessionEpoch.current === epoch) setGenerationTemplateSaving(false)
+      if (settleDialogOperation(generationTemplateReviewOperation.current, operation, sessionEpoch.current)) {
+        if (sessionEpoch.current === epoch) setGenerationTemplateSaving(false)
+      }
     }
   }
 
@@ -2929,6 +3074,8 @@ export function AppContent({ sessionEpoch }) {
       notify('danger', '当前账号无取消任务权限。')
       return
     }
+    const currentJob = jobSession.getJobs().find((item) => item.job_id === job.job_id)
+    if (currentJob?.cancellationSaving || currentJob?.cancellation_requested) return
     const epoch = sessionEpoch.current
     const cancelRequest = jobSession.beginCancel(job.job_id)
     try {
@@ -2995,6 +3142,7 @@ export function AppContent({ sessionEpoch }) {
     }
     graphSearchKey.current = ''
     graphReviewRequest.current += 1
+    invalidateDialogOperation(graphReviewOperation.current)
     setGraphSearchEpoch((current) => current + 1)
     setGraphResults(null)
     // Filter choices only describe the cleared results; the input draft stays
@@ -3363,11 +3511,13 @@ export function AppContent({ sessionEpoch }) {
       return
     }
     if (isRelationCorrectionStale(relation)) return
+    invalidateDialogOperation(graphReviewOperation.current)
     const requestId = ++graphReviewRequest.current
     setGraphReviewDialog(relation)
     setGraphReviewStatus(relation.evidence_review?.status ?? 'supported')
     setGraphReviewNote(relation.evidence_review?.note ?? '')
     setGraphReviewError('')
+    setGraphReviewSaving(false)
     setGraphReviewSourceStates({})
     setGraphReviewEvidenceState({ loading: true, error: '' })
     try {
@@ -3385,7 +3535,9 @@ export function AppContent({ sessionEpoch }) {
 
   function closeGraphReview() {
     graphReviewRequest.current += 1
+    invalidateDialogOperation(graphReviewOperation.current)
     setGraphReviewDialog(null)
+    setGraphReviewSaving(false)
     setGraphReviewEvidenceState({ loading: false, error: '' })
     setGraphReviewSourceStates({})
   }
@@ -3437,6 +3589,13 @@ export function AppContent({ sessionEpoch }) {
       return
     }
     const epoch = sessionEpoch.current
+    const operation = beginDialogOperation(graphReviewOperation.current, epoch)
+    if (!operation) return
+    const isCurrentOperation = () => isCurrentDialogOperation(
+      graphReviewOperation.current,
+      operation,
+      sessionEpoch.current,
+    )
     const searchRequestId = graphSearchRequest.current
     const reviewScope = graphResults.graph_scope
     const expectedEvidenceSha256 = graphReviewDialog.evidence_sha256
@@ -3455,7 +3614,7 @@ export function AppContent({ sessionEpoch }) {
           expected_correction_revision: relationCorrectionState(graphReviewDialog).revision,
         },
       )
-      if (!isCurrent()) return
+      if (!isCurrent() || !isCurrentOperation()) return
       setGraphResults((current) => current ? {
         ...current,
         relations: current.relations.map((relation) => relation.uuid === relationUuid
@@ -3464,9 +3623,11 @@ export function AppContent({ sessionEpoch }) {
       } : current)
       closeGraphReview()
     } catch (error) {
-      if (isCurrent()) setGraphReviewError(formatUserFacingError(error, { prefix: '保存图谱关系复核失败' }))
+      if (isCurrent() && isCurrentOperation()) setGraphReviewError(formatUserFacingError(error, { prefix: '保存图谱关系复核失败' }))
     } finally {
-      if (isCurrent()) setGraphReviewSaving(false)
+      if (settleDialogOperation(graphReviewOperation.current, operation, sessionEpoch.current)) {
+        if (isCurrent()) setGraphReviewSaving(false)
+      }
     }
   }
 
@@ -3705,18 +3866,28 @@ export function AppContent({ sessionEpoch }) {
 
   async function publishScenario(templateId, version) {
     if (!includesAnyRole(identity?.roles ?? [], ['data_admin', 'system_admin'])) return
+    if (scenarioDeactivateInFlight.current) return
     if (!window.confirm(`确认发布场景版本 v${version}？发布后才能用于创建场景快照。`)) return
     const epoch = sessionEpoch.current
+    const operation = beginDialogOperation(scenarioActionOperation.current, epoch)
+    if (!operation) return
+    const isCurrentAction = () => isCurrentDialogOperation(
+      scenarioActionOperation.current,
+      operation,
+      sessionEpoch.current,
+    )
     const actionKey = `${templateId}:${version}:publish`
     setScenarioAction(actionKey)
     try {
       await scenariosApi.publish(templateId, version)
       if (sessionEpoch.current !== epoch) return
+      if (!isCurrentAction()) return
       const result = await scenariosApi.list(scenarioSearch.trim(), '', {
         limit: DEFAULT_PAGE_SIZE,
         offset: scenarioPage.offset,
       })
       if (sessionEpoch.current !== epoch) return
+      if (!isCurrentAction()) return
       setScenarios(result.items ?? [])
       setScenarioPage((current) => ({
         ...current,
@@ -3725,26 +3896,39 @@ export function AppContent({ sessionEpoch }) {
       }))
     } catch (error) {
       if (sessionEpoch.current !== epoch) return
+      if (!isCurrentAction()) return
       notify('danger', formatUserFacingError(error, { prefix: '发布失败' }))
     } finally {
-      if (sessionEpoch.current === epoch) setScenarioAction('')
+      if (settleDialogOperation(scenarioActionOperation.current, operation, sessionEpoch.current)) {
+        if (sessionEpoch.current === epoch) setScenarioAction('')
+      }
     }
   }
 
   async function submitScenarioForReview(templateId, version) {
     if (!includesAnyRole(identity?.roles ?? [], ['data_admin', 'system_admin'])) return
+    if (scenarioDeactivateInFlight.current) return
     if (!window.confirm(`确认提交场景版本 v${version} 供审核？提交后需要审核通过才能发布。`)) return
     const epoch = sessionEpoch.current
+    const operation = beginDialogOperation(scenarioActionOperation.current, epoch)
+    if (!operation) return
+    const isCurrentAction = () => isCurrentDialogOperation(
+      scenarioActionOperation.current,
+      operation,
+      sessionEpoch.current,
+    )
     const actionKey = `${templateId}:${version}:submit`
     setScenarioAction(actionKey)
     try {
       await scenariosApi.submitForReview(templateId, version)
       if (sessionEpoch.current !== epoch) return
+      if (!isCurrentAction()) return
       const result = await scenariosApi.list(scenarioSearch.trim(), '', {
         limit: DEFAULT_PAGE_SIZE,
         offset: scenarioPage.offset,
       })
       if (sessionEpoch.current !== epoch) return
+      if (!isCurrentAction()) return
       setScenarios(result.items ?? [])
       setScenarioPage((current) => ({
         ...current,
@@ -3753,13 +3937,18 @@ export function AppContent({ sessionEpoch }) {
       }))
     } catch (error) {
       if (sessionEpoch.current !== epoch) return
+      if (!isCurrentAction()) return
       notify('danger', formatUserFacingError(error, { prefix: '提交审核失败' }))
     } finally {
-      if (sessionEpoch.current === epoch) setScenarioAction('')
+      if (settleDialogOperation(scenarioActionOperation.current, operation, sessionEpoch.current)) {
+        if (sessionEpoch.current === epoch) setScenarioAction('')
+      }
     }
   }
 
   function openScenarioReview(scenario) {
+    invalidateDialogOperation(scenarioReviewOperation.current)
+    setScenarioReviewSaving(false)
     setScenarioReviewDialog({
       templateId: scenario.template_id,
       version: scenario.version,
@@ -3781,6 +3970,13 @@ export function AppContent({ sessionEpoch }) {
       return
     }
     const epoch = sessionEpoch.current
+    const operation = beginDialogOperation(scenarioReviewOperation.current, epoch)
+    if (!operation) return
+    const isCurrentReview = () => isCurrentDialogOperation(
+      scenarioReviewOperation.current,
+      operation,
+      sessionEpoch.current,
+    )
     setScenarioReviewSaving(true)
     setScenarioReviewError('')
     try {
@@ -3790,14 +3986,18 @@ export function AppContent({ sessionEpoch }) {
         { approved, note },
       )
       if (sessionEpoch.current !== epoch) return
+      if (!isCurrentReview()) return
       setScenarioReviewDialog(null)
       setScenarioReviewNote('')
       await reloadScenarios()
     } catch (error) {
       if (sessionEpoch.current !== epoch) return
+      if (!isCurrentReview()) return
       setScenarioReviewError(formatUserFacingError(error, { prefix: '场景审核提交失败' }))
     } finally {
-      if (sessionEpoch.current === epoch) setScenarioReviewSaving(false)
+      if (settleDialogOperation(scenarioReviewOperation.current, operation, sessionEpoch.current)) {
+        if (sessionEpoch.current === epoch) setScenarioReviewSaving(false)
+      }
     }
   }
 
@@ -3874,6 +4074,7 @@ export function AppContent({ sessionEpoch }) {
       return
     }
     if (scenarioAction || scenarioDeactivateInFlight.current) return
+    if (scenarioActionOperation.current.active) return
     const epoch = sessionEpoch.current
     const actionKey = `${target.templateId}:${target.version}:deactivate`
     scenarioDeactivateInFlight.current = true
@@ -4180,7 +4381,7 @@ export function AppContent({ sessionEpoch }) {
       notify('danger', '当前账号无文档图谱入库权限。')
       return
     }
-    if (ingestSubmittingIds.has(document.document_id)) return
+    if (ingestSubmittingIds.has(document.document_id) || ingestSubmittingRef.current.has(document.document_id)) return
     const unresolved = document.source_format === 'pdf' ? document.unresolved_pages ?? [] : []
     let allowUnresolved = false
     if (unresolved.length) {
@@ -4191,6 +4392,10 @@ export function AppContent({ sessionEpoch }) {
       if (!allowUnresolved) return
     }
     const epoch = sessionEpoch.current
+    // Claim synchronously before the first await so a second click before
+    // React re-renders cannot enqueue another ingestion request.
+    if (ingestSubmittingIds.has(document.document_id) || ingestSubmittingRef.current.has(document.document_id)) return
+    ingestSubmittingRef.current.add(document.document_id)
     setIngestSubmittingIds((current) => new Set(current).add(document.document_id))
     try {
       const requestSeq = jobSession.beginEnqueue()
@@ -4207,6 +4412,7 @@ export function AppContent({ sessionEpoch }) {
       refreshDocumentsForCurrentView()
     } finally {
       if (isCurrentSessionEpoch(epoch, sessionEpoch.current)) {
+        ingestSubmittingRef.current.delete(document.document_id)
         setIngestSubmittingIds((current) => {
           const next = new Set(current)
           next.delete(document.document_id)
@@ -4469,6 +4675,11 @@ export function AppContent({ sessionEpoch }) {
       setGenerationError(formatUserFacingError(error))
       return
     }
+    const submissionPayload = {
+      scenario: scenarioInstanceRequest,
+      generation: generationRequest,
+    }
+    const submissionSignature = stableIdempotencyKey('generation-submission', submissionPayload)
     const modeDescription = generationMultiTurn ? '多轮训练样本' : '单轮训练样本'
     if (!window.confirm(
       `即将基于已发布的场景「${template.name} v${template.version}」创建不可变快照，并在图谱范围「${graphScope}」内调用已配置的外部模型生成 ${questionCount} 条${modeDescription}。` +
@@ -4477,6 +4688,13 @@ export function AppContent({ sessionEpoch }) {
     )) return
 
     const epoch = sessionEpoch.current
+    const operation = beginDialogOperation(generationOperation.current, epoch)
+    if (!operation) return
+    const isCurrentOperation = () => isCurrentDialogOperation(
+      generationOperation.current,
+      operation,
+      sessionEpoch.current,
+    )
     setGenerationSaving(true)
     setGenerationError('')
     setGenerationFailure(null)
@@ -4487,33 +4705,67 @@ export function AppContent({ sessionEpoch }) {
     setGenerationInstantiationState({ loading: false, error: '' })
     let task
     try {
-      const snapshot = await generationApi.createScenarioSnapshot(scenarioInstanceRequest)
+      let snapshotPromise = generationSnapshots.current.get(submissionSignature)
+      if (!snapshotPromise) {
+        snapshotPromise = generationApi.createScenarioSnapshot(scenarioInstanceRequest)
+        if (generationSnapshots.current.size >= 20) {
+          const oldest = generationSnapshots.current.keys().next().value
+          if (oldest !== undefined) generationSnapshots.current.delete(oldest)
+        }
+        generationSnapshots.current.set(submissionSignature, snapshotPromise)
+        snapshotPromise.catch(() => {
+          if (generationSnapshots.current.get(submissionSignature) === snapshotPromise) {
+            generationSnapshots.current.delete(submissionSignature)
+          }
+        })
+      }
+      const snapshot = await snapshotPromise
       if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return
+      if (!isCurrentOperation()) return
+      const taskIdempotencyKey = stableIdempotencyKey('generation-task', {
+        task_type: 'dataset_generation',
+        scenario_id: snapshot.scenario_id,
+        scenario_snapshot_version: snapshot.snapshot_version,
+        graph_scope: graphScope,
+        request: generationRequest,
+      })
       task = await generationApi.createTask({
         task_type: 'dataset_generation',
         scenario_id: snapshot.scenario_id,
         scenario_snapshot_version: snapshot.snapshot_version,
         graph_scope: graphScope,
-        idempotency_key: globalThis.crypto?.randomUUID?.() ?? `web-${Date.now()}`,
+        idempotency_key: taskIdempotencyKey,
       })
       if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return
+      if (!isCurrentOperation()) return
       setGenerationTasks((current) => [{ ...task, sampleCount: 0 }, ...current.filter((item) => item.task_id !== task.task_id)])
       const requestSeq = jobSession.beginEnqueue()
       const accepted = await generationApi.generate(task.task_id, {
         scenario_id: snapshot.scenario_id,
         scenario_snapshot_version: snapshot.snapshot_version,
         ...generationRequest,
-      }, makeIdempotencyKey(`generation-${task.task_id}`))
+      }, stableIdempotencyKey(`generation-${task.task_id}`, generationRequest))
+      // The enqueue succeeded (or replayed an idempotent job), so this
+      // snapshot is no longer an uncertain retry. Release it so a later
+      // intentional submission of the same form creates a new snapshot/task
+      // instead of replaying this one forever.
+      if (generationSnapshots.current.get(submissionSignature) === snapshotPromise) {
+        generationSnapshots.current.delete(submissionSignature)
+      }
       if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return
+      if (!isCurrentOperation()) return
       trackJob(accepted, { snapshot, graphScope }, requestSeq)
     } catch (error) {
       if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return
+      if (!isCurrentOperation()) return
       setGenerationError(task
         ? `任务 ${task.task_id} 已创建，但生成未完成：${formatUserFacingError(error)} 可刷新任务列表查看服务端状态。`
         : formatUserFacingError(error, { prefix: '创建场景快照或任务失败' }))
       if (task) await refreshGenerationTasks()
     } finally {
-      if (isCurrentSessionEpoch(epoch, sessionEpoch.current)) setGenerationSaving(false)
+      if (settleDialogOperation(generationOperation.current, operation, sessionEpoch.current)) {
+        if (isCurrentSessionEpoch(epoch, sessionEpoch.current)) setGenerationSaving(false)
+      }
     }
   }
 
@@ -4638,6 +4890,13 @@ export function AppContent({ sessionEpoch }) {
     }
     if (!window.confirm('将问题、场景、证据、评分标准和候选答案发送给服务端配置的教师奖励模型。确认用于离线评分？')) return
     const epoch = sessionEpoch.current
+    const operation = beginDialogOperation(sampleScoreOperation.current, epoch)
+    if (!operation) return
+    const isCurrentOperation = () => isCurrentDialogOperation(
+      sampleScoreOperation.current,
+      operation,
+      sessionEpoch.current,
+    )
     const detailToken = sampleDetailRequest.current
     const requestId = ++sampleScoreRequest.current
     const controller = new AbortController()
@@ -4672,6 +4931,7 @@ export function AppContent({ sessionEpoch }) {
         idempotencyKey,
       })
       if (sessionEpoch.current !== epoch) return
+      if (!isCurrentOperation()) return
       if (sampleDetailRequest.current === detailToken && sampleScoreRequest.current === requestId) {
         const sample = normalizeSample(result)
         setSelectedSample(sample)
@@ -4683,6 +4943,7 @@ export function AppContent({ sessionEpoch }) {
     } catch (error) {
       if (
         sessionEpoch.current !== epoch
+        || !isCurrentOperation()
         || sampleDetailRequest.current !== detailToken
         || sampleScoreRequest.current !== requestId
       ) return
@@ -4693,7 +4954,8 @@ export function AppContent({ sessionEpoch }) {
       }
       setScoreError(formatUserFacingError(error, { prefix: '评分失败' }))
     } finally {
-      if (sampleScoreRequest.current === requestId) {
+      if (settleDialogOperation(sampleScoreOperation.current, operation, sessionEpoch.current)
+        && sampleScoreRequest.current === requestId) {
         if (sampleScoreController.current === controller) {
           sampleScoreController.current = null
         }
@@ -4704,6 +4966,7 @@ export function AppContent({ sessionEpoch }) {
 
   function cancelSampleScore() {
     const controller = sampleScoreController.current
+    invalidateDialogOperation(sampleScoreOperation.current)
     sampleScoreRequest.current += 1
     sampleScoreController.current = null
     if (controller && !controller.signal.aborted) {
@@ -4742,12 +5005,20 @@ export function AppContent({ sessionEpoch }) {
     const preferenceNote = values.chosen ? `（含 DPO 偏好对：${preferenceSelection.chosen} → ${preferenceSelection.rejected}）` : ''
     if (!window.confirm(`确认${actionLabel}${preferenceNote}？操作将写入审核状态并保留样本的证据与来源信息。`)) return
     const epoch = sessionEpoch.current
+    const operation = beginDialogOperation(sampleReviewOperation.current, epoch)
+    if (!operation) return
+    const isCurrentOperation = () => isCurrentDialogOperation(
+      sampleReviewOperation.current,
+      operation,
+      sessionEpoch.current,
+    )
     const detailToken = sampleDetailRequest.current
     setReviewSaving(true)
     setReviewError('')
     try {
       const result = await samplesApi.review(sampleId, values)
       if (sessionEpoch.current !== epoch) return
+      if (!isCurrentOperation()) return
       if (sampleDetailRequest.current === detailToken) {
         const sample = normalizeSample(result)
         setSelectedSample(sample)
@@ -4756,11 +5027,13 @@ export function AppContent({ sessionEpoch }) {
         await reloadSamples()
       }
     } catch (error) {
-      if (sessionEpoch.current === epoch && sampleDetailRequest.current === detailToken) {
+      if (sessionEpoch.current === epoch && isCurrentOperation() && sampleDetailRequest.current === detailToken) {
         setReviewError(formatUserFacingError(error, { prefix: '审核提交失败' }))
       }
     } finally {
-      if (sessionEpoch.current === epoch) setReviewSaving(false)
+      if (settleDialogOperation(sampleReviewOperation.current, operation, sessionEpoch.current)) {
+        if (sessionEpoch.current === epoch) setReviewSaving(false)
+      }
     }
   }
 
@@ -4905,6 +5178,12 @@ export function AppContent({ sessionEpoch }) {
     if (controller && !controller.signal.aborted) {
       try { controller.abort() } catch { /* best effort */ }
     }
+    const activeExport = exportController.current
+    invalidateDialogOperation(exportOperation.current)
+    exportController.current = null
+    if (activeExport && !activeExport.signal.aborted) {
+      try { activeExport.abort() } catch { /* best effort */ }
+    }
     setExportPreview(null)
     setExportPreviewState({ loading: false, error: '', cancelled: false })
     setExportState({ loading: false, error: '', fileName: '', schemaVersion: '', cancelled: false })
@@ -4958,6 +5237,13 @@ export function AppContent({ sessionEpoch }) {
       '服务端会再次校验审核状态、来源证据和 schema。继续下载？',
     )) return
     const epoch = sessionEpoch.current
+    const operation = beginDialogOperation(exportOperation.current, epoch)
+    if (!operation) return
+    const isCurrentOperation = () => isCurrentDialogOperation(
+      exportOperation.current,
+      operation,
+      sessionEpoch.current,
+    )
     const controller = new AbortController()
     const previousController = exportController.current
     if (previousController && !previousController.signal.aborted) {
@@ -4968,6 +5254,7 @@ export function AppContent({ sessionEpoch }) {
       && pageRef.current === 'exports'
       && exportController.current === controller
       && !controller.signal.aborted
+      && isCurrentOperation()
     setExportState({ loading: true, error: '', fileName: '', schemaVersion: '', cancelled: false })
     try {
       const result = await datasetsApi.export(request, { signal: controller.signal })
@@ -5015,11 +5302,13 @@ export function AppContent({ sessionEpoch }) {
       if (exportController.current === controller) {
         exportController.current = null
       }
+      settleDialogOperation(exportOperation.current, operation, sessionEpoch.current)
     }
   }
 
   function cancelDatasetExport() {
     const controller = exportController.current
+    invalidateDialogOperation(exportOperation.current)
     exportController.current = null
     if (controller && !controller.signal.aborted) {
       try { controller.abort() } catch { /* best effort */ }
@@ -5039,6 +5328,7 @@ export function AppContent({ sessionEpoch }) {
       setExportPreviewState({ loading: false, error: '当前账号无数据集导出权限。', cancelled: false })
       return
     }
+    if (exportPreviewController.current) return
     const epoch = sessionEpoch.current
     const controller = new AbortController()
     const previousController = exportPreviewController.current
@@ -5156,6 +5446,12 @@ export function AppContent({ sessionEpoch }) {
       setExportHistoryState((current) => ({ ...current, error: '当前账号无导出下载权限。' }))
       return
     }
+    const activeAction = exportHistoryAction.current.active
+    if (
+      activeAction
+      && activeAction.sessionEpoch === sessionEpoch.current
+      && activeAction.key === manifest.export_id
+    ) return
     const action = beginExportHistoryAction(manifest.export_id)
     try {
       const result = await datasetsApi.downloadExport(manifest.export_id)
@@ -5266,6 +5562,8 @@ export function AppContent({ sessionEpoch }) {
       setUsersState((current) => ({ ...current, error: '该账户记录字段不完整，只能查看，无法编辑。' }))
       return
     }
+    invalidateDialogOperation(userSaveOperation.current)
+    if (!userToggleOperation.current.active) setUserSaving(false)
     setUserDialog(user ? {
       ...user,
       roles: normalizeRoleList(user.roles),
@@ -5330,6 +5628,13 @@ export function AppContent({ sessionEpoch }) {
     if (graphScopes !== existingGraphScopes) payload.graph_scopes = graphScopes
     if (password) payload.password = password
     const epoch = sessionEpoch.current
+    const operation = beginDialogOperation(userSaveOperation.current, epoch)
+    if (!operation) return
+    const isCurrentSave = () => isCurrentDialogOperation(
+      userSaveOperation.current,
+      operation,
+      sessionEpoch.current,
+    )
     setUserSaving(true)
     setUserError('')
     try {
@@ -5343,13 +5648,17 @@ export function AppContent({ sessionEpoch }) {
         })
       }
       if (sessionEpoch.current !== epoch) return
+      if (!isCurrentSave()) return
       setUserDialog(null)
       reloadUsers()
     } catch (error) {
       if (sessionEpoch.current !== epoch) return
+      if (!isCurrentSave()) return
       setUserError(formatUserFacingError(error, { prefix: '保存用户失败' }))
     } finally {
-      if (sessionEpoch.current === epoch) setUserSaving(false)
+      if (settleDialogOperation(userSaveOperation.current, operation, sessionEpoch.current)) {
+        if (sessionEpoch.current === epoch) setUserSaving(false)
+      }
     }
   }
 
@@ -5363,23 +5672,49 @@ export function AppContent({ sessionEpoch }) {
       return
     }
     const epoch = sessionEpoch.current
+    const operation = beginDialogOperation(userToggleOperation.current, epoch)
+    if (!operation) return
+    const isCurrentToggle = () => isCurrentDialogOperation(
+      userToggleOperation.current,
+      operation,
+      sessionEpoch.current,
+    )
     setUserSaving(true)
     try {
       await usersApi.update(user.user_id, { is_active: !user.is_active })
       if (sessionEpoch.current !== epoch) return
+      if (!isCurrentToggle()) return
       reloadUsers()
     } catch (error) {
       if (sessionEpoch.current !== epoch) return
+      if (!isCurrentToggle()) return
       setUsersState({ loading: false, error: formatUserFacingError(error) })
     } finally {
-      if (sessionEpoch.current === epoch) setUserSaving(false)
+      if (settleDialogOperation(userToggleOperation.current, operation, sessionEpoch.current)) {
+        if (sessionEpoch.current === epoch) setUserSaving(false)
+      }
     }
   }
 
   function invalidateSessionRequests() {
     sessionEpoch.current += 1
     invalidateDialogOperation(scenarioSaveOperation.current)
+    invalidateDialogOperation(scenarioActionOperation.current)
+    invalidateDialogOperation(scenarioReviewOperation.current)
+    invalidateDialogOperation(userSaveOperation.current)
+    invalidateDialogOperation(userToggleOperation.current)
+    invalidateDialogOperation(systemSettingsOperation.current)
+    invalidateDialogOperation(generationTemplateSaveOperation.current)
+    invalidateDialogOperation(generationTemplateActionOperation.current)
+    invalidateDialogOperation(generationTemplateReviewOperation.current)
+    invalidateDialogOperation(generationOperation.current)
+    invalidateDialogOperation(sampleScoreOperation.current)
+    invalidateDialogOperation(sampleReviewOperation.current)
+    invalidateDialogOperation(exportOperation.current)
+    invalidateDialogOperation(graphReviewOperation.current)
     invalidateDialogOperation(exportRevokeOperation.current)
+    generationSnapshots.current.clear()
+    ingestSubmittingRef.current.clear()
     invalidateRequest(scenarioListRequest.current)
     invalidateRequest(exportHistoryRequest.current)
     invalidateRequest(exportHistoryAction.current)
@@ -7237,6 +7572,7 @@ export function DocumentDetailView({
   const [chunkPage, setChunkPage] = useState(0)
   const [chunkOnlyAnomalies, setChunkOnlyAnomalies] = useState(false)
   const [enrichmentSubmitting, setEnrichmentSubmitting] = useState(false)
+  const enrichmentSubmittingRef = useRef(false)
   const [enrichmentError, setEnrichmentError] = useState('')
   // The crop stays bound to the page it was applied for; switching pages shows
   // the full page instead of reusing a stale rectangle.
@@ -7651,7 +7987,7 @@ export function DocumentDetailView({
   }
 
   async function submitEnrichment() {
-    if (!canEnrich || !selectedPageNumbers.length || enrichmentSubmitting) return
+    if (!canEnrich || !selectedPageNumbers.length || enrichmentSubmitting || enrichmentSubmittingRef.current) return
     const available = new Set(eligiblePages.map((page) => page.page_number))
     const pageNumbers = selectedPageNumbers.filter((pageNumber) => available.has(pageNumber))
     if (!pageNumbers.length) {
@@ -7659,6 +7995,7 @@ export function DocumentDetailView({
       setEnrichmentError('所选页面已完成识别，或已由其他任务处理。请刷新后重新选择。')
       return
     }
+    enrichmentSubmittingRef.current = true
     setEnrichmentSubmitting(true)
     setEnrichmentError('')
     try {
@@ -7667,6 +8004,7 @@ export function DocumentDetailView({
     } catch (error) {
       setEnrichmentError(formatUserFacingError(error, { prefix: '页面视觉识别提交失败' }))
     } finally {
+      enrichmentSubmittingRef.current = false
       setEnrichmentSubmitting(false)
     }
   }
