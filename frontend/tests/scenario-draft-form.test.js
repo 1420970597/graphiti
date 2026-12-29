@@ -112,6 +112,46 @@ test('scenario draft form renders a localized visible field error associated wit
   assert.match(markup, /场景名称不能为空。/)
 })
 
+test('scenario draft form keeps raw JSON and degrades safely for deep, huge, and malformed values', () => {
+  let deep = { keep: 'KEEP_DEEP_RAW_MARKER' }
+  for (let index = 0; index < 15; index += 1) deep = { nested: deep }
+  const deepMarkup = renderForm({
+    dialog: {
+      ...newScenarioDialog,
+      initial_situation: JSON.stringify(deep),
+    },
+  })
+  assert.match(deepMarkup, /结构化编辑器不可用/)
+  assert.match(deepMarkup, /JSON 尚未应用/)
+  assert.match(deepMarkup, /嵌套超过 10 层/)
+  assert.ok(deepMarkup.includes('KEEP_DEEP_RAW_MARKER'))
+  assert.match(deepMarkup, /name="initial_situation"/)
+
+  const overRenderBudget = {
+    extension: ['KEEP_RENDER_MARKER', ...Array(2_000).fill('x')],
+  }
+  const budgetMarkup = renderForm({
+    dialog: {
+      ...newScenarioDialog,
+      initial_situation: JSON.stringify(overRenderBudget),
+    },
+  })
+  assert.match(budgetMarkup, /结构化编辑器不可用/)
+  assert.match(budgetMarkup, /超过结构化编辑器展示上限/)
+  assert.ok(budgetMarkup.includes('KEEP_RENDER_MARKER'))
+  assert.match(budgetMarkup, /name="initial_situation"/)
+
+  const malformedMarkup = renderForm({
+    dialog: {
+      ...newScenarioDialog,
+      initial_situation: '{"broken": "KEEP_MALFORMED_RAW_MARKER"',
+    },
+  })
+  assert.match(malformedMarkup, /结构化编辑器不可用/)
+  assert.match(malformedMarkup, /JSON 格式无效/)
+  assert.ok(malformedMarkup.includes('KEEP_MALFORMED_RAW_MARKER'))
+})
+
 test('scenario draft form keeps submit errors visible and disables submit and cancel while saving', () => {
   const errorMarkup = renderForm({ error: '场景模板保存失败，请重试。' })
   const savingMarkup = renderForm({ saving: true })
