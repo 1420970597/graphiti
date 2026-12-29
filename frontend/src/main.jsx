@@ -47,6 +47,7 @@ import { PageRegionControls } from './PageRegionControls.jsx'
 import { usePageImagePreview } from './usePageImagePreview.js'
 import { DEFAULT_DOCUMENT_UPLOAD_MAX_BYTES, formatDocumentFileSize, isSupportedDocumentFileName, normalizeDocumentMaxBytes, normalizeSupportedExtensions } from './document-formats.js'
 import { preserveReviewSampleSelection } from './review-sample-selection.js'
+import { buildSampleQuestionLockUpdate, buildSampleQuestionUpdate, normalizeQuestionReview } from './question-review-state.js'
 
 import { SCENARIO_NAME_MAX_LENGTH, SCENARIO_NAME_REQUIRED_ERROR, SCENARIO_NAME_TOO_LONG_ERROR, isJsonObject, jsonValueType, parseScenarioNumberDraft, parseScenarioEditorJson, removeArrayItem, removeObjectField, renameObjectField, replaceArrayItem, replaceObjectField, validateScenarioName } from './scenario-editor-state.js'
 import { DOCUMENT_SEARCH_MAX_LENGTH, EXTRACTION_INSTRUCTIONS_MAX_LENGTH, GRAPH_SEARCH_QUERY_MAX_LENGTH, GRAPH_SCOPE_MAX_LENGTH, PASSWORD_MAX_LENGTH, PASSWORD_MIN_LENGTH, SAMPLE_SEARCH_MAX_LENGTH, SCENARIO_SEARCH_MAX_LENGTH, USERNAME_MAX_LENGTH, USERNAME_MIN_LENGTH, USER_SCOPE_INPUT_MAX_LENGTH, extractionProfileJsonHints, extractionProfileLimitError, nativeMaxLength, rubricHint, rubricLimitError, scoringCandidatesLimitError, textLimitError, unicodeLength, userScopeHint, userScopeLimitError } from './input-limits.js'
@@ -1341,6 +1342,7 @@ export function AppContent({ sessionEpoch }) {
   }), [])
   const [sampleFilter, setSampleFilter] = useState('')
   const [sampleSearch, setSampleSearch] = useState('')
+  const [sampleLockFilter, setSampleLockFilter] = useState('')
   // Full sample list used by the export filters; the review queue pages into
   // its own window so neither view can overwrite the other.
   const [samples, setSamples] = useState([])
@@ -1357,6 +1359,12 @@ export function AppContent({ sessionEpoch }) {
   const [reviewSaving, setReviewSaving] = useState(false)
   const [reviewError, setReviewError] = useState('')
   const [reviewReason, setReviewReason] = useState('')
+  const [questionDraft, setQuestionDraft] = useState('')
+  const [questionReason, setQuestionReason] = useState('')
+  const [questionSaving, setQuestionSaving] = useState(false)
+  const [questionAction, setQuestionAction] = useState('')
+  const [questionError, setQuestionError] = useState('')
+  const [questionNotice, setQuestionNotice] = useState('')
   // Bounded batch review: the page envelope's revision tokens, the explicit
   // selection captured with those tokens, and one synchronous run owner.
   const [reviewTokens, setReviewTokens] = useState({})
@@ -1821,10 +1829,15 @@ export function AppContent({ sessionEpoch }) {
       if (batchReviewRun.current) batchReviewRun.current.cancelled = true
       reviewWindowRef.current = { key: '', ready: false }
     }
-  }, [page, sampleFilter, sampleSearch, tokenPresent])
+  }, [page, sampleFilter, sampleSearch, sampleLockFilter, tokenPresent])
 
   function currentReviewWindowKey() {
-    return pageRequestKey({ filter: sampleFilter, search: sampleSearch.trim(), offset: 0 })
+    return pageRequestKey({
+      filter: sampleFilter,
+      search: sampleSearch.trim(),
+      lock: sampleLockFilter,
+      offset: 0,
+    })
   }
 
   // Synchronous gate for checkbox and submit handlers. React state can lag a
@@ -1851,14 +1864,15 @@ export function AppContent({ sessionEpoch }) {
     const epoch = sessionEpoch.current
     const status = sampleFilter
     const search = sampleSearch.trim()
+    const lock = sampleLockFilter
     const searchError = textLimitError(search, { label: '搜索词', max: SAMPLE_SEARCH_MAX_LENGTH })
     if (searchError) {
       setSampleState({ loading: false, error: searchError })
       return null
     }
     const offset = append ? (samplePage.nextOffset ?? 0) : 0
-    const key = pageRequestKey({ filter: status, search, offset })
-    const windowKey = pageRequestKey({ filter: status, search, offset: 0 })
+    const key = pageRequestKey({ filter: status, search, lock, offset })
+    const windowKey = pageRequestKey({ filter: status, search, lock, offset: 0 })
     const controller = new AbortController()
     const request = beginRequest(sampleListRequest.current, { sessionEpoch: epoch, key, controller })
     if (!request) return null
@@ -1870,12 +1884,15 @@ export function AppContent({ sessionEpoch }) {
     reviewWindowRef.current = { key: windowKey, ready: false }
     setSampleState({ loading: true, error: '' })
     try {
-      const result = await samplesApi.page({
+      const pageParameters = {
         status,
         search,
         limit: refreshCount ?? DEFAULT_PAGE_SIZE,
         offset,
-      }, { signal: controller.signal })
+      }
+      if (lock === 'locked') pageParameters.questionLocked = true
+      else if (lock === 'unlocked') pageParameters.questionLocked = false
+      const result = await samplesApi.page(pageParameters, { signal: controller.signal })
       if (!isCurrent()) return null
       const items = normalizeSampleList(result?.items)
       // Offset pages can overlap; upsert by id so a row is rendered once with
@@ -1921,7 +1938,7 @@ export function AppContent({ sessionEpoch }) {
     && !sampleState.loading
     && !sampleState.error
     && reviewWindow.ready
-    && reviewWindow.key === pageRequestKey({ filter: sampleFilter, search: sampleSearch.trim(), offset: 0 })
+    && reviewWindow.key === currentReviewWindowKey()
   )
 
   useEffect(() => {
@@ -1947,6 +1964,12 @@ export function AppContent({ sessionEpoch }) {
     setReviewSaving(false)
     setScoreError('')
     setReviewError('')
+    setQuestionDraft('')
+    setQuestionReason('')
+    setQuestionSaving(false)
+    setQuestionAction('')
+    setQuestionError('')
+    setQuestionNotice('')
     if (page !== 'review' || !tokenPresent || !selectedSampleId) {
       setSampleDetailState({ loading: false, error: '' })
       return undefined
@@ -1959,6 +1982,7 @@ export function AppContent({ sessionEpoch }) {
       const sample = normalizeSample(result)
       const sampleThink = sample.metadata?.include_think === false ? '' : sample.think ?? ''
       setSelectedSample(sample)
+      setQuestionDraft(sample.question ?? '')
       setCandidateInputs(sample.completions.length
         ? sample.completions.map(({ completion_id, answer, think }) => ({ completion_id, answer, think: think ?? '' }))
         : [
@@ -4615,6 +4639,108 @@ export function AppContent({ sessionEpoch }) {
     }
   }
 
+  async function saveQuestionEdit() {
+    if (!selectedSample || !isSelectedSampleDetailReady(selectedSample, selectedSampleId, sampleDetailState)) return
+    if (!getWorkspaceCapabilities(identity?.roles ?? []).sampleReview) {
+      setQuestionError('当前账号无问题编辑或锁定权限。')
+      return
+    }
+    const sampleId = typeof selectedSample.sample_id === 'string' ? selectedSample.sample_id : ''
+    if (!sampleId) {
+      setQuestionError('样本缺少有效标识，无法更新问题。')
+      return
+    }
+    const questionReview = normalizeQuestionReview(selectedSample)
+    let values
+    try {
+      values = buildSampleQuestionUpdate({
+        question: questionDraft,
+        currentQuestion: selectedSample.question,
+        reason: questionReason,
+        locked: questionReview.locked,
+      })
+    } catch (error) {
+      setQuestionError(error.message)
+      return
+    }
+    if (!window.confirm('确认保存问题修订？原问题和修订差异会保留，样本将重置为待审核。')) return
+    const epoch = sessionEpoch.current
+    const detailToken = sampleDetailRequest.current
+    setQuestionSaving(true)
+    setQuestionAction('edit')
+    setQuestionError('')
+    setQuestionNotice('')
+    try {
+      const result = await samplesApi.updateQuestion(sampleId, values)
+      if (sessionEpoch.current !== epoch || sampleDetailRequest.current !== detailToken) return
+      const sample = normalizeSample(result)
+      setSelectedSample(sample)
+      setQuestionDraft(sample.question ?? '')
+      setQuestionReason('')
+      setQuestionNotice('问题修订已保存，样本已重置为待审核。')
+      await reloadSamples()
+    } catch (error) {
+      if (sessionEpoch.current === epoch && sampleDetailRequest.current === detailToken) {
+        setQuestionError(error.message)
+      }
+    } finally {
+      if (sessionEpoch.current === epoch) {
+        setQuestionSaving(false)
+        setQuestionAction('')
+      }
+    }
+  }
+
+  async function toggleQuestionLock() {
+    if (!selectedSample || !isSelectedSampleDetailReady(selectedSample, selectedSampleId, sampleDetailState)) return
+    if (!getWorkspaceCapabilities(identity?.roles ?? []).sampleReview) {
+      setQuestionError('当前账号无问题编辑或锁定权限。')
+      return
+    }
+    const sampleId = typeof selectedSample.sample_id === 'string' ? selectedSample.sample_id : ''
+    if (!sampleId) {
+      setQuestionError('样本缺少有效标识，无法更新问题锁定。')
+      return
+    }
+    const questionReview = normalizeQuestionReview(selectedSample)
+    const nextLocked = !questionReview.locked
+    let values
+    try {
+      values = buildSampleQuestionLockUpdate({ locked: nextLocked, reason: questionReason })
+    } catch (error) {
+      setQuestionError(error.message)
+      return
+    }
+    if (!window.confirm(nextLocked
+      ? '确认锁定当前问题？锁定后将无法编辑问题，直到取消锁定。'
+      : '确认取消问题锁定？取消后允许继续编辑问题。')) return
+    const epoch = sessionEpoch.current
+    const detailToken = sampleDetailRequest.current
+    setQuestionSaving(true)
+    setQuestionAction(nextLocked ? 'lock' : 'unlock')
+    setQuestionError('')
+    setQuestionNotice('')
+    try {
+      const result = await samplesApi.setQuestionLock(sampleId, values)
+      if (sessionEpoch.current !== epoch || sampleDetailRequest.current !== detailToken) return
+      const sample = normalizeSample(result)
+      setSelectedSample(sample)
+      setQuestionDraft(sample.question ?? '')
+      setQuestionReason('')
+      setQuestionNotice(nextLocked ? '问题已锁定。' : '已取消问题锁定。')
+      await reloadSamples()
+    } catch (error) {
+      if (sessionEpoch.current === epoch && sampleDetailRequest.current === detailToken) {
+        setQuestionError(error.message)
+      }
+    } finally {
+      if (sessionEpoch.current === epoch) {
+        setQuestionSaving(false)
+        setQuestionAction('')
+      }
+    }
+  }
+
   function resetBatchReviewSelection() {
     // Never drop the run owner while a write is in flight: the loop keeps the
     // owner until that call settles, then reports its outcome and remainder.
@@ -5386,6 +5512,7 @@ export function AppContent({ sessionEpoch }) {
     setGenerationTab('configure')
     setSampleFilter('')
     setSampleSearch('')
+    setSampleLockFilter('')
     setSamples([])
     setReviewSamples([])
     setSampleState({ loading: false, error: '' })
@@ -5400,6 +5527,12 @@ export function AppContent({ sessionEpoch }) {
     setReviewSaving(false)
     setReviewError('')
     setReviewReason('')
+    setQuestionDraft('')
+    setQuestionReason('')
+    setQuestionSaving(false)
+    setQuestionAction('')
+    setQuestionError('')
+    setQuestionNotice('')
     batchReviewRun.current = null
     setReviewTokens({})
     setBatchReviewSelection(new Map())
@@ -6141,10 +6274,21 @@ export function AppContent({ sessionEpoch }) {
     scoreSelectedSample,
     selectedSample,
     selectedSampleId,
+    questionAction,
+    questionDraft,
+    questionError,
+    questionLockFilter: sampleLockFilter,
+    questionNotice,
+    questionReason,
+    questionSaving,
+    saveQuestionEdit,
     setBatchReviewReason,
     setBatchReviewSelection,
     setCandidateInputs,
     setPreferenceSelection,
+    setQuestionDraft,
+    setQuestionLockFilter: setSampleLockFilter,
+    setQuestionReason,
     setReviewError,
     setReviewReason,
     setSampleDetailReload,
@@ -6154,6 +6298,7 @@ export function AppContent({ sessionEpoch }) {
     setSelectedSampleId,
     submitBatchReview,
     submitSampleReview,
+    toggleQuestionLock,
     updateCandidate,
     visibleReviewSamples,
   }

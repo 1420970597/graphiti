@@ -27,6 +27,8 @@ from graph_service.business.generation import (
     BoundedGenerationRequest,
     ExportRequest,
     GenerationRequest,
+    SampleQuestionLockUpdate,
+    SampleQuestionUpdate,
     SampleReview,
     ScoreCandidatesRequest,
     ScoringCandidateInput,
@@ -356,6 +358,18 @@ def test_sample_review_bounds_preference_text() -> None:
     )
     with pytest.raises(ValidationError, match='chosen'):
         SampleReview(status=DatasetStatus.NEEDS_REVIEW, chosen='x' * 50_001)
+
+
+def test_sample_question_update_bounds_and_trims_text() -> None:
+    assert SampleQuestionUpdate(question='  有效问题？  ').question == '有效问题？'
+    SampleQuestionUpdate(question='x' * 50_000)
+    with pytest.raises(ValidationError, match='question must be at most'):
+        SampleQuestionUpdate(question='x' * 50_001)
+    with pytest.raises(ValidationError, match='question must not be empty'):
+        SampleQuestionUpdate(question='   ')
+    with pytest.raises(ValidationError, match='reason'):
+        SampleQuestionUpdate(question='有效问题？', reason='x' * 2_001)
+    SampleQuestionLockUpdate(locked=True, reason='已复核')
 
 
 def _candidates() -> list[ScoringCandidateInput]:

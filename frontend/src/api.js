@@ -748,29 +748,32 @@ export const jobsApi = {
 }
 
 export const samplesApi = {
-  list({ taskId = '', status = '', signal = null } = {}, options = {}) {
+  list({ taskId = '', status = '', questionLocked = null, signal = null } = {}, options = {}) {
     const resolvedSignal = signal ?? options?.signal ?? null
     const parameters = new URLSearchParams()
     if (taskId) parameters.set('task_id', taskId)
     if (status) parameters.set('status', status)
+    if (typeof questionLocked === 'boolean') parameters.set('question_locked', String(questionLocked))
     const query = parameters.size ? `?${parameters}` : ''
     return request(`/samples${query}`, resolvedSignal ? { signal: resolvedSignal } : {})
   },
-  page({ taskId = '', status = '', search = '', limit = 50, offset = 0, signal = null } = {}, options = {}) {
+  page({ taskId = '', status = '', search = '', questionLocked = null, limit = 50, offset = 0, signal = null } = {}, options = {}) {
     const resolvedSignal = signal ?? options?.signal ?? null
     const parameters = new URLSearchParams({ limit: String(limit) })
     if (taskId) parameters.set('task_id', taskId)
     if (status) parameters.set('status', status)
     if (search) parameters.set('search', search)
+    if (typeof questionLocked === 'boolean') parameters.set('question_locked', String(questionLocked))
     if (offset) parameters.set('offset', String(offset))
     return request(`/samples/page?${parameters}`, resolvedSignal ? { signal: resolvedSignal } : {})
   },
-  counts({ taskId = '', status = '', search = '', signal = null } = {}, options = {}) {
+  counts({ taskId = '', status = '', search = '', questionLocked = null, signal = null } = {}, options = {}) {
     const resolvedSignal = signal ?? options?.signal ?? null
     const parameters = new URLSearchParams()
     if (taskId) parameters.set('task_id', taskId)
     if (status) parameters.set('status', status)
     if (search) parameters.set('search', search)
+    if (typeof questionLocked === 'boolean') parameters.set('question_locked', String(questionLocked))
     const query = parameters.size ? `?${parameters}` : ''
     return request(`/samples/counts${query}`, resolvedSignal ? { signal: resolvedSignal } : {})
   },
@@ -791,6 +794,20 @@ export const samplesApi = {
   },
   review(sampleId, values, { ifMatch = '' } = {}) {
     return request(`/samples/${encodeURIComponent(sampleId)}/review`, {
+      method: 'PATCH',
+      ...(ifMatch ? { headers: { 'If-Match': ifMatch } } : {}),
+      body: JSON.stringify(values),
+    })
+  },
+  updateQuestion(sampleId, values, { ifMatch = '' } = {}) {
+    return request(`/samples/${encodeURIComponent(sampleId)}/question`, {
+      method: 'PATCH',
+      ...(ifMatch ? { headers: { 'If-Match': ifMatch } } : {}),
+      body: JSON.stringify(values),
+    })
+  },
+  setQuestionLock(sampleId, values, { ifMatch = '' } = {}) {
+    return request(`/samples/${encodeURIComponent(sampleId)}/question/lock`, {
       method: 'PATCH',
       ...(ifMatch ? { headers: { 'If-Match': ifMatch } } : {}),
       body: JSON.stringify(values),

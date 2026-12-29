@@ -9,9 +9,10 @@ import { Check, Plus, RefreshCw, Search, X } from 'lucide-react'
 import { formatBestCompletionReward, formatRewardScore } from '../api-data.js'
 import { MAX_BATCH_REVIEW_SELECTION, formatBatchReviewOutcome, formatBatchReviewSummary, isBatchReviewEligible, toggleBatchReviewSelection } from '../batch-review.js'
 import { GraphEvidenceSourceMeta } from '../GraphEvidenceSource.jsx'
-import { CANDIDATE_ANSWER_MAX_LENGTH, CANDIDATE_ID_MAX_LENGTH, RUBRIC_VERSION_MAX_LENGTH, SAMPLE_SEARCH_MAX_LENGTH, nativeMaxLength, rubricHint } from '../input-limits.js'
+import { CANDIDATE_ANSWER_MAX_LENGTH, CANDIDATE_ID_MAX_LENGTH, RUBRIC_VERSION_MAX_LENGTH, SAMPLE_QUESTION_MAX_LENGTH, SAMPLE_SEARCH_MAX_LENGTH, nativeMaxLength, rubricHint } from '../input-limits.js'
 import { pageRangeLabel } from '../pagination.js'
 import { describeConversationHeader, describeConversationTurn } from '../multi-turn-conversation.js'
+import { normalizeQuestionReview } from '../question-review-state.js'
 import { STAGE_EVIDENCE_UNAVAILABLE, STAGE_EVIDENCE_UNRECORDED, resolveReviewStageEvidence } from '../review-stage-evidence.js'
 import { nextCandidateCompletionId } from '../scoring-candidates.js'
 
@@ -49,6 +50,13 @@ export default function renderReviewPage(app) {
     loadSamplePage,
     page,
     preferenceSelection,
+    questionAction,
+    questionDraft,
+    questionError,
+    questionLockFilter,
+    questionNotice,
+    questionReason,
+    questionSaving,
     reloadSamples,
     resetBatchReviewSelection,
     reviewError,
@@ -62,6 +70,7 @@ export default function renderReviewPage(app) {
     sampleSearch,
     sampleState,
     cancelSampleScore,
+    saveQuestionEdit,
     scoreCancelled,
     scoreError,
     scoreSaving,
@@ -72,6 +81,9 @@ export default function renderReviewPage(app) {
     setBatchReviewSelection,
     setCandidateInputs,
     setPreferenceSelection,
+    setQuestionDraft,
+    setQuestionLockFilter,
+    setQuestionReason,
     setReviewError,
     setReviewReason,
     setSampleDetailReload,
@@ -81,6 +93,7 @@ export default function renderReviewPage(app) {
     setSelectedSampleId,
     submitBatchReview,
     submitSampleReview,
+    toggleQuestionLock,
     updateCandidate,
     visibleReviewSamples,
   } = app
@@ -97,6 +110,9 @@ export default function renderReviewPage(app) {
   const capabilities = getWorkspaceCapabilities(identity?.roles ?? [])
   const selectedDetailReady = isSelectedSampleDetailReady(selectedSample, selectedSampleId, sampleDetailState)
   const stageEvidence = selectedDetailReady ? resolveReviewStageEvidence(selectedSample) : null
+  const questionReview = selectedDetailReady ? normalizeQuestionReview(selectedSample) : null
+  const questionChanged = selectedDetailReady
+    && String(questionDraft ?? '').trim() !== String(selectedSample.question ?? '').trim()
   const thinkDisabled = selectedSample?.metadata?.include_think === false
   // Placeholder completion IDs are display-only: a preference pair must be
   // backed by real, answered candidates or it would submit an ambiguous write.
@@ -130,7 +146,12 @@ export default function renderReviewPage(app) {
     <Callout variant="warning" title="审核门槛" description="导出端只选择已批准样本，且会再次校验来源证据和格式。教师模型评分不是人工批准的替代。" />
     <div className="review-workspace">
     <section className="panel page-panel review-queue">
-      <div className="toolbar review-queue-toolbar"><DropdownField label="审核状态" value={sampleFilter || '__all__'} onValueChange={(value) => { invalidateReviewWindow(); resetBatchReviewSelection(); setSampleFilter(value === '__all__' ? '' : value) }} options={[{ value: '__all__', label: '全部状态' }, { value: 'draft', label: '草稿' }, { value: 'needs_review', label: '待审核' }, { value: 'approved', label: '已批准' }, { value: 'rejected', label: '已拒绝' }]} /><div className="search-control"><Search size={15} /><Input aria-label="搜索样本" placeholder="搜索问题或样本 ID" value={sampleSearch} onChange={(event) => { invalidateReviewWindow(); resetBatchReviewSelection(); setSampleSearch(event.target.value) }} maxLength={nativeMaxLength(SAMPLE_SEARCH_MAX_LENGTH)} /></div><span className="toolbar-count">{sampleState.loading ? '读取中…' : `已加载 ${reviewSamples.length}${samplePage.total === null ? '' : ` / ${samplePage.total}`} 条`}</span></div>
+      <div className="toolbar review-queue-toolbar">
+        <DropdownField label="审核状态" value={sampleFilter || '__all__'} onValueChange={(value) => { invalidateReviewWindow(); resetBatchReviewSelection(); setSampleFilter(value === '__all__' ? '' : value) }} options={[{ value: '__all__', label: '全部状态' }, { value: 'draft', label: '草稿' }, { value: 'needs_review', label: '待审核' }, { value: 'approved', label: '已批准' }, { value: 'rejected', label: '已拒绝' }]} />
+        <DropdownField label="问题锁定" value={questionLockFilter || '__all__'} onValueChange={(value) => { invalidateReviewWindow(); resetBatchReviewSelection(); setQuestionLockFilter(value === '__all__' ? '' : value) }} options={[{ value: '__all__', label: '全部锁定状态' }, { value: 'locked', label: '已锁定' }, { value: 'unlocked', label: '未锁定' }]} />
+        <div className="search-control"><Search size={15} /><Input aria-label="搜索样本" placeholder="搜索问题或样本 ID" value={sampleSearch} onChange={(event) => { invalidateReviewWindow(); resetBatchReviewSelection(); setSampleSearch(event.target.value) }} maxLength={nativeMaxLength(SAMPLE_SEARCH_MAX_LENGTH)} /></div>
+        <span className="toolbar-count">{sampleState.loading ? '读取中…' : `已加载 ${reviewSamples.length}${samplePage.total === null ? '' : ` / ${samplePage.total}`} 条`}</span>
+      </div>
       {sampleState.error && <Callout variant="danger" title="读取审核队列失败" description={sampleState.error} />}
       {capabilities.sampleReview && <section className="batch-review-bar" aria-label="批量审核">
         <div className="batch-review-heading"><strong>批量审核</strong><span className="secondary-text" aria-live="polite">已选择 {batchSelectionCount} / {MAX_BATCH_REVIEW_SELECTION} 条（仅限当前可见的待审核样本）</span></div>
@@ -148,6 +169,7 @@ export default function renderReviewPage(app) {
         {sampleState.loading && <div className="empty-state">正在读取样本…</div>}
         {!sampleState.loading && !sampleState.error && visibleReviewSamples.map((sample, sampleIndex) => {
           const bestScoreLabel = formatBestCompletionReward(sample.completions)
+          const rowQuestionReview = normalizeQuestionReview(sample)
           const selectable = Boolean(sample.sample_id)
           const batchEligible = capabilities.sampleReview && isBatchReviewEligible(sample, reviewTokens)
           const batchChecked = batchEligible && batchReviewSelection.has(sample.sample_id)
@@ -167,7 +189,7 @@ export default function renderReviewPage(app) {
             </label>}
             <button type="button" disabled={!selectable} title={selectable ? undefined : '样本缺少有效标识，只能查看列表信息'} aria-pressed={selectedSampleId === sample.sample_id} className={`review-queue-item${selectedSampleId === sample.sample_id ? ' is-selected' : ''}`} onClick={() => { if (!selectable) return; setSelectedSampleId(sample.sample_id); setScoreError(''); setReviewError('') }}>
               <span className="review-queue-item-header"><span className="review-queue-question">{sample.question}</span><span className="review-queue-status"><StatusTag status={sample.status} /></span></span>
-              <span className="review-queue-meta">{sample.evidence?.length ?? 0} 条证据 · {sample.completions?.length ?? 0} 个候选 · {bestScoreLabel}</span>
+              <span className="review-queue-meta">{sample.evidence?.length ?? 0} 条证据 · {sample.completions?.length ?? 0} 个候选 · {bestScoreLabel}{rowQuestionReview.locked ? ' · 问题已锁定' : ''}{rowQuestionReview.edited ? ' · 问题已修订' : ''}</span>
             </button>
           </div>
         })}
@@ -184,7 +206,77 @@ export default function renderReviewPage(app) {
       {sampleDetailState.error && <div className="detail-error-row"><Callout variant="danger" title="样本详情不可用" description={sampleDetailState.error} /><Button variant="secondary" size="small" onClick={() => setSampleDetailReload((current) => current + 1)}>重试读取</Button></div>}
       {selectedDetailReady && <div className="review-detail-grid">
         <div className="review-content">
-          <div className="detail-block"><h3>问题</h3><p>{selectedSample.question}</p></div>
+          <div className="detail-block review-question-block">
+            <div className="review-question-heading">
+              <h3>问题</h3>
+              <div className="review-question-tags">
+                {questionReview?.locked && <Tag size="sm" variant="warning" text="问题已锁定" />}
+                {questionReview?.edited && <Tag size="sm" variant="info" text="问题已修订" />}
+              </div>
+            </div>
+            {capabilities.sampleReview ? <div className="question-review-editor">
+              <Field label="问题文本" hint="保存修订会保留原问题、修订差异与审核记录，并将样本重置为待审核；锁定后不可编辑。">
+                <TextArea
+                  aria-label="编辑问题"
+                  value={questionDraft}
+                  onChange={(event) => setQuestionDraft(event.target.value)}
+                  rows={5}
+                  disabled={questionSaving || Boolean(questionReview?.locked)}
+                  maxLength={nativeMaxLength(SAMPLE_QUESTION_MAX_LENGTH)}
+                />
+              </Field>
+              <Field label="修订或锁定说明，可选">
+                <Input
+                  aria-label="问题修订或锁定说明"
+                  value={questionReason}
+                  onChange={(event) => setQuestionReason(event.target.value)}
+                  disabled={questionSaving}
+                  maxLength={2000}
+                />
+              </Field>
+              {questionError && <Callout variant="danger" title="问题操作未完成" description={questionError} />}
+              {questionNotice && <Callout variant="info" title="问题操作已完成" description={questionNotice} />}
+              <div className="question-review-actions">
+                <Button
+                  variant="primary"
+                  size="small"
+                  type="button"
+                  disabled={questionSaving || Boolean(questionReview?.locked) || !questionChanged}
+                  onClick={saveQuestionEdit}
+                >{questionSaving && questionAction === 'edit' ? '正在保存…' : '保存问题修订'}</Button>
+                <Button
+                  variant="secondary"
+                  size="small"
+                  type="button"
+                  disabled={questionSaving}
+                  onClick={toggleQuestionLock}
+                >{questionSaving && questionAction !== 'edit' ? '正在更新锁定…' : questionReview?.locked ? '取消锁定' : '锁定问题'}</Button>
+              </div>
+            </div> : <>
+              <p>{selectedSample.question}</p>
+              <p className="muted-copy">当前账号仅可查看问题与证据，不能编辑、锁定或审核。</p>
+            </>}
+            {questionReview?.edited && <div className="question-review-original">
+              <h4>原始生成问题</h4>
+              <p>{questionReview.originalQuestion}</p>
+            </div>}
+            {questionReview?.revisions.length > 0 && <details className="question-review-history">
+              <summary>问题修订记录（{questionReview.revisions.length}）</summary>
+              <ol>{questionReview.revisions.map((revision) => <li key={revision.revision}>
+                <div className="review-history-meta"><strong>第 {revision.revision} 次修订</strong><span>{revision.actor || '未记录操作者'} · {revision.edited_at || '未记录时间'}</span></div>
+                <p><span className="secondary-text">修改前：</span>{revision.previous_question}</p>
+                <p><span className="secondary-text">修改后：</span>{revision.question}</p>
+                {revision.reason && <p className="secondary-text">说明：{revision.reason}</p>}
+              </li>)}</ol>
+            </details>}
+            {questionReview?.reviewHistory.length > 0 && <details className="question-review-history">
+              <summary>审核记录（{questionReview.reviewHistory.length}）</summary>
+              <ol>{questionReview.reviewHistory.map((entry, index) => <li key={`${entry.reviewed_at}-${index}`}>
+                <div className="review-history-meta"><StatusTag status={entry.status} /><span>{entry.actor || '未记录操作者'} · {entry.reviewed_at || '未记录时间'}</span></div>
+                {entry.reason && <p className="secondary-text">原因：{entry.reason}</p>}
+              </li>)}</ol>
+            </details>}
+          </div>
           <div className="detail-block"><h3>场景上下文</h3><pre>{selectedSample.scenario_context || '样本未返回场景上下文'}</pre></div>
           {selectedSample.think && !thinkDisabled && <div className="detail-block"><h3>模板生成的 think</h3><pre>{selectedSample.think}</pre></div>}
           <div className="detail-block"><h3>答案</h3><pre>{selectedSample.answer || '尚无最终答案'}</pre></div>

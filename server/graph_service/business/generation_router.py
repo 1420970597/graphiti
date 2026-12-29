@@ -94,12 +94,18 @@ from graph_service.business.generation import (
     GenerationModelParameters,
     GenerationRequestConflictError,
     OpenAICompatibleGenerator,
+    SampleQuestionLockUpdate,
+    SampleQuestionUpdate,
     SampleReview,
     ScoreCandidatesRequest,
     _content_digest,
     _evidence_digest,
+    _question_review_digest,
     _source_key,
     _tool_schema_signature,
+    append_sample_review_history,
+    apply_sample_question_edit,
+    apply_sample_question_lock,
     document_sources_share_sqlite,
     generation_request_identity_payload,
     has_unverifiable_generation_stop_reason,
@@ -109,6 +115,7 @@ from graph_service.business.generation import (
     resolve_generation_request_templates,
     sample_correction_dependency_errors,
     sample_correction_document_ids,
+    sample_question_review_state,
     scenario_field_evidence,
     scenario_field_excerpt_matches,
     scenario_field_source_id,
@@ -2134,6 +2141,7 @@ def _sample_list_access(
     task_id: str | None = None,
     search: str | None = None,
     *,
+    question_locked: bool | None = None,
     require_document_authorization: bool = False,
 ) -> dict[str, Any] | None:
     """Return the shared list predicates for the caller, or None when nothing is visible."""
@@ -2152,6 +2160,7 @@ def _sample_list_access(
         'allowed_graph_scopes': allowed_graph_scopes,
         'allowed_corpus_ids': allowed_corpus_ids,
         'search': search.strip() if search else None,
+        'question_locked': question_locked,
         'filter_document_sources': document_sources_share_sqlite(
             document_store, business_repository
         ),
@@ -2176,9 +2185,16 @@ async def list_samples(
     task_id: str | None = Query(default=None, max_length=200),
     sample_status: Annotated[DatasetStatus | None, Query(alias='status')] = None,
     search: str | None = Query(default=None, max_length=500),
+    question_locked: bool | None = Query(default=None),
 ) -> list[DatasetSample]:
     filters = _sample_list_access(
-        principal, document_store, business_repository, sample_status, task_id, search
+        principal,
+        document_store,
+        business_repository,
+        sample_status,
+        task_id,
+        search,
+        question_locked=question_locked,
     )
     if filters is None:
         return []
@@ -2203,6 +2219,7 @@ async def count_samples(
     task_id: str | None = Query(default=None, max_length=200),
     sample_status: Annotated[DatasetStatus | None, Query(alias='status')] = None,
     search: str | None = Query(default=None, max_length=500),
+    question_locked: bool | None = Query(default=None),
 ) -> DatasetSampleCounts:
     filters = _sample_list_access(
         principal,
@@ -2211,6 +2228,7 @@ async def count_samples(
         sample_status,
         task_id,
         search,
+        question_locked=question_locked,
         require_document_authorization=True,
     )
     if filters is None:
@@ -2240,6 +2258,7 @@ async def list_sample_page(
     task_id: str | None = Query(default=None, max_length=200),
     sample_status: Annotated[DatasetStatus | None, Query(alias='status')] = None,
     search: str | None = Query(default=None, max_length=500),
+    question_locked: bool | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
 ) -> DatasetSamplePage:
@@ -2261,6 +2280,7 @@ async def list_sample_page(
         sample_status,
         task_id,
         search,
+        question_locked=question_locked,
         require_document_authorization=True,
     )
     if filters is None:
@@ -2535,6 +2555,16 @@ async def review_sample(
             )
         if updated.status is DatasetStatus.APPROVED and updated.chosen is not None:
             validate_dpo_preference(updated)
+        append_sample_review_history(
+            updated,
+            actor=principal.subject,
+            reviewed_at=utc_now().isoformat(),
+            reason=(
+                reason
+                if updated.status is DatasetStatus.REJECTED or updated.chosen is not None
+                else None
+            ),
+        )
         database = business_repository._connection
         database.execute('BEGIN IMMEDIATE')
         try:
@@ -2583,6 +2613,172 @@ async def review_sample(
                 status_code=200,
                 commit=False,
                 details=audit_details,
+            )
+            database.commit()
+        except BaseException:
+            database.rollback()
+            raise
+        return persisted
+    except (ValidationError, DatasetValidationError) as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+@router.patch(
+    '/samples/{sample_id}/question',
+    response_model=DatasetSample,
+    dependencies=[Depends(require_roles('reviewer', 'data_admin', 'system_admin'))],
+)
+async def update_sample_question(
+    sample_id: str,
+    update: SampleQuestionUpdate,
+    repository: DatasetSampleRepositoryDep,
+    business_repository: BusinessRepositoryDep,
+    document_store: DocumentStoreDep,
+    principal: BusinessPrincipalDep,
+    graphiti: ZepGraphitiDep,
+    if_match: Annotated[str | None, Header(alias='If-Match')] = None,
+) -> DatasetSample:
+    versioned_sample = repository.get_with_updated_at(sample_id)
+    if versioned_sample is None:
+        raise HTTPException(status_code=404, detail='dataset sample not found')
+    sample, sample_updated_at = versioned_sample
+    _require_sample_scope(sample, principal, document_store, business_repository)
+    _require_sample_not_returned(sample.sample_id, business_repository)
+    await _verify_graph_edges(sample, graphiti, business_repository)
+    _require_sample_review_precondition(sample, if_match)
+    try:
+        edited_at = utc_now().isoformat()
+        updated = apply_sample_question_edit(
+            sample,
+            update,
+            actor=principal.subject,
+            edited_at=edited_at,
+        )
+        validate_sample(
+            updated,
+            require_approved=False,
+            require_evidence=True,
+            require_answer=False,
+        )
+        state = sample_question_review_state(updated)
+        revision = state['revisions'][-1]
+        reason = update.reason.strip() if update.reason is not None else ''
+        database = business_repository._connection
+        database.execute('BEGIN IMMEDIATE')
+        try:
+            correction_errors = _correction_endpoint_errors(
+                updated,
+                business_repository,
+                document_store=document_store,
+                principal=principal,
+            )
+            if correction_errors:
+                raise DatasetSampleConflictError('; '.join(correction_errors))
+            persisted = repository.update_review(
+                updated,
+                expected_status=sample.status,
+                expected_updated_at=sample_updated_at,
+                commit=False,
+            )
+            business_repository.record_audit(
+                actor=principal.subject,
+                action='dataset_sample_question_edited',
+                object_ref=updated.sample_id,
+                method='PATCH',
+                status_code=200,
+                commit=False,
+                details={
+                    'revision': revision['revision'],
+                    'previous_question_sha256': _question_review_digest(sample.question),
+                    'question_sha256': _question_review_digest(updated.question),
+                    'previous_status': sample.status.value,
+                    'status': updated.status.value,
+                    'reason': reason or None,
+                },
+            )
+            database.commit()
+        except BaseException:
+            database.rollback()
+            raise
+        return persisted
+    except (ValidationError, DatasetValidationError) as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+@router.patch(
+    '/samples/{sample_id}/question/lock',
+    response_model=DatasetSample,
+    dependencies=[Depends(require_roles('reviewer', 'data_admin', 'system_admin'))],
+)
+async def set_sample_question_lock(
+    sample_id: str,
+    update: SampleQuestionLockUpdate,
+    repository: DatasetSampleRepositoryDep,
+    business_repository: BusinessRepositoryDep,
+    document_store: DocumentStoreDep,
+    principal: BusinessPrincipalDep,
+    graphiti: ZepGraphitiDep,
+    if_match: Annotated[str | None, Header(alias='If-Match')] = None,
+) -> DatasetSample:
+    versioned_sample = repository.get_with_updated_at(sample_id)
+    if versioned_sample is None:
+        raise HTTPException(status_code=404, detail='dataset sample not found')
+    sample, sample_updated_at = versioned_sample
+    _require_sample_scope(sample, principal, document_store, business_repository)
+    _require_sample_not_returned(sample.sample_id, business_repository)
+    await _verify_graph_edges(sample, graphiti, business_repository)
+    _require_sample_review_precondition(sample, if_match)
+    try:
+        current_state = sample_question_review_state(sample)
+        if current_state['locked'] == update.locked:
+            return sample
+        locked_at = utc_now().isoformat()
+        updated = apply_sample_question_lock(
+            sample,
+            locked=update.locked,
+            actor=principal.subject,
+            locked_at=locked_at,
+        )
+        state = sample_question_review_state(updated)
+        reason = update.reason.strip() if update.reason is not None else ''
+        database = business_repository._connection
+        database.execute('BEGIN IMMEDIATE')
+        try:
+            correction_errors = _correction_endpoint_errors(
+                updated,
+                business_repository,
+                document_store=document_store,
+                principal=principal,
+            )
+            if correction_errors:
+                raise DatasetSampleConflictError('; '.join(correction_errors))
+            persisted = repository.update_review(
+                updated,
+                expected_status=sample.status,
+                expected_updated_at=sample_updated_at,
+                commit=False,
+            )
+            business_repository.record_audit(
+                actor=principal.subject,
+                action=(
+                    'dataset_sample_question_locked'
+                    if update.locked
+                    else 'dataset_sample_question_unlocked'
+                ),
+                object_ref=updated.sample_id,
+                method='PATCH',
+                status_code=200,
+                commit=False,
+                details={
+                    'locked': update.locked,
+                    'revision_count': len(state['revisions']),
+                    'question_sha256': _question_review_digest(updated.question),
+                    'reason': reason or None,
+                },
             )
             database.commit()
         except BaseException:

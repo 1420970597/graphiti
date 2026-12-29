@@ -192,12 +192,18 @@
         "server/graph_service/business/retrieval.py",
         "server/graph_service/business/worker.py",
         "frontend/src/main.jsx",
+        "frontend/src/pages/review-page.jsx",
+        "frontend/src/question-review-state.js",
         "frontend/src/generation-results-state.js",
         "frontend/src/recent-job-display.js",
         "server/graph_service/business/graph_corrections.py"
       ],
       "tests": [
         "server/tests/test_business_generation_api.py",
+        "server/tests/test_business_request_limits.py",
+        "frontend/tests/question-review-state.test.js",
+        "frontend/tests/app-wiring.test.js",
+        "frontend/tests/list-pagination-api.test.js",
         "server/tests/test_business_generation_recovery.py",
         "server/tests/test_business_generation_finalization.py",
         "server/tests/test_business_worker.py",
@@ -208,7 +214,7 @@
         "frontend/tests/generation-results-state.test.js",
         "frontend/tests/recent-job-display.test.js"
       ],
-      "gaps": "已有目标覆盖诊断、重复/无证据统计、停止原因、证据检索扩展、零样本失败处理，以及仅基于配置目标候选证据的关系类型与主文档来源候选/已覆盖/未覆盖清单（确定排序、受既有候选上限约束、非穷尽，旧结果兼容）；TODO 5.8 回归见 `server/tests/test_business_generation_coverage_review.py`（覆盖矩阵分桶与计数、停止原因、去重/证据支持与人工审核门禁）；覆盖仅限配置目标且非穷尽。仍缺全图覆盖矩阵、主题/子图/场景类别维度、数据稀疏/无来源区域分析、问题编辑锁定与完整人工审核界面。"
+      "gaps": "已有目标覆盖诊断、重复/无证据统计、停止原因、证据检索扩展、零样本失败处理，以及仅基于配置目标候选证据的关系类型与主文档来源候选/已覆盖/未覆盖清单（确定排序、受既有候选上限约束、非穷尽，旧结果兼容）；TODO 5.8 回归见 `server/tests/test_business_generation_coverage_review.py`（覆盖矩阵分桶与计数、停止原因、去重/证据支持与人工审核门禁）；覆盖仅限配置目标且非穷尽。问题审核支持状态/搜索/问题锁定筛选、证据回看、接受/拒绝、问题编辑与锁定/解锁（`PATCH /samples/{sample_id}/question` 与 `/question/lock`，保留原始问题/修订差异/审核显示记录、重置待审核并写审计，锁定后编辑 409，角色/范围/退回/CAS 由服务端门禁），前端提供只读权限态、加载/空/错误状态与 OpenUI 详情控件，单测见 `server/tests/test_business_generation_api.py`、`frontend/tests/question-review-state.test.js`、`frontend/tests/app-wiring.test.js`；真实登录态浏览器写入/键盘/辅助技术验收仍待执行。仍缺全图覆盖矩阵、主题/子图/场景类别维度、数据稀疏/无来源区域分析。"
     },
     {
       "id": "FR-07",
