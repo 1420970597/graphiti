@@ -112,7 +112,9 @@ def test_router_builds_repository_with_configured_review_separation(
         router_module,
         'get_settings',
         lambda: SimpleNamespace(
-            business_database_path=':memory:', business_scenario_review_separation=True
+            business_database_path=':memory:',
+            business_scenario_review_separation=True,
+            business_export_download_validity_days=14,
         ),
     )
     get_business_repository.cache_clear()
@@ -123,7 +125,10 @@ def test_router_builds_repository_with_configured_review_separation(
 
     assert captured == {
         'database_path': ':memory:',
-        'kwargs': {'scenario_review_separation': True},
+        'kwargs': {
+            'scenario_review_separation': True,
+            'export_download_validity_days': 14,
+        },
     }
 
 
