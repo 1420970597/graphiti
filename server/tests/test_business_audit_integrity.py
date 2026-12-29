@@ -221,6 +221,36 @@ def test_verify_audit_chain_detects_dropped_or_altered_triggers(tmp_path) -> Non
         repository.close()
 
 
+@pytest.mark.parametrize(
+    ('trigger_name', 'operation'),
+    [('audit_events_no_update', 'UPDATE'), ('audit_events_no_delete', 'DELETE')],
+)
+def test_verify_audit_chain_rejects_weakened_when_zero_triggers(
+    tmp_path, trigger_name: str, operation: str
+) -> None:
+    repository = BusinessRepository(str(tmp_path / f'audit-{operation.lower()}-when-zero.db'))
+    try:
+        _record(repository, 0)
+        repository._connection.execute(f'DROP TRIGGER {trigger_name}')
+        repository._connection.execute(
+            f"""
+            CREATE TRIGGER {trigger_name}
+            BEFORE {operation} ON audit_events
+            WHEN 0
+            BEGIN
+                SELECT RAISE(ABORT, 'audit events are append-only');
+            END
+            """
+        )
+        report = repository.verify_audit_chain()
+        assert report['valid'] is False
+        assert report['append_only_triggers_valid'] is False
+        assert report['event_count'] == 1
+        assert _error_codes(report) == {'invalid_append_only_trigger'}
+    finally:
+        repository.close()
+
+
 def test_checkpoint_detects_truncation_and_chain_rewrite(tmp_path) -> None:
     database_path = str(tmp_path / 'audit-checkpoint.db')
     repository = BusinessRepository(database_path)

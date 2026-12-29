@@ -641,13 +641,15 @@ def _append_only_trigger_issues(connection: sqlite3.Connection) -> list[dict[str
             continue
         normalized = ' '.join(str(row[0] or '').lower().split())
         table = str(row[1] or '')
-        expected_clause = f'before {operation} on audit_events'
-        if (
-            table != 'audit_events'
-            or expected_clause not in normalized
-            or 'raise(abort' not in normalized
-            or 'append-only' not in normalized
-        ):
+        expected_sql = ' '.join(
+            (
+                f'create trigger {trigger_name} before {operation} on audit_events '
+                "begin select raise(abort, 'audit events are append-only'); end"
+            )
+            .lower()
+            .split()
+        )
+        if table != 'audit_events' or normalized != expected_sql:
             issues.append(
                 _issue(
                     'invalid_append_only_trigger',
