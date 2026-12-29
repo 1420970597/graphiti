@@ -64,6 +64,7 @@ docker compose -p graphiti-business --env-file "$HOME/.config/graphiti/.env.busi
 - `BUSINESS_RETENTION_ARCHIVE_PATH` 是保留归档目录，Compose 默认 `/data/business-retention-archive`。它必须位于持久卷并纳入备份，否则已清理的会话、任务事件、终态任务/幂等别名和导出 manifest 无法恢复。`business-api` 是唯一定时维护所有者：启动时及每 `BUSINESS_RETENTION_SWEEP_INTERVAL_SECONDS`（默认 3600 秒）运行导出到期清理与有界保留 sweep；`BUSINESS_SESSION_RETENTION_DAYS`（默认 30）、`BUSINESS_JOB_EVENT_RETENTION_DAYS`（默认 90）、`BUSINESS_JOB_RETENTION_DAYS`（默认 90，已对账终态任务行、载荷、结果和幂等别名）、`BUSINESS_EXPORT_MANIFEST_RETENTION_DAYS`（默认 365）以及 `BUSINESS_RETENTION_BATCH_SIZE`/`BUSINESS_RETENTION_MAX_BATCHES` 见 `.env.business.example` 和决策记录 0.10。sweep 失败仅记录日志并在下一周期重试；活动/未对账任务和仍保留任务的幂等键保持不动，并发 API/worker 写入由 SQLite 事务串行化。`audit_events` 为追加式哈希链，自动 sweep 永不删除或轮转审计行；审计备份/轮转由运维按独立策略通过 CLI `archive-audit` 或整库备份执行。
 - `BUSINESS_AUDIT_READ_SAMPLE_RATE`（0.0-1.0，默认 1.0）由 `business-api` 读取。默认完整请求审计；仅在运维显式调低时，已认证、成功（<400）、安全方法且精确命中非敏感元数据白名单（当前只有 `GET /api/v1/documents/formats`）的请求级审计才可能被采样跳过；写操作、失败读取、登录/会话、事务内审计与白名单外读取永不采样，设置读取失败时回退完整审计。
 - `BUSINESS_SCENARIO_REVIEW_SEPARATION`（默认 `false`）是四眼原则的部署默认值。系统管理员可在系统设置的“场景审核四眼原则”开关中保存运行时值；已保存值优先于该环境变量，未保存过时沿用环境默认值。开启后，场景模板版本的提交人不能审核自己提交的同一版本（批准和拒绝都会被拒绝并返回可操作的错误），其他具备审核权限的账户仍按现有状态机审核；提交人身份取自服务端会话关联的稳定用户 ID，而不是客户端字段或用户名。设置变更写入审计记录。发布、停用、复制和任务快照行为不变。升级前已处于待审核且没有可信提交人记录的历史版本，会提示由数据管理员重新送审以记录提交人，重新送审后可继续正常审核；已发布的历史模板不受影响。
+- `BUSINESS_EXPORT_DOWNLOAD_VALIDITY_DAYS`（1–3650，默认 7）是导出下载有效期的部署默认值。仅 `system_admin` 可在系统设置中读取并保存 `export_download_validity_days` 运行时覆盖（写入审计，已保存值优先于环境默认值）。每个导出创建时把当时解析出的有效时长固化为不可变 manifest 的 `expires_at` 快照，后续修改设置或重复导出不延长既有导出有效期。无效或越界值在仓库构造、系统设置 API 和系统设置更新边界被拒绝，不支持的别名键也被拒绝，均不会回退或截断。
 - `GRAPHITI_NEO4J_FULLTEXT_CANDIDATE_LIMIT` 同时转发给 `business-api` 与 `business-worker`，限制 Neo4j 全文索引每次查询返回的候选命中数。留空（默认）不设索引级上限，保留精确的过滤后召回与排序；设置为 1–2,147,483,646 的整数可约束热词查询，但过滤器会淘汰高分候选，过小的上限可能隐藏本应返回的结果。建议至少取所服务的最大搜索 limit 的两倍；语义、基准与无效值告警见 `docs/neo4j-fulltext-candidate-limit.md`。
 - `BUSINESS_NEO4J_HEAP_SIZE`（默认 `2G`）、`BUSINESS_NEO4J_PAGE_CACHE_SIZE`（默认 `512M`）、`BUSINESS_NEO4J_GC_LOG_MAX_SIZE`（默认 `20M`）与 `BUSINESS_NEO4J_GC_LOG_KEEP_NUMBER`（默认 `5`）只由 `neo4j` 服务读取，分别映射到 JVM heap 初始/最大值、page cache 和 GC 日志轮转。内存默认值对应 4 GiB 限额的官方建议；覆盖时保持 heap + page cache 不超过 3G，并重建 `neo4j` 服务。日志保留与卷的运维契约见“运行身份、持久卷属主与资源上限”。
 - `LLM_BASE_URL`、`LLM_MODEL_ID`、`EMBEDDING_MODEL_ID`、`EMBEDDING_API_KEY`、`EMBEDDING_BASE_URL`、`EMBEDDING_DIM`（默认 4096）与 `GRAPHITI_EMBEDDING_MODEL` 用于选择模型端点和模型；`EMBEDDING_MODEL_ID` 留空时使用缓存于 `/data/models` 的本地 FastEmbed 模型，设置外部嵌入模型时必须同时提供 `EMBEDDING_API_KEY` 与 `EMBEDDING_BASE_URL`。
@@ -246,7 +247,7 @@ web 以只读方式挂载该文件到 `/etc/nginx/snippets/trusted-proxies.conf`
 - `expired_running_leases` 持续大于 0：worker 崩溃、重启或被杀死后租约未续期；检查 worker 进程、重启次数与日志。
 - `unreconciled_terminal` 持续不降：终态对账补偿停滞；检查 worker 的对账循环、文档/任务状态和 `domain_reconciled=0` 的损坏行。
 
-当前没有内置的指标导出、告警路由、值班通知、SLO/SLA，也没有备份恢复、数据删除或密钥轮换演练；单节点 SQLite 队列的监控不代表多副本恢复或容灾已验收。
+当前没有内置的指标导出、告警路由、值班通知、SLO/SLA，也没有生产备份恢复、数据删除或密钥轮换演练（隔离 SQLite 恢复与队列重放演练见下文，不等于生产演练）；单节点 SQLite 队列的监控不代表多副本恢复或容灾已验收。
 
 ## 运维操作手册（TODO 9.8 已实现切片）
 
@@ -263,7 +264,7 @@ compose() {
 
 ### 部署与配置核对
 
-1. 核对 `BUSINESS_ENV` 在仓库外、权限 `600`，且不纳入版本控制或镜像构建上下文。首次启动必须设置 `NEO4J_PASSWORD` 与 `LLM_API_KEY`（Compose 在缺失或为空时拒绝渲染），并设置 bootstrap 管理员变量（见下一节）；模型调用还需要非空 `LLM_MODEL_ID`。正式导出还要求 `BUSINESS_CODE_VERSION` 非空且不为 `unknown`，否则预览只给出 warning，正式导出返回 HTTP 422。
+1. 核对 `BUSINESS_ENV` 在仓库外、权限 `600`，且不纳入版本控制或镜像构建上下文。首次启动必须设置 `NEO4J_PASSWORD` 与 `LLM_API_KEY`（Compose 在缺失或为空时拒绝渲染），并设置 bootstrap 管理员变量（见下一节）；模型调用还需要非空 `LLM_MODEL_ID`。正式导出要求解析后的代码版本非空且不为 `unknown`：优先读取运行时 `BUSINESS_CODE_VERSION`，未设置或为空时回退到镜像内置 `VCS_REF`；两者均缺失、为空或为 `unknown` 时预览只给出 warning，正式导出返回 HTTP 422。
 2. 运行不读取真实部署凭据的合成配置检查：
    ```sh
    bash scripts/check_business_compose_config.sh
@@ -324,7 +325,7 @@ compose() {
 1. 在 Web 工作台进入“文档与图谱 → 登记文档”，填写语料库 ID、图谱范围以及可选的标题、作者、来源 URL、来源与权利说明、用途说明；分块参数可在入图前通过“分块预览/应用”核对。对应 API 为 `POST /api/v1/documents`（multipart，字段可放在表单或旧版查询参数，重复且冲突会 422）；`GET /api/v1/documents`、`GET /api/v1/documents/{document_id}` 和 `GET /api/v1/documents/formats` 分别用于列表、详情和格式查询。上传在 API 请求内同步解析并登记，解析完成后才返回文档记录；取消等待不保证服务器回滚已完成登记。相同 `(corpus_id, group_id, file_sha256)` 的重复登记返回 409 并给出已有文档 ID；相同字节可在不同范围独立登记。
 2. PDF 登记后在文档详情查看逐页解析状态，或在入图前对“待 OCR/待识别”页提交页面视觉识别任务：UI 选择页面后提交，API 为 `POST /api/v1/documents/{document_id}/page-enrichment-jobs`，请求体 `{"page_numbers":[...]}`（1–500 个唯一正整数；UI 按每批最多 500 页提交），返回 202 和 `page_enrichment` 任务。该任务只在 `ingest_status=not_started` 时允许，要求 `LLM_MODEL_ID` 与有效 provider 配置；识别失败页可在图谱摄取前重新选择提交。直接单页同步接口 `POST /api/v1/documents/{document_id}/pages/{page_number}/enrich` 仍存在，但会占用同步模型调用准入配额，批量操作优先使用队列任务。
 3. 入图：在文档列表/详情点击“写入图谱”，或调用 `POST /api/v1/documents/{document_id}/ingest`（返回 202 和 `document_ingest` 任务，可带可选 `Idempotency-Key`，长度 ≤200；相同键或活动资源重放需请求与 provider 配置一致，不同请求或 provider 配置返回 409；历史文档入图请求仅在持久载荷记录 `base_url`/`model_id` 且其规范化 provider 指纹与当前请求一致、历史哈希匹配时可按键/活动资源兼容重放，完全未记录 provider 字段的历史任务包括已完成任务一律返回 409）。存在未完成视觉识别页时默认返回 409，必须在 UI 确认或在 API/查询参数显式设置 `allow_unresolved_pages=true`，此时只摄取当前已提取文本，未识别内容不纳入。文档没有可提取分块或来源结构不完整时分别返回 422/409。入图是异步任务，上传或入队成功不等于已入图谱；以任务 `succeeded` 且文档 `ingest_status=completed`、图谱检索返回来源校验通过为准。文档 `document_ingest` 终态失败会保留来源并释放为 `failed`，修复前置条件（凭据/模型响应/来源/嵌入及抽取配置等）后可在文档列表或工作台“重试写入图谱”；终态失败不会自动重提。
-4. 当前没有批量目录导入/CLI 导入工具、文档删除 API 或通用重解析/图谱替换流程；不要通过直接修改 SQLite 或 `/data` 卷文件绕过应用。导入数据的来源声明与版本随文档、来源块、分块、图谱证据和导出保留；更完整的解析/视觉边界见 `business_decisions.md` 0.5 和“尚未完成的运行与发布工作”。
+4. 当前没有批量目录导入/CLI 导入工具、文档删除执行 API（现有删除请求接口只登记待审核意向，见“角色门控审核与导出门禁”）或通用重解析/图谱替换流程；不要通过直接修改 SQLite 或 `/data` 卷文件绕过应用。导入数据的来源声明与版本随文档、来源块、分块、图谱证据和导出保留；更完整的解析/视觉边界见 `business_decisions.md` 0.5 和“尚未完成的运行与发布工作”。
 
 ### 队列与任务审核
 
@@ -379,14 +380,38 @@ compose() {
   compose exec -T business-api python -m graph_service.business.retention plan
   compose exec -T business-api python -m graph_service.business.retention run
   ```
-  报告为 JSON，包含各类别 cutoff、归档/清理/延迟数量、`has_more` 和 `next_cursor`；预算用尽时按 `business_decisions.md` 0.10 使用相同 `--now`/设置和 `--cursor` 续跑。归档目录和保留窗口的恢复/备份责任仍在部署方；当前没有删除请求 API/前端流程、保留期限业务批准、归档文件自动轮转/磁盘告警、图谱退役或多副本恢复演练。
+  报告为 JSON，包含各类别 cutoff、归档/清理/延迟数量、`has_more` 和 `next_cursor`；预算用尽时按 `business_decisions.md` 0.10 使用相同 `--now`/设置和 `--cursor` 续跑。归档目录和保留窗口的恢复/备份责任仍在部署方；文档级删除请求只支持待审核意向登记与有范围状态读取（`GET/POST /api/v1/documents/{document_id}/deletion-request`，不执行删除或启动 worker），保留期限业务批准、删除审核/批准执行、处理副本删除、归档文件自动轮转/磁盘告警、图谱退役或多副本恢复演练仍未实现。
+
+### 角色门控审核与导出门禁
+
+- 角色定义见 `server/graph_service/business/auth.py`：`read_only`、`reviewer`、`data_preparer`、`data_admin`、`system_admin`；bootstrap 首位管理员为 `system_admin`。系统设置与用户/角色管理（`/api/v1/system-settings`、`/api/v1/users`）仅 `system_admin`；场景模板创建/版本/送审/发布/停用为 `data_admin`/`system_admin`，场景模板审核为 `reviewer`/`system_admin`；场景实例与任务创建为 `data_admin`/`data_preparer`/`system_admin`。
+- 文档写操作（登记 `POST /api/v1/documents`、分块预览/采用 `POST /api/v1/documents/{document_id}/chunk-preview` 与 `PUT /api/v1/documents/{document_id}/chunk-profile`、直接单页增强 `POST /api/v1/documents/{document_id}/pages/{page_number}/enrich`、批量页增强任务 `POST /api/v1/documents/{document_id}/page-enrichment-jobs`、入图 `POST /api/v1/documents/{document_id}/ingest`）要求 `data_admin`/`data_preparer`/`system_admin`，并校验目标 `corpus_id` 和 `group_id` 范围；`data_admin`/`system_admin` 可跨范围。图谱抽取配置写入、关系端点更正、来源导出策略写入与导出撤销仅 `data_admin`/`system_admin`。
+- 审核角色：样本审核 `PATCH /api/v1/samples/{sample_id}/review` 与退回重生成 `POST /api/v1/samples/{sample_id}/return`、图谱关系复核 `PUT /api/v1/graph/relations/{edge_uuid}/review` 要求 `reviewer`/`data_admin`/`system_admin`；场景模板审核要求 `reviewer`/`system_admin`。
+- 任务查询/取消：所有 `/api/v1/jobs` 路由需要已认证会话，并按任务载荷中的 `graph_scope` 与 `corpus_id`/`corpus_ids` 过滤；`data_admin`/`system_admin` 可跨范围，其他账号只看到分配范围内的任务，不可见任务统一返回 404。`GET /api/v1/jobs`、`GET /api/v1/jobs/{job_id}`、`GET /api/v1/jobs/{job_id}/events` 用于查询；`GET /api/v1/jobs/queue-depth` 仅 `data_admin`/`system_admin`；`POST /api/v1/jobs/{job_id}/cancel` 要求 `data_admin`/`data_preparer`/`system_admin` 且任务可见。
+- 场景模板四眼控制：`BUSINESS_SCENARIO_REVIEW_SEPARATION` 是部署默认值（默认 `false`）；`system_admin` 可在“系统设置”保存运行时值并优先于环境变量。开启后，提交某模板版本的账号不能批准或拒绝同一版本（返回 403 可操作错误）；升级前已处于待审核且没有可信提交人记录的历史版本，会提示由数据管理员重新送审以记录提交人。
+- 删除请求登记：文档级删除请求只支持待审核意向登记与有范围读取，不执行删除或启动 worker。`GET /api/v1/documents/{document_id}/deletion-request` 对有文档范围的已认证角色返回文档状态与待审核请求匹配情况（当前来源快照摘要仅 `data_admin`/`system_admin` 可见）；`POST /api/v1/documents/{document_id}/deletion-request` 仅 `data_admin`/`system_admin` 可提交当前来源快照摘要和去空白后不超过 2000 字符的原因，同账号同来源同原因的精确重试幂等。删除审核/批准执行、处理副本删除及业务批准的保留期限尚未实现（见 `business_decisions.md` 0.10）。
+- 导出门禁：导出预览 `POST /api/v1/datasets/export/preview`、正式导出 `POST /api/v1/datasets/export` 与下载 `GET /api/v1/datasets/exports/{export_id}/download` 仅 `data_admin`/`data_preparer`/`system_admin`；导出列表 `GET /api/v1/datasets/exports` 对 `reviewer`/`read_only` 也可见但受范围过滤；撤销 `POST /api/v1/datasets/exports/{export_id}/revoke` 仅 `data_admin`/`system_admin`。正式导出要求解析后的代码版本非空且不为 `unknown`：优先读取运行时 `BUSINESS_CODE_VERSION`，未设置或为空时回退到镜像内置 `VCS_REF`；否则预览在 `warnings` 中提示、正式导出返回 HTTP 422 且不生成 manifest 或下载文件。manifest 记录代码版本、样本、来源文档版本、场景快照/模板版本、筛选条件、范围、校验结果与文件哈希。当前仍没有具名审批人流程或业务批准的保留期限/删除审批；审计只追加且自动 sweep 不轮转，`archive-audit` 仅只读复制审计前缀，审计轮转/异地备份由运维负责。
+
+### 发布分支与版本处理（1.1.0 业务线）
+
+- 版本与分支策略以 [CONTRIBUTING.md](../CONTRIBUTING.md) 的 Branch and Version Policy 为准：当前 1.1.0 业务线的版本源为 `pyproject.toml`（`version = "1.1.0"`），`origin/main` 仍报告 `1.0.0rc1` 预发布而非稳定版；1.1.0 尚未发布，不得宣称已发布或为此修改版本源。
+- 分支名必须带固定版本段：`todo/1.1.0/...`、`fix/1.1.0/...`、`process/1.1.0/...`、`release/1.1.0`、`backport/1.1.0/...`；功能、修复、文档和流程分支以 `codex/business-container-guidance` 为 base，不直接向 `main` 推送或合并。只有完成需求、测试、安全与部署验收的 `release/<version>` PR 才面向 `main`；共享分支禁用 force push，不修改托管分支保护或仓库设置。
+- 生产部署应为 `BUSINESS_CODE_VERSION` 设置本次实际发布版本或源码修订（例如 `1.1.0-<short sha>`），不得保留空值、`unknown` 或开发 Compose 的 `development`。运行时非空且非 `unknown` 的 `BUSINESS_CODE_VERSION` 优先，未设置或为空时正式导出的代码版本回退到镜像内置 `VCS_REF`；两者均无效时预览给出 warning，正式导出返回 HTTP 422。
+- `VCS_REF` 是构建参数，写入镜像内置回退值和 OCI `org.opencontainers.image.revision` 标签，不是镜像内源码或构建来源的已验证证明；修改后必须重建共享后端镜像并同时重新创建 `business-api` 与 `business-worker`。修改 `BUSINESS_CODE_VERSION` 等运行时 env 无需重建镜像，但同样必须一起重新创建两个服务。
+
+### 升级与应急
+
+- 升级前：确认 `compose ps` 四个长运行服务均为 `healthy`，记录检出源码的 `git rev-parse HEAD` 与 `BUSINESS_CODE_VERSION`/`VCS_REF`，不要把完整 env、带凭据的输出或未脱敏的容器配置贴入日志或工单；按“运行身份、持久卷属主与资源上限”的停写者流程把 `business_data` 卷归档到仓库外权限受限目录。该流程只备份 `business_data`（SQLite、文档与持久状态文件），不备份 env 文件/密钥或 `neo4j_data`；`neo4j_data` 需按独立 Neo4j 运维流程另行备份（未在目标环境验证），如需另存 `$BUSINESS_ENV` 应保留在仓库外并保持 `600` 权限。
+- 常见故障按“健康检查与日志诊断”和“队列可观测性与告警边界”定位；`business-worker` 不推进时检查 `GET /api/v1/jobs/queue-depth` 的 `expired_running_leases`/`unreconciled_terminal`/最老可领取等待时长与 worker 日志；模型配置漂移或不可验证状态按“模型供应商配置与变更”修复配置后重新提交（文档入图可在修复后重试写入图谱），旧 queued/retry_wait 任务不自动重试，不手工修改 SQLite。
+- 应急升级/数据异常：先停止写入（`compose stop business-api business-worker`；`web` 不写 `/data`），保留卷与日志，不要直接修改 SQLite 或 `/data` 卷。`business_data` 按停止写者快照流程恢复，并在启动前离线核对/修复属主（tar 可能保留旧数字 UID 或 root；仅对对应卷使用 `10001:10001`）。隔离演练 `scripts/business_recovery_drill.py` 只使用临时目录合成数据且不挂载业务卷，不是生产恢复流程，不能直接用于生产卷。仓库没有生产整栈恢复脚本或 SQLite+文档+Neo4j 配对恢复/校验流程；`neo4j_data` 按独立 Neo4j 运维流程恢复并在启动前确认健康（未在目标环境验证）。
+- 升级/应急仍待目标环境与业务签字（TODO 9.7/9.8/9.10/9.11/9.12）：真实密钥管理与轮换（含现有 Neo4j 卷密码轮换）、目标环境持久卷/镜像构建、SQLite+Neo4j 配对备份恢复与容灾演练、配对恢复后重启/健康验证、告警路由/阈值/指标导出、保留期限与删除审批/执行、归档轮转/磁盘告警、批量导入/重提等均未在目标环境验证；升级前按“当前未实现或未验证的运维步骤”确认范围。
 
 ### 当前未实现或未验证的运维步骤
 
 - 在目标环境使用真实密钥管理、持久卷和镜像构建运行生产 Compose，执行重启、密钥注入、SQLite+Neo4j 配对备份恢复及容灾演练（TODO 9.11/9.12 保持未完成；本地拓扑冒烟不替代目标环境）。
-- 正式密钥管理/轮换策略与自动化（包括现有 Neo4j 数据卷的密码轮换）、保留期限/删除审批流程、审计历史自动轮转/异地备份、归档文件轮转/磁盘容量告警和数据删除演练（TODO 9.7/9.8/9.10 未完成）。
+- 正式密钥管理/轮换策略与自动化（包括现有 Neo4j 数据卷的密码轮换）、保留期限业务批准与删除审批/执行流程、审计历史自动轮转/异地备份、归档文件轮转/磁盘容量告警和数据删除演练（TODO 9.7/9.8/9.10 未完成）。
 - 指标导出、告警路由、阈值配置、集中式日志、SLO/SLA 和多副本高可用；当前只有容器健康探针、有界日志和队列深度接口。
-- 批量导入/目录导入 CLI、文档删除 API、通用任务重提/删除/修复命令、模型供应商连接测试或运行时供应商设置 UI/API。
+- 批量导入/目录导入 CLI、文档删除审核/批准执行 API（现有删除请求接口仅登记待审核意向）、通用任务重提/删除/修复命令、模型供应商连接测试或运行时供应商设置 UI/API。
 - 生产级全栈备份恢复、跨模块统一迁移协调器或故障切换流程；本节新增的运维步骤尚未在目标环境执行，文档完成不等于操作验收或业务签字。
 
 ## 停机与排空

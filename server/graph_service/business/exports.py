@@ -16,9 +16,14 @@ from graph_service.business.export_limits import (
     MAX_RETAINED_EXPORT_BYTES_PER_ACTOR,
 )
 from graph_service.business.models import utc_now
-from graph_service.business.repository import BusinessRepository
+from graph_service.business.repository import (
+    DEFAULT_EXPORT_DOWNLOAD_VALIDITY_DAYS as DEFAULT_EXPORT_DOWNLOAD_VALIDITY_DAYS,
+    MAX_EXPORT_DOWNLOAD_VALIDITY_DAYS as MAX_EXPORT_DOWNLOAD_VALIDITY_DAYS,
+    BusinessRepository,
+    validate_export_download_validity_days,
+)
 
-EXPORT_RETENTION = timedelta(days=7)
+EXPORT_RETENTION = timedelta(days=DEFAULT_EXPORT_DOWNLOAD_VALIDITY_DAYS)
 _EXPORT_ID_NAMESPACE = UUID('75b8de62-e10f-40ed-9e80-0aca31b2f317')
 _EXPORT_INITIAL_AUDIT_ACTIONS = ('dataset_export_created', 'dataset_export_downloaded')
 
@@ -570,8 +575,11 @@ def new_export_manifest(
     file_name: str,
     media_type: str,
     content: bytes,
+    export_download_validity_days: int = DEFAULT_EXPORT_DOWNLOAD_VALIDITY_DAYS,
 ) -> DatasetExportManifest:
+    validity_days = validate_export_download_validity_days(export_download_validity_days)
     created_at = utc_now()
+
     manifest = DatasetExportManifest(
         export_id=UUID(int=0),
         actor=actor,
@@ -593,7 +601,7 @@ def new_export_manifest(
         file_name=file_name,
         media_type=media_type,
         created_at=created_at,
-        expires_at=created_at + EXPORT_RETENTION,
+        expires_at=created_at + timedelta(days=validity_days),
     )
     return manifest.model_copy(
         update={'export_id': uuid5(_EXPORT_ID_NAMESPACE, _export_request_sha256(manifest))}

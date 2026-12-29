@@ -3,13 +3,14 @@ from __future__ import annotations
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from graph_service.business.auth import (
     BusinessPrincipalDep,
     require_roles,
 )
 from graph_service.business.repository import (
+    EXPORT_DOWNLOAD_VALIDITY_DAYS_SETTING,
     SCENARIO_REVIEW_SEPARATION_SETTING,
     SYSTEM_SETTING_ENABLED,
     BusinessRepository,
@@ -23,6 +24,7 @@ class SystemSettingsUpdate(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
     scenario_review_separation: bool | None = None
+    export_download_validity_days: StrictInt | None = Field(default=None, ge=1, le=3650)
 
 
 class SystemSettingsSummary(BaseModel):
@@ -30,10 +32,17 @@ class SystemSettingsSummary(BaseModel):
     scenario_review_separation_override: bool | None = None
     scenario_review_separation_updated_at: datetime | None = None
     scenario_review_separation_updated_by: str | None = None
+    export_download_validity_days: int
+    export_download_validity_days_override: int | None = None
+    export_download_validity_days_updated_at: datetime | None = None
+    export_download_validity_days_updated_by: str | None = None
 
 
 def _summary(repository: BusinessRepository) -> SystemSettingsSummary:
-    stored = repository.get_system_settings().get(SCENARIO_REVIEW_SEPARATION_SETTING)
+    settings = repository.get_system_settings()
+    stored = settings.get(SCENARIO_REVIEW_SEPARATION_SETTING)
+    validity_stored = settings.get(EXPORT_DOWNLOAD_VALIDITY_DAYS_SETTING)
+    validity_days = repository.export_download_validity_days
     return SystemSettingsSummary(
         scenario_review_separation=repository.scenario_review_separation_enabled(),
         scenario_review_separation_override=(
@@ -41,6 +50,16 @@ def _summary(repository: BusinessRepository) -> SystemSettingsSummary:
         ),
         scenario_review_separation_updated_at=(None if stored is None else stored['updated_at']),
         scenario_review_separation_updated_by=(None if stored is None else stored['updated_by']),
+        export_download_validity_days=validity_days,
+        export_download_validity_days_override=(
+            None if validity_stored is None else validity_days
+        ),
+        export_download_validity_days_updated_at=(
+            None if validity_stored is None else validity_stored['updated_at']
+        ),
+        export_download_validity_days_updated_by=(
+            None if validity_stored is None else validity_stored['updated_by']
+        ),
     )
 
 
@@ -68,6 +87,13 @@ async def update_system_settings(
         and request.scenario_review_separation is None
     ):
         raise HTTPException(status_code=422, detail='scenario_review_separation cannot be null')
+    if (
+        'export_download_validity_days' in request.model_fields_set
+        and request.export_download_validity_days is None
+    ):
+        raise HTTPException(
+            status_code=422, detail='export_download_validity_days cannot be null'
+        )
     values = {
         key: value
         for key, value in request.model_dump(exclude_unset=True).items()

@@ -65,6 +65,7 @@ class Settings(BaseSettings):
     business_job_event_retention_days: int = Field(default=90, ge=1)
     business_job_retention_days: int = Field(default=90, ge=1)
     business_export_manifest_retention_days: int = Field(default=365, ge=1)
+    business_export_download_validity_days: int = Field(default=7, ge=1, le=3650)
     business_retention_batch_size: int = Field(default=200, ge=1, le=5000)
     business_retention_max_batches: int = Field(default=5, ge=1, le=100)
     business_retention_sweep_interval_seconds: int = Field(default=3600, ge=1, le=86400)

@@ -294,6 +294,7 @@
         "server/tests/test_business_export_integrity.py",
         "server/tests/test_business_export_lifecycle.py",
         "server/tests/test_business_export_boundaries.py",
+        "server/tests/test_business_export_download_validity.py",
         "server/tests/test_business_retention.py",
         "server/tests/test_business_retention_scheduler.py",
         "server/tests/test_business_source_policy.py",

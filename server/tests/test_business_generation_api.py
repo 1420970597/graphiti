@@ -6037,6 +6037,37 @@ async def test_export_download_is_denied_after_manifest_expiry(client, app_state
 
 
 @pytest.mark.asyncio
+async def test_export_route_snapshots_configured_download_validity(client, app_state):
+    repository, samples, snapshot, task = app_state
+    sample = approved_sample(str(task.task_id), snapshot=snapshot)
+    save_supported_reviews_for_sample(repository, sample)
+    samples.create_many([sample])
+    repository.update_system_settings({'export_download_validity_days': 14}, actor='admin')
+    exported = await client.post('/api/v1/datasets/export', json={'format': 'alpaca'})
+    assert exported.status_code == 200
+    export_id = exported.headers['x-dataset-export-id']
+    payload = json.loads(
+        repository._connection.execute(
+            'SELECT payload FROM dataset_exports WHERE export_id = ?', (export_id,)
+        ).fetchone()['payload']
+    )
+    created_at = datetime.fromisoformat(payload['created_at'])
+    expires_at = datetime.fromisoformat(payload['expires_at'])
+    assert expires_at - created_at == timedelta(days=14)
+
+    repository.update_system_settings({'export_download_validity_days': 30}, actor='admin')
+    replay = await client.post('/api/v1/datasets/export', json={'format': 'alpaca'})
+    assert replay.status_code == 200
+    assert replay.headers['x-dataset-export-id'] == export_id
+    replayed_payload = json.loads(
+        repository._connection.execute(
+            'SELECT payload FROM dataset_exports WHERE export_id = ?', (export_id,)
+        ).fetchone()['payload']
+    )
+    assert replayed_payload['expires_at'] == payload['expires_at']
+
+
+@pytest.mark.asyncio
 async def test_grpo_and_dpo_exports_use_serializer_validation(client, app_state):
     repository, samples, snapshot, task = app_state
     sample = approved_sample(str(task.task_id), with_grpo=True, with_dpo=True, snapshot=snapshot)

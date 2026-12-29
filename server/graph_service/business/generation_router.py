@@ -2918,6 +2918,7 @@ async def export_dataset(
         file_name=file_name,
         media_type=media_type,
         content=content,
+        export_download_validity_days=business_repository.export_download_validity_days,
     )
 
     def before_persist() -> None:
