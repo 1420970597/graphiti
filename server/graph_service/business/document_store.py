@@ -339,6 +339,18 @@ class DocumentStore:
         )
         self._connection.execute('DROP TABLE business_documents_legacy')
 
+    @property
+    def connection(self) -> sqlite3.Connection:
+        """Explicit shared connection boundary for co-located SQLite stores."""
+
+        return self._connection
+
+    @property
+    def lock(self) -> threading.RLock:
+        """Explicit shared lock boundary paired with :attr:`connection`."""
+
+        return self._lock
+
     def close(self) -> None:
         with self._lock:
             self._connection.close()

@@ -1,22 +1,17 @@
+"""HTTP-free source export policy storage and revoke logic.
+
+The HTTP routes live in :mod:`source_policy_router`; business services and
+export checks import this module without pulling in FastAPI or any router.
+"""
+
 from __future__ import annotations
 
 import json
 
-from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 
-from graph_service.business.auth import (
-    BusinessPrincipalDep,
-    get_business_principal,
-    require_corpus_scope,
-    require_graph_scope,
-    require_roles,
-)
-from graph_service.business.document_store import StoredDocument
-from graph_service.business.documents_router import DocumentStoreDep
 from graph_service.business.models import utc_now
 from graph_service.business.repository import BusinessRepository
-from graph_service.business.router import BusinessRepositoryDep
 
 SOURCE_EXPORT_POLICY_TABLE = 'source_export_policies'
 DEFAULT_EXPORT_POLICY_REASON = 'exports enabled by default'
@@ -66,19 +61,8 @@ def _table_exists(connection) -> bool:
 def ensure_source_policy_schema(repository: BusinessRepository) -> None:
     """Create the source export policy table without disturbing existing databases."""
 
-    connection = repository._connection
-    with repository._lock:
-        started_transaction = not connection.in_transaction
-        if started_transaction:
-            connection.execute('BEGIN IMMEDIATE')
-        try:
-            connection.execute(_CREATE_SOURCE_EXPORT_POLICY_TABLE)
-            if started_transaction:
-                connection.commit()
-        except BaseException:
-            if started_transaction and connection.in_transaction:
-                connection.rollback()
-            raise
+    with repository.write_transaction() as connection:
+        connection.execute(_CREATE_SOURCE_EXPORT_POLICY_TABLE)
 
 
 def get_source_export_policy(
@@ -86,8 +70,7 @@ def get_source_export_policy(
 ) -> SourceExportPolicy:
     """Read one source export policy. Missing records mean exports remain enabled."""
 
-    connection = repository._connection
-    with repository._lock:
+    with repository.locked_connection() as connection:
         if not _table_exists(connection):
             return SourceExportPolicy(
                 document_id=document_id,
@@ -125,8 +108,7 @@ def disabled_export_sources(repository: BusinessRepository, document_ids: set[st
     normalized_ids = {document_id for document_id in document_ids if document_id}
     if not normalized_ids:
         return set()
-    connection = repository._connection
-    with repository._lock:
+    with repository.locked_connection() as connection:
         if not _table_exists(connection):
             return set()
         placeholders = ', '.join('?' for _ in normalized_ids)
@@ -245,51 +227,43 @@ def set_source_export_policy(
     if not isinstance(actor, str) or not actor:
         raise ValueError('actor must be non-empty')
     now = utc_now().isoformat()
-    connection = repository._connection
-    with repository._lock:
-        connection.execute('BEGIN IMMEDIATE')
-        try:
-            connection.execute(_CREATE_SOURCE_EXPORT_POLICY_TABLE)
-            connection.execute(
-                f'INSERT INTO {SOURCE_EXPORT_POLICY_TABLE} '
-                '(document_id, export_enabled, reason, updated_by, updated_at) '
-                'VALUES (?, ?, ?, ?, ?) '
-                'ON CONFLICT(document_id) DO UPDATE SET '
-                'export_enabled = excluded.export_enabled, '
-                'reason = excluded.reason, '
-                'updated_by = excluded.updated_by, '
-                'updated_at = excluded.updated_at',
-                (document_id, int(export_enabled), normalized_reason, actor, now),
-            )
-            revoked_export_ids: list[str] = []
-            if not export_enabled:
-                revoked_export_ids = _revoke_exports_for_source(
-                    connection,
-                    repository,
-                    source_document_id=document_id,
-                    actor=actor,
-                    reason=normalized_reason,
-                    disabled_at=now,
-                )
-            repository.record_audit(
+    with repository.write_transaction() as connection:
+        connection.execute(_CREATE_SOURCE_EXPORT_POLICY_TABLE)
+        connection.execute(
+            f'INSERT INTO {SOURCE_EXPORT_POLICY_TABLE} '
+            '(document_id, export_enabled, reason, updated_by, updated_at) '
+            'VALUES (?, ?, ?, ?, ?) '
+            'ON CONFLICT(document_id) DO UPDATE SET '
+            'export_enabled = excluded.export_enabled, '
+            'reason = excluded.reason, '
+            'updated_by = excluded.updated_by, '
+            'updated_at = excluded.updated_at',
+            (document_id, int(export_enabled), normalized_reason, actor, now),
+        )
+        revoked_export_ids: list[str] = []
+        if not export_enabled:
+            revoked_export_ids = _revoke_exports_for_source(
+                connection,
+                repository,
+                source_document_id=document_id,
                 actor=actor,
-                action='source_export_policy_updated',
-                object_ref=document_id,
-                method='PUT',
-                status_code=200,
-                commit=False,
-                details={
-                    'document_id': document_id,
-                    'export_enabled': export_enabled,
-                    'reason': normalized_reason,
-                    'revoked_export_ids': revoked_export_ids,
-                },
+                reason=normalized_reason,
+                disabled_at=now,
             )
-            connection.commit()
-        except BaseException:
-            if connection.in_transaction:
-                connection.rollback()
-            raise
+        repository.record_audit(
+            actor=actor,
+            action='source_export_policy_updated',
+            object_ref=document_id,
+            method='PUT',
+            status_code=200,
+            commit=False,
+            details={
+                'document_id': document_id,
+                'export_enabled': export_enabled,
+                'reason': normalized_reason,
+                'revoked_export_ids': revoked_export_ids,
+            },
+        )
     return SourceExportPolicy(
         document_id=document_id,
         export_enabled=export_enabled,
@@ -297,55 +271,3 @@ def set_source_export_policy(
         updated_by=actor,
         updated_at=now,
     )
-
-
-router = APIRouter(
-    prefix='/api/v1', tags=['documents'], dependencies=[Depends(get_business_principal)]
-)
-
-
-def _require_document_scope(
-    document_id: str, document_store: DocumentStoreDep, principal: BusinessPrincipalDep
-) -> StoredDocument:
-    document = document_store.get(document_id)
-    if document is None:
-        raise HTTPException(status_code=404, detail='document not found')
-    require_corpus_scope(principal, document.corpus_id)
-    require_graph_scope(principal, document.group_id)
-    return document
-
-
-@router.get('/documents/{document_id}/export-policy', response_model=SourceExportPolicy)
-async def get_document_export_policy(
-    document_id: str,
-    document_store: DocumentStoreDep,
-    repository: BusinessRepositoryDep,
-    principal: BusinessPrincipalDep,
-) -> SourceExportPolicy:
-    _require_document_scope(document_id, document_store, principal)
-    return get_source_export_policy(repository, document_id)
-
-
-@router.put(
-    '/documents/{document_id}/export-policy',
-    response_model=SourceExportPolicy,
-    dependencies=[Depends(require_roles('data_admin', 'system_admin'))],
-)
-async def update_document_export_policy(
-    document_id: str,
-    request: SourceExportPolicyUpdate,
-    document_store: DocumentStoreDep,
-    repository: BusinessRepositoryDep,
-    principal: BusinessPrincipalDep,
-) -> SourceExportPolicy:
-    _require_document_scope(document_id, document_store, principal)
-    try:
-        return set_source_export_policy(
-            repository,
-            document_id,
-            export_enabled=request.export_enabled,
-            reason=request.reason,
-            actor=principal.subject,
-        )
-    except ValueError as error:
-        raise HTTPException(status_code=422, detail=str(error)) from error

@@ -16,8 +16,8 @@ from business_core.documents import EvidenceRef
 from fastapi import HTTPException
 from httpx import ASGITransport, AsyncClient
 
+import graph_service.business.api_dependencies as api_dependencies_module
 import graph_service.business.auth_router as auth_router_module
-import graph_service.business.router as business_router_module
 import graph_service.business_app as business_app_module
 from graph_service.business import worker as worker_module
 from graph_service.business.auth import (
@@ -1127,7 +1127,7 @@ async def signed_in_app(tmp_path, monkeypatch) -> AsyncIterator[SignedInGenerati
     # directly rather than through dependency injection.
     monkeypatch.setattr(auth_router_module, 'get_settings', lambda: settings)
     monkeypatch.setattr(business_app_module, 'get_settings', lambda: settings)
-    monkeypatch.setattr(business_router_module, 'get_settings', lambda: settings)
+    monkeypatch.setattr(api_dependencies_module, 'get_settings', lambda: settings)
     overrides = {
         get_business_user_store: lambda: users,
         get_business_repository: lambda: repository,

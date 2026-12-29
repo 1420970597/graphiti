@@ -1,12 +1,15 @@
 from __future__ import annotations
 
-from functools import lru_cache
 from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from fastapi.responses import JSONResponse
 
+from graph_service.business.api_dependencies import (
+    BusinessRepositoryDep,
+    get_business_repository as get_business_repository,
+)
 from graph_service.business.auth import (
     BusinessPrincipal,
     BusinessPrincipalDep,
@@ -14,6 +17,10 @@ from graph_service.business.auth import (
     get_business_principal,
     require_graph_scope,
     require_roles,
+)
+from graph_service.business.authorization import (
+    can_access_snapshot,
+    generation_template_visible_statuses,
 )
 from graph_service.business.health import (
     SQLITE_READINESS_TIMEOUT_SECONDS,
@@ -39,7 +46,6 @@ from graph_service.business.models import (
     TemplateStatus,
 )
 from graph_service.business.repository import (
-    BusinessRepository,
     GenerationTemplateConflictError,
     GenerationTemplateReviewSeparationError,
     GenerationTemplateSubmitterUnknownError,
@@ -52,42 +58,14 @@ from graph_service.business.repository import (
     TemplateTransitionError,
     TemplateVersionConflictError,
 )
-from graph_service.config import get_settings
 
 router = APIRouter(
     prefix='/api/v1', tags=['business'], dependencies=[Depends(get_business_principal)]
 )
-
-
-@lru_cache
-def get_business_repository() -> BusinessRepository:
-    settings = get_settings()
-    database_path = getattr(settings, 'business_database_path', 'business.db')
-    return BusinessRepository(
-        database_path,
-        scenario_review_separation=getattr(settings, 'business_scenario_review_separation', False),
-        export_download_validity_days=settings.business_export_download_validity_days,
-    )
-
-
-BusinessRepositoryDep = Annotated[BusinessRepository, Depends(get_business_repository)]
 SCENARIO_ACCESS_ROLES = ('data_admin', 'data_preparer', 'system_admin')
 SCENARIO_TEMPLATE_READ_ROLES = (*SCENARIO_ACCESS_ROLES, 'reviewer')
 GENERATION_TEMPLATE_WRITE_ROLES = ('data_admin', 'system_admin')
 GENERATION_TEMPLATE_READ_ROLES = (*SCENARIO_ACCESS_ROLES, 'reviewer', 'read_only')
-
-
-def _generation_template_visible_statuses(
-    principal: BusinessPrincipal,
-) -> set[TemplateStatus] | None:
-    if principal.can_access_all_scopes:
-        return None
-    allowed: set[TemplateStatus] = set()
-    if BusinessRole.DATA_PREPARER in principal.roles or BusinessRole.READ_ONLY in principal.roles:
-        allowed.add(TemplateStatus.PUBLISHED)
-    if BusinessRole.REVIEWER in principal.roles:
-        allowed.add(TemplateStatus.IN_REVIEW)
-    return allowed
 
 
 def _require_scenario_catalog_access(
@@ -103,9 +81,7 @@ def _resolve_instance_graph_scope(principal: BusinessPrincipal, graph_scope: str
 
 
 def _require_snapshot_access(principal: BusinessPrincipal, graph_scope: str | None) -> None:
-    if principal.can_access_all_scopes:
-        return
-    if graph_scope is None or graph_scope not in (principal.graph_scopes or set()):
+    if not can_access_snapshot(principal, graph_scope):
         raise HTTPException(status_code=404, detail='scenario snapshot not found')
 
 
@@ -419,7 +395,7 @@ async def list_generation_templates(
     offset: int = Query(default=0, ge=0),
 ) -> GenerationTemplateList:
     _require_scenario_catalog_access(principal, graph_scope)
-    allowed_statuses = _generation_template_visible_statuses(principal)
+    allowed_statuses = generation_template_visible_statuses(principal)
     items, total = repository.list_generation_templates_page(
         template_status,
         kind=template_kind,
@@ -447,7 +423,7 @@ async def get_generation_template(
     template = repository.get_generation_template(template_id, version)
     if template is None:
         raise HTTPException(status_code=404, detail='generation template not found')
-    allowed_statuses = _generation_template_visible_statuses(principal)
+    allowed_statuses = generation_template_visible_statuses(principal)
     if allowed_statuses is not None and template.status not in allowed_statuses:
         raise HTTPException(status_code=404, detail='generation template not found')
     _require_scenario_catalog_access(principal, graph_scope)
@@ -471,7 +447,7 @@ async def diff_generation_template_versions(
     after = repository.get_generation_template(template_id, to_version)
     if before is None or after is None:
         raise HTTPException(status_code=404, detail='generation template version not found')
-    allowed_statuses = _generation_template_visible_statuses(principal)
+    allowed_statuses = generation_template_visible_statuses(principal)
     if allowed_statuses is not None:
         can_compare_for_review = (
             BusinessRole.REVIEWER in principal.roles

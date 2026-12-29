@@ -349,7 +349,7 @@ def verify_return_for_regeneration(
     comparing its canonical bytes catches any single changed field.
     """
 
-    connection = business_repository._connection
+    connection = business_repository.connection
     store = SampleReturnStore(connection)
     record = store.find_by_id(return_id)
     if record is None or record.parent_sample_id != parent_sample_id:
@@ -532,7 +532,7 @@ def _verify_source_identity(
             or (allowed_corpus_ids is not None and document.corpus_id not in allowed_corpus_ids)
         ):
             raise SampleRegenerationError(SAMPLE_RETURN_REGENERATION_SOURCE_DETAIL)
-    if _disabled_source_document_ids(business_repository._connection, document_ids):
+    if _disabled_source_document_ids(business_repository.connection, document_ids):
         raise SampleRegenerationError(SAMPLE_RETURN_REGENERATION_SOURCE_DETAIL)
 
 

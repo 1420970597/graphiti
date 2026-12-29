@@ -4,6 +4,8 @@ import hashlib
 import json
 import sqlite3
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -1023,6 +1025,57 @@ class BusinessRepository:
                 self._connection.commit()
             except BaseException:
                 self._connection.rollback()
+                raise
+
+    @property
+    def connection(self) -> sqlite3.Connection:
+        """Explicit shared connection boundary for stores that serialize through ``lock``.
+
+        New callers should prefer :meth:`locked_connection` or
+        :meth:`write_transaction`; the explicit public boundary keeps existing
+        shared-database stores from reaching into private attributes.
+        """
+
+        return self._connection
+
+    @property
+    def lock(self) -> threading.RLock:
+        """Explicit shared lock boundary paired with :attr:`connection`."""
+
+        return self._lock
+
+    @contextmanager
+    def locked_connection(self) -> Iterator[sqlite3.Connection]:
+        """Yield the shared connection under the repository lock without starting a transaction.
+
+        Other modules use this public boundary for read-only or cross-table work
+        that must not access the repository's private connection or lock. Callers
+        must not begin, commit, or roll back a transaction they do not own.
+        """
+
+        with self._lock:
+            yield self._connection
+
+    @contextmanager
+    def write_transaction(self) -> Iterator[sqlite3.Connection]:
+        """Yield the shared connection in one owned immediate write transaction.
+
+        Nested use joins the outer transaction and leaves commit/rollback to its
+        owner, matching ``record_audit(commit=False)`` composition.
+        """
+
+        with self._lock:
+            connection = self._connection
+            started = not connection.in_transaction
+            try:
+                if started:
+                    connection.execute('BEGIN IMMEDIATE')
+                yield connection
+                if started:
+                    connection.commit()
+            except BaseException:
+                if started and connection.in_transaction:
+                    connection.rollback()
                 raise
 
     def close(self) -> None:

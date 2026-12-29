@@ -1,92 +1,54 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from enum import StrEnum
-from functools import lru_cache
 from typing import Annotated
 
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.concurrency import run_in_threadpool
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, Field
 
-from graph_service.business.identity import BusinessUserStore
-from graph_service.business.repository import BusinessRepository
-from graph_service.business.secret_provider import environment_secret_provider
+from graph_service.business import authorization
+from graph_service.business.authorization import (
+    JOB_EXECUTION_ROLES,
+    BusinessPrincipal,
+    BusinessRole,
+    ScopeAuthorizationError,
+    narrow_corpus_scope,
+)
+from graph_service.business.identity import BusinessUserStore, get_business_user_store
 from graph_service.config import get_settings
 
 _UNSAFE_HTTP_METHODS = frozenset({'POST', 'PUT', 'PATCH', 'DELETE'})
 
+__all__ = [
+    'JOB_EXECUTION_ROLES',
+    'BusinessPrincipal',
+    'BusinessPrincipalDep',
+    'BusinessRole',
+    'bearer_scheme',
+    'get_business_principal',
+    'get_business_user_store',
+    'narrow_corpus_scope',
+    'require_corpus_scope',
+    'require_graph_scope',
+    'require_roles',
+]
+
 bearer_scheme = HTTPBearer(auto_error=False)
 
 
-class BusinessRole(StrEnum):
-    DATA_ADMIN = 'data_admin'
-    DATA_PREPARER = 'data_preparer'
-    REVIEWER = 'reviewer'
-    READ_ONLY = 'read_only'
-    SYSTEM_ADMIN = 'system_admin'
-
-
-JOB_EXECUTION_ROLES = frozenset(
-    {BusinessRole.DATA_ADMIN, BusinessRole.DATA_PREPARER, BusinessRole.SYSTEM_ADMIN}
-)
-
-
-class BusinessPrincipal(BaseModel):
-    subject: str = Field(min_length=1)
-    roles: set[BusinessRole] = Field(min_length=1)
-    corpus_ids: set[str] | None = None
-    graph_scopes: set[str] | None = None
-    user_id: str | None = None
-
-    @property
-    def can_access_all_scopes(self) -> bool:
-        return bool(self.roles.intersection({BusinessRole.DATA_ADMIN, BusinessRole.SYSTEM_ADMIN}))
-
-
 def require_corpus_scope(principal: BusinessPrincipal, corpus_id: str) -> None:
-    if principal.can_access_all_scopes:
-        return
-    if not principal.corpus_ids or corpus_id not in principal.corpus_ids:
-        raise HTTPException(status_code=403, detail='corpus scope is not assigned')
+    try:
+        authorization.require_corpus_scope(principal, corpus_id)
+    except ScopeAuthorizationError as error:
+        raise HTTPException(status_code=error.status_code, detail=error.detail) from None
 
 
 def require_graph_scope(principal: BusinessPrincipal, graph_scope: str) -> None:
-    if principal.can_access_all_scopes:
-        return
-    if not principal.graph_scopes or graph_scope not in principal.graph_scopes:
-        raise HTTPException(status_code=403, detail='graph scope is not assigned')
-
-
-def narrow_corpus_scope(
-    principal: BusinessPrincipal, requested: set[str] | None
-) -> set[str] | None:
-    """Narrow queued corpus scope to current grants without ever broadening it.
-
-    ``requested`` and the return value use ``None`` for all scopes. A queued
-    all-scope request is limited to the current assignments after a demotion,
-    while a queued explicit selection stays explicit even for an all-scope
-    account.
-    """
-    if principal.can_access_all_scopes:
-        return requested
-    assigned = set(principal.corpus_ids or set())
-    if requested is None:
-        return assigned
-    return requested & assigned
-
-
-@lru_cache
-def get_business_user_store() -> BusinessUserStore:
-    settings = get_settings()
-    bootstrap_password = environment_secret_provider(settings).bootstrap_password()
-    return BusinessUserStore(
-        settings.business_database_path,
-        bootstrap_username=settings.business_auth_bootstrap_username,
-        bootstrap_password=bootstrap_password,
-        audit_repository=BusinessRepository(settings.business_database_path),
-    )
+    try:
+        authorization.require_graph_scope(principal, graph_scope)
+    except ScopeAuthorizationError as error:
+        raise HTTPException(status_code=error.status_code, detail=error.detail) from None
 
 
 def _cookie_value(request: Request, name: str) -> str | None:

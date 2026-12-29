@@ -12,6 +12,10 @@ from graphiti_core.errors import EdgeNotFoundError, NodeNotFoundError
 from graphiti_core.search.search_config import SearchResults, SearchScope
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from graph_service.business.api_dependencies import (
+    BusinessRepositoryDep,
+    DocumentStoreDep,
+)
 from graph_service.business.auth import (
     BusinessPrincipalDep,
     get_business_principal,
@@ -19,7 +23,6 @@ from graph_service.business.auth import (
     require_roles,
 )
 from graph_service.business.document_store import GraphExtractionProfileState
-from graph_service.business.documents_router import DocumentStoreDep
 from graph_service.business.graph_corrections import (
     CorrectionConflict,
     EndpointCorrection,
@@ -48,7 +51,6 @@ from graph_service.business.retrieval import (
     authorization_search_candidate_limits,
     business_query_vector,
 )
-from graph_service.business.router import BusinessRepositoryDep
 from graph_service.zep_graphiti import ZepGraphiti, ZepGraphitiDep
 
 router = APIRouter(prefix='/api/v1', tags=['graph'], dependencies=[Depends(get_business_principal)])

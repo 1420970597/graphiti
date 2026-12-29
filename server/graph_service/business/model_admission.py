@@ -213,8 +213,8 @@ class ModelCallAdmission:
             raise ValueError('receipt_seconds must not be shorter than actor_window_seconds')
         if max_lifetime_seconds < lease_seconds:
             raise ValueError('max_lifetime_seconds must not be shorter than lease_seconds')
-        self._connection = business_repository._connection
-        self._lock = business_repository._lock
+        self._connection = business_repository.connection
+        self._lock = business_repository.lock
         self.database_path = business_repository.database_path
         self.global_limit = global_limit
         self.actor_limit = actor_limit

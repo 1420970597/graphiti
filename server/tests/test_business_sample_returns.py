@@ -1196,7 +1196,7 @@ async def test_review_update_rechecks_return_inside_the_update_statement(client,
     try:
         guard = _HideCommittedReturnGuard(second_repository._connection)
         second_samples = DatasetSampleRepository(
-            SimpleNamespace(_connection=guard)  # type: ignore[arg-type]
+            SimpleNamespace(_connection=guard, connection=guard)  # type: ignore[arg-type]
         )
         current = stored_sample(second_repository, sample.sample_id)
         updated_at = second_repository._connection.execute(

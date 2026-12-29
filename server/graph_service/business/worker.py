@@ -18,10 +18,8 @@ from typing import Any
 from uuid import UUID
 
 import httpx
-from fastapi import HTTPException
 
 from graph_service.business import jobs as jobs_module
-from graph_service.business.auth import get_business_user_store
 from graph_service.business.credential_validation import raise_for_fatal_placeholder_settings
 from graph_service.business.document_integrity import (
     DocumentIntegrityError,
@@ -32,11 +30,6 @@ from graph_service.business.document_integrity import (
 from graph_service.business.document_store import (
     INGESTION_CANCELLED_ERROR,
     DocumentStore,
-)
-from graph_service.business.documents_router import (
-    IngestionWorkError,
-    get_document_store,
-    ingest_document_work,
 )
 from graph_service.business.evidence_packages import (
     attach_evidence_package,
@@ -81,7 +74,7 @@ from graph_service.business.health import (
     WorkerHeartbeatTracker,
     check_readiness,
 )
-from graph_service.business.identity import BusinessUserStore
+from graph_service.business.identity import BusinessUserStore, get_business_user_store
 from graph_service.business.ingestion_diagnostics import (
     INGEST_DOCUMENT_SCOPE_MISMATCH,
     INGEST_SOURCE_INTEGRITY_FAILED,
@@ -90,6 +83,7 @@ from graph_service.business.ingestion_diagnostics import (
     IngestionDiagnostic,
     make_ingestion_diagnostic,
 )
+from graph_service.business.ingestion_work import IngestionWorkError, ingest_document_work
 from graph_service.business.job_authorization import (
     JobAuthorization,
     JobAuthorizationError,
@@ -145,6 +139,7 @@ from graph_service.business.secret_provider import (
     redacting_logger,
     safe_error_type_name,
 )
+from graph_service.business.storage import get_document_store
 from graph_service.config import get_settings
 from graph_service.zep_graphiti import _create_graphiti_client, initialize_graphiti
 
@@ -346,8 +341,10 @@ def _retry_delay_seconds(
     headers: Any = None
     if isinstance(error, httpx.HTTPStatusError):
         headers = error.response.headers
-    elif isinstance(error, HTTPException):
-        headers = error.headers
+    elif isinstance(error, IngestionWorkError):
+        headers = error.retry_after_headers
+    else:
+        headers = getattr(error, 'headers', None)
     retry_after = _header_value(headers, 'Retry-After')
     if retry_after is None:
         return fallback
@@ -1033,7 +1030,7 @@ class BusinessJobWorker:
         if task.graph_scope != payload.get('graph_scope'):
             raise ValueError(SAMPLE_RETURN_REGENERATION_PROVENANCE_DETAIL)
         samples = DatasetSampleRepository(self.business_repository)
-        store = SampleReturnStore(self.business_repository._connection)
+        store = SampleReturnStore(self.business_repository.connection)
         existing_child_id = store.find_child(return_id)
         if existing_child_id is not None:
             existing = samples.get(existing_child_id)
@@ -1125,7 +1122,7 @@ class BusinessJobWorker:
                 raise ValueError(SAMPLE_RETURN_REGENERATION_PROVENANCE_DETAIL)
             require_regeneration_provider_binding(current.manifest, provider_config)
             plan_regeneration(current.parent, expected_model_id=provider_config.model_id)
-            bound = SampleReturnStore(self.business_repository._connection).find_child(return_id)
+            bound = SampleReturnStore(self.business_repository.connection).find_child(return_id)
             if bound is not None and bound != child.sample_id:
                 raise ValueError(SAMPLE_RETURN_REGENERATION_DIVERGENT_DETAIL)
 
@@ -1545,10 +1542,9 @@ def _is_retryable(
         return diagnostic.retryable
     if isinstance(error, ValueError):
         return False
-    if isinstance(error, HTTPException):
-        return error.status_code >= 500 or error.status_code == 429
-    if isinstance(error, httpx.HTTPStatusError):
-        return error.response.status_code >= 500 or error.response.status_code == 429
+    status_code = _error_status_code(error)
+    if status_code is not None:
+        return status_code >= 500 or status_code == 429
     if isinstance(error, httpx.HTTPError):
         return True
     return not isinstance(error, KeyError | TypeError)

@@ -7,12 +7,20 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from graph_service.business.api_dependencies import (
+    BusinessRepositoryDep,
+    DocumentStoreDep,
+)
 from graph_service.business.auth import (
     BusinessPrincipal,
     BusinessPrincipalDep,
     get_business_principal,
     require_graph_scope,
     require_roles,
+)
+from graph_service.business.authorization import (
+    can_access_snapshot,
+    generation_template_visible_statuses,
 )
 from graph_service.business.chain_rubrics import (
     DEFAULT_CHAIN_RUBRIC_CONFIG_VERSION,
@@ -42,14 +50,8 @@ from graph_service.business.decision_chains import (
     decision_chain_correction_dependencies_visible,
     get_decision_chain,
 )
-from graph_service.business.documents_router import DocumentStoreDep
 from graph_service.business.models import GenerationTemplateKind, TemplateStatus
 from graph_service.business.repository import BusinessRepository
-from graph_service.business.router import (
-    BusinessRepositoryDep,
-    _generation_template_visible_statuses,
-    _require_snapshot_access,
-)
 
 router = APIRouter(
     prefix='/api/v1', tags=['chain-rubrics'], dependencies=[Depends(get_business_principal)]
@@ -296,7 +298,8 @@ def _resolve_source_inputs(
         )
         if snapshot is None or snapshot.graph_scope is None:
             raise HTTPException(status_code=404, detail='scenario snapshot not found')
-        _require_snapshot_access(principal, snapshot.graph_scope)
+        if not can_access_snapshot(principal, snapshot.graph_scope):
+            raise HTTPException(status_code=404, detail='scenario snapshot not found')
         if snapshot.graph_scope != chain_graph_scope:
             raise HTTPException(
                 status_code=409,
@@ -319,7 +322,7 @@ def _resolve_source_inputs(
         template = repository.get_generation_template(reference.template_id, reference.version)
         if template is None:
             raise HTTPException(status_code=404, detail='generation template version not found')
-        allowed_statuses = _generation_template_visible_statuses(principal)
+        allowed_statuses = generation_template_visible_statuses(principal)
         if allowed_statuses is not None and template.status not in allowed_statuses:
             raise HTTPException(status_code=404, detail='generation template version not found')
         if template.template_kind is not expected_kind:

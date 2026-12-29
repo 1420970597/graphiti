@@ -98,7 +98,7 @@ def _validate_export_content(manifest: DatasetExportManifest, content: bytes) ->
 class DatasetExportRepository:
     def __init__(self, business_repository: BusinessRepository) -> None:
         self.business_repository = business_repository
-        self.connection = business_repository._connection
+        self.connection = business_repository.connection
 
     def _record_initial_audits(self, manifest: DatasetExportManifest) -> None:
         for action in _EXPORT_INITIAL_AUDIT_ACTIONS:
@@ -324,7 +324,7 @@ class DatasetExportRepository:
             )
         _validate_export_content(manifest, content)
         request_sha256 = _export_request_sha256(manifest)
-        with self.business_repository._lock:
+        with self.business_repository.lock:
             self.connection.execute('BEGIN IMMEDIATE')
             try:
                 if before_persist is not None:
@@ -400,7 +400,7 @@ class DatasetExportRepository:
                 raise
 
     def get(self, export_id: UUID | str) -> tuple[DatasetExportManifest, bytes] | None:
-        with self.business_repository._lock:
+        with self.business_repository.lock:
             row = self.connection.execute(
                 'SELECT payload, content FROM dataset_exports '
                 'WHERE export_id = ? AND archived_at IS NULL',
@@ -430,7 +430,7 @@ class DatasetExportRepository:
         limit: int | None = None,
         offset: int = 0,
     ) -> list[DatasetExportManifest]:
-        with self.business_repository._lock:
+        with self.business_repository.lock:
             self.purge_expired()
             return self.list_manifests(
                 can_access_all_scopes=can_access_all_scopes,
@@ -455,7 +455,7 @@ class DatasetExportRepository:
             raise ValueError('limit must be positive')
         if offset < 0:
             raise ValueError('offset must be non-negative')
-        with self.business_repository._lock:
+        with self.business_repository.lock:
             if not can_access_all_scopes and (not graph_scopes or not corpus_ids):
                 return []
             clauses: list[str] = []
@@ -506,7 +506,7 @@ class DatasetExportRepository:
         """Remove expired or revoked bytes while retaining manifests for export history."""
 
         current = now or utc_now()
-        with self.business_repository._lock:
+        with self.business_repository.lock:
             self.connection.execute('BEGIN IMMEDIATE')
             try:
                 rows = self.connection.execute(
@@ -542,7 +542,7 @@ class DatasetExportRepository:
     def revoke(
         self, export_id: UUID | str, *, actor: str, reason: str
     ) -> DatasetExportManifest | None:
-        with self.business_repository._lock:
+        with self.business_repository.lock:
             self.connection.execute('BEGIN IMMEDIATE')
             try:
                 row = self.connection.execute(

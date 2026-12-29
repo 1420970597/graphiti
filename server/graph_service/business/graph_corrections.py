@@ -341,8 +341,8 @@ def get_corrections(
         dict.fromkeys(_require_identifier(edge_uuid, 'edge_uuid') for edge_uuid in edge_uuids)
     )
     latest: dict[str, EndpointCorrection] = {}
-    with repository._lock:
-        connection = repository._connection
+    with repository.lock:
+        connection = repository.connection
         for start in range(0, len(unique_edge_uuids), _SQLITE_BATCH_SIZE):
             batch = unique_edge_uuids[start : start + _SQLITE_BATCH_SIZE]
             placeholders = ', '.join('?' for _ in batch)
@@ -431,8 +431,8 @@ def get_correction_history(
     """Return all immutable correction revisions for one edge, newest first."""
     graph_scope = _require_scope(graph_scope)
     edge_uuid = _require_identifier(edge_uuid, 'edge_uuid')
-    with repository._lock:
-        connection = repository._connection
+    with repository.lock:
+        connection = repository.connection
         rows = connection.execute(
             f'SELECT {_SELECT_COLUMNS} FROM {_TABLE} '
             'WHERE graph_scope = ? AND edge_uuid = ? ORDER BY revision DESC',
@@ -562,8 +562,8 @@ def save_correction(
         if target_edge == edge_uuid:
             raise ValueError('merge target edge must differ from the corrected edge')
 
-    connection = repository._connection
-    with repository._lock:
+    connection = repository.connection
+    with repository.lock:
         owns_transaction = not connection.in_transaction
         savepoint_name: str | None = None
         try:

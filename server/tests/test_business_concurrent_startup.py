@@ -53,12 +53,12 @@ _STARTUP_SCRIPT = textwrap.dedent(
         settings = get_settings()
         if role == 'api':
             from graph_service.business.auth import get_business_user_store
-            from graph_service.business.documents_router import get_document_store
+            from graph_service.business.storage import get_document_store
             from graph_service.business.exports import DatasetExportRepository
             from graph_service.business.router import get_business_repository
             from graph_service.business.source_policy import ensure_source_policy_schema
         elif role == 'worker':
-            from graph_service.business.documents_router import get_document_store
+            from graph_service.business.storage import get_document_store
             from graph_service.business.jobs import SQLiteJobQueue
             from graph_service.business.repository import BusinessRepository
             from graph_service.business.worker import BusinessJobWorker

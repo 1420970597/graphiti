@@ -1709,12 +1709,12 @@ def _insert_chain_rubric(
     actor: str,
     visibility: ChainRubricVisibilityContext | None = None,
 ) -> ChainRubric:
-    with repository._lock:
-        repository._connection.execute('BEGIN IMMEDIATE')
+    with repository.lock:
+        repository.connection.execute('BEGIN IMMEDIATE')
         try:
             _validate_rubric_persistence_chain(repository, rubric, visibility)
             try:
-                repository._connection.execute(
+                repository.connection.execute(
                     'INSERT INTO decision_chain_rubrics '
                     '(rubric_id, version, graph_scope, decision_chain_id, '
                     'decision_chain_version, corpus_scope, status, payload, created_at, '
@@ -1766,9 +1766,9 @@ def _insert_chain_rubric(
                     ),
                 },
             )
-            repository._connection.commit()
+            repository.connection.commit()
         except Exception:
-            repository._connection.rollback()
+            repository.connection.rollback()
             raise
     stored = get_chain_rubric(repository, rubric.rubric_id, rubric.version, allow_cross_scope=True)
     if stored is None:
@@ -1792,8 +1792,8 @@ def create_chain_rubric_version(
             'rubric_id cannot be changed when creating a chain rubric version'
         )
     request = _normalize_chain_rubric_create_request(request, allow_review_state=allow_review_state)
-    with repository._lock:
-        repository._connection.execute('BEGIN IMMEDIATE')
+    with repository.lock:
+        repository.connection.execute('BEGIN IMMEDIATE')
         try:
             current = _latest_chain_rubric_locked(repository, normalized_id)
             if current is None:
@@ -1826,7 +1826,7 @@ def create_chain_rubric_version(
                 updated_at=now,
             )
             _validate_rubric_persistence_chain(repository, rubric, visibility)
-            repository._connection.execute(
+            repository.connection.execute(
                 'INSERT INTO decision_chain_rubrics '
                 '(rubric_id, version, graph_scope, decision_chain_id, decision_chain_version, '
                 'corpus_scope, status, payload, created_at, updated_at) '
@@ -1871,9 +1871,9 @@ def create_chain_rubric_version(
                     ),
                 },
             )
-            repository._connection.commit()
+            repository.connection.commit()
         except Exception:
-            repository._connection.rollback()
+            repository.connection.rollback()
             raise
     stored = get_chain_rubric(repository, normalized_id, rubric.version, allow_cross_scope=True)
     if stored is None:
@@ -1912,28 +1912,28 @@ def get_chain_rubric(
         graph_scope=graph_scope, allow_cross_scope=allow_cross_scope
     )
     normalized_id = rubric_id if isinstance(rubric_id, UUID) else UUID(str(rubric_id))
-    with repository._lock:
+    with repository.lock:
         if resolved_scope is None:
             if version is None:
-                row = repository._connection.execute(
+                row = repository.connection.execute(
                     'SELECT * FROM decision_chain_rubrics WHERE rubric_id = ? '
                     'ORDER BY version DESC LIMIT 1',
                     (str(normalized_id),),
                 ).fetchone()
             else:
-                row = repository._connection.execute(
+                row = repository.connection.execute(
                     'SELECT * FROM decision_chain_rubrics WHERE rubric_id = ? AND version = ?',
                     (str(normalized_id), version),
                 ).fetchone()
         else:
             if version is None:
-                row = repository._connection.execute(
+                row = repository.connection.execute(
                     'SELECT * FROM decision_chain_rubrics WHERE rubric_id = ? '
                     'AND graph_scope = ? ORDER BY version DESC LIMIT 1',
                     (str(normalized_id), resolved_scope),
                 ).fetchone()
             else:
-                row = repository._connection.execute(
+                row = repository.connection.execute(
                     'SELECT * FROM decision_chain_rubrics WHERE rubric_id = ? '
                     'AND version = ? AND graph_scope = ?',
                     (str(normalized_id), version, resolved_scope),
@@ -1966,14 +1966,14 @@ def get_chain_rubric_versions(
         graph_scope=graph_scope, allow_cross_scope=allow_cross_scope
     )
     normalized_id = rubric_id if isinstance(rubric_id, UUID) else UUID(str(rubric_id))
-    with repository._lock:
+    with repository.lock:
         if resolved_scope is None:
-            rows = repository._connection.execute(
+            rows = repository.connection.execute(
                 'SELECT * FROM decision_chain_rubrics WHERE rubric_id = ? ORDER BY version',
                 (str(normalized_id),),
             ).fetchall()
         else:
-            rows = repository._connection.execute(
+            rows = repository.connection.execute(
                 'SELECT * FROM decision_chain_rubrics WHERE rubric_id = ? AND graph_scope = ? '
                 'ORDER BY version',
                 (str(normalized_id), resolved_scope),
@@ -2013,8 +2013,8 @@ def list_chain_rubrics(
         clauses.append('decision_chain_id = ?')
         params.append(str(normalized_chain_id))
     where = f'WHERE {" AND ".join(clauses)} ' if clauses else ''
-    with repository._lock:
-        rows = repository._connection.execute(
+    with repository.lock:
+        rows = repository.connection.execute(
             f'SELECT * FROM decision_chain_rubrics {where}ORDER BY rubric_id, version',
             tuple(params),
         ).fetchall()
@@ -2046,7 +2046,7 @@ def list_decision_chain_rubrics(
 def _latest_chain_rubric_locked(
     repository: BusinessRepository, rubric_id: UUID
 ) -> ChainRubric | None:
-    row = repository._connection.execute(
+    row = repository.connection.execute(
         'SELECT * FROM decision_chain_rubrics WHERE rubric_id = ? ORDER BY version DESC LIMIT 1',
         (str(rubric_id),),
     ).fetchone()

@@ -26,7 +26,6 @@ from graph_service.business.credential_validation import (
     provider_placeholder_setting_names,
     raise_for_fatal_placeholder_settings,
 )
-from graph_service.business.documents_router import get_document_store
 from graph_service.business.documents_router import router as documents_router
 from graph_service.business.exports import DatasetExportRepository
 from graph_service.business.generation_router import router as generation_router
@@ -68,7 +67,8 @@ from graph_service.business.source_deletion_router import (
 )
 from graph_service.business.source_deletion_router import router as source_deletion_router
 from graph_service.business.source_policy import ensure_source_policy_schema
-from graph_service.business.source_policy import router as source_policy_router
+from graph_service.business.source_policy_router import router as source_policy_router
+from graph_service.business.storage import get_document_store
 from graph_service.business.system_settings_router import router as system_settings_router
 from graph_service.config import get_settings
 from graph_service.zep_graphiti import initialize_graphiti

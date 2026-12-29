@@ -1733,7 +1733,7 @@ class OpenAICompatibleGenerator:
 class DatasetSampleRepository:
     def __init__(self, business_repository: BusinessRepository) -> None:
         self.business_repository = business_repository
-        self.connection = business_repository._connection
+        self.connection = business_repository.connection
 
     def _validate_packages_for_insert(
         self,

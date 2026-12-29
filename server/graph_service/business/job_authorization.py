@@ -13,11 +13,10 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
-from fastapi import HTTPException
-
-from graph_service.business.auth import (
+from graph_service.business.authorization import (
     JOB_EXECUTION_ROLES,
     BusinessPrincipal,
+    ScopeAuthorizationError,
     narrow_corpus_scope,
     require_graph_scope,
 )
@@ -142,7 +141,7 @@ def authorize_job(job: Job, user_store: BusinessUserStore | None) -> JobAuthoriz
 
     try:
         require_graph_scope(principal, graph_scope)
-    except HTTPException:
+    except ScopeAuthorizationError:
         raise JobAuthorizationError(JobAuthorizationFailureReason.GRAPH_SCOPE_REVOKED) from None
 
     requested = _strict_queued_corpus_scope(payload)

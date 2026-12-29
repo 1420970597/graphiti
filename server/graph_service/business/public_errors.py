@@ -20,7 +20,6 @@ import re
 
 import httpx
 from business_core.document_formats import EMPTY_DOCUMENT_ERROR, DocumentParseError
-from fastapi import HTTPException
 
 from graph_service.business.document_store import INGESTION_CANCELLED_ERROR
 from graph_service.business.generation import (
@@ -226,8 +225,9 @@ def public_job_error_message(error: Exception) -> str:
         )
     if isinstance(error, ValueError) and str(error) in _KNOWN_PUBLIC_JOB_MESSAGES:
         return str(error)
-    if isinstance(error, HTTPException):
-        return public_http_error_message(error.status_code)
+    status_code = getattr(error, 'status_code', None)
+    if isinstance(status_code, int) and not isinstance(status_code, bool):
+        return public_http_error_message(status_code)
     if isinstance(error, httpx.HTTPStatusError):
         return f'external provider returned HTTP {error.response.status_code}'
     return JOB_PUBLIC_FALLBACK_ERROR
