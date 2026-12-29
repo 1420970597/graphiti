@@ -9,7 +9,7 @@ from enum import StrEnum
 from typing import Any
 from uuid import UUID, uuid5
 
-from pydantic import ConfigDict, Field, model_validator
+from pydantic import ConfigDict, Field, field_validator, model_validator
 
 from graph_service.business.auth import BusinessPrincipal, require_graph_scope
 from graph_service.business.decision_chains import (
@@ -120,6 +120,11 @@ class CombinationPlanCreate(BusinessModel):
     chains: list[ChainSelection] = Field(min_length=1, max_length=10_000)
     scenarios: list[ScenarioSelection] = Field(min_length=1, max_length=10_000)
     budget: int | None = Field(default=None, ge=0)
+
+    @field_validator('graph_scope')
+    @classmethod
+    def validate_graph_scope(cls, value: str) -> str:
+        return _require_scope(value)
 
     @model_validator(mode='after')
     def validate_pair_bound(self) -> CombinationPlanCreate:
