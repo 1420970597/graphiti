@@ -201,7 +201,11 @@ database:
 
 ### Using Ollama for Local LLM
 
-To use Ollama with the MCP server, configure it as an OpenAI-compatible endpoint:
+To use Ollama with the MCP server, configure it as an OpenAI-compatible endpoint. The `api_url` must point to Ollama from wherever the MCP server process runs.
+
+#### MCP Server Running on the Host
+
+When the MCP server runs directly on the host (for example, with `uv run --no-sync main.py`), point it at Ollama on `localhost`:
 
 ```yaml
 llm:
@@ -223,7 +227,44 @@ embedder:
       api_key: "ollama"  # dummy key required
 ```
 
-Make sure Ollama is running locally with: `ollama serve`
+Make sure Ollama is running on the host with: `ollama serve`
+
+#### MCP Server Running in Docker
+
+When the MCP server runs in a Docker container (including the Docker Compose setups below), `localhost` refers to the container itself, not the host. `http://localhost:11434/v1` will not reach Ollama running on the host. Use `host.docker.internal` instead:
+
+```yaml
+llm:
+  provider: "openai"
+  model: "gpt-oss:120b"  # or your preferred Ollama model
+  providers:
+    openai:
+      api_url: "http://host.docker.internal:11434/v1"
+      api_key: "ollama"  # dummy key required
+  structured_output_mode: "json_object"  # use when json_schema is accepted but not enforced
+
+embedder:
+  provider: "openai"
+  model: "nomic-embed-text"
+  dimensions: 768
+  providers:
+    openai:
+      api_url: "http://host.docker.internal:11434/v1"
+      api_key: "ollama"  # dummy key required
+```
+
+To apply this to the checked-in Compose files, all three load `../.env` from `mcp_server/docker/` (that is, `mcp_server/.env`), and `OPENAI_API_URL` overrides the `${OPENAI_API_URL:https://api.openai.com/v1}` default in their configs. The combined `docker/docker-compose.yml` uses the config baked into the image (built from `mcp_server/config/config-docker-falkordb-combined.yaml` to `/app/mcp/config/config.yaml`), so set `OPENAI_API_URL=http://host.docker.internal:11434/v1` in `mcp_server/.env` and recreate the container (for example, `docker compose -f docker/docker-compose.yml up -d --force-recreate`). The separate `docker/docker-compose-neo4j.yml` and `docker/docker-compose-falkordb.yml` files also load `../.env` and mount `../config/config-docker-neo4j.yaml` or `../config/config-docker-falkordb.yaml` at `/app/mcp/config/config.yaml`; either set `OPENAI_API_URL` in `mcp_server/.env` and recreate the container, or edit the mounted config file and restart the container.
+
+Docker Desktop on macOS and Windows resolves `host.docker.internal` automatically. On Linux, add an `extra_hosts` mapping to the MCP service in the Compose file you use:
+
+```yaml
+services:
+  graphiti-falkordb:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+```
+
+For the separate-container Compose files (`docker-compose-neo4j.yml` and `docker-compose-falkordb.yml`), add the same `extra_hosts` mapping to the `graphiti-mcp` service. For a standalone `docker run` command, pass `--add-host=host.docker.internal:host-gateway`. Keep Ollama running on the host, and on Linux make sure it listens on an address reachable from Docker rather than only `127.0.0.1` (for example, start it with `OLLAMA_HOST=0.0.0.0:11434 ollama serve` and restrict access to port 11434 at your host firewall).
 
 > [!IMPORTANT]
 > Graphiti relies on structured (JSON) output for entity/edge extraction and deduplication, and reliability varies on
