@@ -18,9 +18,18 @@ from graph_service.business.export_limits import (
 from graph_service.business.models import utc_now
 from graph_service.business.repository import (
     DEFAULT_EXPORT_DOWNLOAD_VALIDITY_DAYS as DEFAULT_EXPORT_DOWNLOAD_VALIDITY_DAYS,
+)
+from graph_service.business.repository import (
     MAX_EXPORT_DOWNLOAD_VALIDITY_DAYS as MAX_EXPORT_DOWNLOAD_VALIDITY_DAYS,
+)
+from graph_service.business.repository import (
     BusinessRepository,
     validate_export_download_validity_days,
+)
+from graph_service.business.secret_provider import (
+    configured_secret_values,
+    redact_data,
+    redact_text,
 )
 
 EXPORT_RETENTION = timedelta(days=DEFAULT_EXPORT_DOWNLOAD_VALIDITY_DAYS)
@@ -596,30 +605,38 @@ def new_export_manifest(
     media_type: str,
     content: bytes,
     export_download_validity_days: int = DEFAULT_EXPORT_DOWNLOAD_VALIDITY_DAYS,
+    settings: Any = None,
 ) -> DatasetExportManifest:
     validity_days = validate_export_download_validity_days(export_download_validity_days)
     created_at = utc_now()
+    secrets = configured_secret_values(settings)
+    redacted_filters = redact_data(filters, secrets)
+    redacted_validation = redact_data(validation, secrets)
+    redacted_source_versions = redact_data(source_document_versions, secrets)
+    redacted_snapshot_hashes = redact_data(scenario_snapshot_hashes, secrets)
 
     manifest = DatasetExportManifest(
         export_id=UUID(int=0),
-        actor=actor,
+        actor=redact_text(actor, secrets),
         format=format,
         schema_version=schema_version,
         sample_count=len(sample_ids),
-        sample_ids=sample_ids,
-        filters=filters,
+        sample_ids=[redact_text(sample_id, secrets) for sample_id in sample_ids],
+        filters=redacted_filters,
         graph_scopes=sorted(graph_scopes),
         corpus_ids=sorted(corpus_ids),
         source_document_ids=sorted(source_document_ids),
-        source_document_versions=source_document_versions,
+        source_document_versions=redacted_source_versions,
         scenario_snapshot_versions=sorted(scenario_snapshot_versions),
-        scenario_snapshot_hashes=scenario_snapshot_hashes,
+        scenario_snapshot_hashes=redacted_snapshot_hashes,
         template_versions=sorted(template_versions),
-        code_version=code_version,
-        validation=validation,
+        code_version=(
+            redact_text(code_version, secrets) if isinstance(code_version, str) else code_version
+        ),
+        validation=redacted_validation,
         file_sha256=hashlib.sha256(content).hexdigest(),
-        file_name=file_name,
-        media_type=media_type,
+        file_name=redact_text(file_name, secrets),
+        media_type=redact_text(media_type, secrets),
         created_at=created_at,
         expires_at=created_at + timedelta(days=validity_days),
     )
