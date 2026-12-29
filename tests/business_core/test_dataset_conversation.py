@@ -8,14 +8,23 @@ from pydantic import ValidationError
 
 from business_core.datasets import (
     CONVERSATION_SCHEMA_VERSION,
+    MAX_MULTI_TURN_CONFIG_BYTES,
+    MAX_SIMULATED_TOOL_RESPONSE_BYTES,
+    MAX_TOOL_CALL_ARGUMENTS_BYTES,
+    MULTI_TURN_STEP_SCHEMA_VERSION,
+    ConversationToolDefinition,
     DatasetConversation,
     DatasetSample,
     DatasetStatus,
     DatasetValidationError,
     GenerationProvenance,
     GenerationStageProvenance,
+    MultiTurnStep,
+    MultiTurnTool,
     SftShareGptExporter,
+    conversation_metadata_validation_errors,
     training_content_projection,
+    validate_export_sample_limits,
     validate_sample,
 )
 from business_core.documents import EvidenceRef
@@ -526,6 +535,33 @@ def _final_assistant_turn(*, index: int) -> dict[str, Any]:
     }
 
 
+def _sync_conversation_metadata(values: dict[str, Any]) -> None:
+    conversation = values['conversation']
+    metadata = values['metadata']
+    tools = conversation.get('tools') or []
+    steps = conversation.get('steps') or []
+    if tools:
+        metadata['multi_turn_tool_schemas'] = [
+            ConversationToolDefinition.model_validate(item).model_dump(mode='json')
+            for item in tools
+        ]
+    else:
+        metadata.pop('multi_turn_tool_schemas', None)
+    if steps:
+        metadata['multi_turn_step_schema_version'] = MULTI_TURN_STEP_SCHEMA_VERSION
+        metadata['multi_turn_steps'] = [
+            MultiTurnStep.model_validate(item).model_dump(mode='json') for item in steps
+        ]
+    else:
+        metadata.pop('multi_turn_step_schema_version', None)
+        metadata.pop('multi_turn_steps', None)
+    for field_name in ('decision_chain_id', 'decision_chain_version', 'scenario_chain_pair_id'):
+        if conversation.get(field_name) is not None:
+            metadata[field_name] = conversation[field_name]
+        else:
+            metadata.pop(field_name, None)
+
+
 def _tool_conversation_values() -> dict[str, Any]:
     values = _sample_values()
     initial = values['conversation']['turns'][0]
@@ -536,6 +572,7 @@ def _tool_conversation_values() -> dict[str, Any]:
         _tool_result_turn(index=2),
         _final_assistant_turn(index=3),
     ]
+    _sync_conversation_metadata(values)
     return values
 
 
@@ -688,6 +725,7 @@ def test_configured_system_turn_and_decision_chain_steps_are_preserved() -> None
             'decision_chain_step_ids': ['step-1'],
         },
     )
+    _sync_conversation_metadata(values)
     sample = DatasetSample.model_validate(values)
     validate_sample(sample, require_approved=False)
     conversation = sample.conversation
@@ -784,3 +822,203 @@ def test_tool_schema_definition_rejects_unsupported_keywords() -> None:
     values['conversation']['tools'][0]['parameters_schema']['patternProperties'] = {}
     with pytest.raises(ValidationError, match='unsupported tool schema keyword'):
         DatasetSample.model_validate(values)
+
+
+def _configured_tool_values() -> dict[str, Any]:
+    values = _tool_conversation_values()
+    values['conversation']['steps'] = [
+        {
+            'step_id': 'lookup-step',
+            'kind': 'tool_call',
+            'purpose': '调用受控模拟工具。',
+            'tool_name': 'lookup',
+            'decision_chain_step_ids': ['chain-step-2'],
+        },
+        {
+            'step_id': 'final',
+            'kind': 'assistant',
+            'purpose': '给出最终回答。',
+        },
+    ]
+    values['conversation']['turns'][1]['step_id'] = 'lookup-step'
+    values['conversation']['turns'][1]['decision_chain_step_ids'] = ['chain-step-2']
+    values['conversation']['turns'][1]['tool_calls'][0]['step_id'] = 'lookup-step'
+    values['conversation']['turns'][1]['tool_calls'][0]['decision_chain_step_ids'] = [
+        'chain-step-2'
+    ]
+    values['conversation']['turns'][2]['step_id'] = 'lookup-step'
+    values['conversation']['turns'][2]['decision_chain_step_ids'] = ['chain-step-2']
+    values['conversation']['turns'][3]['step_id'] = 'final'
+    _sync_conversation_metadata(values)
+    return values
+
+
+@pytest.mark.parametrize(
+    ('mutate', 'message'),
+    [
+        (
+            lambda values: values['conversation']['turns'][1]['tool_calls'][0].__setitem__(
+                'step_id', 'other-step'
+            ),
+            'step_id',
+        ),
+        (
+            lambda values: values['conversation']['turns'][1]['tool_calls'][0].__setitem__(
+                'decision_chain_step_ids', ['other-chain-step']
+            ),
+            'decision_chain_step_ids',
+        ),
+        (
+            lambda values: (
+                values['conversation']['turns'][1].__setitem__(
+                    'decision_chain_step_ids', ['other-chain-step']
+                ),
+                values['conversation']['turns'][1]['tool_calls'][0].__setitem__(
+                    'decision_chain_step_ids', ['other-chain-step']
+                ),
+                values['conversation']['turns'][2].__setitem__(
+                    'decision_chain_step_ids', ['other-chain-step']
+                ),
+            ),
+            'match its step config',
+        ),
+        (
+            lambda values: values['conversation']['steps'][0].__setitem__(
+                'tool_arguments', {'query': '实体甲'}
+            ),
+            'arguments do not match',
+        ),
+        (
+            lambda values: values['conversation']['turns'][2].__setitem__('step_id', 'final'),
+            'tool turn step_id',
+        ),
+    ],
+)
+def test_tool_calls_bind_turn_step_arguments_and_result_chain(mutate: Any, message: str) -> None:
+    values = _configured_tool_values()
+    sample = DatasetSample.model_validate(values)
+    validate_sample(sample, require_approved=False)
+    mutate(values)
+    _sync_conversation_metadata(values)
+    with pytest.raises(ValidationError, match=message):
+        DatasetSample.model_validate(values)
+
+
+def test_configured_tool_name_must_match_step() -> None:
+    values = _configured_tool_values()
+    other_tool = deepcopy(_tool_definition())
+    other_tool['name'] = 'lookup-other'
+    values['conversation']['tools'].append(other_tool)
+    values['conversation']['steps'][0]['tool_name'] = 'lookup-other'
+    _sync_conversation_metadata(values)
+    with pytest.raises(ValidationError, match='tool_name does not match'):
+        DatasetSample.model_validate(values)
+
+
+def test_persisted_multi_turn_metadata_drift_is_rejected() -> None:
+    values = _configured_tool_values()
+    sample = DatasetSample.model_validate(values)
+    assert conversation_metadata_validation_errors(sample) == []
+    validate_export_sample_limits(sample)
+
+    missing_schema = _configured_tool_values()
+    missing_schema['metadata'].pop('multi_turn_step_schema_version')
+    with pytest.raises(ValidationError, match='multi_turn_step_schema_version'):
+        DatasetSample.model_validate(missing_schema)
+    sample_missing_schema = sample.model_copy(update={'metadata': missing_schema['metadata']})
+    assert 'multi_turn_step_schema_version' in '; '.join(
+        conversation_metadata_validation_errors(sample_missing_schema)
+    )
+
+    wrong_schema = _configured_tool_values()
+    wrong_schema['metadata']['multi_turn_step_schema_version'] = 'multi-turn-step.v999'
+    with pytest.raises(ValidationError, match='multi_turn_step_schema_version'):
+        DatasetSample.model_validate(wrong_schema)
+
+    step_drift = _configured_tool_values()
+    step_drift['metadata']['multi_turn_steps'][0]['purpose'] = 'drifted purpose'
+    with pytest.raises(ValidationError, match='multi_turn_steps metadata must match'):
+        DatasetSample.model_validate(step_drift)
+    assert 'multi_turn_steps metadata must match' in '; '.join(
+        conversation_metadata_validation_errors(
+            sample.model_copy(update={'metadata': step_drift['metadata']})
+        )
+    )
+
+    step_args_drift = _configured_tool_values()
+    step_args_drift['metadata']['multi_turn_steps'][0]['tool_arguments'] = {'query': 'drift'}
+    with pytest.raises(ValidationError, match='multi_turn_steps metadata must match'):
+        DatasetSample.model_validate(step_args_drift)
+
+    tool_drift = _configured_tool_values()
+    tool_drift['metadata']['multi_turn_tool_schemas'][0]['parameters_schema']['properties'][
+        'query'
+    ]['type'] = 'integer'
+    with pytest.raises(ValidationError, match='multi_turn_tool_schemas metadata must match'):
+        DatasetSample.model_validate(tool_drift)
+
+    missing_tool_metadata = _configured_tool_values()
+    missing_tool_metadata['metadata'].pop('multi_turn_tool_schemas')
+    with pytest.raises(ValidationError, match='multi_turn_tool_schemas metadata must match'):
+        DatasetSample.model_validate(missing_tool_metadata)
+
+    chain_drift = _configured_tool_values()
+    chain_drift['conversation']['decision_chain_id'] = 'chain-1'
+    chain_drift['conversation']['decision_chain_version'] = 2
+    chain_drift['conversation']['scenario_chain_pair_id'] = 'pair-1'
+    chain_drift['metadata'].update(
+        {'decision_chain_id': 'chain-other', 'decision_chain_version': 2}
+    )
+    with pytest.raises(ValidationError, match='decision_chain_id'):
+        DatasetSample.model_validate(chain_drift)
+
+    missing_chain_metadata = _configured_tool_values()
+    missing_chain_metadata['conversation']['decision_chain_id'] = 'chain-1'
+    missing_chain_metadata['conversation']['decision_chain_version'] = 2
+    with pytest.raises(ValidationError, match='decision_chain_id'):
+        DatasetSample.model_validate(missing_chain_metadata)
+
+
+def test_multi_turn_model_bounds_match_export_limits() -> None:
+    values = _configured_tool_values()
+    oversized_args = deepcopy(values)
+    oversized_args['conversation']['turns'][1]['tool_calls'][0]['arguments'] = {
+        'query': 'x' * (MAX_TOOL_CALL_ARGUMENTS_BYTES + 1)
+    }
+    with pytest.raises(ValidationError, match='tool call arguments exceed'):
+        DatasetSample.model_validate(oversized_args)
+
+    oversized_result = deepcopy(values)
+    oversized_result['conversation']['turns'][2]['content'] = (
+        '"' + 'x' * (MAX_SIMULATED_TOOL_RESPONSE_BYTES + 1) + '"'
+    )
+    with pytest.raises(ValidationError, match='simulated response size'):
+        DatasetSample.model_validate(oversized_result)
+
+    oversized_tool = _tool_definition()
+    oversized_tool['simulated_response'] = {
+        'matches': ['x' * (MAX_SIMULATED_TOOL_RESPONSE_BYTES + 1)],
+        'count': 1,
+    }
+    oversized_tool['response_source'] = {
+        'kind': 'controlled_simulation',
+        'source_ref': 'fixture:oversized',
+    }
+    with pytest.raises(ValidationError, match='simulated_response exceeds'):
+        MultiTurnTool.model_validate(oversized_tool)
+
+    oversized_config = deepcopy(values)
+    for index in range(6):
+        tool = _tool_definition()
+        tool['name'] = f'lookup-{index}'
+        tool['description'] = 'x' * 2_000
+        tool['parameters_schema']['description'] = 'x' * 50_000
+        oversized_config['conversation']['tools'].append(tool)
+    with pytest.raises(ValidationError, match='configuration size'):
+        DatasetSample.model_validate(oversized_config)
+    assert MAX_MULTI_TURN_CONFIG_BYTES == 256 * 1024
+
+    oversized_step = _configured_tool_values()
+    oversized_step['conversation']['steps'][1]['purpose'] = 'x' * 2_001
+    with pytest.raises(ValidationError):
+        DatasetSample.model_validate(oversized_step)

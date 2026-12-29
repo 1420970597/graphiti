@@ -6877,6 +6877,11 @@ def test_generation_request_identity_omits_default_policy_and_binds_configured_p
             'output_mode',
             'multi_turn_assistant_turns',
             'clarification_enabled',
+            'multi_turn_steps',
+            'multi_turn_tools',
+            'decision_chain_id',
+            'decision_chain_version',
+            'scenario_chain_pair_id',
         }
     }
 
@@ -7838,6 +7843,11 @@ async def test_generation_one_pass_keeps_historical_prompt_and_stage_metadata(ap
             'output_mode',
             'multi_turn_assistant_turns',
             'clarification_enabled',
+            'multi_turn_steps',
+            'multi_turn_tools',
+            'decision_chain_id',
+            'decision_chain_version',
+            'scenario_chain_pair_id',
         }
     }
 

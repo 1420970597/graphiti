@@ -12,9 +12,10 @@ from __future__ import annotations
 
 import json
 import math
-import re
 from collections.abc import Mapping
 from typing import Any
+
+import regex
 
 SUPPORTED_JSON_SCHEMA_TYPES = frozenset(
     {'object', 'array', 'string', 'integer', 'number', 'boolean', 'null'}
@@ -40,6 +41,9 @@ VALIDATION_KEYWORDS = frozenset(
 SUPPORTED_JSON_SCHEMA_KEYWORDS = ANNOTATION_KEYWORDS | VALIDATION_KEYWORDS
 MAX_TOOL_SCHEMA_BYTES = 64 * 1024
 MAX_TOOL_SCHEMA_DEPTH = 16
+MAX_TOOL_PATTERN_LENGTH = 512
+MAX_TOOL_PATTERN_INPUT_LENGTH = 4096
+TOOL_PATTERN_TIMEOUT_SECONDS = 0.01
 
 
 class ToolSchemaError(ValueError):
@@ -58,6 +62,14 @@ def _is_finite_json_value(value: Any) -> bool:
     return value is None or isinstance(value, str | int | bool)
 
 
+def _is_finite_json_number(value: Any) -> bool:
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return True
+    return isinstance(value, float) and math.isfinite(value)
+
+
 def _json_size(value: Any) -> int:
     try:
         return len(
@@ -65,7 +77,7 @@ def _json_size(value: Any) -> int:
                 'utf-8'
             )
         )
-    except (TypeError, ValueError, UnicodeEncodeError) as exc:
+    except (TypeError, ValueError, OverflowError, UnicodeEncodeError) as exc:
         raise ToolSchemaError('tool schema must encode as strict UTF-8 JSON') from exc
 
 
@@ -154,20 +166,21 @@ def _validate_schema_node(schema: Any, *, depth: int, location: str) -> None:
         if keyword not in schema:
             continue
         value = schema[keyword]
-        if (
-            isinstance(value, bool)
-            or not isinstance(value, int | float)
-            or not math.isfinite(value)
-        ):
+        if not _is_finite_json_number(value):
             raise ToolSchemaError(f'{location}: tool schema {keyword} must be a finite number')
 
     if 'pattern' in schema:
         pattern = schema['pattern']
         if not isinstance(pattern, str) or not pattern:
             raise ToolSchemaError(f'{location}: tool schema pattern must be a non-empty string')
+        if len(pattern) > MAX_TOOL_PATTERN_LENGTH:
+            raise ToolSchemaError(
+                f'{location}: tool schema pattern exceeds the allowed length of '
+                f'{MAX_TOOL_PATTERN_LENGTH} characters'
+            )
         try:
-            re.compile(pattern)
-        except re.error as exc:
+            regex.compile(pattern)
+        except regex.error as exc:
             raise ToolSchemaError(f'{location}: tool schema pattern is invalid') from exc
 
     if (
@@ -213,11 +226,13 @@ def _matches_type(value: Any, type_name: str) -> bool:
     if type_name == 'string':
         return isinstance(value, str)
     if type_name == 'integer':
-        return isinstance(value, int) and not isinstance(value, bool)
+        if isinstance(value, bool):
+            return False
+        if isinstance(value, int):
+            return True
+        return isinstance(value, float) and math.isfinite(value) and value.is_integer()
     if type_name == 'number':
-        return (
-            isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
-        )
+        return _is_finite_json_number(value)
     if type_name == 'boolean':
         return isinstance(value, bool)
     if type_name == 'null':
@@ -264,8 +279,24 @@ def _validate_value(
             raise ToolSchemaError(f'{path}: string is shorter than minLength')
         if 'maxLength' in schema and len(value) > schema['maxLength']:
             raise ToolSchemaError(f'{path}: string is longer than maxLength')
-        if 'pattern' in schema and re.search(schema['pattern'], value) is None:
-            raise ToolSchemaError(f'{path}: string does not match the declared pattern')
+        if 'pattern' in schema:
+            if len(value) > MAX_TOOL_PATTERN_INPUT_LENGTH:
+                raise ToolSchemaError(
+                    f'{path}: string exceeds the regex validation length bound of '
+                    f'{MAX_TOOL_PATTERN_INPUT_LENGTH} characters'
+                )
+            try:
+                matched = regex.search(
+                    schema['pattern'], value, timeout=TOOL_PATTERN_TIMEOUT_SECONDS
+                )
+            except TimeoutError as exc:
+                raise ToolSchemaError(
+                    f'{path}: tool schema pattern validation exceeded the time bound'
+                ) from exc
+            except regex.error as exc:
+                raise ToolSchemaError(f'{path}: tool schema pattern is invalid') from exc
+            if matched is None:
+                raise ToolSchemaError(f'{path}: string does not match the declared pattern')
     if isinstance(value, Mapping):
         properties = schema.get('properties', {})
         required = schema.get('required', [])
@@ -294,7 +325,7 @@ def _validate_value(
                 raise ToolSchemaError(f'{path}: array has more items than tuple schema allows')
             for index, item in enumerate(value):
                 _validate_value(item, items[index], path=f'{path}[{index}]')
-    if isinstance(value, int | float) and not isinstance(value, bool):
+    if _is_finite_json_number(value):
         if 'minimum' in schema and value < schema['minimum']:
             raise ToolSchemaError(f'{path}: number is below minimum')
         if 'maximum' in schema and value > schema['maximum']:
@@ -324,5 +355,5 @@ def canonical_json_text(value: Any, *, context: str = 'tool payload') -> str:
             separators=(',', ':'),
             allow_nan=False,
         )
-    except (TypeError, ValueError, UnicodeEncodeError) as exc:
+    except (TypeError, ValueError, OverflowError, UnicodeEncodeError) as exc:
         raise ToolSchemaError(f'{context} must encode as strict UTF-8 JSON') from exc

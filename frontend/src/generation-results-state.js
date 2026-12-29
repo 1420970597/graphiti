@@ -307,6 +307,11 @@ export function buildGenerationTaskRequest({
     || decisionChainVersion === ''
     ? null
     : Number(decisionChainVersion)
+  if (outputMode === 'single_turn' && (
+    trimmedChainId || trimmedPairId || normalizedChainVersion !== null
+  )) {
+    throw new Error('决策链路字段仅支持多轮模式。')
+  }
   if ((trimmedChainId && normalizedChainVersion === null)
     || (!trimmedChainId && normalizedChainVersion !== null)) {
     throw new Error('决策链路 ID 与版本必须同时填写。')

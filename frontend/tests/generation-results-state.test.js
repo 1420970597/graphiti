@@ -662,4 +662,12 @@ test('generation payload keeps single-turn default and adds explicit multi-turn 
     () => buildGenerationTaskRequest({ ...base, outputMode: 'multi_turn', decisionChainId: 'chain-1' }),
     /决策链路/,
   )
+  assert.throws(
+    () => buildGenerationTaskRequest({ ...base, outputMode: 'single_turn', decisionChainId: 'chain-1', decisionChainVersion: 1 }),
+    /仅支持多轮模式/,
+  )
+  assert.throws(
+    () => buildGenerationTaskRequest({ ...base, outputMode: 'single_turn', scenarioChainPairId: 'pair-1' }),
+    /仅支持多轮模式/,
+  )
 })

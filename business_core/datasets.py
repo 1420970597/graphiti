@@ -23,6 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator,
 
 from business_core.documents import EvidenceRef, SourceLocator
 from business_core.tool_schemas import (
+    MAX_TOOL_SCHEMA_BYTES,
     ToolSchemaError,
     canonical_json_text,
     validate_tool_payload,
@@ -1311,6 +1312,11 @@ MAX_CONVERSATION_TURNS = 64
 MAX_CONVERSATION_TOOLS = 32
 MAX_CONVERSATION_STEPS = 16
 MAX_CONVERSATION_TOOL_CALLS = 32
+MAX_TOOL_CALLS_PER_TURN = 16
+MAX_TOOL_CALL_ARGUMENTS_BYTES = 64 * 1024
+MAX_SIMULATED_TOOL_RESPONSE_BYTES = 64 * 1024
+MAX_MULTI_TURN_CONFIG_BYTES = 256 * 1024
+MAX_MULTI_TURN_STEP_SYSTEM_CONTENT_CHARS = 50_000
 
 
 class ConversationMode(StrEnum):
@@ -1415,8 +1421,17 @@ class MultiTurnTool(ConversationToolDefinition):
                 self.response_schema,
                 context=f'tool {self.name} simulated_response',
             )
+            encoded = canonical_json_text(
+                self.simulated_response,
+                context=f'tool {self.name} simulated_response',
+            ).encode('utf-8')
         except ToolSchemaError as error:
             raise ValueError(str(error)) from error
+        if len(encoded) > MAX_SIMULATED_TOOL_RESPONSE_BYTES:
+            raise ValueError(
+                f'tool simulated_response exceeds the allowed size of '
+                f'{MAX_SIMULATED_TOOL_RESPONSE_BYTES} bytes'
+            )
         return self
 
 
@@ -1454,9 +1469,14 @@ class ConversationToolCall(BaseModel):
     @classmethod
     def validate_arguments(cls, value: dict[str, Any]) -> dict[str, Any]:
         try:
-            canonical_json_text(value, context='tool call arguments')
+            encoded = canonical_json_text(value, context='tool call arguments').encode('utf-8')
         except ToolSchemaError as error:
             raise ValueError(str(error)) from error
+        if len(encoded) > MAX_TOOL_CALL_ARGUMENTS_BYTES:
+            raise ValueError(
+                f'tool call arguments exceed the allowed size of '
+                f'{MAX_TOOL_CALL_ARGUMENTS_BYTES} bytes'
+            )
         return value
 
 
@@ -1487,7 +1507,9 @@ class MultiTurnStep(BaseModel):
     )
     tool_name: str | None = Field(default=None, max_length=200)
     tool_arguments: dict[str, Any] | None = None
-    system_content: str | None = Field(default=None, max_length=50_000)
+    system_content: str | None = Field(
+        default=None, max_length=MAX_MULTI_TURN_STEP_SYSTEM_CONTENT_CHARS
+    )
     decision_chain_step_ids: list[str] = Field(default_factory=list, max_length=256)
 
     @field_validator('step_id', 'purpose', 'continue_condition', 'stop_condition')
@@ -1523,9 +1545,16 @@ class MultiTurnStep(BaseModel):
     def validate_tool_arguments(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
         if value is not None:
             try:
-                canonical_json_text(value, context='multi-turn step tool_arguments')
+                encoded = canonical_json_text(
+                    value, context='multi-turn step tool_arguments'
+                ).encode('utf-8')
             except ToolSchemaError as error:
                 raise ValueError(str(error)) from error
+            if len(encoded) > MAX_TOOL_CALL_ARGUMENTS_BYTES:
+                raise ValueError(
+                    f'multi-turn step tool_arguments exceed the allowed size of '
+                    f'{MAX_TOOL_CALL_ARGUMENTS_BYTES} bytes'
+                )
         return value
 
     @model_validator(mode='after')
@@ -1593,7 +1622,9 @@ class DatasetConversationTurn(BaseModel):
     answer_provenance: GenerationStageProvenance | None = None
     step_id: str | None = Field(default=None, max_length=200)
     decision_chain_step_ids: list[str] = Field(default_factory=list, max_length=256)
-    tool_calls: list[ConversationToolCall] = Field(default_factory=list, max_length=16)
+    tool_calls: list[ConversationToolCall] = Field(
+        default_factory=list, max_length=MAX_TOOL_CALLS_PER_TURN
+    )
     tool_call_id: str | None = Field(default=None, max_length=200)
     tool_name: str | None = Field(default=None, max_length=200)
     schema_version: str | None = Field(default=None, max_length=100)
@@ -1663,6 +1694,13 @@ class DatasetConversationTurn(BaseModel):
                     call_indices
                 ):
                     raise ValueError('assistant tool_calls must be ordered by unique call_index')
+                for call in self.tool_calls:
+                    if call.step_id != self.step_id:
+                        raise ValueError('assistant tool_calls step_id must match the turn step_id')
+                    if call.decision_chain_step_ids != self.decision_chain_step_ids:
+                        raise ValueError(
+                            'assistant tool_calls decision_chain_step_ids must match the turn'
+                        )
             elif not _is_nonblank(self.answer):
                 raise ValueError('assistant turn requires a nonblank answer')
             if self.question is not None or self.content is not None:
@@ -1687,6 +1725,11 @@ class DatasetConversationTurn(BaseModel):
         else:
             if not _is_nonblank(self.content):
                 raise ValueError('tool turn requires nonblank content')
+            if len(self.content.encode('utf-8')) > MAX_SIMULATED_TOOL_RESPONSE_BYTES:
+                raise ValueError(
+                    'tool turn content exceeds the allowed simulated response size of '
+                    f'{MAX_SIMULATED_TOOL_RESPONSE_BYTES} bytes'
+                )
             if self.question is not None or self.think is not None or self.answer is not None:
                 raise ValueError('tool turn must only provide content')
             if self.think_provenance is not None or self.answer_provenance is not None:
@@ -1771,6 +1814,24 @@ class DatasetConversation(BaseModel):
         step_ids = [step.step_id for step in self.steps]
         if len(set(step_ids)) != len(step_ids):
             raise ValueError('conversation step ids must be unique')
+        if self.tools or self.steps:
+            try:
+                config_size = len(
+                    canonical_json_text(
+                        {
+                            'tools': [tool.model_dump(mode='json') for tool in self.tools],
+                            'steps': [step.model_dump(mode='json') for step in self.steps],
+                        },
+                        context='conversation configuration',
+                    ).encode('utf-8')
+                )
+            except ToolSchemaError as error:
+                raise ValueError(str(error)) from error
+            if config_size > MAX_MULTI_TURN_CONFIG_BYTES:
+                raise ValueError(
+                    'conversation tools and steps exceed the allowed configuration size of '
+                    f'{MAX_MULTI_TURN_CONFIG_BYTES} bytes'
+                )
         step_index_by_id = {step.step_id: index for index, step in enumerate(self.steps)}
         if self.steps:
             system_steps = [step for step in self.steps if step.kind is MultiTurnStepKind.SYSTEM]
@@ -1884,6 +1945,44 @@ class DatasetConversation(BaseModel):
                     or result.call_index != call.call_index
                 ):
                     raise ValueError('tool turn must match its preceding assistant tool call')
+                if result.step_id != call.step_id or result.step_id != turn.step_id:
+                    raise ValueError(
+                        'tool turn step_id must match its preceding assistant tool call'
+                    )
+                if result.decision_chain_step_ids != call.decision_chain_step_ids:
+                    raise ValueError(
+                        'tool turn decision_chain_step_ids must match its preceding assistant '
+                        'tool call'
+                    )
+                if self.steps:
+                    configured_step = step_index_by_id.get(call.step_id or '')
+                    if configured_step is None:
+                        raise ValueError(
+                            'assistant tool call step_id must reference a configured step'
+                        )
+                    configured = self.steps[configured_step]
+                    if configured.kind is not MultiTurnStepKind.TOOL_CALL:
+                        raise ValueError('assistant tool call step must be a tool_call step')
+                    if configured.tool_name != call.tool_name:
+                        raise ValueError(
+                            'assistant tool call tool_name does not match its configured step'
+                        )
+                    if configured.tool_arguments is not None:
+                        try:
+                            configured_arguments = canonical_json_text(
+                                configured.tool_arguments,
+                                context=f'configured step {configured.step_id} tool_arguments',
+                            )
+                            call_arguments = canonical_json_text(
+                                call.arguments,
+                                context=f'tool call {call.tool_call_id} arguments',
+                            )
+                        except ToolSchemaError as error:
+                            raise ValueError(str(error)) from error
+                        if configured_arguments != call_arguments:
+                            raise ValueError(
+                                'assistant tool call arguments do not match its configured step'
+                            )
                 tool = tools_by_name.get(call.tool_name)
                 if tool is None:
                     raise ValueError(f'tool call references unknown tool {call.tool_name!r}')
@@ -1963,15 +2062,9 @@ class DatasetConversation(BaseModel):
                     raise ValueError(
                         f'conversation turn role does not match configured step {turn.step_id!r}'
                     )
-                if (
-                    step.decision_chain_step_ids
-                    and turn.decision_chain_step_ids
-                    and not set(turn.decision_chain_step_ids).issubset(
-                        set(step.decision_chain_step_ids)
-                    )
-                ):
+                if turn.decision_chain_step_ids != step.decision_chain_step_ids:
                     raise ValueError(
-                        'conversation turn decision chain steps must come from its step config'
+                        'conversation turn decision chain steps must match its step config'
                     )
             missing_steps = [step_id for step_id in step_ids if step_id not in used_steps]
             if missing_steps:
@@ -2001,6 +2094,66 @@ class DatasetConversation(BaseModel):
                         'assistant turn think must be omitted when include_think is disabled'
                     )
         return self
+
+
+def conversation_metadata_validation_errors(sample: Any) -> list[str]:
+    """Validate persisted multi-turn metadata against the normalized conversation."""
+
+    conversation = sample.conversation
+    if conversation is None:
+        return []
+    metadata = sample.metadata if isinstance(sample.metadata, Mapping) else {}
+    errors: list[str] = []
+    for field_name in ('decision_chain_id', 'decision_chain_version', 'scenario_chain_pair_id'):
+        metadata_value = metadata.get(field_name)
+        conversation_value = getattr(conversation, field_name)
+        if metadata_value != conversation_value:
+            errors.append(f'conversation {field_name} must match sample metadata')
+    if conversation.steps:
+        if metadata.get('multi_turn_step_schema_version') != MULTI_TURN_STEP_SCHEMA_VERSION:
+            errors.append('multi_turn_step_schema_version metadata is required and must match')
+        stored_steps = metadata.get('multi_turn_steps')
+        if not isinstance(stored_steps, list):
+            errors.append('multi_turn_steps metadata must match conversation steps')
+        else:
+            try:
+                normalized_steps = [
+                    MultiTurnStep.model_validate(item).model_dump(mode='json')
+                    for item in stored_steps
+                ]
+            except ValueError:
+                errors.append('multi_turn_steps metadata is invalid')
+            else:
+                if normalized_steps != [
+                    step.model_dump(mode='json') for step in conversation.steps
+                ]:
+                    errors.append('multi_turn_steps metadata must match conversation steps')
+    else:
+        if metadata.get('multi_turn_step_schema_version') is not None:
+            errors.append('multi_turn_step_schema_version metadata requires conversation steps')
+        if metadata.get('multi_turn_steps') not in (None, []):
+            errors.append('multi_turn_steps metadata requires conversation steps')
+    if conversation.tools:
+        stored_tools = metadata.get('multi_turn_tool_schemas')
+        if not isinstance(stored_tools, list):
+            errors.append('multi_turn_tool_schemas metadata must match conversation tools')
+        else:
+            try:
+                normalized_tools = [
+                    ConversationToolDefinition.model_validate(item).model_dump(mode='json')
+                    for item in stored_tools
+                ]
+            except ValueError:
+                errors.append('multi_turn_tool_schemas metadata is invalid')
+            else:
+                if normalized_tools != [
+                    tool.model_dump(mode='json') for tool in conversation.tools
+                ]:
+                    errors.append('multi_turn_tool_schemas metadata must match conversation tools')
+    else:
+        if metadata.get('multi_turn_tool_schemas') not in (None, []):
+            errors.append('multi_turn_tool_schemas metadata requires conversation tools')
+    return errors
 
 
 def _conversation_consistency_errors(sample: Any) -> list[str]:
@@ -2035,11 +2188,7 @@ def _conversation_consistency_errors(sample: Any) -> list[str]:
     metadata_mode = sample.metadata.get('output_mode')
     if metadata_mode is not None and metadata_mode != sample.output_mode.value:
         errors.append('sample metadata output_mode must match output_mode')
-    for field_name in ('decision_chain_id', 'decision_chain_version', 'scenario_chain_pair_id'):
-        metadata_value = sample.metadata.get(field_name)
-        conversation_value = getattr(conversation, field_name)
-        if metadata_value is not None and metadata_value != conversation_value:
-            errors.append(f'conversation {field_name} must match sample metadata')
+    errors.extend(conversation_metadata_validation_errors(sample))
 
     turns = conversation.turns
     user_turns = [turn for turn in turns if turn.role == ConversationTurnRole.USER]
@@ -2444,8 +2593,25 @@ def validate_export_sample_limits(sample: DatasetSample) -> None:
             except (TypeError, ValueError):
                 failures.append('conversation configuration must serialize to finite JSON')
             else:
-                if size > MAX_SAMPLE_METADATA_BYTES:
+                if size > MAX_MULTI_TURN_CONFIG_BYTES:
                     failures.append('conversation configuration exceeds the export byte bound')
+        for tool in sample.conversation.tools:
+            for schema_name in ('parameters_schema', 'response_schema'):
+                try:
+                    schema_size = _json_payload_size(getattr(tool, schema_name))
+                except (TypeError, ValueError):
+                    failures.append('conversation tool schema must serialize to finite JSON')
+                    break
+                if schema_size > MAX_TOOL_SCHEMA_BYTES:
+                    failures.append('conversation tool schema exceeds the export byte bound')
+                    break
+        for step in sample.conversation.steps:
+            if (
+                step.system_content is not None
+                and len(step.system_content) > MAX_MULTI_TURN_STEP_SYSTEM_CONTENT_CHARS
+            ):
+                failures.append('conversation step text exceeds the export text bound')
+                break
         total_calls = 0
         for turn in sample.conversation.turns:
             turn_text = [
@@ -2467,9 +2633,32 @@ def validate_export_sample_limits(sample: DatasetSample) -> None:
             ):
                 failures.append('conversation turn evidence exceeds the export byte bound')
                 break
+            if (
+                turn.role is ConversationTurnRole.TOOL
+                and turn.content is not None
+                and len(turn.content.encode('utf-8')) > MAX_SIMULATED_TOOL_RESPONSE_BYTES
+            ):
+                failures.append('conversation tool response exceeds the export byte bound')
+                break
             total_calls += len(turn.tool_calls)
-            if len(turn.tool_calls) > 16:
+            if len(turn.tool_calls) > MAX_TOOL_CALLS_PER_TURN:
                 failures.append('conversation tool calls exceed the per-turn count bound')
+                break
+            arguments_invalid = False
+            for call in turn.tool_calls:
+                try:
+                    arguments_text = canonical_json_text(
+                        call.arguments, context='tool call arguments'
+                    )
+                except ToolSchemaError:
+                    failures.append('conversation tool call arguments must serialize to JSON')
+                    arguments_invalid = True
+                    break
+                if len(arguments_text.encode('utf-8')) > MAX_TOOL_CALL_ARGUMENTS_BYTES:
+                    failures.append('conversation tool call arguments exceed the export byte bound')
+                    arguments_invalid = True
+                    break
+            if arguments_invalid:
                 break
         if total_calls > MAX_CONVERSATION_TOOL_CALLS:
             failures.append('conversation tool calls exceed the export count bound')

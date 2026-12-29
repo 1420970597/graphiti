@@ -499,11 +499,12 @@
       ],
       "tests": [
         "tests/business_core/test_dataset_conversation.py",
+        "tests/business_core/test_tool_schemas.py",
         "server/tests/test_business_multiturn_generation.py",
         "frontend/tests/generation-results-state.test.js",
         "frontend/tests/multi-turn-conversation.test.js"
       ],
-      "gaps": "已实现 conversation.multi-turn.v1 单/多轮样本契约、默认无用户追加输入的多轮 assistant 编排、同范围上下文重检索、场景快照/图谱范围一致性、逐回合 think/answer/evidence provenance、clarification_enabled 记录且不虚构 user 回合，以及 TODO 6.11 工具声明/schema 版本、参数与响应 JSON schema 校验、结构化 tool_calls/tool 结果回合与连续调用顺序/配对校验、工具响应来源（user_provided/controlled_simulation/approved_read_only）、回合/步骤/决策链步骤关联、逐回合证据与本地 LocalSimulatedToolExecutor（不访问网络或执行外部业务系统）；仍缺实际/合成澄清 user 回合及来源记录（TODO 6.12）、轮次级生成/校验/导出与多轮/工具导出 reader（TODO 6.13、8.13、8.14）。"
+      "gaps": "已实现 conversation.multi-turn.v1 单/多轮样本契约、默认无用户追加输入的多轮 assistant 编排、同范围上下文重检索、场景快照/图谱范围一致性、逐回合 think/answer/evidence provenance、clarification_enabled 记录且不虚构 user 回合，以及 TODO 6.11 工具声明/schema 版本、有界正则与整数语义的参数/响应 JSON schema 校验、结构化 tool_calls/tool 结果回合与连续调用顺序/配对/步骤/决策链/固定参数绑定校验、工具响应来源（user_provided/controlled_simulation/approved_read_only）、完整归一化步骤与工具 schema 元数据一致性/导出边界对齐、本地 LocalSimulatedToolExecutor（不访问网络或执行外部业务系统）；仍缺实际/合成澄清 user 回合及来源记录（TODO 6.12）、轮次级生成/校验/导出与多轮/工具导出 reader（TODO 6.13、8.13、8.14）。"
     },
     {
       "id": "FR-18",

@@ -6,8 +6,13 @@ from typing import Any, cast
 import pytest
 from business_core.datasets import (
     CONVERSATION_SCHEMA_VERSION,
+    MAX_MULTI_TURN_CONFIG_BYTES,
+    MAX_SIMULATED_TOOL_RESPONSE_BYTES,
+    MAX_TOOL_CALL_ARGUMENTS_BYTES,
     MULTI_TURN_SAMPLE_SCHEMA_VERSION,
     ConversationMode,
+    DatasetValidationError,
+    validate_export_sample_limits,
     validate_sample,
 )
 from pydantic import ValidationError
@@ -202,6 +207,7 @@ async def test_multi_turn_generates_ordered_assistant_turns_with_context_and_sam
     assert '最终 assistant 回答' in prompts[4]
 
     validate_sample(sample, require_approved=False)
+    validate_export_sample_limits(sample)
     assert _stage_source_validation_errors(sample) == []
     assert repository.get_task(task.task_id).status is TaskStatus.REVIEW
 
@@ -924,3 +930,226 @@ def test_configured_multi_turn_request_validation_and_request_identity(stage_sta
     }
     with pytest.raises(ValidationError, match='external_system'):
         GenerationRequest.model_validate({**base, 'multi_turn_tools': [external_source]})
+
+
+@pytest.mark.asyncio
+async def test_assistant_after_tool_result_reretrieves_and_carries_system_content(stage_state):
+    repository, samples, snapshot, task = stage_state
+    graphiti = RecordingGraphiti()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    outputs = iter(['["实体甲与实体乙有什么关系？"]', '最终回答。'])
+    prompts: list[str] = []
+
+    async def llm_call(prompt: str) -> str:
+        prompts.append(prompt)
+        return next(outputs)
+
+    service = _service(repository, samples, graphiti, document_store, llm_call)
+    steps = [
+        {
+            'step_id': 'system-boundary',
+            'kind': 'system',
+            'purpose': '声明训练数据边界。',
+            'system_content': '仅依据给定证据与场景信息回答。',
+        },
+        {
+            'step_id': 'lookup-step',
+            'kind': 'tool_call',
+            'purpose': '调用受控模拟工具。',
+            'tool_name': 'lookup',
+            'tool_arguments': {'query': '实体甲'},
+            'available_context': ['question', 'evidence'],
+        },
+        {
+            'step_id': 'final',
+            'kind': 'assistant',
+            'purpose': '给出最终回答。',
+            'available_context': ['question', 'evidence'],
+        },
+    ]
+    payload = _request_payload(
+        snapshot,
+        include_think=False,
+        multi_turn_assistant_turns=1,
+        multi_turn_tools=[_lookup_tool()],
+        multi_turn_steps=steps,
+        decision_chain_id='chain-1',
+        decision_chain_version=1,
+        scenario_chain_pair_id='pair-1',
+    )
+    payload.pop('think_template', None)
+    payload.pop('think_template_version', None)
+    request = GenerationRequest.model_validate(payload)
+
+    result = await service.generate(str(task.task_id), request)
+    sample = samples.get(result.sample_ids[0])
+    assert sample is not None
+    assert sample.conversation is not None
+    # Goal retrieval, answer retrieval, and assistant re-retrieval after the tool result.
+    assert len(graphiti.queries) == 3
+    assert graphiti.queries[-1].startswith('实体甲与实体乙有什么关系？\nlookup ')
+    assert '{"count":1,"matches":["实体甲"]}' in graphiti.queries[-1]
+    assert len(prompts) == 2
+    # The final step excludes history context but still receives configured system content.
+    assert '系统配置（必须遵守）' in prompts[1]
+    assert '仅依据给定证据与场景信息回答。' in prompts[1]
+    validate_sample(sample, require_approved=False)
+    validate_export_sample_limits(sample)
+    assert _stage_source_validation_errors(sample) == []
+
+
+@pytest.mark.asyncio
+async def test_export_validation_rejects_multi_turn_metadata_drift(stage_state):
+    repository, samples, snapshot, task = stage_state
+    graphiti = RecordingGraphiti()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    outputs = iter(['["实体甲与实体乙有什么关系？"]', '最终回答。'])
+
+    async def llm_call(prompt: str) -> str:
+        return next(outputs)
+
+    service = _service(repository, samples, graphiti, document_store, llm_call)
+    steps = [
+        {
+            'step_id': 'lookup-step',
+            'kind': 'tool_call',
+            'purpose': '调用受控模拟工具。',
+            'tool_name': 'lookup',
+            'tool_arguments': {'query': '实体甲'},
+        },
+        {'step_id': 'final', 'kind': 'assistant', 'purpose': '给出最终回答。'},
+    ]
+    payload = _request_payload(
+        snapshot,
+        include_think=False,
+        multi_turn_assistant_turns=1,
+        multi_turn_tools=[_lookup_tool()],
+        multi_turn_steps=steps,
+        decision_chain_id='chain-1',
+        decision_chain_version=1,
+        scenario_chain_pair_id='pair-1',
+    )
+    payload.pop('think_template', None)
+    payload.pop('think_template_version', None)
+    result = await service.generate(str(task.task_id), GenerationRequest.model_validate(payload))
+    sample = samples.get(result.sample_ids[0])
+    assert sample is not None
+
+    def drifted(**updates: Any) -> Any:
+        metadata = {**sample.metadata, **updates}
+        return sample.model_copy(update={'metadata': metadata})
+
+    missing_version = drifted()
+    missing_version.metadata.pop('multi_turn_step_schema_version')
+    assert any(
+        'multi_turn_step_schema_version' in error
+        for error in _stage_source_validation_errors(missing_version)
+    )
+    with pytest.raises(DatasetValidationError, match='multi_turn_step_schema_version'):
+        validate_sample(missing_version, require_approved=False)
+
+    step_drift = list(sample.metadata['multi_turn_steps'])
+    step_drift[0] = {**step_drift[0], 'purpose': 'drifted'}
+    assert any(
+        'multi_turn_steps metadata must match' in error
+        for error in _stage_source_validation_errors(drifted(multi_turn_steps=step_drift))
+    )
+    with pytest.raises(DatasetValidationError, match='multi_turn_steps metadata'):
+        validate_sample(drifted(multi_turn_steps=step_drift), require_approved=False)
+
+    tool_drift = [dict(tool) for tool in sample.metadata['multi_turn_tool_schemas']]
+    tool_drift[0] = {
+        **tool_drift[0],
+        'parameters_schema': {
+            **tool_drift[0]['parameters_schema'],
+            'description': 'drifted schema',
+        },
+    }
+    assert any(
+        'multi_turn_tool_schemas metadata must match' in error
+        for error in _stage_source_validation_errors(drifted(multi_turn_tool_schemas=tool_drift))
+    )
+    with pytest.raises(DatasetValidationError, match='multi_turn_tool_schemas metadata'):
+        validate_sample(drifted(multi_turn_tool_schemas=tool_drift), require_approved=False)
+
+    chain_drift = drifted(decision_chain_id='chain-other')
+    assert any(
+        'decision_chain_id' in error for error in _stage_source_validation_errors(chain_drift)
+    )
+    with pytest.raises(DatasetValidationError, match='decision_chain_id'):
+        validate_sample(chain_drift, require_approved=False)
+
+
+def test_single_turn_request_rejects_decision_chain_fields_and_bounds_config(stage_state):
+    _, _, snapshot, _ = stage_state
+    single_payload = generation_request(snapshot).model_dump(mode='json')
+    for update in (
+        {'decision_chain_id': 'chain-1', 'decision_chain_version': 1},
+        {'decision_chain_id': 'chain-1'},
+        {'scenario_chain_pair_id': 'pair-1'},
+    ):
+        with pytest.raises(ValidationError, match='decision_chain|scenario_chain_pair_id'):
+            GenerationRequest.model_validate({**single_payload, **update})
+
+    base = _request_payload(snapshot)
+    steps = [
+        {
+            'step_id': 'lookup-step',
+            'kind': 'tool_call',
+            'purpose': 'lookup',
+            'tool_name': 'lookup',
+        },
+        {'step_id': 'final', 'kind': 'assistant', 'purpose': 'final'},
+    ]
+    oversized_response = _lookup_tool()
+    oversized_response['simulated_response'] = {
+        'matches': ['x' * (MAX_SIMULATED_TOOL_RESPONSE_BYTES + 1)],
+        'count': 1,
+    }
+    with pytest.raises(ValidationError, match='simulated_response exceeds'):
+        GenerationRequest.model_validate(
+            {
+                **base,
+                'multi_turn_assistant_turns': 1,
+                'multi_turn_tools': [oversized_response],
+                'multi_turn_steps': steps,
+            }
+        )
+    oversized_arguments = [
+        {
+            'step_id': 'lookup-step',
+            'kind': 'tool_call',
+            'purpose': 'lookup',
+            'tool_name': 'lookup',
+            'tool_arguments': {'query': 'x' * (MAX_TOOL_CALL_ARGUMENTS_BYTES + 1)},
+        },
+        {'step_id': 'final', 'kind': 'assistant', 'purpose': 'final'},
+    ]
+    with pytest.raises(ValidationError, match='tool_arguments exceed'):
+        GenerationRequest.model_validate(
+            {
+                **base,
+                'multi_turn_assistant_turns': 1,
+                'multi_turn_tools': [_lookup_tool()],
+                'multi_turn_steps': oversized_arguments,
+            }
+        )
+
+    tools = []
+    for index in range(6):
+        tool = _lookup_tool()
+        tool['name'] = f'lookup-{index}'
+        tool['parameters_schema']['description'] = 'x' * 45_000
+        tools.append(tool)
+    with pytest.raises(ValidationError, match='configuration size'):
+        GenerationRequest.model_validate(
+            {
+                **base,
+                'multi_turn_assistant_turns': 1,
+                'multi_turn_tools': tools,
+                'multi_turn_steps': steps,
+            }
+        )
+    assert MAX_MULTI_TURN_CONFIG_BYTES == 256 * 1024

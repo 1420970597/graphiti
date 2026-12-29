@@ -11,7 +11,6 @@ from uuid import UUID
 
 from business_core.datasets import (
     LLAMAFACTORY_TRAINER_PROJECTION_SCHEMA_VERSION,
-    MULTI_TURN_STEP_SCHEMA_VERSION,
     ConversationTurnRole,
     DatasetBudgetExceeded,
     DatasetSample,
@@ -23,6 +22,7 @@ from business_core.datasets import (
     LlamaFactorySftExporter,
     SftAlpacaExporter,
     SftShareGptExporter,
+    conversation_metadata_validation_errors,
     duplicate_training_content_groups,
     duplicate_training_content_message,
     iter_jsonl_export_records,
@@ -796,27 +796,8 @@ def _conversation_turn_validation_errors(sample: DatasetSample) -> list[str]:
         expected_think_prompt = (
             f'{think_version}.{hashlib.sha256(think_snapshot.encode()).hexdigest()}'
         )
-    if conversation.steps:
-        step_by_id = {step.step_id: step for step in conversation.steps}
-        stored_steps = metadata.get('multi_turn_steps')
-        if stored_steps is not None:
-            if not isinstance(stored_steps, list):
-                errors.append('multi_turn_steps metadata must be an ordered list')
-            else:
-                stored_ids = [
-                    item.get('step_id') if isinstance(item, Mapping) else None
-                    for item in stored_steps
-                ]
-                if stored_ids != [step.step_id for step in conversation.steps]:
-                    errors.append(
-                        'multi_turn_steps metadata must match conversation steps in order'
-                    )
-        if 'multi_turn_step_schema_version' in metadata and (
-            metadata.get('multi_turn_step_schema_version') != MULTI_TURN_STEP_SCHEMA_VERSION
-        ):
-            errors.append('multi_turn_step_schema_version metadata is unsupported')
-    else:
-        step_by_id = {}
+    errors.extend(conversation_metadata_validation_errors(sample))
+    step_by_id = {step.step_id: step for step in conversation.steps} if conversation.steps else {}
     for turn in conversation.turns:
         if turn.role is ConversationTurnRole.ASSISTANT:
             answer_provenance = turn.answer_provenance

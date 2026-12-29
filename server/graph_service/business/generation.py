@@ -21,6 +21,7 @@ from business_core.datasets import (
     MAX_CONVERSATION_STEPS,
     MAX_CONVERSATION_TOOLS,
     MAX_CONVERSATION_TURNS,
+    MAX_MULTI_TURN_CONFIG_BYTES,
     MAX_STORED_SAMPLE_PAYLOAD_BYTES,
     MULTI_TURN_SAMPLE_SCHEMA_VERSION,
     MULTI_TURN_STEP_SCHEMA_VERSION,
@@ -441,19 +442,28 @@ class GenerationRequest(BaseModel):
 
     @model_validator(mode='after')
     def validate_multi_turn_plan(self) -> GenerationRequest:
+        if self.output_mode == 'single_turn':
+            if self.multi_turn_steps or self.multi_turn_tools:
+                raise ValueError(
+                    'multi_turn_steps and multi_turn_tools require output_mode multi_turn'
+                )
+            if (
+                self.decision_chain_id is not None
+                or self.decision_chain_version is not None
+                or self.scenario_chain_pair_id is not None
+            ):
+                raise ValueError(
+                    'decision_chain_id, decision_chain_version, and scenario_chain_pair_id '
+                    'require output_mode multi_turn'
+                )
+            return self
+
         if (self.decision_chain_id is None) != (self.decision_chain_version is None):
             raise ValueError('decision_chain_id and decision_chain_version must be paired')
         if self.decision_chain_id is not None and not self.decision_chain_id.strip():
             raise ValueError('decision_chain_id must not be blank')
         if self.scenario_chain_pair_id is not None and not self.scenario_chain_pair_id.strip():
             raise ValueError('scenario_chain_pair_id must not be blank')
-
-        if self.output_mode == 'single_turn':
-            if self.multi_turn_steps or self.multi_turn_tools:
-                raise ValueError(
-                    'multi_turn_steps and multi_turn_tools require output_mode multi_turn'
-                )
-            return self
 
         tool_names = [tool.name for tool in self.multi_turn_tools]
         if len(set(tool_names)) != len(tool_names):
@@ -463,6 +473,35 @@ class GenerationRequest(BaseModel):
             if self.multi_turn_tools:
                 raise ValueError('multi_turn_tools require configured multi_turn_steps')
             return self
+        try:
+            config_size = len(
+                canonical_json_text(
+                    {
+                        'tools': [
+                            tool.model_dump(
+                                mode='json',
+                                include={
+                                    'name',
+                                    'schema_version',
+                                    'description',
+                                    'parameters_schema',
+                                    'response_schema',
+                                },
+                            )
+                            for tool in self.multi_turn_tools
+                        ],
+                        'steps': [step.model_dump(mode='json') for step in self.multi_turn_steps],
+                    },
+                    context='multi-turn request configuration',
+                ).encode('utf-8')
+            )
+        except ToolSchemaError as error:
+            raise ValueError(str(error)) from error
+        if config_size > MAX_MULTI_TURN_CONFIG_BYTES:
+            raise ValueError(
+                'multi_turn_steps and multi_turn_tools exceed the allowed configuration size of '
+                f'{MAX_MULTI_TURN_CONFIG_BYTES} bytes'
+            )
 
         step_ids = [step.step_id for step in self.multi_turn_steps]
         if len(set(step_ids)) != len(step_ids):
@@ -3503,7 +3542,6 @@ class GenerationService:
             graph_scope=scope,
             scenario_snapshot_id=scenario_snapshot_id,
         )
-        assistant_turns_seen = 0
         call_count = 0
         step_start = 0
         if steps and steps[0].kind is MultiTurnStepKind.SYSTEM:
@@ -3541,8 +3579,7 @@ class GenerationService:
             evidence_context = _evidence_context(cumulative_graph_evidence)
             if step.kind is MultiTurnStepKind.ASSISTANT:
                 if (
-                    assistant_turns_seen > 0
-                    and latest_context is not None
+                    latest_context is not None
                     and AvailableContext.EVIDENCE in step.available_context
                 ):
                     retrieval_query = f'{question}\n{latest_context}'
@@ -3606,7 +3643,6 @@ class GenerationService:
                         decision_chain_step_ids=list(step.decision_chain_step_ids),
                     )
                 )
-                assistant_turns_seen += 1
                 latest_context = answer
                 continue
 
@@ -3718,7 +3754,11 @@ class GenerationService:
                     )
                 )
                 call_count += 1
-                latest_context = execution.content
+                latest_context = (
+                    f'{tool.name} '
+                    f'{canonical_json_text(arguments, context="tool arguments")}\n'
+                    f'{execution.content}'
+                )
                 continue
 
             raise ValueError(f'unsupported configured step kind {step.kind.value!r}')
@@ -4744,7 +4784,11 @@ def _configured_previous_messages(
 ) -> list[dict[str, Any]]:
     contexts = set(available_context)
     if AvailableContext.HISTORY in contexts:
-        return [_configured_previous_message(turn) for turn in turns]
+        return [
+            _configured_previous_message(turn)
+            for turn in turns
+            if turn.role is not ConversationTurnRole.SYSTEM
+        ]
     messages: list[dict[str, Any]] = []
     for turn in turns:
         if turn.role is ConversationTurnRole.TOOL and AvailableContext.TOOL_RESULTS in contexts:
@@ -4789,6 +4833,13 @@ def _configured_multi_turn_turn_prompt(
     if AvailableContext.EVIDENCE in contexts:
         prompt += f'图谱证据：\n{evidence}'
     prompt += '\n配置步骤：' + json.dumps(_configured_step_payload(step), ensure_ascii=False)
+    system_messages = [
+        turn.content
+        for turn in previous_turns
+        if turn.role is ConversationTurnRole.SYSTEM and _is_nonblank(turn.content)
+    ]
+    if system_messages:
+        prompt += '\n系统配置（必须遵守）：\n' + '\n'.join(system_messages)
     previous_messages = _configured_previous_messages(previous_turns, step.available_context)
     if previous_messages:
         prompt += '\n先前对话（按顺序）：\n' + json.dumps(previous_messages, ensure_ascii=False)
