@@ -1761,7 +1761,10 @@ def chunk_source_blocks(
                 return False
             text, locator = parts[0]
             is_heading = locator.kind == 'heading' or locator.block_start in heading_starts
-            return is_heading and text == section[-1]
+            if not is_heading or text != section[-1]:
+                return False
+            prefix = section_prefix(section)
+            return prefix == text or prefix.endswith(f' / {text}')
 
         def body(parts: list[tuple[str, SourceLocator]]) -> str:
             if not parts:
@@ -2125,6 +2128,13 @@ def chunk_source_blocks(
                                     queued[candidate_index] = True
                                     heapq.heappush(candidates, candidate_index)
                             continue
+        dropped_heading_block_starts = frozenset(
+            locator.block_start
+            for index, (_, parts, _, _) in enumerate(groups)
+            if alive[index] and is_header_only_group(parts)
+            for _, locator in parts
+            if locator.block_start is not None
+        )
         groups = [
             group
             for index, group in enumerate(groups)
@@ -2230,6 +2240,7 @@ def chunk_source_blocks(
                 for locator in body_locators
                 if locator.block_start is not None
                 for heading_locator in heading_context_by_block.get(locator.block_start, ())
+                if heading_locator.block_start not in dropped_heading_block_starts
             ]
             # Heading locators are retained as section context for both core and
             # overlap fragments, even when a heading block is represented only by
