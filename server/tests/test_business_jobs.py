@@ -862,6 +862,68 @@ def test_concurrent_claim_next_keeps_actor_counts_balanced_and_fifo(tmp_path):
         queue_b.close()
 
 
+def test_claim_next_bounds_validation_work_on_large_actor_backlog(tmp_path, monkeypatch):
+    queue = SQLiteJobQueue(str(tmp_path / 'jobs.db'))
+    start = datetime(2026, 3, 5, tzinfo=UTC)
+    _insert_stored_queued_job(
+        queue,
+        job_id='not-a-uuid-large-backlog',
+        payload='{"document_id": "malformed"}',
+        actor_subject='alice',
+    )
+    actors = ('alice', 'bob', 'carol')
+    enqueued: dict[str, list] = {actor: [] for actor in actors}
+    backlog_size = 1200
+    for index in range(backlog_size):
+        actor = actors[index % len(actors)]
+        job = queue.enqueue(
+            'generation',
+            {'task_id': f'{actor}-{index}'},
+            quota_actor=actor,
+            now=start + timedelta(milliseconds=index),
+        )
+        enqueued[actor].append(job.job_id)
+
+    original_job_from_row = SQLiteJobQueue._job_from_row
+    parse_count = 0
+
+    def counting_job_from_row(row):
+        nonlocal parse_count
+        parse_count += 1
+        return original_job_from_row(row)
+
+    monkeypatch.setattr(SQLiteJobQueue, '_job_from_row', staticmethod(counting_job_from_row))
+    claimed = []
+    for _ in range(9):
+        parse_count = 0
+        job = queue.claim_next('bounded-worker')
+        assert job is not None
+        claimed.append(job.job_id)
+        # One validation of the chosen actor's oldest row, one final projection
+        # (plus the malformed row quarantined on the first claim), never O(N).
+        assert parse_count <= 4
+
+    assert claimed == [
+        enqueued['alice'][0],
+        enqueued['bob'][0],
+        enqueued['carol'][0],
+        enqueued['alice'][1],
+        enqueued['bob'][1],
+        enqueued['carol'][1],
+        enqueued['alice'][2],
+        enqueued['bob'][2],
+        enqueued['carol'][2],
+    ]
+    malformed = queue._connection.execute(
+        'SELECT status, error FROM business_jobs WHERE job_id = ?',
+        ('not-a-uuid-large-backlog',),
+    ).fetchone()
+    assert malformed['status'] == 'failed'
+    assert malformed['error'] == MALFORMED_JOB_QUARANTINE_ERROR
+    assert queue.active_job_count() == backlog_size
+    queue.close()
+
+
 def test_cancel_before_complete_preserves_cancellation_and_complete_after_final_stage_succeeds(tmp_path):
     queue = SQLiteJobQueue(str(tmp_path / 'jobs.db'))
     start = datetime(2026, 3, 3, tzinfo=UTC)
@@ -997,15 +1059,16 @@ def _insert_stored_queued_job(
     updated_at: str = '2000-01-01T00:00:00.000000+00:00',
     created_at: str | None = None,
     status: str = 'queued',
+    actor_subject: str | None = None,
 ) -> None:
     timestamp = created_at or updated_at
     queue._connection.execute(
         'INSERT INTO business_jobs '
         '(job_id, job_type, payload, request_hash, status, attempt, max_attempts, '
         'progress, stage, error, result, domain_reconciled, idempotency_key, resource_key, '
-        'lease_owner, lease_token, lease_expires_at, cancellation_requested, available_at, '
-        'created_at, updated_at) '
-        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        'actor_subject, lease_owner, lease_token, lease_expires_at, cancellation_requested, '
+        'available_at, created_at, updated_at) '
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
         (
             job_id,
             'document_ingest',
@@ -1021,6 +1084,7 @@ def _insert_stored_queued_job(
             0,
             None,
             None,
+            actor_subject,
             None,
             None,
             None,

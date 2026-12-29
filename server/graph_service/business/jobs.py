@@ -1392,91 +1392,85 @@ class SQLiteJobQueue:
             first_quarantined_rowid: int | None = None
             last_quarantined_rowid: int | None = None
 
-            eligible_rows = connection.execute(
-                'SELECT rowid AS queue_rowid, * FROM business_jobs '
-                'WHERE cancellation_requested = 0 AND '
+            eligible_sql = (
+                'cancellation_requested = 0 AND '
                 '((status IN (?, ?) AND available_at <= ?) OR '
                 '(status = ? AND lease_expires_at <= ? AND attempt < max_attempts) OR '
                 '(status = ? AND lease_expires_at <= ? AND job_type = ? '
-                'AND attempt >= max_attempts)) '
-                'ORDER BY created_at, job_id',
-                (
-                    JobStatus.QUEUED.value,
-                    JobStatus.RETRY_WAIT.value,
-                    current,
-                    JobStatus.RUNNING.value,
-                    current,
-                    JobStatus.RUNNING.value,
-                    current,
-                    'dataset_generation',
-                ),
+                'AND attempt >= max_attempts))'
+            )
+            eligible_params = (
+                JobStatus.QUEUED.value,
+                JobStatus.RETRY_WAIT.value,
+                current,
+                JobStatus.RUNNING.value,
+                current,
+                JobStatus.RUNNING.value,
+                current,
+                'dataset_generation',
+            )
+            actor_key_sql = (
+                "CASE WHEN actor_subject IS NULL OR actor_subject = '' "
+                "THEN 'unattributed' ELSE 'actor:' || actor_subject END"
+            )
+            actor_key_rows = connection.execute(
+                f'SELECT DISTINCT {actor_key_sql} AS actor_key FROM business_jobs '
+                f'WHERE {eligible_sql}',
+                eligible_params,
             ).fetchall()
+            actor_keys = sorted({row['actor_key'] for row in actor_key_rows})
+            ordered_actor_keys = actor_keys
+            if actor_keys:
+                rotation = connection.execute(
+                    'SELECT last_actor_key FROM business_job_queue_rotation WHERE singleton = 1'
+                ).fetchone()
+                last_actor_key = rotation['last_actor_key'] if rotation is not None else None
+                if last_actor_key is not None:
+                    ordered_actor_keys = [
+                        actor_key for actor_key in actor_keys if actor_key > last_actor_key
+                    ] + [
+                        actor_key for actor_key in actor_keys if actor_key <= last_actor_key
+                    ]
 
-            valid_rows = []
-            for eligible_row in eligible_rows:
-                try:
-                    self._job_from_row(eligible_row)
-                except (AttributeError, TypeError, ValueError) as error:
-                    quarantined_count += 1
-                    error_name = type(error).__name__
-                    quarantined_errors[error_name] = quarantined_errors.get(error_name, 0) + 1
-                    rowid = eligible_row['queue_rowid']
-                    if first_quarantined_rowid is None:
-                        first_quarantined_rowid = rowid
-                    last_quarantined_rowid = rowid
-                    self._quarantine_malformed_row(connection, eligible_row, error, now=current)
-                    continue
-                valid_rows.append(eligible_row)
+            def next_valid_row(actor_key: str) -> sqlite3.Row | None:
+                nonlocal quarantined_count
+                nonlocal first_quarantined_rowid
+                nonlocal last_quarantined_rowid
+                while True:
+                    candidate_row = connection.execute(
+                        f'SELECT rowid AS queue_rowid, * FROM business_jobs '
+                        f'WHERE {actor_key_sql} = ? AND {eligible_sql} '
+                        'ORDER BY created_at, job_id LIMIT 1',
+                        (actor_key, *eligible_params),
+                    ).fetchone()
+                    if candidate_row is None:
+                        return None
+                    try:
+                        self._job_from_row(candidate_row)
+                    except (AttributeError, TypeError, ValueError) as error:
+                        quarantined_count += 1
+                        error_name = type(error).__name__
+                        quarantined_errors[error_name] = (
+                            quarantined_errors.get(error_name, 0) + 1
+                        )
+                        rowid = candidate_row['queue_rowid']
+                        if first_quarantined_rowid is None:
+                            first_quarantined_rowid = rowid
+                        last_quarantined_rowid = rowid
+                        self._quarantine_malformed_row(
+                            connection, candidate_row, error, now=current
+                        )
+                        continue
+                    return candidate_row
 
-            # Fair scheduling: each eligible actor gets at most one candidate
-            # (its oldest claimable job, preserving FIFO inside the account),
-            # then actors rotate from the last served key. Malformed rows have
-            # already been quarantined above, so they cannot be selected or
-            # starve a valid job.
-            candidates_by_actor: dict[str, sqlite3.Row] = {}
-            for valid_row in valid_rows:
-                actor_key = _rotation_actor_key(valid_row['actor_subject'])
-                if actor_key not in candidates_by_actor:
-                    candidates_by_actor[actor_key] = valid_row
-            ordered_candidates = sorted(
-                candidates_by_actor.values(),
-                key=lambda candidate: _rotation_actor_key(candidate['actor_subject']),
-            )
-            if not ordered_candidates:
-                if quarantined_count:
-                    logger.warning(
-                        'quarantined malformed queued job rows during claim: '
-                        '%d row(s) transitioned to failed for operator repair '
-                        '(error classes: %s; rowid span: %s-%s)',
-                        quarantined_count,
-                        ', '.join(
-                            f'{name}={quarantined_errors[name]}'
-                            for name in sorted(quarantined_errors)
-                        ),
-                        first_quarantined_rowid,
-                        last_quarantined_rowid,
-                    )
-                return None
-
-            rotation = connection.execute(
-                'SELECT last_actor_key FROM business_job_queue_rotation WHERE singleton = 1'
-            ).fetchone()
-            last_actor_key = rotation['last_actor_key'] if rotation is not None else None
-            row = None
-            if last_actor_key is not None:
-                for candidate in ordered_candidates:
-                    if _rotation_actor_key(candidate['actor_subject']) > last_actor_key:
-                        row = candidate
-                        break
-            if row is None:
-                row = ordered_candidates[0]
-            chosen_actor_key = _rotation_actor_key(row['actor_subject'])
-            connection.execute(
-                'INSERT INTO business_job_queue_rotation (singleton, last_actor_key) '
-                'VALUES (1, ?) '
-                'ON CONFLICT(singleton) DO UPDATE SET last_actor_key = excluded.last_actor_key',
-                (chosen_actor_key,),
-            )
+            row: sqlite3.Row | None = None
+            chosen_actor_key: str | None = None
+            for actor_key in ordered_actor_keys:
+                candidate_row = next_valid_row(actor_key)
+                if candidate_row is not None:
+                    row = candidate_row
+                    chosen_actor_key = actor_key
+                    break
 
             if quarantined_count:
                 logger.warning(
@@ -1491,6 +1485,16 @@ class SQLiteJobQueue:
                     first_quarantined_rowid,
                     last_quarantined_rowid,
                 )
+
+            if row is None or chosen_actor_key is None:
+                return None
+
+            connection.execute(
+                'INSERT INTO business_job_queue_rotation (singleton, last_actor_key) '
+                'VALUES (1, ?) '
+                'ON CONFLICT(singleton) DO UPDATE SET last_actor_key = excluded.last_actor_key',
+                (chosen_actor_key,),
+            )
 
             previous_status = JobStatus(row['status'])
             final_recovery = (
