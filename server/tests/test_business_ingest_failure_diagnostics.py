@@ -320,6 +320,8 @@ def _ingest_payload(document_id: str = 'document-1') -> dict[str, object]:
         'corpus_id': 'synthetic-corpus',
         'graph_scope': 'synthetic-graph',
         'allow_unresolved_pages': False,
+        'base_url': 'https://synthetic.invalid/v1',
+        'model_id': 'synthetic-model',
     }
 
 

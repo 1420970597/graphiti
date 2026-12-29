@@ -83,6 +83,8 @@ def _ingest_payload(
         'corpus_id': corpus_id,
         'graph_scope': graph_scope,
         'allow_unresolved_pages': False,
+        'base_url': 'https://synthetic.invalid/v1',
+        'model_id': 'synthetic-model',
     }
 
 

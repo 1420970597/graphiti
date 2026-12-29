@@ -13,7 +13,6 @@ import idna
 
 DEFAULT_PROVIDER_BASE_URL = 'https://api.openai.com/v1'
 PROVIDER_CONFIG_FINGERPRINT_KEY = 'provider_config_fingerprint'
-PROVIDER_CONFIG_PAYLOAD_KEYS = frozenset({'base_url', 'model_id', PROVIDER_CONFIG_FINGERPRINT_KEY})
 _PROVIDER_CONFIG_FINGERPRINT_VERSION = 'provider-config.v1'
 _ALLOWED_PROVIDER_SCHEMES = frozenset({'http', 'https'})
 _FORBIDDEN_URL_CHARACTER_CATEGORIES = frozenset({'Cc', 'Cf'})
@@ -268,20 +267,14 @@ def validate_queued_document_ingest_provider_config(
 
     Document-ingest jobs created after provider binding carry the effective base
     URL, model ID and fingerprint and must match current settings exactly under
-    :func:`validate_queued_provider_config`. Pre-upgrade document-ingest payloads
-    recorded none of those keys; they remain runnable only while current settings
-    form a valid provider configuration, and otherwise fail with the fixed
-    unverifiable error before any provider or graph client is constructed. A
-    payload with only some binding keys is treated as malformed, never as legacy.
+    :func:`validate_queued_provider_config`. Historical payloads that durably
+    record both base_url and model_id remain compatible only when their
+    normalized fingerprint matches current settings; key rotation at the same
+    endpoint/model is allowed. A fully unbound historical payload has no durable
+    proof of its enqueue-time provider configuration and always fails with the
+    fixed unverifiable error before any Graphiti/provider client or ingestion
+    work is constructed. Partial provider bindings are malformed and fail the
+    same way.
     """
 
-    if not isinstance(payload, Mapping):
-        raise ProviderConfigUnverifiableError(PROVIDER_CONFIG_UNVERIFIABLE_ERROR)
-    if any(key in payload for key in PROVIDER_CONFIG_PAYLOAD_KEYS):
-        return validate_queued_provider_config(payload, settings)
-    if not all(key in payload for key in ('document_id', 'graph_scope', 'corpus_id')):
-        raise ProviderConfigUnverifiableError(PROVIDER_CONFIG_UNVERIFIABLE_ERROR)
-    try:
-        return bind_provider_config(settings)
-    except ProviderConfigInvalidError as error:
-        raise ProviderConfigUnverifiableError(PROVIDER_CONFIG_UNVERIFIABLE_ERROR) from error
+    return validate_queued_provider_config(payload, settings)
