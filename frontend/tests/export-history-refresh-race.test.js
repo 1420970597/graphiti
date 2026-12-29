@@ -14,6 +14,7 @@ import {
   probePageSize,
   splitProbedPage,
 } from '../src/pagination.js'
+import { formatUserFacingError } from '../src/user-facing-errors.js'
 
 const mainSource = workspaceSource
 
@@ -67,7 +68,7 @@ function createExportHistoryHarness() {
     'sessionEpoch', 'exportHistoryRequest', 'exportHistoryPage', 'beginRequest',
     'isCurrentRequest', 'pageRequestKey', 'probePageSize', 'splitProbedPage',
     'EXPORT_HISTORY_PAGE_SIZE', 'setExportHistoryState', 'datasetsApi',
-    'setExportHistory', 'setExportHistoryPage',
+    'setExportHistory', 'setExportHistoryPage', 'formatUserFacingError',
     `${body}\nreturn reloadExportHistory`,
   )(
     sessionEpoch,
@@ -83,6 +84,7 @@ function createExportHistoryHarness() {
     datasetsApi,
     setExportHistory,
     setExportHistoryPage,
+    formatUserFacingError,
   )
 
   return {
@@ -151,7 +153,7 @@ function createExportActionHarness() {
   const handlers = new Function(
     'sessionEpoch', 'exportHistoryAction', 'beginRequest', 'isCurrentRequest',
     'setExportHistoryState', 'getWorkspaceCapabilities', 'identity', 'datasetsApi',
-    'URL', 'document', 'window',
+    'URL', 'document', 'window', 'formatUserFacingError',
     `${beginBody}\n${currentBody}\n${settleBody}\n${downloadBody}\n` +
       'return { beginExportHistoryAction, isCurrentExportHistoryAction, settleExportHistoryAction, downloadExportRecord }',
   )(
@@ -166,6 +168,7 @@ function createExportActionHarness() {
     URL,
     document,
     window,
+    formatUserFacingError,
   )
 
   return {
@@ -249,7 +252,8 @@ test('a failed export history reload is separate from a newer row action error',
   await runA
   assert.equal(harness.exportHistoryState.actionId, 'export-b')
   assert.equal(harness.exportHistoryState.error, 'B synthetic failure')
-  assert.equal(harness.exportHistoryState.refreshError, 'A list failure')
+  assert.match(harness.exportHistoryState.refreshError, /操作失败，请稍后重试/)
+  assert.doesNotMatch(harness.exportHistoryState.refreshError, /A list failure/)
   assert.equal(harness.exportHistoryState.loading, false)
 })
 
