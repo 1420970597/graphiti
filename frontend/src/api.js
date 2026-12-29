@@ -1,6 +1,7 @@
 import { isVerifiedSessionIdentity } from './api-data.js'
 import { parseContentDispositionFileName } from './content-disposition.js'
 import { assertRequestPathLength } from './input-limits.js'
+import { JOB_EVENTS_PAGE_SIZE, jobEventsMetadataFromHeaders, jobListMetadataFromHeaders, withJobEventsMetadata, withJobListMetadata } from './job-pagination.js'
 import { createSessionExpiryGuard, isSessionExpiryExemptPath } from './session-expiry.js'
 
 const API_ROOT = '/api/v1'
@@ -262,7 +263,7 @@ async function fetchBounded(url, options = {}, { timeoutMs = REQUEST_TIMEOUT_MS,
 }
 
 async function request(path, options = {}) {
-  const { timeoutMs = REQUEST_TIMEOUT_MS, ...fetchOptions } = options
+  const { timeoutMs = REQUEST_TIMEOUT_MS, includeResponseMetadata = false, ...fetchOptions } = options
   // Reject an over-long target before it can become an nginx 414. Search
   // terms are percent-encoded, so multibyte text grows up to nine bytes per
   // character even when the field itself is within its character cap.
@@ -291,7 +292,8 @@ async function request(path, options = {}) {
         requestError.status = response.status
         throw requestError
       }
-      return response.status === 204 ? null : response.json()
+      const payload = response.status === 204 ? null : await response.json()
+      return includeResponseMetadata ? { data: payload, headers: response.headers } : payload
     },
   })
 }
@@ -520,22 +522,34 @@ export const generationApi = {
 }
 
 export const jobsApi = {
-  list({ status = [], jobType = '', limit = 100 } = {}) {
+  async list({ status = [], jobType = '', limit = 100, offset = 0 } = {}) {
     const parameters = new URLSearchParams()
     for (const value of (Array.isArray(status) ? status : [status])) {
       if (value) parameters.append('status', value)
     }
     if (jobType) parameters.set('job_type', jobType)
     if (limit) parameters.set('limit', String(limit))
+    if (offset) parameters.set('offset', String(offset))
     const query = parameters.size ? `?${parameters}` : ''
-    return request(`/jobs${query}`)
+    const { data, headers } = await request(`/jobs${query}`, { includeResponseMetadata: true })
+    if (!Array.isArray(data)) return data
+    return withJobListMetadata(data, jobListMetadataFromHeaders(headers, { limit, offset }))
   },
   get(jobId) {
     return request(`/jobs/${encodeURIComponent(jobId)}`)
   },
-  events(jobId, limit = 10) {
+  async events(jobId, limit = JOB_EVENTS_PAGE_SIZE, { beforeEventId = null } = {}) {
     const parameters = new URLSearchParams({ limit: String(limit) })
-    return request(`/jobs/${encodeURIComponent(jobId)}/events?${parameters}`)
+    if (beforeEventId) parameters.set('before_event_id', String(beforeEventId))
+    const { data, headers } = await request(
+      `/jobs/${encodeURIComponent(jobId)}/events?${parameters}`,
+      { includeResponseMetadata: true },
+    )
+    if (!Array.isArray(data)) return data
+    return withJobEventsMetadata(
+      data,
+      jobEventsMetadataFromHeaders(headers, { limit }),
+    )
   },
   cancel(jobId) {
     return request(`/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' })

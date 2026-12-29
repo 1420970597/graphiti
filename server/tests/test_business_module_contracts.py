@@ -542,6 +542,18 @@ def test_jobs_openapi_v1_schema_and_validation_contract() -> None:
         assert limit_schema['type'] == 'integer'
         assert (limit_schema['minimum'], limit_schema['maximum']) == (1, 1000)
         assert limit_schema['default'] == 100
+    offset_schema = _parameter(list_operation, 'offset', 'query')['schema']
+    assert offset_schema['type'] == 'integer'
+    assert offset_schema['minimum'] == 0
+    assert offset_schema['default'] == 0
+    before_event_schema = _parameter(events_operation, 'before_event_id', 'query')['schema']
+    before_event_integer = next(
+        option
+        for option in before_event_schema['anyOf']
+        if option.get('type') == 'integer'
+    )
+    assert before_event_integer['minimum'] == 1
+    assert before_event_schema.get('default') is None
     for operation in (get_operation, events_operation, cancel_operation):
         job_id_parameter = _parameter(operation, 'job_id', 'path')
         assert job_id_parameter['required'] is True
@@ -556,6 +568,28 @@ def test_jobs_openapi_v1_schema_and_validation_contract() -> None:
         'array',
         {'$ref': '#/components/schemas/JobEvent'},
     )
+    list_headers = list_operation['responses']['200']['headers']
+    assert set(list_headers) == {
+        'X-Total-Count',
+        'X-Limit',
+        'X-Offset',
+        'X-Next-Offset',
+    }
+    assert list_headers['X-Total-Count']['schema'] == {'type': 'integer', 'minimum': 0}
+    assert list_headers['X-Limit']['schema']['minimum'] == 1
+    assert list_headers['X-Limit']['schema']['maximum'] == 1000
+    assert list_headers['X-Offset']['schema']['minimum'] == 0
+    assert list_headers['X-Next-Offset']['schema']['minimum'] == 0
+    event_headers = events_operation['responses']['200']['headers']
+    assert set(event_headers) == {
+        'X-Total-Count',
+        'X-Limit',
+        'X-Has-More',
+        'X-Next-Before-Event-Id',
+    }
+    assert event_headers['X-Total-Count']['schema'] == {'type': 'integer', 'minimum': 0}
+    assert event_headers['X-Has-More']['schema']['enum'] == ['true', 'false']
+    assert event_headers['X-Next-Before-Event-Id']['schema']['minimum'] == 1
 
 
 def test_document_registration_openapi_documents_multipart_and_legacy_query_metadata() -> None:
@@ -789,6 +823,10 @@ async def test_jobs_events_progress_terminal_and_response_boundary(
     assert events[2]['detail'] == {'completed_goals': 1}
     assert events[5]['detail'] == {'completed_samples': 1}
     assert [event['event_id'] for event in events] == sorted(event['event_id'] for event in events)
+    assert events_response.headers['x-total-count'] == '7'
+    assert events_response.headers['x-limit'] == '100'
+    assert events_response.headers['x-has-more'] == 'false'
+    assert 'x-next-before-event-id' not in events_response.headers
     for event in events:
         assert set(event) == JOB_EVENT_FIELDS
     _assert_absent(events_response.text, markers)
@@ -798,6 +836,41 @@ async def test_jobs_events_progress_terminal_and_response_boundary(
     )
     assert bounded.status_code == 200
     assert [event['event_type'] for event in bounded.json()] == ['progress', 'succeeded']
+    assert bounded.headers['x-total-count'] == '7'
+    assert bounded.headers['x-limit'] == '2'
+    assert bounded.headers['x-has-more'] == 'true'
+    assert bounded.headers['x-next-before-event-id'] == str(bounded.json()[0]['event_id'])
+    older_events = await jobs_api.client.get(
+        f'/api/v1/jobs/{job.job_id}/events?limit=2&before_event_id='
+        f'{bounded.headers["x-next-before-event-id"]}',
+        headers=headers,
+    )
+    assert older_events.status_code == 200
+    assert [event['event_type'] for event in older_events.json()] == [
+        'retry_scheduled',
+        'claimed',
+    ]
+    assert older_events.headers['x-total-count'] == '7'
+    assert older_events.headers['x-has-more'] == 'true'
+    event_pages = [bounded.json(), older_events.json()]
+    cursor = older_events.headers.get('x-next-before-event-id')
+    while cursor is not None:
+        page_response = await jobs_api.client.get(
+            f'/api/v1/jobs/{job.job_id}/events?limit=2&before_event_id={cursor}',
+            headers=headers,
+        )
+        assert page_response.status_code == 200
+        assert page_response.headers['x-total-count'] == '7'
+        event_pages.append(page_response.json())
+        cursor = page_response.headers.get('x-next-before-event-id')
+    collected_event_ids = {
+        event['event_id'] for page in event_pages for event in page
+    }
+    assert collected_event_ids == {event['event_id'] for event in events}
+    assert all(
+        [event['event_id'] for event in page] == sorted(event['event_id'] for event in page)
+        for page in event_pages
+    )
     invalid_events_limit = await jobs_api.client.get(
         f'/api/v1/jobs/{job.job_id}/events?limit=0', headers=headers
     )
@@ -808,12 +881,25 @@ async def test_jobs_events_progress_terminal_and_response_boundary(
     )
     assert listed.status_code == 200, listed.text
     assert [item['job_id'] for item in listed.json()] == [str(job.job_id)]
+    assert listed.headers['x-total-count'] == '1'
+    assert listed.headers['x-limit'] == '100'
+    assert listed.headers['x-offset'] == '0'
+    assert 'x-next-offset' not in listed.headers
     assert set(listed.json()[0]) == JOB_RESPONSE_FIELDS
     assert PRIVATE_PAYLOAD not in listed.text
-    assert (await jobs_api.client.get('/api/v1/jobs?status=queued', headers=headers)).json() == []
-    for query in ('limit=0', 'limit=1001', 'status=unknown', 'job_type='):
+    empty_jobs = await jobs_api.client.get('/api/v1/jobs?status=queued', headers=headers)
+    assert empty_jobs.json() == []
+    assert empty_jobs.headers['x-total-count'] == '0'
+    assert 'x-next-offset' not in empty_jobs.headers
+    for query in ('limit=0', 'limit=1001', 'offset=-1', 'offset=abc', 'status=unknown', 'job_type='):
         assert (
             await jobs_api.client.get(f'/api/v1/jobs?{query}', headers=headers)
+        ).status_code == 422
+    for query in ('limit=0', 'limit=1001', 'before_event_id=0', 'before_event_id=-1', 'before_event_id=abc'):
+        assert (
+            await jobs_api.client.get(
+                f'/api/v1/jobs/{job.job_id}/events?{query}', headers=headers
+            )
         ).status_code == 422
 
     events_before = await jobs_api.client.get(f'/api/v1/jobs/{job.job_id}/events', headers=headers)
@@ -1002,7 +1088,15 @@ async def test_jobs_http_auth_roles_scope_isolation_and_errors(jobs_api: JobsApi
     listed = await jobs_api.client.get('/api/v1/jobs', headers=preparer)
     assert listed.status_code == 200, listed.text
     assert [item['job_id'] for item in listed.json()] == [str(visible.job_id)]
+    assert listed.headers['x-total-count'] == '1'
+    assert listed.headers['x-offset'] == '0'
+    assert 'x-next-offset' not in listed.headers
     _assert_absent(listed.text, private_markers)
+    hidden_only_page = await jobs_api.client.get('/api/v1/jobs?offset=1', headers=preparer)
+    assert hidden_only_page.json() == []
+    assert hidden_only_page.headers['x-total-count'] == '1'
+    assert hidden_only_page.headers['x-offset'] == '1'
+    assert 'x-next-offset' not in hidden_only_page.headers
 
     visible_response = await jobs_api.client.get(f'/api/v1/jobs/{visible.job_id}', headers=preparer)
     assert visible_response.status_code == 200
@@ -1046,12 +1140,28 @@ async def test_jobs_http_auth_roles_scope_isolation_and_errors(jobs_api: JobsApi
     admin = jobs_api.auth['admin']
     admin_list = await jobs_api.client.get('/api/v1/jobs', headers=admin)
     assert admin_list.status_code == 200
+    assert admin_list.headers['x-total-count'] == '4'
     assert {item['job_id'] for item in admin_list.json()} == {
         str(visible.job_id),
         str(other_graph.job_id),
         str(other_corpus.job_id),
         str(all_scopes.job_id),
     }
+    admin_first = await jobs_api.client.get('/api/v1/jobs?limit=2&offset=0', headers=admin)
+    admin_second = await jobs_api.client.get('/api/v1/jobs?limit=2&offset=2', headers=admin)
+    admin_beyond = await jobs_api.client.get('/api/v1/jobs?limit=2&offset=4', headers=admin)
+    assert admin_first.headers['x-total-count'] == '4'
+    assert admin_first.headers['x-next-offset'] == '2'
+    assert admin_second.headers['x-total-count'] == '4'
+    assert 'x-next-offset' not in admin_second.headers
+    assert admin_beyond.json() == []
+    assert admin_beyond.headers['x-total-count'] == '4'
+    assert admin_beyond.headers['x-offset'] == '4'
+    assert 'x-next-offset' not in admin_beyond.headers
+    assert [item['job_id'] for item in admin_first.json()] + [
+        item['job_id'] for item in admin_second.json()
+    ] == [item['job_id'] for item in admin_list.json()]
+    _assert_absent(admin_first.text, ('task-no-graph', 'missing-graph'))
     assert (
         await jobs_api.client.get(f'/api/v1/jobs/{all_scopes.job_id}', headers=admin)
     ).status_code == 200
