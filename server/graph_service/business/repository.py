@@ -52,9 +52,28 @@ GENERATION_OWNED_TASK_STATUSES = frozenset(
     }
 )
 SCENARIO_REVIEW_SEPARATION_SETTING = 'scenario_review_separation'
-SYSTEM_SETTING_KEYS = frozenset({SCENARIO_REVIEW_SEPARATION_SETTING})
 SYSTEM_SETTING_ENABLED = 'true'
 SYSTEM_SETTING_DISABLED = 'false'
+EXPORT_DOWNLOAD_VALIDITY_DAYS_SETTING = 'export_download_validity_days'
+DEFAULT_EXPORT_DOWNLOAD_VALIDITY_DAYS = 7
+MAX_EXPORT_DOWNLOAD_VALIDITY_DAYS = 3650
+SYSTEM_SETTING_KEYS = frozenset(
+    {SCENARIO_REVIEW_SEPARATION_SETTING, EXPORT_DOWNLOAD_VALIDITY_DAYS_SETTING}
+)
+
+
+def validate_export_download_validity_days(value: object) -> int:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or value < 1
+        or value > MAX_EXPORT_DOWNLOAD_VALIDITY_DAYS
+    ):
+        raise ValueError(
+            'export_download_validity_days must be an integer between 1 and '
+            f'{MAX_EXPORT_DOWNLOAD_VALIDITY_DAYS}'
+        )
+    return value
 
 
 def _has_persisted_instantiation(row: sqlite3.Row) -> bool:
@@ -94,10 +113,15 @@ class BusinessRepository:
         *,
         scenario_review_separation: bool = False,
         read_only: bool = False,
+        export_download_validity_days: int = DEFAULT_EXPORT_DOWNLOAD_VALIDITY_DAYS,
     ) -> None:
         self.database_path = database_path
         self.scenario_review_separation = scenario_review_separation
         self.read_only = read_only
+        self._export_download_validity_days_default = validate_export_download_validity_days(
+            export_download_validity_days
+        )
+
         self._lock = threading.RLock()
         if read_only:
             if database_path == ':memory:':
@@ -876,9 +900,23 @@ class BusinessRepository:
             return self.scenario_review_separation
         return stored['value'] == SYSTEM_SETTING_ENABLED
 
+    @property
+    def export_download_validity_days(self) -> int:
+        stored = self.get_system_settings().get(EXPORT_DOWNLOAD_VALIDITY_DAYS_SETTING)
+        if stored is None:
+            return self._export_download_validity_days_default
+        try:
+            value = int(stored['value'])
+        except (TypeError, ValueError) as error:
+            raise ValueError(
+                'stored export_download_validity_days must be an integer between 1 and '
+                f'{MAX_EXPORT_DOWNLOAD_VALIDITY_DAYS}'
+            ) from error
+        return validate_export_download_validity_days(value)
+
     def update_system_settings(
         self,
-        values: dict[str, bool],
+        values: dict[str, object],
         *,
         actor: str,
     ) -> dict[str, dict[str, str | None]]:
@@ -887,15 +925,20 @@ class BusinessRepository:
         unknown = set(values) - SYSTEM_SETTING_KEYS
         if unknown:
             raise ValueError(f'unknown system setting: {sorted(unknown)[0]}')
+        normalized: dict[str, str] = {}
+        for key, value in values.items():
+            if key == EXPORT_DOWNLOAD_VALIDITY_DAYS_SETTING:
+                normalized[key] = str(validate_export_download_validity_days(value))
+            else:
+                normalized[key] = SYSTEM_SETTING_ENABLED if value else SYSTEM_SETTING_DISABLED
         with self._lock:
             self._connection.execute('BEGIN IMMEDIATE')
             try:
                 before = self.get_system_settings()
                 now = utc_now().isoformat()
                 changed: dict[str, dict[str, str | None]] = {}
-                for key, enabled in values.items():
+                for key, value in normalized.items():
                     previous = before.get(key, {}).get('value')
-                    value = SYSTEM_SETTING_ENABLED if enabled else SYSTEM_SETTING_DISABLED
                     self._connection.execute(
                         'INSERT INTO system_settings '
                         '(setting_key, setting_value, updated_at, updated_by) '
