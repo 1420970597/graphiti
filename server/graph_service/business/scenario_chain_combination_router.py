@@ -4,6 +4,7 @@ from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query
+
 from graph_service.business.auth import (
     BusinessPrincipalDep,
     get_business_principal,

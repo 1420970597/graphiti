@@ -1,11 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
-
 from test_business_graph_correction_api import (
     CORPUS_ID,
     GRAPH_SCOPE,
@@ -96,9 +96,7 @@ async def test_combination_plan_api_scope_denial(
     )
     # The caller may read their own (empty) scope, but cannot enumerate the
     # scope that owns the plan, nor fetch the plan or pair across scopes.
-    own_scope = await client.get(
-        '/api/v1/combination-plans', params={'graph_scope': OTHER_SCOPE}
-    )
+    own_scope = await client.get('/api/v1/combination-plans', params={'graph_scope': OTHER_SCOPE})
     assert own_scope.status_code == 200
     assert own_scope.json() == []
     assert (
@@ -140,7 +138,10 @@ async def test_combination_plan_api_corpus_visibility(
     assert response.status_code == 200, response.text
     assert response.json()['schedulable_count'] == 0
     assert response.json()['entries'][0]['status'] == 'ineligible'
-    assert 'correction dependencies are not visible' in response.json()['entries'][0]['blocked_reason']
+    assert (
+        'correction dependencies are not visible' in response.json()['entries'][0]['blocked_reason']
+    )
+
 
 @pytest.mark.asyncio
 async def test_combination_plan_corpus_visibility_duplicate_and_get(
@@ -294,3 +295,266 @@ async def test_combination_plan_grant_revocation_hides_eligible_history(
             f'/api/v1/scenario-chain-pairs/{pair_id}', params={'graph_scope': GRAPH_SCOPE}
         )
     ).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_combination_plan_api_product_bound_with_small_budget(
+    client: AsyncClient, repository: BusinessRepository
+) -> None:
+    document, _ = make_source_fixture('doc-1', f'{CORPUS_ID}:doc-1:0', 'text')
+    configure_api(edges=[], episodes=[], documents=[document], roles={BusinessRole.DATA_ADMIN})
+    chain = _make_accepted_chain(repository, graph_scope=GRAPH_SCOPE)
+    snapshot = _make_snapshot(repository, graph_scope=GRAPH_SCOPE)
+    body = {
+        'graph_scope': GRAPH_SCOPE,
+        'chains': [{'chain_id': str(chain.chain_id), 'version': chain.version}] * 101,
+        'scenarios': [
+            {
+                'scenario_id': str(snapshot.scenario_id),
+                'snapshot_version': snapshot.snapshot_version,
+            }
+        ]
+        * 100,
+        'budget': 1,
+    }
+    response = await client.post(
+        '/api/v1/combination-plans', json=body, params={'graph_scope': GRAPH_SCOPE}
+    )
+    assert response.status_code == 422
+    assert (
+        repository._connection.execute('SELECT COUNT(*) FROM combination_plans').fetchone()[0] == 0
+    )
+
+
+@pytest.mark.asyncio
+async def test_combination_plan_api_cross_user_idempotency_and_visibility(
+    client: AsyncClient, repository: BusinessRepository
+) -> None:
+    document, _ = make_source_fixture('doc-1', f'{CORPUS_ID}:doc-1:0', 'text')
+    configure_api(edges=[], episodes=[], documents=[document], roles={BusinessRole.DATA_ADMIN})
+    chain = _make_accepted_chain(repository, graph_scope=GRAPH_SCOPE)
+    snapshot = _make_snapshot(repository, graph_scope=GRAPH_SCOPE)
+    body = _plan_body(chain, snapshot)
+
+    # Narrow caller creates its own ineligible plan first.
+    set_principal(
+        {BusinessRole.REVIEWER},
+        subject='narrow',
+        graph_scopes={GRAPH_SCOPE},
+        corpus_ids={'other-corpus'},
+    )
+    narrow_response = await client.post(
+        '/api/v1/combination-plans', json=body, params={'graph_scope': GRAPH_SCOPE}
+    )
+    assert narrow_response.status_code == 200, narrow_response.text
+    narrow_plan_id = narrow_response.json()['plan_id']
+    narrow_pair_id = narrow_response.json()['entries'][0]['pair_id']
+    assert narrow_response.json()['entries'][0]['status'] == 'ineligible'
+
+    # Broad caller must not reuse the narrow caller's ineligible plan even
+    # though the request content and graph scope match.
+    set_principal(
+        {BusinessRole.REVIEWER},
+        subject='broad',
+        graph_scopes={GRAPH_SCOPE},
+        corpus_ids={CORPUS_ID},
+    )
+    broad_response = await client.post(
+        '/api/v1/combination-plans', json=body, params={'graph_scope': GRAPH_SCOPE}
+    )
+    assert broad_response.status_code == 200, broad_response.text
+    broad_plan_id = broad_response.json()['plan_id']
+    broad_pair_id = broad_response.json()['entries'][0]['pair_id']
+    assert broad_plan_id != narrow_plan_id
+    assert broad_response.json()['schedulable_count'] == 1
+    assert broad_response.json()['entries'][0]['status'] == 'eligible'
+
+    # Repeat posts reuse only each caller's own plan.
+    broad_duplicate = await client.post(
+        '/api/v1/combination-plans', json=body, params={'graph_scope': GRAPH_SCOPE}
+    )
+    assert broad_duplicate.json()['plan_id'] == broad_plan_id
+    set_principal(
+        {BusinessRole.REVIEWER},
+        subject='narrow',
+        graph_scopes={GRAPH_SCOPE},
+        corpus_ids={'other-corpus'},
+    )
+    narrow_duplicate = await client.post(
+        '/api/v1/combination-plans', json=body, params={'graph_scope': GRAPH_SCOPE}
+    )
+    assert narrow_duplicate.json()['plan_id'] == narrow_plan_id
+
+    # A second principal with the same grants still owns its own idempotency
+    # record and cannot reuse the first owner's output.
+    set_principal(
+        {BusinessRole.REVIEWER},
+        subject='broad-2',
+        graph_scopes={GRAPH_SCOPE},
+        corpus_ids={CORPUS_ID},
+    )
+    broad2_response = await client.post(
+        '/api/v1/combination-plans', json=body, params={'graph_scope': GRAPH_SCOPE}
+    )
+    assert broad2_response.status_code == 200, broad2_response.text
+    broad2_plan_id = broad2_response.json()['plan_id']
+    assert broad2_plan_id not in {broad_plan_id, narrow_plan_id}
+    assert broad2_response.json()['schedulable_count'] == 1
+
+    # Unauthorized GETs stay hidden while authorized callers keep access to
+    # their own pair outcome.
+    set_principal(
+        {BusinessRole.REVIEWER},
+        subject='narrow',
+        graph_scopes={GRAPH_SCOPE},
+        corpus_ids={'other-corpus'},
+    )
+    assert (
+        await client.get(
+            f'/api/v1/combination-plans/{broad_plan_id}', params={'graph_scope': GRAPH_SCOPE}
+        )
+    ).status_code == 404
+    assert (
+        await client.get(
+            f'/api/v1/scenario-chain-pairs/{broad_pair_id}',
+            params={'graph_scope': GRAPH_SCOPE, 'plan_id': broad_plan_id},
+        )
+    ).status_code == 404
+    narrow_pair_get = await client.get(
+        f'/api/v1/scenario-chain-pairs/{narrow_pair_id}', params={'graph_scope': GRAPH_SCOPE}
+    )
+    assert narrow_pair_get.status_code == 200, narrow_pair_get.text
+    assert narrow_pair_get.json()['plan_id'] == narrow_plan_id
+
+
+@pytest.mark.asyncio
+async def test_combination_plan_api_pagination_with_mixed_visibility(
+    client: AsyncClient, repository: BusinessRepository
+) -> None:
+    document, _ = make_source_fixture('doc-1', f'{CORPUS_ID}:doc-1:0', 'text')
+    configure_api(edges=[], episodes=[], documents=[document], roles={BusinessRole.DATA_ADMIN})
+    chain = _make_accepted_chain(repository, graph_scope=GRAPH_SCOPE)
+    snapshot = _make_snapshot(repository, graph_scope=GRAPH_SCOPE)
+    base_body = _plan_body(chain, snapshot)
+
+    narrow_plan_ids: list[str] = []
+    set_principal(
+        {BusinessRole.REVIEWER},
+        subject='narrow',
+        graph_scopes={GRAPH_SCOPE},
+        corpus_ids={'other-corpus'},
+    )
+    for budget in range(3):
+        response = await client.post(
+            '/api/v1/combination-plans',
+            json={**base_body, 'budget': budget},
+            params={'graph_scope': GRAPH_SCOPE},
+        )
+        assert response.status_code == 200, response.text
+        narrow_plan_ids.append(response.json()['plan_id'])
+        await asyncio.sleep(0.01)
+
+    set_principal(
+        {BusinessRole.REVIEWER},
+        subject='broad',
+        graph_scopes={GRAPH_SCOPE},
+        corpus_ids={CORPUS_ID},
+    )
+    for budget in range(3):
+        response = await client.post(
+            '/api/v1/combination-plans',
+            json={**base_body, 'budget': budget},
+            params={'graph_scope': GRAPH_SCOPE},
+        )
+        assert response.status_code == 200, response.text
+        await asyncio.sleep(0.01)
+
+    set_principal(
+        {BusinessRole.REVIEWER},
+        subject='narrow',
+        graph_scopes={GRAPH_SCOPE},
+        corpus_ids={'other-corpus'},
+    )
+    expected = list(reversed(narrow_plan_ids))
+    first_page = await client.get(
+        '/api/v1/combination-plans',
+        params={'graph_scope': GRAPH_SCOPE, 'limit': 2, 'offset': 0},
+    )
+    assert first_page.status_code == 200, first_page.text
+    assert [item['plan_id'] for item in first_page.json()] == expected[:2]
+    second_page = await client.get(
+        '/api/v1/combination-plans',
+        params={'graph_scope': GRAPH_SCOPE, 'limit': 2, 'offset': 2},
+    )
+    assert second_page.status_code == 200, second_page.text
+    assert [item['plan_id'] for item in second_page.json()] == expected[2:]
+
+
+@pytest.mark.asyncio
+async def test_combination_plan_api_scenario_snapshot_visibility_rechecked(
+    client: AsyncClient, repository: BusinessRepository
+) -> None:
+    document, _ = make_source_fixture('doc-1', f'{CORPUS_ID}:doc-1:0', 'text')
+    configure_api(edges=[], episodes=[], documents=[document], roles={BusinessRole.DATA_ADMIN})
+    chain = _make_accepted_chain(repository, graph_scope=GRAPH_SCOPE)
+    snapshot = _make_snapshot(repository, graph_scope=GRAPH_SCOPE)
+    body = _plan_body(chain, snapshot)
+    created = await client.post(
+        '/api/v1/combination-plans', json=body, params={'graph_scope': GRAPH_SCOPE}
+    )
+    assert created.status_code == 200, created.text
+    plan_id = created.json()['plan_id']
+    pair_id = created.json()['entries'][0]['pair_id']
+
+    # Scenario snapshot scope tampering hides the existing plan/pair and blocks
+    # new planning that references the mismatched snapshot.
+    repository._connection.execute('DROP TRIGGER IF EXISTS immutable_scenario_snapshots_update')
+    repository._connection.execute(
+        'UPDATE scenario_snapshots SET graph_scope = ? WHERE scenario_id = ? AND snapshot_version = ?',
+        (OTHER_SCOPE, str(snapshot.scenario_id), snapshot.snapshot_version),
+    )
+    repository._connection.commit()
+    assert (
+        await client.get(
+            f'/api/v1/combination-plans/{plan_id}', params={'graph_scope': GRAPH_SCOPE}
+        )
+    ).status_code == 404
+    assert (
+        await client.get(
+            f'/api/v1/scenario-chain-pairs/{pair_id}', params={'graph_scope': GRAPH_SCOPE}
+        )
+    ).status_code == 404
+    mismatch_post = await client.post(
+        '/api/v1/combination-plans', json=body, params={'graph_scope': GRAPH_SCOPE}
+    )
+    assert mismatch_post.status_code == 400
+
+    # Restore scope but change immutable snapshot content: the old plan hash no
+    # longer matches, so GETs hide it and a repeat POST creates a fresh plan
+    # instead of reusing stale output.
+    repository._connection.execute(
+        'UPDATE scenario_snapshots SET graph_scope = ?, payload = ? '
+        'WHERE scenario_id = ? AND snapshot_version = ?',
+        (
+            GRAPH_SCOPE,
+            '{"name":"tampered"}',
+            str(snapshot.scenario_id),
+            snapshot.snapshot_version,
+        ),
+    )
+    repository._connection.commit()
+    assert (
+        await client.get(
+            f'/api/v1/combination-plans/{plan_id}', params={'graph_scope': GRAPH_SCOPE}
+        )
+    ).status_code == 404
+    assert (
+        await client.get(
+            f'/api/v1/scenario-chain-pairs/{pair_id}', params={'graph_scope': GRAPH_SCOPE}
+        )
+    ).status_code == 404
+    fresh = await client.post(
+        '/api/v1/combination-plans', json=body, params={'graph_scope': GRAPH_SCOPE}
+    )
+    assert fresh.status_code == 200, fresh.text
+    assert fresh.json()['plan_id'] != plan_id

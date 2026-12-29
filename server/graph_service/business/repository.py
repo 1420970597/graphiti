@@ -629,10 +629,41 @@ class BusinessRepository:
                     CREATE TABLE IF NOT EXISTS combination_plans (
                         plan_id TEXT NOT NULL PRIMARY KEY,
                         graph_scope TEXT NOT NULL,
+                        request_hash TEXT,
+                        created_by TEXT,
+                        requester_key TEXT,
+                        idempotency_key TEXT,
                         payload TEXT NOT NULL,
                         created_at TEXT NOT NULL,
                         updated_at TEXT NOT NULL
                     )
+                    """
+                )
+                plan_columns = {
+                    row['name']
+                    for row in self._connection.execute('PRAGMA table_info(combination_plans)')
+                }
+                for column in (
+                    'request_hash',
+                    'created_by',
+                    'requester_key',
+                    'idempotency_key',
+                ):
+                    if column not in plan_columns:
+                        self._connection.execute(
+                            f'ALTER TABLE combination_plans ADD COLUMN {column} TEXT'
+                        )
+                self._connection.execute(
+                    """
+                    CREATE UNIQUE INDEX IF NOT EXISTS combination_plans_idempotency_key
+                    ON combination_plans(idempotency_key)
+                    WHERE idempotency_key IS NOT NULL
+                    """
+                )
+                self._connection.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS combination_plans_request_lookup
+                    ON combination_plans(graph_scope, request_hash, created_at DESC, plan_id DESC)
                     """
                 )
                 self._connection.execute(
@@ -745,6 +776,10 @@ class BusinessRepository:
                 )
                 self._connection.execute(
                     'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (10, ?)',
+                    (utc_now().isoformat(),),
+                )
+                self._connection.execute(
+                    'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (11, ?)',
                     (utc_now().isoformat(),),
                 )
                 self._connection.commit()

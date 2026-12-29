@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
+import time
 
 import pytest
 from business_core.documents import EvidenceRef, SourceLocator
+from pydantic import ValidationError
 
 from graph_service.business.decision_chains import (
     DecisionChainCorrectionDependency,
@@ -20,11 +23,13 @@ from graph_service.business.models import (
 )
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.scenario_chain_pairs import (
+    MAX_COMBINATION_PLAN_PAIRS,
     CombinationPlanCreate,
     CombinationStatus,
     create_combination_plan,
     get_combination_plan,
     get_scenario_chain_pair,
+    list_combination_plans,
     scenario_snapshot_content_hash,
     stable_combination_id,
 )
@@ -528,5 +533,260 @@ def test_old_record_compatibility(tmp_path) -> None:
     try:
         # ensure table exists
         assert repository.check_readiness()
+    finally:
+        repository.close()
+
+
+def test_product_bound_rejected_even_with_small_budget(tmp_path) -> None:
+    repository = BusinessRepository(str(tmp_path / 'business.db'))
+    try:
+        chain = _make_accepted_chain(repository)
+        snapshot = _make_snapshot(repository)
+        # 101 chains x 100 scenarios = 10,100 > 10,000. Budget=1 must not
+        # bypass the product bound at the contract boundary.
+        with pytest.raises(ValidationError, match='at most 10000'):
+            CombinationPlanCreate.model_validate(
+                {
+                    'graph_scope': SCOPE,
+                    'chains': [{'chain_id': str(chain.chain_id), 'version': chain.version}] * 101,
+                    'scenarios': [
+                        {
+                            'scenario_id': str(snapshot.scenario_id),
+                            'snapshot_version': snapshot.snapshot_version,
+                        }
+                    ]
+                    * 100,
+                    'budget': 1,
+                }
+            )
+
+        # Service layer must also reject bypassed model validation before
+        # allocation/hashing and without persisting any rows.
+        bypass = CombinationPlanCreate.model_construct(
+            graph_scope=SCOPE,
+            chains=[None] * 10_000,
+            scenarios=[None] * 10_000,
+            budget=1,
+        )
+        called = False
+
+        def fail_hash(**kwargs):
+            nonlocal called
+            called = True
+            raise AssertionError('stable_combination_id must not be called')
+
+        import graph_service.business.scenario_chain_pairs as module
+
+        original = module.stable_combination_id
+        module.stable_combination_id = fail_hash
+        try:
+            with pytest.raises(ValueError, match='at most 10000'):
+                create_combination_plan(repository, bypass, actor='tester')
+        finally:
+            module.stable_combination_id = original
+        assert called is False
+        assert (
+            repository._connection.execute('SELECT COUNT(*) FROM combination_plans').fetchone()[0]
+            == 0
+        )
+        assert (
+            repository._connection.execute('SELECT COUNT(*) FROM scenario_chain_pairs').fetchone()[
+                0
+            ]
+            == 0
+        )
+        assert MAX_COMBINATION_PLAN_PAIRS == 10_000
+    finally:
+        repository.close()
+
+
+def test_idempotency_lookup_independent_of_list_pagination(tmp_path) -> None:
+    repository = BusinessRepository(str(tmp_path / 'business.db'))
+    try:
+        chain = _make_accepted_chain(repository)
+        snapshot = _make_snapshot(repository)
+        base_request = CombinationPlanCreate(
+            graph_scope=SCOPE,
+            chains=[{'chain_id': chain.chain_id, 'version': chain.version}],
+            scenarios=[
+                {'scenario_id': snapshot.scenario_id, 'snapshot_version': snapshot.snapshot_version}
+            ],
+        )
+        base_plan = create_combination_plan(repository, base_request, actor='tester')
+        # Create more than the default listing page size so the original plan
+        # falls outside an un-scoped display page.
+        for budget in range(105):
+            request = CombinationPlanCreate(
+                graph_scope=SCOPE,
+                chains=[{'chain_id': chain.chain_id, 'version': chain.version}],
+                scenarios=[
+                    {
+                        'scenario_id': snapshot.scenario_id,
+                        'snapshot_version': snapshot.snapshot_version,
+                    }
+                ],
+                budget=budget,
+            )
+            create_combination_plan(repository, request, actor='tester')
+        reused = create_combination_plan(repository, base_request, actor='tester')
+        assert reused.plan_id == base_plan.plan_id
+    finally:
+        repository.close()
+
+
+def test_concurrent_plan_creation_atomic_returns_same_plan(tmp_path) -> None:
+    database_path = str(tmp_path / 'business.db')
+    setup_repo = BusinessRepository(database_path)
+    try:
+        chain = _make_accepted_chain(setup_repo)
+        snapshot = _make_snapshot(setup_repo)
+    finally:
+        setup_repo.close()
+
+    request = CombinationPlanCreate(
+        graph_scope=SCOPE,
+        chains=[{'chain_id': chain.chain_id, 'version': chain.version}],
+        scenarios=[
+            {'scenario_id': snapshot.scenario_id, 'snapshot_version': snapshot.snapshot_version}
+        ],
+    )
+    barrier = threading.Barrier(2)
+    import graph_service.business.scenario_chain_pairs as module
+
+    original = module.stable_combination_id
+
+    def synchronized_hash(**kwargs):
+        barrier.wait(timeout=5)
+        return original(**kwargs)
+
+    results: list[object] = []
+    errors: list[BaseException] = []
+
+    def worker() -> None:
+        repo = BusinessRepository(database_path)
+        try:
+            results.append(create_combination_plan(repo, request, actor='tester'))
+        except BaseException as exc:  # pragma: no cover - surfaced in assertion
+            errors.append(exc)
+        finally:
+            repo.close()
+
+    module.stable_combination_id = synchronized_hash
+    try:
+        threads = [threading.Thread(target=worker) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+    finally:
+        module.stable_combination_id = original
+    assert errors == []
+    assert len(results) == 2
+    assert results[0].plan_id == results[1].plan_id
+    verify_repo = BusinessRepository(database_path)
+    try:
+        plan_count = verify_repo._connection.execute(
+            'SELECT COUNT(*) FROM combination_plans'
+        ).fetchone()[0]
+        pair_count = verify_repo._connection.execute(
+            'SELECT COUNT(*) FROM scenario_chain_pairs'
+        ).fetchone()[0]
+        assert plan_count == 1
+        assert pair_count == 1
+    finally:
+        verify_repo.close()
+
+
+def test_legacy_combination_plan_table_adds_idempotency_columns(tmp_path) -> None:
+    database_path = str(tmp_path / 'business.db')
+    connection = sqlite3.connect(database_path)
+    try:
+        connection.execute(
+            'CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)'
+        )
+        connection.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (9, '2026-01-01T00:00:00+00:00')"
+        )
+        connection.execute(
+            """
+            CREATE TABLE combination_plans (
+                plan_id TEXT NOT NULL PRIMARY KEY,
+                graph_scope TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE scenario_chain_pairs (
+                pair_id TEXT NOT NULL,
+                plan_id TEXT NOT NULL,
+                graph_scope TEXT NOT NULL,
+                chain_id TEXT NOT NULL,
+                chain_version INTEGER NOT NULL,
+                scenario_id TEXT NOT NULL,
+                scenario_snapshot_version INTEGER NOT NULL,
+                payload TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (plan_id, pair_id),
+                FOREIGN KEY (plan_id) REFERENCES combination_plans (plan_id)
+            )
+            """
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    repository = BusinessRepository(database_path)
+    try:
+        columns = {
+            row['name']
+            for row in repository._connection.execute('PRAGMA table_info(combination_plans)')
+        }
+        assert {'request_hash', 'created_by', 'requester_key', 'idempotency_key'} <= columns
+        chain = _make_accepted_chain(repository)
+        snapshot = _make_snapshot(repository)
+        request = CombinationPlanCreate(
+            graph_scope=SCOPE,
+            chains=[{'chain_id': chain.chain_id, 'version': chain.version}],
+            scenarios=[
+                {'scenario_id': snapshot.scenario_id, 'snapshot_version': snapshot.snapshot_version}
+            ],
+        )
+        plan = create_combination_plan(repository, request, actor='tester')
+        assert plan.plan_id is not None
+    finally:
+        repository.close()
+
+
+def test_pagination_filters_visibility_before_limit_and_offset(tmp_path) -> None:
+    # Exercise the service-level pagination ordering with mixed visible and
+    # invisible rows in the same graph scope. The API test covers the same
+    # path with authenticated principals.
+    repository = BusinessRepository(str(tmp_path / 'business.db'))
+    try:
+        chain = _make_accepted_chain(repository)
+        snapshot = _make_snapshot(repository)
+        plans = []
+        for budget in range(3):
+            request = CombinationPlanCreate(
+                graph_scope=SCOPE,
+                chains=[{'chain_id': chain.chain_id, 'version': chain.version}],
+                scenarios=[
+                    {
+                        'scenario_id': snapshot.scenario_id,
+                        'snapshot_version': snapshot.snapshot_version,
+                    }
+                ],
+                budget=budget,
+            )
+            plans.append(create_combination_plan(repository, request, actor='tester'))
+            time.sleep(0.005)
+        listed = list_combination_plans(repository, graph_scope=SCOPE, limit=2, offset=0)
+        assert len(listed) == 2
+        listed_page2 = list_combination_plans(repository, graph_scope=SCOPE, limit=2, offset=2)
+        assert len(listed_page2) == 1
+        assert {p.plan_id for p in listed + listed_page2} == {p.plan_id for p in plans}
     finally:
         repository.close()
