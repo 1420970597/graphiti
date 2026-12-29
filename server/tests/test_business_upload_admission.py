@@ -593,6 +593,62 @@ async def test_document_registration_save_runs_off_event_loop(
     assert len(store.list()) == 1
 
 
+@pytest.mark.asyncio
+async def test_cancelled_document_registration_keeps_committed_save_file(
+    document_store,
+    admin_principal: BusinessPrincipal,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(documents_router_module, 'MAX_CONCURRENT_DOCUMENT_REGISTRATIONS', 1)
+    store, _repository = document_store
+    original_save = store.save
+    started = threading.Event()
+    release = threading.Event()
+    saved: list[tuple[Any, bool]] = []
+
+    def blocking_save(document):
+        started.set()
+        assert release.wait(timeout=5)
+        result = original_save(document)
+        saved.append(result)
+        return result
+
+    monkeypatch.setattr(store, 'save', blocking_save)
+    content = b'Synthetic cancelled save upload.'
+    with _dependency_overrides(
+        {
+            **_store_overrides(document_store),
+            get_business_principal: lambda: admin_principal,
+        }
+    ):
+        async with AsyncClient(
+            transport=ASGITransport(app=business_app), base_url='http://test'
+        ) as client:
+            request_task = asyncio.create_task(
+                client.post(
+                    '/api/v1/documents',
+                    params={'corpus_id': 'public-books', 'group_id': 'public-books-graph'},
+                    files={'file': ('cancelled-save.txt', content, 'text/plain')},
+                )
+            )
+            try:
+                assert await asyncio.to_thread(started.wait, 2)
+                request_task.cancel()
+                await asyncio.sleep(0)
+            finally:
+                release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(request_task, timeout=2)
+
+    assert len(saved) == 1
+    document, created = saved[0]
+    assert created is True
+    assert [item.document_id for item in store.list()] == [document.document_id]
+    assert store.read_original(document.document_id) == content
+    assert not list(store.storage_path.glob('.document-upload-*'))
+    assert not _registration_semaphore().locked()
+
+
 def test_business_app_registers_body_limit_before_auth_and_admission() -> None:
     middleware = [entry.cls for entry in business_app.user_middleware]
     header_index = next(

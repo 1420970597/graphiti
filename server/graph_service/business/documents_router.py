@@ -1024,10 +1024,23 @@ async def register_document(
                     declared_page_count_verified=extension == '.pdf',
                 ),
             )
+            save_result: tuple[StoredDocument, bool] | None = None
+
+            async def _save_document() -> tuple[StoredDocument, bool]:
+                nonlocal save_result
+                result = await run_in_threadpool(repository.save, document)
+                save_result = result
+                return result
+
             try:
-                saved, created = await _await_owned_work(
-                    run_in_threadpool(repository.save, document)
-                )
+                saved, created = await _await_owned_work(_save_document())
+            except asyncio.CancelledError:
+                # The shielded save may finish and commit after cancellation is
+                # reported. Keep the published file when that happens so the
+                # database record never points at a deleted original.
+                if save_result is not None and save_result[1]:
+                    published_path = None
+                raise
             except DocumentScopeConflictError as error:
                 raise HTTPException(status_code=409, detail=str(error)) from error
             if not created:
