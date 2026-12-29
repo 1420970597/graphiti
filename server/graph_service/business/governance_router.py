@@ -6,20 +6,22 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
+from graph_service.business.api_dependencies import (
+    BusinessRepositoryDep,
+    DocumentStoreDep,
+)
 from graph_service.business.auth import (
     BusinessPrincipalDep,
     get_business_principal,
     require_corpus_scope,
     require_graph_scope,
 )
-from graph_service.business.documents_router import DocumentStoreDep
 from graph_service.business.governance import (
     GovernanceResourceType,
     GovernanceStatusConflictError,
     GovernanceStatusList,
     list_governance_status,
 )
-from graph_service.business.router import BusinessRepositoryDep
 from graph_service.business.source_policy import get_source_export_policy
 
 router = APIRouter(

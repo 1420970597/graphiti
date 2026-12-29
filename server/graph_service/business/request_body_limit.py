@@ -37,6 +37,10 @@ from graph_service.business.request_limits import (
     MAX_BUSINESS_JSON_BODY_BYTES,
     MAX_BUSINESS_UPLOAD_BODY_BYTES,
 )
+from graph_service.business.upload_admission import (
+    DOCUMENT_REGISTRATION_ROLES,
+    registration_semaphore,
+)
 
 BUSINESS_API_PREFIX = '/api/v1'
 DOCUMENT_REGISTRATION_PATH = f'{BUSINESS_API_PREFIX}/documents'
@@ -301,8 +305,6 @@ def _http_exception_headers(error: HTTPException) -> list[tuple[bytes, bytes]]:
 async def _resolve_authorized_document_registration_principal(
     request: Request,
 ) -> BusinessPrincipal:
-    from graph_service.business.documents_router import DOCUMENT_REGISTRATION_ROLES
-
     scope = request.scope
     previous_inner = scope.get('fastapi_inner_astack')
     previous_function = scope.get('fastapi_function_astack')
@@ -385,9 +387,7 @@ class DocumentRegistrationAdmissionMiddleware:
             await self.app(scope, receive, send)
             return
 
-        from graph_service.business.documents_router import _registration_semaphore
-
-        semaphore = _registration_semaphore()
+        semaphore = registration_semaphore()
         acquired = False
         try:
             acquired = await self._acquire(semaphore)

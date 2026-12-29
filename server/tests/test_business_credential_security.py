@@ -13,7 +13,7 @@ from fastapi import HTTPException
 from pydantic import SecretStr
 
 from graph_service import zep_graphiti
-from graph_service.business import auth, documents_router
+from graph_service.business import auth, documents_router, identity
 from graph_service.business.auth import BusinessPrincipal, BusinessRole
 from graph_service.business.documents_router import (
     PageEnrichmentJobsRequest,
@@ -212,7 +212,7 @@ def test_auth_bootstrap_consumer_retains_configured_password(
             captured['audit_repository'] = audit_repository
 
     monkeypatch.setattr(
-        auth,
+        identity,
         'get_settings',
         lambda: _settings(
             business_database_path=str(tmp_path / 'auth.db'),
@@ -220,8 +220,8 @@ def test_auth_bootstrap_consumer_retains_configured_password(
             business_auth_bootstrap_password=SecretStr(BOOTSTRAP_SECRET),
         ),
     )
-    monkeypatch.setattr(auth, 'BusinessUserStore', CaptureUserStore)
-    monkeypatch.setattr(auth, 'BusinessRepository', lambda _path: object())
+    monkeypatch.setattr(identity, 'BusinessUserStore', CaptureUserStore)
+    monkeypatch.setattr(identity, 'BusinessRepository', lambda _path: object())
     auth.get_business_user_store.cache_clear()
     try:
         auth.get_business_user_store()

@@ -5,6 +5,7 @@ from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
+from graph_service.business.api_dependencies import BusinessRepositoryDep
 from graph_service.business.auth import (
     BusinessPrincipalDep,
     require_roles,
@@ -15,7 +16,6 @@ from graph_service.business.repository import (
     SYSTEM_SETTING_ENABLED,
     BusinessRepository,
 )
-from graph_service.business.router import BusinessRepositoryDep
 
 router = APIRouter(prefix='/api/v1', tags=['system-settings'])
 

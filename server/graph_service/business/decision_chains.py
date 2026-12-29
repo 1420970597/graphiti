@@ -237,8 +237,8 @@ def create_decision_chain_version(
     if request.chain_id is not None and request.chain_id != chain_id:
         raise ValueError('chain_id cannot be changed when creating a decision chain version')
 
-    with repository._lock:
-        repository._connection.execute('BEGIN IMMEDIATE')
+    with repository.lock:
+        repository.connection.execute('BEGIN IMMEDIATE')
         try:
             current = _latest_chain_locked(repository, chain_id)
             if current is None:
@@ -261,7 +261,7 @@ def create_decision_chain_version(
                 created_at=now,
                 updated_at=now,
             )
-            repository._connection.execute(
+            repository.connection.execute(
                 'INSERT INTO decision_chains '
                 '(chain_id, version, graph_scope, status, payload, created_at, updated_at) '
                 'VALUES (?, ?, ?, ?, ?, ?, ?)',
@@ -288,9 +288,9 @@ def create_decision_chain_version(
                     'step_count': len(chain.steps),
                 },
             )
-            repository._connection.commit()
+            repository.connection.commit()
         except Exception:
-            repository._connection.rollback()
+            repository.connection.rollback()
             raise
 
     stored = get_decision_chain(
@@ -304,10 +304,10 @@ def create_decision_chain_version(
 def _insert_chain(
     repository: BusinessRepository, chain: DecisionChain, *, actor: str
 ) -> DecisionChain:
-    with repository._lock:
-        repository._connection.execute('BEGIN IMMEDIATE')
+    with repository.lock:
+        repository.connection.execute('BEGIN IMMEDIATE')
         try:
-            repository._connection.execute(
+            repository.connection.execute(
                 'INSERT INTO decision_chains '
                 '(chain_id, version, graph_scope, status, payload, created_at, updated_at) '
                 'VALUES (?, ?, ?, ?, ?, ?, ?)',
@@ -334,14 +334,14 @@ def _insert_chain(
                     'step_count': len(chain.steps),
                 },
             )
-            repository._connection.commit()
+            repository.connection.commit()
         except sqlite3.IntegrityError as exc:
-            repository._connection.rollback()
+            repository.connection.rollback()
             raise DecisionChainVersionConflictError(
                 'decision chain version already exists'
             ) from exc
         except Exception:
-            repository._connection.rollback()
+            repository.connection.rollback()
             raise
     stored = get_decision_chain(
         repository, chain.chain_id, chain.version, allow_cross_scope=True
@@ -397,28 +397,28 @@ def get_decision_chain(
         admin=admin,
         allow_all_scopes=allow_all_scopes,
     )
-    with repository._lock:
+    with repository.lock:
         if resolved_scope is None:
             if version is None:
-                row = repository._connection.execute(
+                row = repository.connection.execute(
                     'SELECT * FROM decision_chains WHERE chain_id = ? '
                     'ORDER BY version DESC LIMIT 1',
                     (str(chain_id),),
                 ).fetchone()
             else:
-                row = repository._connection.execute(
+                row = repository.connection.execute(
                     'SELECT * FROM decision_chains WHERE chain_id = ? AND version = ?',
                     (str(chain_id), version),
                 ).fetchone()
         else:
             if version is None:
-                row = repository._connection.execute(
+                row = repository.connection.execute(
                     'SELECT * FROM decision_chains WHERE chain_id = ? '
                     'AND graph_scope = ? ORDER BY version DESC LIMIT 1',
                     (str(chain_id), resolved_scope),
                 ).fetchone()
             else:
-                row = repository._connection.execute(
+                row = repository.connection.execute(
                     'SELECT * FROM decision_chains WHERE chain_id = ? '
                     'AND version = ? AND graph_scope = ?',
                     (str(chain_id), version, resolved_scope),
@@ -456,13 +456,13 @@ def list_decision_chains(
         admin=admin,
         allow_all_scopes=allow_all_scopes,
     )
-    with repository._lock:
+    with repository.lock:
         if resolved_scope is None:
-            rows = repository._connection.execute(
+            rows = repository.connection.execute(
                 'SELECT * FROM decision_chains ORDER BY chain_id, version'
             ).fetchall()
         else:
-            rows = repository._connection.execute(
+            rows = repository.connection.execute(
                 'SELECT * FROM decision_chains WHERE graph_scope = ? '
                 'ORDER BY chain_id, version',
                 (resolved_scope,),
@@ -478,7 +478,7 @@ def list_all_decision_chains(repository: BusinessRepository) -> list[DecisionCha
 
 
 def _latest_chain_locked(repository: BusinessRepository, chain_id: UUID) -> DecisionChain | None:
-    row = repository._connection.execute(
+    row = repository.connection.execute(
         'SELECT * FROM decision_chains WHERE chain_id = ? ORDER BY version DESC LIMIT 1',
         (str(chain_id),),
     ).fetchone()

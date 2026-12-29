@@ -14,10 +14,10 @@ from business_core.documents import (
     PageContent,
     sha256_bytes,
 )
-from fastapi import HTTPException
 from httpx import ASGITransport, AsyncClient
 
 from graph_service.business import documents_router as documents_router_module
+from graph_service.business import ingestion_work as ingestion_work_module
 from graph_service.business import worker as worker_module
 from graph_service.business.auth import (
     BusinessPrincipal,
@@ -30,9 +30,10 @@ from graph_service.business.document_store import (
     DocumentStore,
     StoredDocument,
 )
-from graph_service.business.documents_router import (
+from graph_service.business.documents_router import get_document_store
+from graph_service.business.ingestion_work import (
     DocumentIngestionResult,
-    get_document_store,
+    IngestionWorkError,
     ingest_document_work,
 )
 from graph_service.business.jobs import SQLiteJobQueue
@@ -187,16 +188,16 @@ async def _patch_ingest_external_calls(
         return None
 
     monkeypatch.setattr(
-        documents_router_module,
+        ingestion_work_module,
         'validate_graph_embedding_dimension',
         validate_dimension,
     )
     monkeypatch.setattr(
-        documents_router_module,
+        ingestion_work_module,
         'ingest_document_chunk',
         ingest_chunk,
     )
-    monkeypatch.setattr(documents_router_module, 'get_settings', _settings)
+    monkeypatch.setattr(ingestion_work_module, 'get_settings', _settings)
     return calls
 
 
@@ -267,7 +268,7 @@ async def test_queued_job_rejects_strategy_or_parameter_change_even_with_same_ch
     calls = await _patch_ingest_external_calls(monkeypatch)
     claimed = job_queue.claim_next('snapshot-worker')
     assert claimed is not None and claimed.lease_token is not None
-    with pytest.raises(HTTPException) as error:
+    with pytest.raises(IngestionWorkError) as error:
         await ingest_document_work(
             document_id,
             document_store,
@@ -510,7 +511,7 @@ async def test_preflight_race_between_read_and_claim_rejects_without_state_chang
     assert adopted.status_code == 200, adopted.text
     payload_before = _stored_payload(document_store, document_id)
 
-    with pytest.raises(HTTPException) as error:
+    with pytest.raises(IngestionWorkError) as error:
         await ingest_document_work(
             document_id,
             document_store,

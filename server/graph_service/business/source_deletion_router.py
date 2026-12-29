@@ -15,6 +15,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Path, Response, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from graph_service.business.api_dependencies import BusinessRepositoryDep
 from graph_service.business.auth import (
     BusinessPrincipal,
     BusinessPrincipalDep,
@@ -24,7 +25,6 @@ from graph_service.business.auth import (
     require_roles,
 )
 from graph_service.business.document_store import StoredDocument
-from graph_service.business.router import BusinessRepositoryDep
 from graph_service.business.source_deletion import (
     DELETION_REQUEST_MAX_REASON_LENGTH,
     DocumentDeletionConflictError,

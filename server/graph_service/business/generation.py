@@ -1426,7 +1426,7 @@ class OpenAICompatibleGenerator:
 
 class DatasetSampleRepository:
     def __init__(self, business_repository: BusinessRepository) -> None:
-        self.connection = business_repository._connection
+        self.connection = business_repository.connection
 
     def create_many(
         self,

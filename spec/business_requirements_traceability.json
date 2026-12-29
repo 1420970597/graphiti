@@ -475,9 +475,21 @@
         "server/graph_service/business/router.py",
         "server/graph_service/business/auth_router.py",
         "server/graph_service/business/auth.py",
+        "server/graph_service/business/authorization.py",
         "server/graph_service/business/identity.py",
         "server/graph_service/business/source_policy.py",
+        "server/graph_service/business/source_policy_router.py",
+        "server/graph_service/business/governance.py",
+        "server/graph_service/business/governance_router.py",
         "server/graph_service/business/jobs_router.py",
+        "server/graph_service/business/job_contracts.py",
+        "server/graph_service/business/api_dependencies.py",
+        "server/graph_service/business/storage.py",
+        "server/graph_service/business/upload_admission.py",
+        "server/graph_service/business/ingestion_work.py",
+        "server/graph_service/business/worker.py",
+        "server/graph_service/business/repository.py",
+        "server/graph_service/business/public_errors.py",
         "docker-compose.business.yml",
         "docker-compose.dev.yml",
         "docker-compose.test.yml",
@@ -493,7 +505,7 @@
         "server/tests/test_business_traceability.py",
         "server/tests/test_business_module_contracts.py"
       ],
-      "gaps": "有独立业务 API、RBAC/范围、凭据脱敏、三套 Compose 与 AST 校验；缺私有表/跨模块连接/锁/SQL 禁止、worker/router 解耦与混合模块拆分、跨模块事务/outbox、jobs 外契约与版本协商测试，及正式环境部署/镜像/恢复演练。"
+      "gaps": "有独立业务 API、RBAC/范围、凭据脱敏、三套 Compose、AST/传递依赖与私有仓储访问校验；worker 与 documents_router/FastAPI 直接依赖已移除，ingestion work、source policy 领域/路由、共享依赖与 jobs 响应契约已拆分，并有 jobs、文档、场景、任务、导出、系统设置和身份模块的 OpenAPI/错误包络契约回归；仍缺私有表访问禁令的全面实施、跨表 SQL 与共享连接边界收敛、跨模块统一事务或 outbox/saga、完整弃用/版本协商流程、全模块字段/事件兼容性验收，以及正式环境部署/镜像/恢复演练。"
     },
     {
       "id": "FR-15",

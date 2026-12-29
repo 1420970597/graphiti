@@ -1,13 +1,18 @@
 from __future__ import annotations
 
-from datetime import datetime
-from functools import lru_cache
-from typing import Annotated, Any
+from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
-from pydantic import BaseModel
 
+from graph_service.business.api_dependencies import (
+    BusinessRepositoryDep,
+    DocumentStoreDep,
+    JobQueueDep,
+    get_document_store,
+    get_job_queue as get_job_queue,
+    validate_idempotency_key_header as validate_idempotency_key_header,
+)
 from graph_service.business.auth import (
     BusinessPrincipalDep,
     get_business_principal,
@@ -15,9 +20,15 @@ from graph_service.business.auth import (
     require_roles,
 )
 from graph_service.business.document_store import INGESTION_CANCELLED_ERROR
+from graph_service.business.job_contracts import (
+    FORBIDDEN_RESPONSE,
+    NOT_FOUND_RESPONSE,
+    ErrorResponse,
+    JobResponse,
+    QueueDepthResponse,
+    job_response,
+)
 from graph_service.business.jobs import (
-    MAX_IDEMPOTENCY_KEY_LENGTH,
-    _FINAL_STAGES,
     Job,
     JobEvent,
     JobNotFoundError,
@@ -26,24 +37,8 @@ from graph_service.business.jobs import (
     generation_task_id,
 )
 from graph_service.business.models import TaskStatus
-from graph_service.business.public_errors import public_cancellation_error, public_job_error
-from graph_service.business.repository import BusinessRepository
-from graph_service.business.router import get_business_repository
-from graph_service.config import get_settings
+from graph_service.business.public_errors import public_cancellation_error
 
-
-class ErrorResponse(BaseModel):
-    detail: str
-
-
-NOT_FOUND_RESPONSE = {
-    'model': ErrorResponse,
-    'description': 'Job not found or not visible to the current principal',
-}
-FORBIDDEN_RESPONSE = {
-    'model': ErrorResponse,
-    'description': 'Insufficient business role',
-}
 JOB_LIST_PAGE_HEADERS = {
     'X-Total-Count': {
         'description': 'Total visible jobs matching the filters',
@@ -99,71 +94,7 @@ router = APIRouter(
 )
 
 
-class JobResponse(BaseModel):
-    job_id: UUID
-    job_type: str
-    task_id: str | None = None
-    document_id: str | None = None
-    status: str
-    progress: int
-    stage: str | None = None
-    error: str | None = None
-    result: dict[str, Any] | None = None
-    cancellation_requested: bool = False
-    cancellation_effective: bool = False
-    cancellation_reason: str | None = None
-    page_numbers: list[int] | None = None
-    # Server record version: the queue persists it inside the write lock on
-    # every state change, so clients can order responses by it instead of by
-    # the order in which their own requests were sent.
-    updated_at: datetime | None = None
-
-
-class QueueDepthResponse(BaseModel):
-    """Aggregate queue depth for authorized operators, with no user or scope breakdown."""
-
-    active: int
-    queued: int
-    running: int
-    retry_wait: int
-    # Seconds since the oldest currently claimable waiting job became available;
-    # null when nothing is waiting. Exact aggregate counts below never carry
-    # job, actor or scope identifiers.
-    oldest_claimable_waiting_age_seconds: float | None
-    expired_running_leases: int
-    unreconciled_terminal: int
-    actor_active: int
-    active_limit: int | None = None
-    actor_active_limit: int | None = None
-
-
-@lru_cache
-def get_job_queue() -> SQLiteJobQueue:
-    settings = get_settings()
-    return SQLiteJobQueue(
-        settings.business_database_path,
-        active_limit=getattr(settings, 'business_job_active_limit', None),
-        actor_active_limit=getattr(settings, 'business_job_actor_active_limit', None),
-    )
-
-
-JobQueueDep = Annotated[SQLiteJobQueue, Depends(get_job_queue)]
-
-
-def validate_idempotency_key_header(idempotency_key: str | None) -> None:
-    if idempotency_key is not None and (
-        not idempotency_key or len(idempotency_key) > MAX_IDEMPOTENCY_KEY_LENGTH
-    ):
-        raise HTTPException(
-            status_code=422,
-            detail=(f'Idempotency-Key must contain 1 to {MAX_IDEMPOTENCY_KEY_LENGTH} characters'),
-        )
-
-
-def _get_document_store():
-    from graph_service.business.documents_router import get_document_store
-
-    return get_document_store()
+_get_document_store = get_document_store
 
 
 @router.get(
@@ -277,8 +208,8 @@ async def cancel_job(
     job_id: UUID,
     queue: JobQueueDep,
     principal: BusinessPrincipalDep,
-    repository: Annotated[BusinessRepository, Depends(get_business_repository)],
-    document_store: Annotated[Any, Depends(_get_document_store)],
+    repository: BusinessRepositoryDep,
+    document_store: DocumentStoreDep,
 ) -> JobResponse:
     job = _get_job(queue, job_id)
     _require_access(job, principal)
@@ -350,46 +281,3 @@ def _require_access(job: Job, principal: BusinessPrincipalDep) -> None:
             or not set(corpus_ids).issubset(principal.corpus_ids or set())
         ):
             raise HTTPException(status_code=404, detail='job not found')
-
-
-def job_response(job: Job, **overrides: Any) -> JobResponse:
-    """Project a queue record onto the public response, reusing every field.
-
-    Enqueue endpoints pass the identifiers they resolved from the request
-    (``document_id``/``task_id``) as overrides instead of rebuilding the
-    projection by hand, so a new public field such as ``updated_at`` is
-    threaded through list, get, cancel and all enqueue responses at once.
-    """
-    page_numbers = job.payload.get('page_numbers')
-    fields: dict[str, Any] = {
-        'job_id': job.job_id,
-        'job_type': job.job_type,
-        'task_id': job.payload.get('task_id'),
-        'document_id': job.payload.get('document_id'),
-        'status': job.status.value,
-        'progress': job.progress,
-        'stage': job.stage,
-        # The stored value may predate the public catalog; project it on every
-        # read instead of rewriting job history.
-        'error': public_job_error(job.error),
-        'result': job.result,
-        'cancellation_requested': job.cancellation_requested,
-        'page_numbers': page_numbers if isinstance(page_numbers, list) else None,
-        'updated_at': job.updated_at,
-    }
-    fields.update(overrides)
-    if 'cancellation_effective' not in fields:
-        if job.status is JobStatus.CANCELLED:
-            fields['cancellation_effective'] = True
-        elif job.cancellation_requested and job.stage not in _FINAL_STAGES:
-            fields['cancellation_effective'] = True
-        else:
-            fields['cancellation_effective'] = False
-    if 'cancellation_reason' not in fields:
-        if job.status is JobStatus.CANCELLED:
-            fields['cancellation_reason'] = 'cancelled'
-        elif job.cancellation_requested and job.stage not in _FINAL_STAGES:
-            fields['cancellation_reason'] = 'cancellation_requested'
-        else:
-            fields['cancellation_reason'] = None
-    return JobResponse(**fields)

@@ -14,13 +14,13 @@ from httpx import ASGITransport, AsyncClient
 
 from graph_service.business.auth import get_business_user_store
 from graph_service.business.document_store import DocumentStore
-from graph_service.business.documents_router import get_document_store
 from graph_service.business.identity import BusinessUserStore
 from graph_service.business.jobs import Job, JobCancelledError, SQLiteJobQueue
 from graph_service.business.jobs_router import _get_document_store, get_job_queue
 from graph_service.business.public_errors import JOB_PUBLIC_UNVERIFIED_ERROR
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.router import get_business_repository
+from graph_service.business.storage import get_document_store
 from graph_service.business_app import app
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -36,13 +36,18 @@ PURE_BUSINESS_MODULES = (
     'request_limits',
     'scenario_schema',
     'identity',
+    'authorization',
+    'job_authorization',
+    'credential_validation',
     'exports',
     'export_limits',
     'generation',
+    'generation_diagnostics',
     'graph_corrections',
     'graph_extraction_profiles',
     'graph_ingestion',
     'ingestion_diagnostics',
+    'ingestion_work',
     'graph_resolution',
     'graph_review',
     'provenance',
@@ -56,9 +61,18 @@ PURE_BUSINESS_MODULES = (
     'retention',
     'source_deletion',
     'governance',
+    'source_policy',
     'sample_returns',
     'sample_revision',
     'sample_regeneration',
+    'public_errors',
+    'job_contracts',
+    'decision_chains',
+    'storage',
+    'health',
+    'health_probe',
+    'graph_search_filters',
+    'upload_admission',
 )
 HTTP_ROUTER_MODULES = (
     'graph_service.business.auth_router',
@@ -66,10 +80,12 @@ HTTP_ROUTER_MODULES = (
     'graph_service.business.generation_router',
     'graph_service.business.graph_router',
     'graph_service.business.jobs_router',
+    'graph_service.business.request_body_limit',
     'graph_service.business.router',
-    'graph_service.business.source_policy',
+    'graph_service.business.source_policy_router',
     'graph_service.business.source_deletion_router',
     'graph_service.business.governance_router',
+    'graph_service.business.system_settings_router',
 )
 
 JOB_RESPONSE_FIELDS = {
@@ -223,6 +239,50 @@ def _format_violations(violations: list[ImportReference]) -> str:
     return '\n'.join(lines)
 
 
+IMPORT_GRAPH_ROOTS = (
+    (SERVER_ROOT / 'graph_service', SERVER_ROOT),
+    (ROOT / 'business_core', ROOT),
+)
+
+
+def _module_python_files_by_name(root: Path, import_root: Path) -> dict[str, Path]:
+    files: dict[str, Path] = {}
+    for path in _module_python_files(root):
+        parts, _ = _module_name_parts(path, import_root)
+        files['.'.join(parts)] = path
+    return files
+
+
+def _module_import_graph() -> dict[str, set[str]]:
+    graph: dict[str, set[str]] = {}
+    for package_root, import_root in IMPORT_GRAPH_ROOTS:
+        for path in _module_python_files(package_root):
+            parts, _ = _module_name_parts(path, import_root)
+            name = '.'.join(parts)
+            graph.setdefault(name, set()).update(
+                _canonical_module_name(reference.module)
+                for reference in _iter_imports(path, import_root)
+            )
+    return graph
+
+
+def _transitive_imports(graph: dict[str, set[str]], start: str) -> set[str]:
+    reachable = {start}
+    pending = [start]
+    while pending:
+        module = pending.pop()
+        for imported in graph.get(module, ()):
+            target = imported
+            # Import entries can name a symbol (``module.Class``); follow the
+            # longest prefix that is an actual module in the scanned tree.
+            while target and target not in graph:
+                target = target.rpartition('.')[0]
+            if target and target not in reachable:
+                reachable.add(target)
+                pending.append(target)
+    return reachable
+
+
 def test_dependency_scans_require_existing_nonempty_module_trees(tmp_path: Path) -> None:
     missing = tmp_path / 'missing'
     with pytest.raises(AssertionError, match='missing module directory'):
@@ -267,6 +327,210 @@ def test_domain_storage_and_queue_modules_do_not_import_http_router_layer() -> N
     )
 
     assert not violations, _format_violations(violations)
+
+
+@pytest.mark.parametrize(
+    'module',
+    ['graph_service.business.ingestion_work', 'graph_service.business.worker'],
+)
+def test_worker_and_ingestion_work_do_not_transitively_import_http_routers(module: str) -> None:
+    graph = _module_import_graph()
+    files = _module_python_files_by_name(SERVER_ROOT / 'graph_service', SERVER_ROOT)
+    reachable = _transitive_imports(graph, module)
+    reachable_paths = [files[name] for name in sorted(reachable) if name in files]
+    violations = _find_forbidden_imports(
+        reachable_paths,
+        SERVER_ROOT,
+        forbidden_modules=set(HTTP_ROUTER_MODULES),
+    )
+    violations.extend(
+        _find_forbidden_imports(
+            [files[module]],
+            SERVER_ROOT,
+            forbidden_roots={'fastapi', 'starlette'},
+            forbidden_modules=set(HTTP_ROUTER_MODULES),
+        )
+    )
+
+    assert not violations, _format_violations(violations)
+
+
+def _find_private_repository_accesses(paths: Iterable[Path]) -> list[str]:
+    private_attributes = {'_connection', '_lock'}
+    repository_receivers = {
+        'repository',
+        'business_repository',
+        'audit_repository',
+        'self.repository',
+        'self.business_repository',
+    }
+    violations: list[tuple[str, int, str]] = []
+    for path in sorted(paths):
+        tree = ast.parse(path.read_text(encoding='utf-8'), filename=str(path))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Attribute) or node.attr not in private_attributes:
+                continue
+            current: ast.expr = node.value
+            parts: list[str] = []
+            while isinstance(current, ast.Attribute):
+                parts.append(current.attr)
+                current = current.value
+            if isinstance(current, ast.Name):
+                parts.append(current.id)
+            receiver = '.'.join(reversed(parts))
+            if receiver in repository_receivers:
+                try:
+                    display = str(path.resolve().relative_to(ROOT))
+                except ValueError:
+                    display = str(path)
+                violations.append((display, node.lineno, node.attr))
+    return [
+        f'{display}:{line}: private {attribute}'
+        for display, line, attribute in sorted(violations)
+    ]
+
+
+def test_business_modules_do_not_access_private_repository_connection_or_lock() -> None:
+    paths = [path for path in _module_python_files(BUSINESS_DIR) if path.name != 'repository.py']
+    violations = _find_private_repository_accesses(paths)
+    assert not violations, '\n'.join(violations)
+
+
+def test_private_repository_access_scanner_catches_violations_and_allows_local_state(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / 'module.py'
+    source.write_text(
+        'def probe(repository, business_repository, audit_repository, other):\n'
+        '    repository._connection.execute("SELECT 1")\n'
+        '    business_repository._lock\n'
+        '    audit_repository._connection\n'
+        '    other._connection\n',
+        encoding='utf-8',
+    )
+    violations = _find_private_repository_accesses([source])
+    assert len(violations) == 3
+    assert violations[0].endswith(':2: private _connection')
+    assert violations[1].endswith(':3: private _lock')
+    assert violations[2].endswith(':4: private _connection')
+
+
+def test_http_routers_do_not_import_each_other() -> None:
+    paths = [
+        BUSINESS_DIR / f'{module.rsplit(".", 1)[-1]}.py' for module in HTTP_ROUTER_MODULES
+    ]
+    missing = [str(path.relative_to(ROOT)) for path in paths if not path.is_file()]
+    assert not missing, f'missing business routers: {missing}'
+
+    violations = _find_forbidden_imports(
+        paths,
+        SERVER_ROOT,
+        forbidden_modules=set(HTTP_ROUTER_MODULES),
+    )
+
+    assert not violations, _format_violations(violations)
+
+
+def test_transitive_import_scan_follows_intermediate_and_symbol_imports() -> None:
+    graph = {
+        'app.entry': {'app.worker.run_once', 'external.package'},
+        'app.worker': {'app.storage'},
+        'app.storage': {'app.router.DocumentStoreDep'},
+        'app.router': set(),
+    }
+
+    assert _transitive_imports(graph, 'app.entry') >= {
+        'app.worker',
+        'app.storage',
+        'app.router',
+    }
+
+
+def test_repository_transaction_boundary_commits_and_rolls_back(tmp_path: Path) -> None:
+    repository = BusinessRepository(str(tmp_path / 'transactions.db'))
+    try:
+        with repository.write_transaction() as connection:
+            connection.execute('CREATE TABLE transaction_probe (value TEXT NOT NULL)')
+            connection.execute('INSERT INTO transaction_probe VALUES (?)', ('committed',))
+        with repository.locked_connection() as connection:
+            assert [
+                row['value'] for row in connection.execute('SELECT value FROM transaction_probe')
+            ] == ['committed']
+        with pytest.raises(RuntimeError, match='rollback'):
+            with repository.write_transaction() as connection:
+                connection.execute('INSERT INTO transaction_probe VALUES (?)', ('rolled-back',))
+                raise RuntimeError('rollback')
+        with repository.locked_connection() as connection:
+            assert [
+                row['value'] for row in connection.execute('SELECT value FROM transaction_probe')
+            ] == ['committed']
+    finally:
+        repository.close()
+
+
+def test_worker_router_and_http_adapter_boundary_contract() -> None:
+    from graph_service.business import documents_router, ingestion_work, storage, worker
+    from graph_service.business.ingestion_diagnostics import (
+        INGEST_DOCUMENT_NOT_FOUND,
+        INGEST_MODEL_RATE_LIMITED,
+        make_ingestion_diagnostic,
+    )
+
+    assert worker.ingest_document_work is ingestion_work.ingest_document_work
+    assert worker.get_document_store is storage.get_document_store
+    assert documents_router.ingest_document_work is ingestion_work.ingest_document_work
+    assert not hasattr(worker, 'HTTPException')
+
+    retryable = ingestion_work.IngestionWorkError(
+        make_ingestion_diagnostic(INGEST_MODEL_RATE_LIMITED, document_id='doc-boundary'),
+        retry_after_headers={'Retry-After': '17'},
+    )
+    assert all(not base.__module__.startswith(('fastapi', 'starlette')) for base in type(retryable).__mro__)
+    mapped = documents_router.ingestion_http_exception(retryable)
+    assert mapped.status_code == 429
+    assert mapped.detail == retryable.detail
+    assert mapped.headers == {'Retry-After': '17'}
+    assert worker._is_retryable(retryable) is True
+    assert worker._retry_delay_seconds(retryable, attempt=1) == 17.0
+
+    permanent = ingestion_work.IngestionWorkError(
+        make_ingestion_diagnostic(INGEST_DOCUMENT_NOT_FOUND, document_id='doc-missing')
+    )
+    assert worker._is_retryable(permanent) is False
+    assert permanent.status_code == 404
+
+
+def test_source_policy_domain_and_router_boundary_contract() -> None:
+    from graph_service.business import (
+        documents_router,
+        request_body_limit,
+        source_policy,
+        source_policy_router,
+        upload_admission,
+    )
+
+    assert not hasattr(source_policy, 'router')
+    assert not hasattr(request_body_limit, 'documents_router')
+    assert documents_router._registration_semaphore is upload_admission.registration_semaphore
+    assert request_body_limit.registration_semaphore is upload_admission.registration_semaphore
+    assert source_policy_router.SourceExportPolicy is source_policy.SourceExportPolicy
+
+    path = '/api/v1/documents/{document_id}/export-policy'
+    methods: dict[str, Any] = {}
+    for route in source_policy_router.router.routes:
+        if getattr(route, 'path', None) == path:
+            methods.update({method: route for method in route.methods})
+    assert set(methods) == {'GET', 'PUT'}
+
+    schema = app.openapi()
+    operation = schema['paths'][path]
+    assert set(operation) == {'get', 'put'}
+    for method in ('get', 'put'):
+        assert _parameter(operation[method], 'document_id', 'path')['schema']['type'] == 'string'
+        assert (
+            operation[method]['responses']['200']['content']['application/json']['schema']
+            == {'$ref': '#/components/schemas/SourceExportPolicy'}
+        )
 
 
 def test_import_scanner_catches_relative_and_function_local_violations(tmp_path: Path) -> None:
@@ -594,6 +858,84 @@ def test_jobs_openapi_v1_schema_and_validation_contract() -> None:
     assert event_headers['X-Next-Before-Event-Id']['schema']['minimum'] == 1
 
 
+def test_business_openapi_v1_module_surface_and_public_schema_boundaries() -> None:
+    schema = app.openapi()
+    paths = schema['paths']
+    assert paths
+    assert {path for path in paths if not path.startswith('/api/v1/')} <= {
+        '/healthcheck',
+        '/readyz',
+    }
+    assert {
+        '/api/v1/auth/login',
+        '/api/v1/documents',
+        '/api/v1/graph/search',
+        '/api/v1/scenarios/templates',
+        '/api/v1/tasks',
+        '/api/v1/samples',
+        '/api/v1/datasets/export',
+        '/api/v1/jobs',
+        '/api/v1/system-settings',
+    } <= set(paths)
+
+    schemas = schema['components']['schemas']
+    error_response = schemas['ErrorResponse']
+    assert error_response['type'] == 'object'
+    assert set(error_response['properties']) == {'detail'}
+    assert error_response['properties']['detail']['type'] == 'string'
+    assert error_response['required'] == ['detail']
+
+    # Public module DTOs stay bounded and do not expose storage or credential internals.
+    document = schemas['DocumentSummary']
+    assert {
+        'document_id',
+        'corpus_id',
+        'group_id',
+        'file_sha256',
+        'parse_status',
+        'ingest_status',
+        'integrity_report',
+    } <= set(document['properties'])
+    assert not {
+        'storage_key',
+        'storage_path',
+        'ingest_job_id',
+        'ingest_lease_token',
+        'payload',
+    } & set(document['properties'])
+
+    document_detail = schemas['DocumentResponse']
+    assert not {'storage_key', 'storage_path', 'ingest_lease_token', 'payload'} & set(
+        document_detail['properties']
+    )
+
+    export_policy = schemas['SourceExportPolicy']
+    assert set(export_policy['properties']) == {
+        'document_id',
+        'export_enabled',
+        'reason',
+        'updated_by',
+        'updated_at',
+    }
+
+    login = schemas['LoginResponse']
+    assert {'access_token', 'token_type', 'expires_at', 'csrf_token'} <= set(
+        login['properties']
+    )
+    assert 'password' not in login['properties']
+    session = schemas['SessionSummary']
+    assert set(session['properties']) == {'session_id', 'created_at', 'expires_at', 'current'}
+
+    scenario = schemas['ScenarioTemplate']
+    assert {'template_id', 'version', 'status', 'name'} <= set(scenario['properties'])
+    task = schemas['DatasetTask']
+    assert {'task_id', 'task_type', 'status', 'scenario_id'} <= set(task['properties'])
+
+    # Document deletion intake responses use the fixed detail envelope, never a raw dump.
+    deletion_create = schemas['DocumentDeletionRequestCreate']
+    assert set(deletion_create['properties']) == {'source_snapshot_sha256', 'reason'}
+
+
 def test_document_registration_openapi_documents_multipart_and_legacy_query_metadata() -> None:
     schema = app.openapi()
     operation = schema['paths']['/api/v1/documents']['post']
@@ -719,6 +1061,42 @@ def test_document_openapi_preserves_source_locator_contract() -> None:
     assert schemas['DocumentChunk']['properties']['source_locators']['items'] == {
         '$ref': '#/components/schemas/SourceLocator'
     }
+
+
+@pytest.mark.asyncio
+async def test_cross_module_api_error_envelope_and_identity_contract(
+    jobs_api: JobsApiHarness,
+) -> None:
+    preparer = jobs_api.auth['preparer']
+    missing_auth = await jobs_api.client.get('/api/v1/documents/missing')
+    assert missing_auth.status_code == 401
+    assert missing_auth.json() == {'detail': 'business login required'}
+    assert missing_auth.headers['www-authenticate'] == 'Bearer'
+
+    for path, expected_detail in (
+        ('/api/v1/documents/missing', 'document not found'),
+        ('/api/v1/documents/missing/export-policy', 'document not found'),
+        ('/api/v1/documents/missing/deletion-request', 'document not found'),
+        (f'/api/v1/scenarios/templates/{uuid4()}', 'scenario template not found'),
+        (f'/api/v1/tasks/{uuid4()}', 'dataset task not found'),
+    ):
+        response = await jobs_api.client.get(path, headers=preparer)
+        assert response.status_code == 404, (path, response.text)
+        assert response.json() == {'detail': expected_detail}
+
+    denied_settings = await jobs_api.client.get('/api/v1/system-settings', headers=preparer)
+    assert denied_settings.status_code == 403
+    assert denied_settings.json() == {'detail': 'insufficient business role'}
+
+    identity = await jobs_api.client.get('/api/v1/me', headers=preparer)
+    assert identity.status_code == 200
+    body = identity.json()
+    assert set(body) == {'user_id', 'subject', 'roles', 'corpus_ids', 'graph_scopes'}
+    assert isinstance(body['user_id'], str) and body['user_id']
+    assert body['subject'] == 'preparer'
+    assert body['roles'] == ['data_preparer']
+    assert body['corpus_ids'] == ['corpus-a']
+    assert body['graph_scopes'] == ['graph-a']
 
 
 @pytest.mark.asyncio

@@ -52,6 +52,13 @@ from business_core.tool_schemas import ToolSchemaError, canonical_json_text
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from graph_service.business.api_dependencies import (
+    BusinessRepositoryDep,
+    DocumentStoreDep,
+    JobQueueDep,
+    ModelCallAdmissionDep,
+    validate_idempotency_key_header,
+)
 from graph_service.business.auth import (
     BusinessPrincipal,
     BusinessPrincipalDep,
@@ -62,7 +69,6 @@ from graph_service.business.auth import (
     require_roles,
 )
 from graph_service.business.document_store import DocumentStore, StoredDocument
-from graph_service.business.documents_router import DocumentStoreDep, ModelCallAdmissionDep
 from graph_service.business.export_limits import (
     EXPORT_HYDRATION_BATCH_BYTES,
     EXPORT_SELECTION_BATCH_SIZE,
@@ -133,12 +139,7 @@ from graph_service.business.jobs import (
     QueueCapacityExceededError,
     SQLiteJobQueue,
 )
-from graph_service.business.jobs_router import (
-    JobQueueDep,
-    JobResponse,
-    job_response,
-    validate_idempotency_key_header,
-)
+from graph_service.business.job_contracts import JobResponse, job_response
 from graph_service.business.model_admission import (
     MODEL_CALL_STALE_DETAIL,
     ModelCallAdmissionError,
@@ -158,7 +159,6 @@ from graph_service.business.provider_config import (
     bind_provider_config,
 )
 from graph_service.business.repository import BusinessRepository
-from graph_service.business.router import BusinessRepositoryDep
 from graph_service.business.sample_regeneration import (
     SampleRegenerationError,
     create_regeneration_task,
@@ -2424,8 +2424,8 @@ async def score_sample(
                 **updated.metadata,
                 'teacher_scoring': teacher_scoring,
             }
-            database = business_repository._connection
-            with business_repository._lock, database:
+            database = business_repository.connection
+            with business_repository.lock, database:
                 database.execute('BEGIN IMMEDIATE')
                 correction_errors = _correction_endpoint_errors(
                     updated,
@@ -2535,7 +2535,7 @@ async def review_sample(
             )
         if updated.status is DatasetStatus.APPROVED and updated.chosen is not None:
             validate_dpo_preference(updated)
-        database = business_repository._connection
+        database = business_repository.connection
         database.execute('BEGIN IMMEDIATE')
         try:
             if updated.status is DatasetStatus.APPROVED:
@@ -2667,8 +2667,8 @@ async def return_sample_for_regeneration(
         legacy_sample_return_request_key(idempotency_key) if idempotency_key else None
     )
 
-    database = business_repository._connection
-    with business_repository._lock:
+    database = business_repository.connection
+    with business_repository.lock:
         database.execute('BEGIN IMMEDIATE')
         try:
             row = database.execute(
@@ -2889,7 +2889,7 @@ async def regenerate_returned_sample(
         raise HTTPException(status_code=404, detail='dataset sample not found')
     _require_sample_scope(sample, principal, document_store, business_repository)
     await _verify_graph_edges(sample, graphiti, business_repository)
-    return_store = SampleReturnStore(business_repository._connection)
+    return_store = SampleReturnStore(business_repository.connection)
     record = return_store.find_by_parent(sample_id)
     if record is None:
         raise HTTPException(status_code=409, detail=SAMPLE_RETURN_REGENERATION_NOT_RETURNED_DETAIL)
@@ -3447,7 +3447,7 @@ def _require_dataset_export_access(
 
 def _require_sample_not_returned(sample_id: str, business_repository: BusinessRepository) -> None:
     """Deny review and scoring before they do work on a returned parent."""
-    if SampleReturnStore(business_repository._connection).find_by_parent(sample_id) is not None:
+    if SampleReturnStore(business_repository.connection).find_by_parent(sample_id) is not None:
         raise HTTPException(status_code=409, detail=SAMPLE_RETURN_ALREADY_RETURNED_DETAIL)
 
 

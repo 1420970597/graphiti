@@ -1,12 +1,15 @@
 from __future__ import annotations
 
-from functools import lru_cache
 from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import JSONResponse
 
+from graph_service.business.api_dependencies import (
+    BusinessRepositoryDep,
+    get_business_repository as get_business_repository,
+)
 from graph_service.business.auth import (
     BusinessPrincipal,
     BusinessPrincipalDep,
@@ -39,7 +42,6 @@ from graph_service.business.models import (
     TemplateStatus,
 )
 from graph_service.business.repository import (
-    BusinessRepository,
     GenerationTemplateConflictError,
     GenerationTemplateReviewSeparationError,
     GenerationTemplateSubmitterUnknownError,
@@ -52,25 +54,10 @@ from graph_service.business.repository import (
     TemplateTransitionError,
     TemplateVersionConflictError,
 )
-from graph_service.config import get_settings
 
 router = APIRouter(
     prefix='/api/v1', tags=['business'], dependencies=[Depends(get_business_principal)]
 )
-
-
-@lru_cache
-def get_business_repository() -> BusinessRepository:
-    settings = get_settings()
-    database_path = getattr(settings, 'business_database_path', 'business.db')
-    return BusinessRepository(
-        database_path,
-        scenario_review_separation=getattr(settings, 'business_scenario_review_separation', False),
-        export_download_validity_days=settings.business_export_download_validity_days,
-    )
-
-
-BusinessRepositoryDep = Annotated[BusinessRepository, Depends(get_business_repository)]
 SCENARIO_ACCESS_ROLES = ('data_admin', 'data_preparer', 'system_admin')
 SCENARIO_TEMPLATE_READ_ROLES = (*SCENARIO_ACCESS_ROLES, 'reviewer')
 GENERATION_TEMPLATE_WRITE_ROLES = ('data_admin', 'system_admin')

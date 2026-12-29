@@ -98,7 +98,7 @@ def test_settings_review_separation_defaults_off_and_reads_environment(
 def test_router_builds_repository_with_configured_review_separation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from graph_service.business import router as router_module
+    from graph_service.business import api_dependencies as dependencies_module
 
     captured: dict[str, object] = {}
 
@@ -107,9 +107,9 @@ def test_router_builds_repository_with_configured_review_separation(
             captured['database_path'] = database_path
             captured['kwargs'] = kwargs
 
-    monkeypatch.setattr(router_module, 'BusinessRepository', CapturingRepository)
+    monkeypatch.setattr(dependencies_module, 'BusinessRepository', CapturingRepository)
     monkeypatch.setattr(
-        router_module,
+        dependencies_module,
         'get_settings',
         lambda: SimpleNamespace(
             business_database_path=':memory:',
@@ -119,7 +119,7 @@ def test_router_builds_repository_with_configured_review_separation(
     )
     get_business_repository.cache_clear()
     try:
-        router_module.get_business_repository()
+        dependencies_module.get_business_repository()
     finally:
         get_business_repository.cache_clear()
 

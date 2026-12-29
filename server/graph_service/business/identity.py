@@ -38,12 +38,14 @@ from collections import Counter
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 from graph_service.business.credential_validation import is_published_placeholder
 from graph_service.business.repository import BusinessRepository
+from graph_service.config import get_settings
 
 USERNAME_MIN_LENGTH = 3
 USERNAME_MAX_LENGTH = 64
@@ -377,12 +379,12 @@ class BusinessUserStore:
         self._audit_repository = audit_repository
         self._owns_connection = audit_repository is None
         self._connection = (
-            audit_repository._connection
+            audit_repository.connection
             if audit_repository is not None
             else sqlite3.connect(database_path, check_same_thread=False, timeout=30)
         )
         self._connection.row_factory = sqlite3.Row
-        self._lock = audit_repository._lock if audit_repository is not None else threading.RLock()
+        self._lock = audit_repository.lock if audit_repository is not None else threading.RLock()
         self._login_attempts_since_cleanup = 0
         try:
             self._connection.execute('PRAGMA foreign_keys = ON')
@@ -1507,3 +1509,19 @@ class BusinessUserStore:
                 self._connection.rollback()
                 raise
         return True
+
+
+@lru_cache
+def get_business_user_store() -> BusinessUserStore:
+    settings = get_settings()
+    bootstrap_password = (
+        settings.business_auth_bootstrap_password.get_secret_value()
+        if settings.business_auth_bootstrap_password is not None
+        else None
+    )
+    return BusinessUserStore(
+        settings.business_database_path,
+        bootstrap_username=settings.business_auth_bootstrap_username,
+        bootstrap_password=bootstrap_password,
+        audit_repository=BusinessRepository(settings.business_database_path),
+    )

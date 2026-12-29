@@ -476,10 +476,10 @@ def available_retention_kinds(repository: BusinessRepository) -> tuple[str, ...]
     runs still select whatever kinds the operator asked for.
     """
 
-    with repository._lock:
+    with repository.lock:
         existing = {
             str(row[0])
-            for row in repository._connection.execute(
+            for row in repository.connection.execute(
                 "SELECT name FROM sqlite_master WHERE type = 'table'"
             ).fetchall()
         }
@@ -506,7 +506,7 @@ class BusinessRetention:
         policy: RetentionPolicy | None = None,
     ) -> None:
         self.repository = repository
-        self.connection = repository._connection
+        self.connection = repository.connection
         self.policy = policy or RetentionPolicy()
         if archive_dir is None:
             database_path = repository.database_path
@@ -580,7 +580,7 @@ class BusinessRetention:
         now = utc_now()
         cutoff = _as_utc(before) if before is not None else now
         result = RetentionKindResult(kind='audit_events', cutoff=_cutoff_text(cutoff))
-        with self.repository._lock:
+        with self.repository.lock:
             self.connection.execute('BEGIN IMMEDIATE')
             publication: ArchivePublication | None = None
             commit_attempted = False
@@ -675,7 +675,7 @@ class BusinessRetention:
     def read_archive(self, archive_id: str) -> list[dict[str, Any]]:
         """Return the verified records of one archive without changing the database."""
 
-        with self.repository._lock:
+        with self.repository.lock:
             row = self.connection.execute(
                 'SELECT * FROM business_retention_archives WHERE archive_id = ?',
                 (archive_id,),
@@ -692,7 +692,7 @@ class BusinessRetention:
         removed only for the restored archive.
         """
 
-        with self.repository._lock:
+        with self.repository.lock:
             self.connection.execute('BEGIN IMMEDIATE')
             try:
                 row = self.connection.execute(
@@ -810,7 +810,7 @@ class BusinessRetention:
             revoked_params.extend(revoked_cursor)
         revoked_sql += ' ORDER BY revoked_at, token_hash LIMIT ?'
         revoked_params.append(candidate_limit)
-        with self.repository._lock:
+        with self.repository.lock:
             if not dry_run:
                 self.connection.execute('BEGIN IMMEDIATE')
             try:
@@ -930,7 +930,7 @@ class BusinessRetention:
             parameters.extend(cursor)
         parameters.append(self.policy.batch_size)
         outcome = _BatchOutcome(cursor=cursor)
-        with self.repository._lock:
+        with self.repository.lock:
             if not dry_run:
                 self.connection.execute('BEGIN IMMEDIATE')
             publication: ArchivePublication | None = None
@@ -1131,7 +1131,7 @@ class BusinessRetention:
             parameters.extend(cursor)
         parameters.append(self.policy.batch_size)
         outcome = _BatchOutcome(cursor=cursor)
-        with self.repository._lock:
+        with self.repository.lock:
             if not dry_run:
                 self.connection.execute('BEGIN IMMEDIATE')
             publication: ArchivePublication | None = None
@@ -1298,7 +1298,7 @@ class BusinessRetention:
             parameters.extend(cursor)
         parameters.append(self.policy.batch_size)
         outcome = _BatchOutcome(cursor=cursor)
-        with self.repository._lock:
+        with self.repository.lock:
             if not dry_run:
                 self.connection.execute('BEGIN IMMEDIATE')
             publication: ArchivePublication | None = None

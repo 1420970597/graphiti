@@ -166,8 +166,8 @@ def _create_schema(connection: sqlite3.Connection) -> None:
 def ensure_source_deletion_schema(repository: BusinessRepository) -> None:
     """Create the deletion intake table without disturbing an existing database."""
 
-    connection = repository._connection
-    with repository._lock:
+    connection = repository.connection
+    with repository.lock:
         started_transaction = not connection.in_transaction
         if started_transaction:
             connection.execute('BEGIN IMMEDIATE')
@@ -271,8 +271,8 @@ def read_document_deletion_request(
     helper never creates or migrates a table.
     """
 
-    connection = repository._connection
-    with repository._lock:
+    connection = repository.connection
+    with repository.lock:
         if not _table_exists(connection):
             return None
         row = connection.execute(
@@ -377,8 +377,8 @@ def read_document_deletion_view(
 
     if not isinstance(document_id, str) or not document_id:
         raise DocumentDeletionError('document_id must be non-empty')
-    connection = repository._connection
-    with repository._lock:
+    connection = repository.connection
+    with repository.lock:
         started_transaction = not connection.in_transaction
         if started_transaction:
             connection.execute('BEGIN')
@@ -434,8 +434,8 @@ def create_document_deletion_request(
         raise DocumentDeletionError('requested_by_user_id must be non-empty')
     reason_sha256 = _reason_sha256(normalized_reason)
 
-    connection = repository._connection
-    with repository._lock:
+    connection = repository.connection
+    with repository.lock:
         connection.execute('BEGIN IMMEDIATE')
         try:
             _create_schema(connection)
