@@ -609,6 +609,7 @@ def _assert_expected_schema(connection: sqlite3.Connection) -> None:
         'source_export_policies',
         'system_settings',
         'decision_chain_rubrics',
+        'grpo_reward_artifacts',
     }
     tables = _table_names(connection)
     assert required_tables <= tables
@@ -758,6 +759,21 @@ def _assert_expected_schema(connection: sqlite3.Connection) -> None:
             'created_at',
             'updated_at',
         },
+        'grpo_reward_artifacts': {
+            'reward_id',
+            'version',
+            'graph_scope',
+            'sample_id',
+            'scenario_snapshot_id',
+            'rubric_id',
+            'rubric_version',
+            'rubric_fingerprint',
+            'status',
+            'review_status',
+            'payload',
+            'created_at',
+            'updated_at',
+        },
     }
     for table, columns in expected_columns.items():
         assert columns <= _columns(connection, table), table
@@ -784,6 +800,8 @@ def _assert_expected_schema(connection: sqlite3.Connection) -> None:
         'business_job_events_job': ('business_job_events', False, False),
         'business_sessions_user_id': ('business_sessions', False, False),
         'business_login_attempts_window': ('business_login_attempts', False, False),
+        'grpo_reward_artifacts_sample': ('grpo_reward_artifacts', False, False),
+        'grpo_reward_artifacts_scope': ('grpo_reward_artifacts', False, False),
     }
     for index_name, (table, expected_unique, expected_partial) in expected_indexes.items():
         indexes = _indexes(connection, table)
@@ -801,6 +819,8 @@ def _assert_expected_schema(connection: sqlite3.Connection) -> None:
         'immutable_graph_extraction_profiles_delete',
         'immutable_decision_chain_rubrics_update',
         'immutable_decision_chain_rubrics_delete',
+        'immutable_grpo_reward_artifacts_update',
+        'immutable_grpo_reward_artifacts_delete',
     } <= _triggers(connection)
 
 
@@ -813,7 +833,7 @@ def test_concurrent_api_and_worker_startup_on_fresh_database(tmp_path):
         _assert_expected_schema(connection)
         assert connection.execute(
             'SELECT version FROM schema_migrations ORDER BY version'
-        ).fetchall() == [(version,) for version in [*range(1, 9), 14]]
+        ).fetchall() == [(version,) for version in [*range(1, 9), 14, 15]]
         users = connection.execute(
             'SELECT username, roles_json, corpus_ids_json, graph_scopes_json FROM business_users'
         ).fetchall()
@@ -833,7 +853,7 @@ def test_concurrent_api_and_worker_startup_migrates_legacy_database(tmp_path):
         migrations = connection.execute(
             'SELECT version, applied_at FROM schema_migrations ORDER BY version'
         ).fetchall()
-        assert [row['version'] for row in migrations] == [*range(1, 9), 14]
+        assert [row['version'] for row in migrations] == [*range(1, 9), 14, 15]
         assert migrations[0]['applied_at'] == '2026-01-01T00:00:00+00:00'
 
         template = connection.execute(

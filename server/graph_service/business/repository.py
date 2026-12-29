@@ -670,6 +670,60 @@ class BusinessRepository:
                     'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (14, ?)',
                     (utc_now().isoformat(),),
                 )
+                # Version 15: immutable GRPO teacher reward artifacts bound to an
+                # accepted chain-derived rubric version.
+                self._connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS grpo_reward_artifacts (
+                        reward_id TEXT NOT NULL,
+                        version INTEGER NOT NULL CHECK (version >= 1),
+                        graph_scope TEXT NOT NULL,
+                        sample_id TEXT NOT NULL,
+                        scenario_snapshot_id TEXT NOT NULL,
+                        rubric_id TEXT NOT NULL,
+                        rubric_version INTEGER NOT NULL CHECK (rubric_version >= 1),
+                        rubric_fingerprint TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        review_status TEXT NOT NULL,
+                        payload TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        PRIMARY KEY (reward_id, version)
+                    )
+                    """
+                )
+                self._connection.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS grpo_reward_artifacts_sample
+                        ON grpo_reward_artifacts(sample_id, version)
+                    """
+                )
+                self._connection.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS grpo_reward_artifacts_scope
+                        ON grpo_reward_artifacts(graph_scope, sample_id)
+                    """
+                )
+                self._connection.execute(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS immutable_grpo_reward_artifacts_update
+                    BEFORE UPDATE ON grpo_reward_artifacts BEGIN
+                        SELECT RAISE(ABORT, 'GRPO reward artifacts are immutable');
+                    END
+                    """
+                )
+                self._connection.execute(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS immutable_grpo_reward_artifacts_delete
+                    BEFORE DELETE ON grpo_reward_artifacts BEGIN
+                        SELECT RAISE(ABORT, 'GRPO reward artifacts are immutable');
+                    END
+                    """
+                )
+                self._connection.execute(
+                    'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (15, ?)',
+                    (utc_now().isoformat(),),
+                )
                 self._connection.commit()
             except BaseException:
                 self._connection.rollback()

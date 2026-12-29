@@ -409,7 +409,7 @@ def test_persistence_version_scope_isolation_review_and_immutability(tmp_path) -
                 'SELECT version FROM schema_migrations ORDER BY version'
             ).fetchall()
         ]
-        assert versions == [*range(1, 9), 14]
+        assert versions == [*range(1, 9), 14, 15]
         assert 9 not in versions
     finally:
         repository.close()
@@ -790,7 +790,7 @@ def test_rubric_migration_records_distinct_version_with_preexisting_shared_versi
 
     repository = BusinessRepository(database_path)
     try:
-        assert _migration_versions(database_path) == list(range(1, 15))
+        assert _migration_versions(database_path) == list(range(1, 16))
         with sqlite3.connect(database_path) as connection:
             applied_at = dict(
                 connection.execute(
@@ -825,13 +825,13 @@ def test_rubric_migration_records_distinct_version_with_preexisting_shared_versi
     fresh_path = str(tmp_path / 'fresh-rubric-migration.db')
     fresh = BusinessRepository(fresh_path)
     try:
-        assert _migration_versions(fresh_path) == [*range(1, 9), 14]
+        assert _migration_versions(fresh_path) == [*range(1, 9), 14, 15]
     finally:
         fresh.close()
 
     reopened = BusinessRepository(database_path)
     try:
-        assert _migration_versions(database_path) == list(range(1, 15))
+        assert _migration_versions(database_path) == list(range(1, 16))
         assert reopened._connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'decision_chain_rubrics'"
         ).fetchone()
