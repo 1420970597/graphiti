@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import sqlite3
@@ -36,7 +37,12 @@ from graph_service.business.generation_diagnostics import (
     public_generation_message,
 )
 from graph_service.business.graph_review import relation_evidence_hash
-from graph_service.business.jobs import JobStatus, LeaseLostError, SQLiteJobQueue
+from graph_service.business.jobs import (
+    JobStatus,
+    LeaseLostError,
+    MALFORMED_JOB_QUARANTINE_ERROR,
+    SQLiteJobQueue,
+)
 from graph_service.business.jobs_router import job_response
 from graph_service.business.models import (
     ScenarioInstanceCreate,
@@ -1356,3 +1362,91 @@ async def test_worker_keeps_exact_trusted_job_error_messages(tmp_path, error, ex
     finally:
         repository.close()
         queue.close()
+
+
+@pytest.mark.asyncio
+async def test_worker_continues_after_malformed_queued_row(tmp_path, monkeypatch):
+    queue, repository, _, _, _, worker, _ = setup_job(tmp_path, worker_concurrency=1)
+    secret = 'worker-poison-secret'
+    timestamp = '2000-01-01T00:00:00.000000+00:00'
+    queue._connection.execute(
+        'INSERT INTO business_jobs '
+        '(job_id, job_type, payload, request_hash, status, attempt, max_attempts, '
+        'progress, stage, error, result, domain_reconciled, idempotency_key, resource_key, '
+        'lease_owner, lease_token, lease_expires_at, cancellation_requested, available_at, '
+        'created_at, updated_at) '
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        (
+            f'not-a-uuid-{secret}',
+            'dataset_generation',
+            '{"task_id": "not-a-uuid"}',
+            'malformed-hash',
+            'queued',
+            0,
+            1,
+            0,
+            None,
+            None,
+            None,
+            0,
+            None,
+            None,
+            None,
+            None,
+            None,
+            0,
+            timestamp,
+            timestamp,
+            timestamp,
+        ),
+    )
+    queue._connection.commit()
+
+    async def initialize(_settings):
+        return None
+
+    async def dispatch(_job, _cancelled, _watch):
+        return {'ok': True}
+
+    monkeypatch.setattr(worker_module, 'initialize_graphiti', initialize)
+    monkeypatch.setattr(worker, '_dispatch', dispatch)
+
+    succeeded = asyncio.Event()
+
+    async def poll():
+        while True:
+            job_rows = queue._connection.execute(
+                "SELECT status FROM business_jobs WHERE job_type = 'dataset_generation'"
+            ).fetchall()
+            statuses = {row['status'] for row in job_rows}
+            if 'succeeded' in statuses:
+                succeeded.set()
+                return
+            await asyncio.sleep(0.05)
+
+    run_task = asyncio.create_task(worker.run_forever())
+    poll_task = asyncio.create_task(poll())
+    try:
+        await asyncio.wait_for(succeeded.wait(), timeout=5)
+        worker.request_stop()
+        await asyncio.wait_for(run_task, timeout=5)
+        await asyncio.wait_for(poll_task, timeout=5)
+    finally:
+        if not run_task.done():
+            run_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await run_task
+        if not poll_task.done():
+            poll_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await poll_task
+
+    assert not run_task.done() or run_task.cancelled() or run_task.done()
+    quarantined = queue._connection.execute(
+        "SELECT status, error FROM business_jobs WHERE job_id = ?",
+        (f'not-a-uuid-{secret}',),
+    ).fetchone()
+    assert quarantined['status'] == 'failed'
+    assert quarantined['error'] == MALFORMED_JOB_QUARANTINE_ERROR
+    queue.close()
+    repository.close()
