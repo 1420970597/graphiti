@@ -621,8 +621,53 @@ class BusinessRepository:
                     """
                 )
                 self._connection.execute(
-
                     'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (8, ?)',
+                    (utc_now().isoformat(),),
+                )
+                # Version 14: chain-derived rubric persistence. Versions 9-11
+                # are allocated to shared combination-planning migrations and
+                # versions 12-13 to actor-scoped idempotency migrations.
+                self._connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS decision_chain_rubrics (
+                        rubric_id TEXT NOT NULL,
+                        version INTEGER NOT NULL CHECK (version >= 1),
+                        graph_scope TEXT NOT NULL,
+                        decision_chain_id TEXT NOT NULL,
+                        decision_chain_version INTEGER NOT NULL CHECK (decision_chain_version >= 1),
+                        corpus_scope TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        payload TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        PRIMARY KEY (rubric_id, version)
+                    )
+                    """
+                )
+                self._connection.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS decision_chain_rubrics_chain
+                        ON decision_chain_rubrics(decision_chain_id, version)
+                    """
+                )
+                self._connection.execute(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS immutable_decision_chain_rubrics_update
+                    BEFORE UPDATE ON decision_chain_rubrics BEGIN
+                        SELECT RAISE(ABORT, 'decision chain rubric versions are immutable');
+                    END
+                    """
+                )
+                self._connection.execute(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS immutable_decision_chain_rubrics_delete
+                    BEFORE DELETE ON decision_chain_rubrics BEGIN
+                        SELECT RAISE(ABORT, 'decision chain rubric versions are immutable');
+                    END
+                    """
+                )
+                self._connection.execute(
+                    'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (14, ?)',
                     (utc_now().isoformat(),),
                 )
                 self._connection.commit()

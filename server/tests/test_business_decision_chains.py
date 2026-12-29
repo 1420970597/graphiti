@@ -389,7 +389,7 @@ def test_legacy_database_migration(tmp_path) -> None:
         version = repository._connection.execute(
             'SELECT MAX(version) FROM schema_migrations'
         ).fetchone()[0]
-        assert version >= 8
+        assert version >= 14
 
         # Table is usable after migration.
         chain = create_decision_chain(repository, _chain_create(), actor='tester')
