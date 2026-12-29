@@ -250,6 +250,39 @@ class DatasetExportSampleIssue(BaseModel):
     warnings: list[str] = Field(default_factory=list, max_length=20)
 
 
+class ExportScenarioSnapshotOption(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    scenario_id: str
+    scenario_version: str
+
+
+class DatasetExportOptions(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    approved_total: int = Field(ge=0)
+    tasks: list[str] = Field(default_factory=list)
+    tasks_total: int = Field(ge=0)
+    tasks_truncated: bool = False
+    sample_ids: list[str] = Field(default_factory=list)
+    sample_ids_total: int = Field(ge=0)
+    sample_ids_truncated: bool = False
+    scenario_snapshots: list[ExportScenarioSnapshotOption] = Field(default_factory=list)
+    scenario_snapshots_total: int = Field(ge=0)
+    scenario_snapshots_truncated: bool = False
+    coverage_units: list[str] = Field(default_factory=list)
+    coverage_units_total: int = Field(ge=0)
+    coverage_units_truncated: bool = False
+    corpus_ids: list[str] = Field(default_factory=list)
+    corpus_ids_total: int = Field(ge=0)
+    corpus_ids_truncated: bool = False
+    graph_scopes: list[str] = Field(default_factory=list)
+    graph_scopes_total: int = Field(ge=0)
+    graph_scopes_truncated: bool = False
+    limit: int = Field(ge=1)
+    any_truncated: bool = False
+
+
 class DatasetExportPreview(BaseModel):
     format: str
     schema_version: str
@@ -1785,6 +1818,141 @@ def _relation_review_errors(
     return errors
 
 
+@router.get(
+    '/datasets/export/options',
+    response_model=DatasetExportOptions,
+    dependencies=[Depends(require_roles(*SAMPLE_READ_ROLES))],
+)
+async def get_dataset_export_options(
+    repository: DatasetSampleRepositoryDep,
+    business_repository: BusinessRepositoryDep,
+    document_store: DocumentStoreDep,
+    principal: BusinessPrincipalDep,
+    limit: int = Query(default=100, ge=1, le=500),
+) -> DatasetExportOptions:
+    """Return bounded, scope-filtered options for the export filter form.
+
+    All option lists are aggregated in SQL over the same authorized candidate
+    set as the sample counts/page endpoints. Values beyond ``limit`` are not
+    hydrated or returned; callers receive explicit totals and truncation flags.
+    """
+
+    filters = _sample_list_access(
+        principal,
+        document_store,
+        business_repository,
+        DatasetStatus.APPROVED,
+        require_document_authorization=True,
+    )
+    if filters is None:
+        sample_options: dict[str, Any] = {
+            'approved_total': 0,
+            'tasks': [],
+            'tasks_total': 0,
+            'sample_ids': [],
+            'sample_ids_total': 0,
+            'scenario_snapshots': [],
+            'scenario_snapshots_total': 0,
+            'coverage_units': [],
+            'coverage_units_total': 0,
+            'graph_scopes': [],
+            'graph_scopes_total': 0,
+        }
+        sample_graph_scopes: list[str] = []
+    else:
+        option_filters = {key: value for key, value in filters.items() if key != 'search'}
+        sample_options = repository.export_options(
+            **option_filters,
+            require_authorized_corrections=True,
+            limit=limit,
+        )
+        # Fetch all distinct sample graph scopes from SQL (no payload hydration)
+        # so the union total across samples and documents is exact rather than a
+        # maximum of individually capped lists.
+        sample_graph_scopes = repository.export_graph_scopes(
+            **option_filters,
+            require_authorized_corrections=True,
+        )
+
+    if principal.can_access_all_scopes:
+        document_options = document_store.filter_options(limit=limit)
+        document_graph_scopes = document_store.graph_scope_options()
+    else:
+        allowed_corpora = set(principal.corpus_ids or set())
+        allowed_graph_scopes = set(principal.graph_scopes or set())
+        if not allowed_corpora or not allowed_graph_scopes:
+            document_options = {
+                'corpus_ids': [],
+                'corpus_ids_total': 0,
+                'graph_scopes': [],
+                'graph_scopes_total': 0,
+            }
+            document_graph_scopes = []
+        else:
+            document_options = document_store.filter_options(
+                corpus_ids=allowed_corpora,
+                group_ids=allowed_graph_scopes,
+                limit=limit,
+            )
+            document_graph_scopes = document_store.graph_scope_options(
+                corpus_ids=allowed_corpora,
+                group_ids=allowed_graph_scopes,
+            )
+
+    combined_graph_scopes: list[str] = []
+    seen_graph_scopes: set[str] = set()
+    authorized_scopes = sorted(principal.graph_scopes) if principal.graph_scopes is not None else []
+    for scope in [
+        *authorized_scopes,
+        *sample_graph_scopes,
+        *document_graph_scopes,
+    ]:
+        if not isinstance(scope, str) or not scope.strip() or scope in seen_graph_scopes:
+            continue
+        seen_graph_scopes.add(scope)
+        combined_graph_scopes.append(scope)
+    combined_graph_scopes.sort()
+    graph_scopes_returned = combined_graph_scopes[:limit]
+    graph_scopes_total = len(combined_graph_scopes)
+    graph_scopes_truncated = graph_scopes_total > len(graph_scopes_returned)
+
+    tasks = list(sample_options['tasks'])[:limit]
+    sample_ids = list(sample_options['sample_ids'])[:limit]
+    scenario_snapshots = list(sample_options['scenario_snapshots'])[:limit]
+    coverage_units = list(sample_options['coverage_units'])[:limit]
+    corpus_ids = list(document_options['corpus_ids'])[:limit]
+    flags = {
+        'tasks_truncated': int(sample_options['tasks_total']) > len(tasks),
+        'sample_ids_truncated': int(sample_options['sample_ids_total']) > len(sample_ids),
+        'scenario_snapshots_truncated': int(sample_options['scenario_snapshots_total'])
+        > len(scenario_snapshots),
+        'coverage_units_truncated': int(sample_options['coverage_units_total'])
+        > len(coverage_units),
+        'corpus_ids_truncated': int(document_options['corpus_ids_total']) > len(corpus_ids),
+        'graph_scopes_truncated': graph_scopes_truncated,
+    }
+    return DatasetExportOptions(
+        approved_total=int(sample_options['approved_total']),
+        tasks=tasks,
+        tasks_total=int(sample_options['tasks_total']),
+        sample_ids=sample_ids,
+        sample_ids_total=int(sample_options['sample_ids_total']),
+        scenario_snapshots=[
+            ExportScenarioSnapshotOption.model_validate(item) for item in scenario_snapshots
+        ],
+        scenario_snapshots_total=int(sample_options['scenario_snapshots_total']),
+        coverage_units=coverage_units,
+        coverage_units_total=int(sample_options['coverage_units_total']),
+        corpus_ids=corpus_ids,
+        corpus_ids_total=int(document_options['corpus_ids_total']),
+        graph_scopes=graph_scopes_returned,
+        graph_scopes_total=graph_scopes_total,
+        limit=limit,
+        any_truncated=any(flags.values()),
+        **flags,
+    )
+
+
 @router.post(
     '/datasets/export/preview',
     response_model=DatasetExportPreview,
@@ -2537,8 +2705,8 @@ async def review_sample(
         if updated.status is DatasetStatus.APPROVED and updated.chosen is not None:
             validate_dpo_preference(updated)
         database = business_repository._connection
-        database.execute('BEGIN IMMEDIATE')
-        try:
+        with business_repository._lock, database:
+            database.execute('BEGIN IMMEDIATE')
             if updated.status is DatasetStatus.APPROVED:
                 relation_errors = _relation_review_errors(
                     updated,
@@ -2585,10 +2753,6 @@ async def review_sample(
                 commit=False,
                 details=audit_details,
             )
-            database.commit()
-        except BaseException:
-            database.rollback()
-            raise
         return persisted
     except (ValidationError, DatasetValidationError) as error:
         raise HTTPException(status_code=422, detail=str(error)) from error

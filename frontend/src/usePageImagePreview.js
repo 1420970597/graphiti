@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { formatUserFacingError } from './user-facing-errors.js'
 
 // Load one PDF page preview and keep only the response for the latest
 // document/page/region request. Changing any of them invalidates the previous
@@ -28,7 +29,16 @@ export function usePageImagePreview({
         setSettled({ requestKey, loadPageImage, url: objectUrl, error: '' })
       })
       .catch((error) => {
-        if (active) setSettled({ requestKey, loadPageImage, url: '', error: error.message })
+        if (active) {
+          setSettled({
+            requestKey,
+            loadPageImage,
+            url: '',
+            error: formatUserFacingError(error, {
+              fallback: '原始页面读取失败，请稍后重试；如持续失败，请联系管理员。',
+            }),
+          })
+        }
       })
     return () => {
       active = false

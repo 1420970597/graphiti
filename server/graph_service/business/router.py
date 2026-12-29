@@ -4,7 +4,7 @@ from functools import lru_cache
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from fastapi.responses import JSONResponse
 
 from graph_service.business.auth import (
@@ -774,7 +774,10 @@ async def create_dataset_task(
 async def list_dataset_tasks(
     repository: BusinessRepositoryDep,
     principal: BusinessPrincipalDep,
+    response: Response,
     graph_scope: str | None = Query(default=None, min_length=1, max_length=200),
+    limit: int | None = Query(default=None, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
 ) -> list[DatasetTask]:
     if principal.can_access_all_scopes:
         scopes = [graph_scope] if graph_scope else None
@@ -784,7 +787,15 @@ async def list_dataset_tasks(
             scopes = [graph_scope]
         else:
             scopes = principal.graph_scopes or set()
-    return repository.list_tasks(scopes)
+    tasks, total = repository.list_tasks_page(scopes, limit=limit, offset=offset)
+    response.headers['X-Total-Count'] = str(total)
+    response.headers['X-Offset'] = str(offset)
+    if limit is not None:
+        response.headers['X-Limit'] = str(limit)
+    next_offset = offset + len(tasks)
+    if next_offset < total:
+        response.headers['X-Next-Offset'] = str(next_offset)
+    return tasks
 
 
 @router.get('/tasks/{task_id}', response_model=DatasetTask)
