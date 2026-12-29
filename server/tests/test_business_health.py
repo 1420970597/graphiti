@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,7 @@ from graph_service.business.health import (
     CHECK_READY,
     CHECK_UNAVAILABLE,
     WorkerHeartbeatTracker,
+    check_falkordb_readiness,
     check_neo4j_readiness,
     check_readiness,
     check_sqlite_readiness,
@@ -56,6 +58,9 @@ class HealthSettings:
         neo4j_uri: str | None = 'bolt://synthetic.test:7687',
         neo4j_user: str | None = 'neo4j',
         neo4j_password: str | None = 'synthetic-secret-password',
+        falkordb_host: str | None = 'synthetic-falkordb.test',
+        falkordb_port: int | None = 6379,
+        falkordb_database: str | None = 'synthetic_graph',
         worker_concurrency: int = 1,
         openai_api_key: str | None = 'synthetic-llm-key',
         openai_base_url: str | None = 'https://synthetic-llm.test/v1',
@@ -70,6 +75,9 @@ class HealthSettings:
         self.neo4j_uri = neo4j_uri
         self.neo4j_user = neo4j_user
         self.neo4j_password = neo4j_password
+        self.falkordb_host = falkordb_host
+        self.falkordb_port = falkordb_port
+        self.falkordb_database = falkordb_database
         self.openai_api_key = openai_api_key
         self.openai_base_url = openai_base_url
         self.model_name = model_name
@@ -112,6 +120,80 @@ def _install_fake_neo4j(
 
     monkeypatch.setattr(health_module, '_create_neo4j_driver', factory)
     return drivers
+
+
+@pytest.fixture(autouse=True)
+def _reset_readiness_cache() -> Iterator[None]:
+    health_module.clear_readiness_cache()
+    yield
+    health_module.clear_readiness_cache()
+
+
+class FakeFalkorResult:
+    def __init__(self, records: list[dict[str, Any]] | None = None) -> None:
+        rows = [[1]] if records is None else [[record.get('ok')] for record in records]
+        self.header = [[1, 'ok']]
+        self.result_set = rows
+
+
+class FakeFalkorClient:
+    def __init__(
+        self,
+        handler: Any,
+        *,
+        host: str = '',
+        port: int = 0,
+        timeout_seconds: float = 0.0,
+    ) -> None:
+        self._handler = handler
+        self.host = host
+        self.port = port
+        self.timeout_seconds = timeout_seconds
+        self.selected_graphs: list[str] = []
+        self.queries: list[str] = []
+        self.closed = False
+        self.closed_event = asyncio.Event()
+
+    def select_graph(self, database: str) -> Any:
+        self.selected_graphs.append(database)
+        client = self
+
+        class FakeGraph:
+            async def query(self, query: str, **_kwargs: Any) -> Any:
+                client.queries.append(query)
+                result = client._handler(query)
+                if hasattr(result, '__await__'):
+                    return await result
+                return result
+
+        return FakeGraph()
+
+    async def aclose(self) -> None:
+        self.closed = True
+        self.closed_event.set()
+
+
+def _install_fake_falkor(
+    monkeypatch: pytest.MonkeyPatch,
+    handler: Any,
+) -> list[FakeFalkorClient]:
+    clients: list[FakeFalkorClient] = []
+
+    def factory(settings: Any, timeout_seconds: float) -> Any:
+        args = health_module._falkordb_connection_args(settings)
+        assert args is not None
+        host, port, database = args
+        client = FakeFalkorClient(
+            handler,
+            host=host,
+            port=port,
+            timeout_seconds=timeout_seconds,
+        )
+        clients.append(client)
+        return health_module._FalkorReadinessDriver(client, database)
+
+    monkeypatch.setattr(health_module, '_create_falkordb_driver', factory)
+    return clients
 
 
 class GatedNeo4jDriver:
@@ -372,12 +454,88 @@ async def test_neo4j_readiness_propagates_caller_cancellation_and_tracks_cleanup
 
 
 @pytest.mark.asyncio
-async def test_readiness_skips_neo4j_when_backend_is_not_neo4j(tmp_path, monkeypatch):
+async def test_falkordb_readiness_reports_healthy_failed_and_timed_out_without_details(monkeypatch):
+    settings = HealthSettings('/tmp/synthetic-business.db', db_backend='falkordb')
+    state = {'mode': 'healthy'}
+
+    async def handler(_query: str) -> Any:
+        if state['mode'] == 'slow':
+            await asyncio.sleep(10)
+        if state['mode'] == 'failed':
+            raise RuntimeError(
+                'synthetic-secret-password falkor://synthetic-falkordb.test:6379 '
+                'synthetic-falkordb-detail'
+            )
+        return FakeFalkorResult()
+
+    clients = _install_fake_falkor(monkeypatch, handler)
+
+    assert await check_falkordb_readiness(settings) is True
+    assert clients[-1].host == 'synthetic-falkordb.test'
+    assert clients[-1].port == 6379
+    assert clients[-1].timeout_seconds == health_module.FALKORDB_READINESS_TIMEOUT_SECONDS
+    assert clients[-1].selected_graphs == ['synthetic_graph']
+    assert clients[-1].queries == ['RETURN 1 AS ok']
+    assert clients[-1].closed is True
+
+    state['mode'] = 'failed'
+    assert await check_falkordb_readiness(settings) is False
+    assert clients[-1].closed is True
+
+    state['mode'] = 'slow'
+    started = time.monotonic()
+    assert await check_falkordb_readiness(settings, timeout_seconds=0.05) is False
+    assert time.monotonic() - started < 0.3
+    await asyncio.wait_for(clients[-1].closed_event.wait(), timeout=1)
+    assert clients[-1].closed is True
+
+
+@pytest.mark.asyncio
+async def test_falkordb_readiness_rejects_malformed_settings_and_results(monkeypatch):
+    settings = HealthSettings('/tmp/synthetic-business.db', db_backend='falkordb')
+    state = {'result': FakeFalkorResult([{'ok': 2}])}
+    clients = _install_fake_falkor(monkeypatch, lambda _query: state['result'])
+
+    for field, value in (
+        ('falkordb_host', 123),
+        ('falkordb_port', '6379'),
+        ('falkordb_port', 0),
+        ('falkordb_database', []),
+    ):
+        invalid = HealthSettings('/tmp/synthetic-business.db', db_backend='falkordb')
+        setattr(invalid, field, value)
+        assert await check_falkordb_readiness(invalid) is False
+    assert clients == []
+
+    assert await check_falkordb_readiness(settings) is False
+    state['result'] = FakeFalkorResult([])
+    assert await check_falkordb_readiness(settings) is False
+
+    defaults = HealthSettings(
+        '/tmp/synthetic-business.db',
+        db_backend='falkordb',
+        falkordb_host=None,
+        falkordb_port=None,
+        falkordb_database=None,
+    )
+    state['result'] = FakeFalkorResult()
+    assert await check_falkordb_readiness(defaults) is True
+    assert clients[-1].host == 'localhost'
+    assert clients[-1].port == 6379
+    assert clients[-1].selected_graphs == ['default_db']
+    assert clients[-1].closed is True
+
+
+@pytest.mark.asyncio
+async def test_readiness_probes_falkordb_and_skips_neo4j_when_backend_is_falkordb(
+    tmp_path, monkeypatch
+):
     database_path = tmp_path / 'business.db'
     repository = BusinessRepository(str(database_path))
     repository.close()
     settings = HealthSettings(str(database_path), db_backend='falkordb')
-    drivers = _install_fake_neo4j(monkeypatch, lambda *_: None)
+    neo4j_drivers = _install_fake_neo4j(monkeypatch, lambda *_: None)
+    falkor_clients = _install_fake_falkor(monkeypatch, lambda _: FakeFalkorResult())
 
     report = await check_readiness(settings)
 
@@ -388,11 +546,13 @@ async def test_readiness_skips_neo4j_when_backend_is_not_neo4j(tmp_path, monkeyp
         'checks': {
             'sqlite': CHECK_READY,
             'neo4j': CHECK_NOT_CONFIGURED,
+            'falkordb': CHECK_READY,
             'llm': CHECK_READY,
             'embedding': CHECK_NOT_CONFIGURED,
         },
     }
-    assert drivers == []
+    assert neo4j_drivers == []
+    assert len(falkor_clients) == 1
 
 
 @pytest.mark.asyncio
@@ -436,6 +596,7 @@ async def test_api_liveness_and_readiness_transitions_without_leaking_error_deta
         }
 
         database_path.write_bytes(b'corrupt synthetic database' + b'\x00' * 128)
+        health_module.clear_readiness_cache()
         sqlite_failed = await client.get('/readyz')
         assert sqlite_failed.status_code == 503
         assert sqlite_failed.json() == {
@@ -458,6 +619,7 @@ async def test_api_liveness_and_readiness_transitions_without_leaking_error_deta
         repository = BusinessRepository(str(database_path))
         repository.close()
         state['neo4j_healthy'] = False
+        health_module.clear_readiness_cache()
         neo4j_failed = await client.get('/readyz')
         assert neo4j_failed.status_code == 503
         assert neo4j_failed.json() == {
@@ -474,6 +636,7 @@ async def test_api_liveness_and_readiness_transitions_without_leaking_error_deta
         assert 'bolt://' not in neo4j_failed.text
 
         state['neo4j_healthy'] = True
+        health_module.clear_readiness_cache()
         recovered = await client.get('/readyz')
         assert recovered.status_code == 200
         assert recovered.json()['status'] == 'ready'
@@ -502,6 +665,175 @@ async def test_api_liveness_and_readiness_transitions_without_leaking_error_deta
         liveness_with_broken_config = await client.get('/healthcheck')
         assert liveness_with_broken_config.status_code == 200
         assert liveness_with_broken_config.json() == {'status': 'healthy'}
+
+
+@pytest.mark.asyncio
+async def test_api_readyz_checks_falkordb_health_and_sanitizes_failures(tmp_path, monkeypatch):
+    database_path = tmp_path / 'business.db'
+    repository = BusinessRepository(str(database_path))
+    repository.close()
+    settings = HealthSettings(str(database_path), db_backend='falkordb')
+    monkeypatch.setattr(business_app_module, 'get_settings', lambda: settings)
+    state = {'healthy': True}
+
+    async def handler(_query: str) -> Any:
+        if not state['healthy']:
+            raise RuntimeError(
+                'synthetic-secret-password falkor://synthetic-falkordb.test:6379 '
+                'synthetic-falkordb-detail'
+            )
+        return FakeFalkorResult()
+
+    _install_fake_falkor(monkeypatch, handler)
+    neo4j_drivers = _install_fake_neo4j(monkeypatch, lambda *_: None)
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url='http://business.test',
+    ) as client:
+        ready = await client.get('/readyz')
+        assert ready.status_code == 200
+        assert ready.json() == {
+            'status': 'ready',
+            'checks': {
+                'sqlite': CHECK_READY,
+                'neo4j': CHECK_NOT_CONFIGURED,
+                'falkordb': CHECK_READY,
+                'llm': CHECK_READY,
+                'embedding': CHECK_NOT_CONFIGURED,
+            },
+        }
+        assert neo4j_drivers == []
+        liveness = await client.get('/healthcheck')
+        assert liveness.status_code == 200
+        assert liveness.json() == {'status': 'healthy'}
+
+        state['healthy'] = False
+        health_module.clear_readiness_cache()
+        failed = await client.get('/readyz')
+        assert failed.status_code == 503
+        assert failed.json() == {
+            'status': 'not_ready',
+            'checks': {
+                'sqlite': CHECK_READY,
+                'neo4j': CHECK_NOT_CONFIGURED,
+                'falkordb': CHECK_UNAVAILABLE,
+                'llm': CHECK_READY,
+                'embedding': CHECK_NOT_CONFIGURED,
+            },
+        }
+        assert 'synthetic-falkordb-detail' not in failed.text
+        assert 'synthetic-secret' not in failed.text
+        assert 'falkor://' not in failed.text
+        assert 'synthetic-falkordb.test' not in failed.text
+
+        state['healthy'] = True
+        health_module.clear_readiness_cache()
+        recovered = await client.get('/readyz')
+        assert recovered.status_code == 200
+        assert recovered.json()['checks']['falkordb'] == CHECK_READY
+
+
+@pytest.mark.asyncio
+async def test_api_readyz_caches_probe_results_until_ttl_and_invalidates_on_change(
+    tmp_path, monkeypatch
+):
+    database_path = tmp_path / 'business.db'
+    repository = BusinessRepository(str(database_path))
+    repository.close()
+    settings = HealthSettings(str(database_path), db_backend='falkordb')
+    monkeypatch.setattr(business_app_module, 'get_settings', lambda: settings)
+    clock = [100.0]
+    monkeypatch.setattr(health_module, '_readiness_clock', lambda: clock[0])
+    state = {'healthy': True}
+
+    async def handler(_query: str) -> Any:
+        if not state['healthy']:
+            raise RuntimeError('synthetic-falkordb-detail')
+        return FakeFalkorResult()
+
+    clients = _install_fake_falkor(monkeypatch, handler)
+    sqlite_calls: list[str] = []
+    real_sqlite_check = health_module._check_sqlite_sync
+
+    def tracked_sqlite_check(path: str, timeout: float) -> bool:
+        sqlite_calls.append(path)
+        return real_sqlite_check(path, timeout)
+
+    monkeypatch.setattr(health_module, '_check_sqlite_sync', tracked_sqlite_check)
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url='http://business.test',
+    ) as client:
+        first = await client.get('/readyz')
+        second = await client.get('/readyz')
+        assert first.status_code == 200
+        assert second.status_code == 200
+        assert len(clients) == 1
+        assert len(sqlite_calls) == 1
+
+        clock[0] += health_module.READINESS_CACHE_TTL_SECONDS - 0.01
+        cached = await client.get('/readyz')
+        assert cached.status_code == 200
+        assert len(clients) == 1
+        assert len(sqlite_calls) == 1
+
+        settings.falkordb_database = 'other_synthetic_graph'
+        changed = await client.get('/readyz')
+        assert changed.status_code == 200
+        assert len(clients) == 2
+        assert clients[-1].selected_graphs == ['other_synthetic_graph']
+        assert len(sqlite_calls) == 2
+
+        state['healthy'] = False
+        clock[0] += health_module.READINESS_CACHE_TTL_SECONDS + 0.01
+        down = await client.get('/readyz')
+        assert down.status_code == 503
+        assert down.json()['checks']['falkordb'] == CHECK_UNAVAILABLE
+        assert len(clients) == 3
+
+        state['healthy'] = True
+        still_down = await client.get('/readyz')
+        assert still_down.status_code == 503
+        assert len(clients) == 3
+
+        clock[0] += health_module.READINESS_CACHE_TTL_SECONDS + 0.01
+        recovered = await client.get('/readyz')
+        assert recovered.status_code == 200
+        assert recovered.json()['checks']['falkordb'] == CHECK_READY
+        assert len(clients) == 4
+
+
+@pytest.mark.asyncio
+async def test_api_readyz_coalesces_concurrent_probe_requests(tmp_path, monkeypatch):
+    database_path = tmp_path / 'business.db'
+    repository = BusinessRepository(str(database_path))
+    repository.close()
+    settings = HealthSettings(str(database_path), db_backend='falkordb')
+    monkeypatch.setattr(business_app_module, 'get_settings', lambda: settings)
+    query_started = asyncio.Event()
+    query_gate = asyncio.Event()
+
+    async def handler(_query: str) -> Any:
+        query_started.set()
+        await query_gate.wait()
+        return FakeFalkorResult()
+
+    clients = _install_fake_falkor(monkeypatch, handler)
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url='http://business.test',
+    ) as client:
+        requests = [asyncio.create_task(client.get('/readyz')) for _ in range(4)]
+        await asyncio.wait_for(query_started.wait(), timeout=1)
+        await asyncio.sleep(0.05)
+        query_gate.set()
+        responses = await asyncio.gather(*requests)
+
+    assert [response.status_code for response in responses] == [200, 200, 200, 200]
+    assert len(clients) == 1
 
 
 @pytest.mark.asyncio
@@ -645,6 +977,7 @@ async def test_worker_health_server_liveness_readiness_and_probe_transitions(tmp
             assert await asyncio.to_thread(probe_url, f'{base_url}/readyz') is True
 
             state['neo4j_healthy'] = False
+            health_module.clear_readiness_cache()
             neo4j_failed = await client.get(f'{base_url}/readyz')
             assert neo4j_failed.status_code == 503
             assert neo4j_failed.json() == {
@@ -662,6 +995,7 @@ async def test_worker_health_server_liveness_readiness_and_probe_transitions(tmp
 
             state['neo4j_healthy'] = True
             settings.business_database_path = str(tmp_path / 'missing-business.db')
+            health_module.clear_readiness_cache()
             sqlite_failed = await client.get(f'{base_url}/readyz')
             assert sqlite_failed.status_code == 503
             assert sqlite_failed.json() == {
@@ -678,6 +1012,7 @@ async def test_worker_health_server_liveness_readiness_and_probe_transitions(tmp
             assert (await client.get(f'{base_url}/healthcheck')).json() == {'status': 'healthy'}
 
             settings.business_database_path = str(database_path)
+            health_module.clear_readiness_cache()
             recovered = await client.get(f'{base_url}/readyz')
             assert recovered.status_code == 200
             assert recovered.json()['status'] == 'ready'
