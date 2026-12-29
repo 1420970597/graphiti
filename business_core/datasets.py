@@ -2680,7 +2680,7 @@ class GenerationProvenance(BaseModel):
 
 
 class RewardScore(BaseModel):
-    model_config = ConfigDict(extra='forbid')
+    model_config = ConfigDict(extra='forbid', frozen=True)
 
     total: float
     dimensions: dict[str, float] = Field(default_factory=dict)
@@ -2769,7 +2769,7 @@ class RewardScore(BaseModel):
 
 
 class CandidateCompletion(BaseModel):
-    model_config = ConfigDict(extra='forbid')
+    model_config = ConfigDict(extra='forbid', frozen=True)
 
     completion_id: str = Field(min_length=1)
     answer: str = Field(min_length=1)
@@ -2812,7 +2812,7 @@ class CandidateCompletion(BaseModel):
 
 
 class Rubric(BaseModel):
-    model_config = ConfigDict(extra='forbid')
+    model_config = ConfigDict(extra='forbid', frozen=True)
 
     version: str = Field(min_length=1)
     rubric_id: str | None = None

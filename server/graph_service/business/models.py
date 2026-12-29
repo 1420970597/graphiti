@@ -252,6 +252,8 @@ BoundedScenarioTemplateCreate = Annotated[
 
 
 class ScenarioTemplate(ScenarioTemplateFields):
+    model_config = ConfigDict(extra='forbid', frozen=True)
+
     template_id: UUID
     version: int = Field(ge=1)
     status: TemplateStatus
@@ -402,6 +404,8 @@ BoundedScenarioInstanceCreate = Annotated[
 
 
 class ScenarioSnapshot(BusinessModel):
+    model_config = ConfigDict(extra='forbid', frozen=True)
+
     scenario_id: UUID
     template_id: UUID
     template_version: int
@@ -413,6 +417,8 @@ class ScenarioSnapshot(BusinessModel):
 
 
 class ScenarioInstance(BusinessModel):
+    model_config = ConfigDict(extra='forbid', frozen=True)
+
     scenario_id: UUID
     template_id: UUID
     template_version: int = Field(ge=1)
@@ -441,6 +447,8 @@ class TaskCreate(BusinessModel):
 
 
 class DatasetTask(BusinessModel):
+    model_config = ConfigDict(extra='forbid', frozen=True)
+
     task_id: UUID
     task_type: str
     scenario_id: UUID
