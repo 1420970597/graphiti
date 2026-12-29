@@ -294,6 +294,7 @@ def render_markdown(matrix: dict[str, Any]) -> str:
                 'document_store.py',
                 'page_enrichment.py',
                 'provenance.py',
+                'governance.py',
             }
         ]
         api_text = '<br>'.join(_code_span(value) for value in api) or '无'
