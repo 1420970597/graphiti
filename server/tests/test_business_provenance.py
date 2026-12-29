@@ -21,7 +21,11 @@ from business_core.documents import (
 from graph_service.business.document_store import DocumentStore, StoredDocument
 from graph_service.business.provenance import (
     EVIDENCE_DECLARATION_FIELDS,
+    episode_source_provenance,
+    normalize_episode_ids,
+    relation_provenance_from_references,
     verified_episode_reference,
+    verified_relation_source_references,
     verified_stored_episode_reference,
 )
 
@@ -950,4 +954,169 @@ def test_strict_stored_reference_verification_compares_docx_pages_and_parts(
         graph_scope='graph',
         allowed_corpus_ids={'corpus'},
         strict_locators=True,
+    )
+
+
+def test_normalize_episode_ids_accepts_legacy_shapes_and_is_deterministic():
+    assert normalize_episode_ids(None) == ()
+    assert normalize_episode_ids('episode-a') == ('episode-a',)
+    assert normalize_episode_ids(' episode-a, episode-b, episode-a ,, ') == (
+        'episode-a',
+        'episode-b',
+    )
+    assert normalize_episode_ids(['episode-b', 'episode-a', 'episode-b', '', None]) == (
+        'episode-b',
+        'episode-a',
+    )
+    assert normalize_episode_ids(['episode-a,episode-b']) == ('episode-a', 'episode-b')
+    assert normalize_episode_ids({'episode-b', 'episode-a'}) == ('episode-a', 'episode-b')
+    assert normalize_episode_ids({'episode-b': True}) == ()
+    assert normalize_episode_ids(42) == ()
+
+
+def test_relation_provenance_canonicalizes_multiple_sources_deterministically():
+    episode, store, document = provenance_fixture()
+    first = verified_episode_reference(
+        episode,
+        document_store=store,
+        graph_scope='graph',
+        allowed_corpus_ids={'corpus'},
+    )
+    assert first is not None
+    second = first.model_copy(
+        update={
+            'source_id': 'episode-b',
+            'document_id': 'document-b',
+            'source_title': 'Second document',
+            'chunk_id': 'corpus:document-b:1',
+            'page_start': 1,
+            'page_end': 2,
+            'file_sha256': 'e' * 64,
+            'chunk_sha256': 'c' * 64,
+            'excerpt': 'Second source excerpt.',
+        }
+    )
+
+    forward = relation_provenance_from_references([first, second, first])
+    reverse = relation_provenance_from_references([second, first, second])
+
+    assert forward == reverse
+    assert forward.version == 1
+    assert forward.source_count == 2
+    assert [source.episode_id for source in forward.sources] == [
+        episode.uuid,
+        'episode-b',
+    ]
+    assert [source.document_id for source in forward.sources] == ['document', 'document-b']
+    assert [source.chunk_id for source in forward.sources] == [
+        CHUNK_ID,
+        'corpus:document-b:1',
+    ]
+    assert [(source.page_start, source.page_end) for source in forward.sources] == [
+        (3, 4),
+        (1, 2),
+    ]
+    assert forward.sources[0].source_locators == document.chunks[0].source_locators
+
+
+def test_relation_provenance_deduplicates_legacy_sources_without_episode_ids():
+    episode, store, document = provenance_fixture()
+    reference = verified_episode_reference(
+        episode,
+        document_store=store,
+        graph_scope='graph',
+        allowed_corpus_ids={'corpus'},
+    )
+    assert reference is not None
+    legacy = reference.model_copy(update={'source_id': 'chunk-only', 'kind': 'document_chunk'})
+    legacy_without_episode_id = SimpleNamespace(
+        kind='document_chunk',
+        source_id='chunk-only',
+        document_id=legacy.document_id,
+        chunk_id=legacy.chunk_id,
+        source_title=legacy.source_title,
+        file_sha256=legacy.file_sha256,
+        chunk_sha256=legacy.chunk_sha256,
+        page_start=legacy.page_start,
+        page_end=legacy.page_end,
+        source_locators=legacy.source_locators,
+        parser_version=legacy.parser_version,
+        chunking_strategy_version=legacy.chunking_strategy_version,
+        enrichment_model_ids=legacy.enrichment_model_ids,
+        excerpt=legacy.excerpt,
+    )
+
+    provenance = relation_provenance_from_references(
+        [legacy_without_episode_id, legacy_without_episode_id]
+    )
+
+    assert provenance.source_count == 1
+    assert provenance.sources[0].document_id == document.document_id
+    assert provenance.sources[0].chunk_id == document.chunks[0].chunk_id
+
+
+def test_episode_source_provenance_lifts_verified_episode_and_rejects_unauthorized():
+    episode, store, _document = provenance_fixture()
+
+    source = episode_source_provenance(
+        episode,
+        document_store=store,
+        graph_scope='graph',
+        allowed_corpus_ids={'corpus'},
+    )
+
+    assert source is not None
+    assert source.episode_id == episode.uuid
+    assert source.document_id == 'document'
+    assert source.chunk_id == CHUNK_ID
+    assert source.chunk_sha256 == TEXT_HASH
+    assert (
+        episode_source_provenance(
+            episode,
+            document_store=store,
+            graph_scope='graph',
+            allowed_corpus_ids={'other'},
+        )
+        is None
+    )
+
+
+def test_verified_relation_source_references_requires_all_sources_visible_and_in_scope():
+    episode, store, _document = provenance_fixture()
+
+    references = verified_relation_source_references(
+        [episode, episode],
+        document_store=store,
+        graph_scope='graph',
+        allowed_corpus_ids={'corpus'},
+    )
+
+    assert references is not None
+    assert [reference.source_id for reference in references] == [episode.uuid]
+    assert (
+        verified_relation_source_references(
+            [episode],
+            document_store=store,
+            graph_scope='graph',
+            allowed_corpus_ids={'other'},
+        )
+        is None
+    )
+    assert (
+        verified_relation_source_references(
+            [episode],
+            document_store=store,
+            graph_scope='other-graph',
+            allowed_corpus_ids={'corpus'},
+        )
+        is None
+    )
+    assert (
+        verified_relation_source_references(
+            [],
+            document_store=store,
+            graph_scope='graph',
+            allowed_corpus_ids={'corpus'},
+        )
+        is None
     )
