@@ -36,9 +36,30 @@ export function isActionableIngestFailure(document = {}, jobs = []) {
     && !activeIngestJobForDocument(document?.document_id, jobs)
 }
 
-export function summarizeOverviewWork({ documents = [], jobs = [], pendingReviewCount = 0 }) {
+function normalizeDocumentStats(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  const stats = {}
+  for (const key of [
+    'total',
+    'documents_ready_for_ingestion',
+    'documents_failed_ingestion',
+    'unresolved_page_count',
+  ]) {
+    if (!Number.isInteger(value[key]) || value[key] < 0) return null
+    stats[key] = value[key]
+  }
+  return stats
+}
+
+export function summarizeOverviewWork({
+  documents = [],
+  jobs = [],
+  pendingReviewCount = 0,
+  documentStats = null,
+}) {
   const documentList = Array.isArray(documents) ? documents : []
   const jobList = Array.isArray(jobs) ? jobs : []
+  const serverDocumentStats = normalizeDocumentStats(documentStats)
   const activeJobs = jobList.filter(isActiveJob)
   const activeIngestions = new Set(
     activeJobs
@@ -62,24 +83,30 @@ export function summarizeOverviewWork({ documents = [], jobs = [], pendingReview
   }
 
   return {
-    documentsReadyForIngestion: documentList.filter((document) => (
-      document?.parse_status === 'parsed'
-      && !['completed', 'processing', 'failed'].includes(document?.ingest_status)
-      && !(document?.unresolved_pages?.length)
-      && !activeIngestions.has(document?.document_id)
-    )).length,
-    documentsFailedIngestion: documentList.filter((document) => (
-      isActionableIngestFailure(document, jobList)
-    )).length,
-    unresolvedPageCount: documentList.reduce(
-      (count, document) => count + (document?.unresolved_pages ?? []).filter(
-        (pageNumber) => (
-          !allPagesBeingEnriched.has(document.document_id)
-          && !activePageEnrichments.get(document.document_id)?.has(pageNumber)
-        ),
-      ).length,
-      0,
-    ),
+    documentsReadyForIngestion: serverDocumentStats
+      ? serverDocumentStats.documents_ready_for_ingestion
+      : documentList.filter((document) => (
+        document?.parse_status === 'parsed'
+        && !['completed', 'processing', 'failed'].includes(document?.ingest_status)
+        && !(document?.unresolved_pages?.length)
+        && !activeIngestions.has(document?.document_id)
+      )).length,
+    documentsFailedIngestion: serverDocumentStats
+      ? serverDocumentStats.documents_failed_ingestion
+      : documentList.filter((document) => (
+        isActionableIngestFailure(document, jobList)
+      )).length,
+    unresolvedPageCount: serverDocumentStats
+      ? serverDocumentStats.unresolved_page_count
+      : documentList.reduce(
+        (count, document) => count + (document?.unresolved_pages ?? []).filter(
+          (pageNumber) => (
+            !allPagesBeingEnriched.has(document.document_id)
+            && !activePageEnrichments.get(document.document_id)?.has(pageNumber)
+          ),
+        ).length,
+        0,
+      ),
     activeJobCount: activeJobs.length,
     pendingReviewCount,
   }

@@ -523,8 +523,11 @@ failures.
   (`BUSINESS_RETENTION_SWEEP_INTERVAL_SECONDS`, session/job-event/terminal-job/export-manifest windows, failed sweeps
   logged and retried). Active/in-flight/unreconciled jobs and retained idempotency/replay semantics are preserved;
   terminal jobs are archived before deletion and restore is available through the retention CLI. Audit rows stay
-  append-only and are never deleted or rotated by the automatic sweep; archive files, audit rotation, and disk alerts
-  remain operator responsibilities. Archive downloads recheck manifest visibility, disabled sources, revocation,
+  append-only and are never deleted or rotated by the automatic sweep; `python -m graph_service.business.audit_integrity`
+  (or `retention verify-audit|export-audit|checkpoint-audit|verify-audit-export`) verifies hashes and append-only
+  triggers, exports self-contained audit files, and checks external checkpoints for truncation or chain rewrites.
+  Archive files, external checkpoint storage/anchoring, audit rotation, and disk alerts remain operator
+  responsibilities. Archive downloads recheck manifest visibility, disabled sources, revocation,
   expiry, and file SHA-256 without re-running sample validation. Coverage diagnostics are not exhaustive;
   target-framework reader round trips, large-scale queues/storage, and backup/recovery remain incomplete.
 - **Frontend and remaining scope:** the frontend uses pinned OpenUI components in standard React pages, including

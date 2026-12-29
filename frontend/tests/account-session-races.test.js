@@ -193,6 +193,19 @@ test('a late revoke failure and finally cannot notify or reset the new session a
   assert.deepEqual(harness.events, ['set:session-a', 'set:session-b', 'reload', 'clear'])
 })
 
+test('an active revoke failure reports a localized danger message', async () => {
+  const harness = createRevokeHarness()
+  const pending = harness.revoke({ session_id: 'session-a', current: false })
+  harness.revokeCalls[0].reject(new Error('session not found'))
+  await pending
+
+  assert.deepEqual(harness.events, [
+    'set:session-a',
+    'notify:danger:撤销会话失败：未找到该会话，可能已过期或被撤销；请刷新会话列表后重试。',
+    'clear',
+  ])
+})
+
 test('duplicate revoke clicks are rejected synchronously before React re-renders', async () => {
   const harness = createRevokeHarness()
   const first = harness.revoke({ session_id: 'session-a', current: false })
@@ -225,6 +238,18 @@ test('a late password failure cannot overwrite the new account password state', 
   await pending
 
   assert.deepEqual(harness.events, ['state:saving'])
+})
+
+test('an active password failure reports a localized prefix without raw backend text', async () => {
+  const harness = createPasswordHarness()
+  const pending = harness.submit()
+  harness.changeCalls[0].reject(new Error('current password is invalid'))
+  await pending
+
+  assert.deepEqual(harness.events, [
+    'state:saving',
+    'state:error:修改密码失败：当前密码不正确，请重新输入。',
+  ])
 })
 
 test('same-session password success still resets the form and reports success', async () => {

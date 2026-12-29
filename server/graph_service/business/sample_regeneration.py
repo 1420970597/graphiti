@@ -28,6 +28,10 @@ from business_core.datasets import (
 from business_core.documents import EvidenceRef
 from pydantic import ValidationError
 
+from graph_service.business.evidence_packages import (
+    EVIDENCE_PACKAGE_METADATA_KEYS,
+    sample_evidence_package_errors,
+)
 from graph_service.business.generation import (
     GenerationModelParameters,
     GenerationResult,
@@ -418,6 +422,14 @@ def verify_return_for_regeneration(
         or manifest_sha256 != record.input_manifest_sha256
     ):
         raise SampleRegenerationError(SAMPLE_RETURN_REGENERATION_PROVENANCE_DETAIL)
+    package_errors = sample_evidence_package_errors(
+        connection,
+        sample=parent,
+        task=task,
+        snapshot=snapshot,
+    )
+    if package_errors:
+        raise SampleRegenerationError(SAMPLE_RETURN_REGENERATION_PROVENANCE_DETAIL)
     _verify_source_identity(
         parent,
         business_repository=business_repository,
@@ -566,7 +578,9 @@ def build_regenerated_child(
     if not answer.strip():
         raise ValueError('answer-generation model returned empty content')
     metadata = {
-        key: value for key, value in parent.metadata.items() if key not in _SCORING_METADATA_KEYS
+        key: value
+        for key, value in parent.metadata.items()
+        if key not in _SCORING_METADATA_KEYS and key not in EVIDENCE_PACKAGE_METADATA_KEYS
     }
     metadata[SAMPLE_RETURN_LINEAGE_METADATA_KEY] = {
         'return_id': record.return_id,

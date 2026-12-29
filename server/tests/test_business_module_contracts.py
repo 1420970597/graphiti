@@ -29,6 +29,7 @@ BUSINESS_DIR = SERVER_ROOT / 'graph_service' / 'business'
 
 PURE_BUSINESS_MODULES = (
     'jobs',
+    'audit_integrity',
     'document_store',
     'document_integrity',
     'repository',
@@ -39,6 +40,7 @@ PURE_BUSINESS_MODULES = (
     'exports',
     'export_limits',
     'generation',
+    'evidence_packages',
     'graph_corrections',
     'graph_extraction_profiles',
     'graph_ingestion',
@@ -52,9 +54,11 @@ PURE_BUSINESS_MODULES = (
     'page_enrichment_work',
     'owned_work',
     'provider_config',
+    'secret_provider',
     'model_admission',
     'retention',
     'source_deletion',
+    'governance',
     'sample_returns',
     'sample_revision',
     'sample_regeneration',
@@ -68,6 +72,7 @@ HTTP_ROUTER_MODULES = (
     'graph_service.business.router',
     'graph_service.business.source_policy',
     'graph_service.business.source_deletion_router',
+    'graph_service.business.governance_router',
 )
 
 JOB_RESPONSE_FIELDS = {
@@ -902,7 +907,7 @@ async def test_jobs_events_progress_terminal_and_response_boundary(
             )
         ).status_code == 422
 
-    events_before = await jobs_api.client.get(f'/api/v1/jobs/{job.job_id}/events', headers=headers)
+    await jobs_api.client.get(f'/api/v1/jobs/{job.job_id}/events', headers=headers)
     terminal_cancel = await jobs_api.client.post(
         f'/api/v1/jobs/{job.job_id}/cancel', headers=headers
     )

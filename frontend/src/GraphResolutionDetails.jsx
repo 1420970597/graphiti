@@ -1,5 +1,6 @@
 import React, { useEffect, useId, useRef, useState } from 'react'
 import { graphApi } from './api.js'
+import { formatUserFacingError } from './user-facing-errors.js'
 import './GraphResolutionDetails.css'
 
 export const GRAPH_RESOLUTION_ADMIN_ROLES = ['data_admin', 'system_admin']
@@ -136,7 +137,10 @@ export function formatResolutionError(error) {
     || normalized.includes('service unavailable')
     || /请求失败 \((500|502|503|504)\)/.test(raw)
   ) return '归并记录服务暂不可用，请稍后重试。'
-  return `归并记录读取失败：${raw}`
+  return formatUserFacingError(error, {
+    prefix: '归并记录读取失败',
+    fallback: '请稍后重试；如持续失败，请联系管理员。',
+  })
 }
 
 function relationEndpoints(relation = {}) {

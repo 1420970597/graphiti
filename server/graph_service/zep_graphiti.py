@@ -22,6 +22,7 @@ from graphiti_core.nodes import EntityNode  # type: ignore
 
 from graph_service.business.embedding import FastEmbedder, OpenAICompatibleEmbedder
 from graph_service.business.graph_resolution import record_business_graph_resolution
+from graph_service.business.secret_provider import environment_secret_provider
 from graph_service.config import ZepEnvDep
 from graph_service.dto import FactResult
 
@@ -79,7 +80,7 @@ def _create_llm_runtime(
     """Create an OpenAI-compatible chat-completions runtime from service settings."""
     llm_client = OpenAIGenericClient(
         config=LLMConfig(
-            api_key=settings.openai_api_key,
+            api_key=environment_secret_provider(settings).openai_api_key() or '',
             base_url=settings.openai_base_url,
             model=settings.model_name,
         ),
@@ -100,15 +101,17 @@ def _create_graphiti_client(
     disable_malformed_json_retries: bool = False,
 ) -> ZepGraphiti:
     """Create a ZepGraphiti client based on the configured database backend."""
+    secrets = environment_secret_provider(settings)
     if settings.embedding_model_id:
-        if not settings.embedding_api_key or not settings.embedding_base_url:
+        embedding_api_key = secrets.embedding_api_key()
+        if not embedding_api_key or not settings.embedding_base_url:
             raise ValueError(
                 'EMBEDDING_API_KEY and EMBEDDING_BASE_URL are required when '
                 'EMBEDDING_MODEL_ID is set'
             )
         embedder: EmbedderClient = OpenAICompatibleEmbedder(
             model_name=settings.embedding_model_id,
-            api_key=settings.embedding_api_key,
+            api_key=embedding_api_key,
             base_url=settings.embedding_base_url,
         )
     else:
@@ -130,7 +133,7 @@ def _create_graphiti_client(
             embedder=embedder,
             cross_encoder=OpenAIRerankerClient(
                 config=LLMConfig(
-                    api_key=settings.openai_api_key,
+                    api_key=secrets.openai_api_key() or '',
                     base_url=settings.openai_base_url,
                     model=settings.model_name,
                 )
@@ -147,7 +150,8 @@ def _create_graphiti_client(
         )  # type: ignore
     else:
         # Validate Neo4j settings are present
-        if not settings.neo4j_uri or not settings.neo4j_user or not settings.neo4j_password:
+        neo4j_password = secrets.neo4j_password()
+        if not settings.neo4j_uri or not settings.neo4j_user or not neo4j_password:
             raise ValueError(
                 'Neo4j configuration (neo4j_uri, neo4j_user, neo4j_password) is required '
                 "when db_backend is 'neo4j'"
@@ -156,12 +160,12 @@ def _create_graphiti_client(
             graph_driver=Neo4jDriver(
                 uri=settings.neo4j_uri,
                 user=settings.neo4j_user,
-                password=settings.neo4j_password,
+                password=neo4j_password,
             ),
             embedder=embedder,
             cross_encoder=OpenAIRerankerClient(
                 config=LLMConfig(
-                    api_key=settings.openai_api_key,
+                    api_key=secrets.openai_api_key() or '',
                     base_url=settings.openai_base_url,
                     model=settings.model_name,
                 )

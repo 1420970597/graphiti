@@ -47,6 +47,14 @@
   outline: 2px solid var(--teal);
   outline-offset: 2px;
 }
+.graph-evidence-source-meta .graph-evidence-locator-truncated {
+  margin: 5px 0 0;
+  color: #7a5c17;
+  font-size: 11px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
 .graph-evidence-locator-list {
   display: grid;
   gap: 3px;

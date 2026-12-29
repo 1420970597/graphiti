@@ -15,7 +15,7 @@ import { describeGenerationAttemptCount, describeGenerationCandidateQuestionCoun
 import { GenerationFailureDiagnostics } from '../GenerationFailureDiagnostics.jsx'
 import { isActiveJob } from '../job-session-state.js'
 import { COVERAGE_GOALS_MAX_BYTES, COVERAGE_GOALS_TEXTAREA_MAX_LENGTH, COVERAGE_GOAL_MAX_ENTRIES, COVERAGE_GOAL_MAX_LENGTH, GRAPH_SCOPE_MAX_LENGTH, nativeMaxLength } from '../input-limits.js'
-import { pageRangeLabel } from '../pagination.js'
+import { DEFAULT_PAGE_SIZE, pageRangeLabel, previousPageOffset } from '../pagination.js'
 import { syncScenarioInstanceFormState, updateScenarioInstanceFormDraft } from '../scenario-instance-state.js'
 import { ScenarioInstanceChangeList, ScenarioInstanceFields } from '../ScenarioInstanceFields.jsx'
 
@@ -39,6 +39,7 @@ export default function renderGenerationPage(app) {
     generationSnapshotState,
     generationTab,
     generationTaskDetail,
+    generationTaskPage,
     generationTaskState,
     generationTasks,
     generationTemplateAction,
@@ -56,6 +57,7 @@ export default function renderGenerationPage(app) {
     identity,
     jobs,
     loadGenerationSnapshot,
+    loadGenerationTaskPage,
     loadMoreGenerationTaskSamples,
     mutateGenerationTemplate,
     navigate,
@@ -144,8 +146,8 @@ export default function renderGenerationPage(app) {
       <TabsList variant="title" aria-label="数据生成工作区">
         <TabsTrigger value="configure" text="任务配置" />
         <TabsTrigger value="results" text={<>最近结果 {generationResult && <span className="tab-count">1</span>}</>} />
-        <TabsTrigger value="tasks" text={<>任务历史 <span className="tab-count">{generationTasks.length}</span></>} />
-        <TabsTrigger value="templates" text={<>生成模板 <span className="tab-count">{generationTemplates.length}</span></>} />
+        <TabsTrigger value="tasks" text={<>任务历史 <span className="tab-count">{generationTaskPage.total ?? generationTasks.length}</span></>} />
+        <TabsTrigger value="templates" text={<>生成模板 <span className="tab-count">{generationTemplateRegistryState.total ?? generationTemplates.length}</span></>} />
       </TabsList>
       <TabsContent value="configure" forceMount>
         <section className="panel">
@@ -154,6 +156,7 @@ export default function renderGenerationPage(app) {
           {capabilities.documentWrites && templatePanelState === 'loading' && <div className="loading-state">正在读取已发布的场景版本…</div>}
           {capabilities.documentWrites && templatePanelState === 'error' && <div className="detail-error-row"><Callout variant="danger" title="场景模板读取失败" description={templateState.error} /><Button variant="secondary" size="small" onClick={reloadGenerationTemplates}>重试读取模板</Button></div>}
           {capabilities.documentWrites && templatePanelState === 'empty' && <div className="empty-state">当前没有可用的已发布场景版本。请先在场景库配置并发布一个版本。</div>}
+          {capabilities.documentWrites && templatePanelState === 'ready' && templateState.truncated && <Callout variant="warning" title="已发布场景版本已截断" description={`服务端仅返回前 ${publishedTemplates.length} 个已发布场景版本，共 ${templateState.total} 个。请前往场景库确认或整理模板后重试。`} />}
           {capabilities.documentWrites && templatePanelState === 'ready' && <form className="form-grid" onSubmit={createGenerationTask}>
             <div className="form-two-col">
               <DropdownField label="已发布场景版本" value={generationTemplateKey} onValueChange={setGenerationTemplateKey} required options={publishedTemplates.map((item) => ({ value: `${item.template_id}:${item.version}`, label: `${item.name} · v${item.version}` }))} />
@@ -279,11 +282,20 @@ export default function renderGenerationPage(app) {
             {!generationTaskState.loading && generationTasks.map((task) => <TableRow key={task.task_id}><TableCell>{task.task_id}</TableCell><TableCell>{task.task_type}</TableCell><TableCell>{task.graph_scope}</TableCell><TableCell>{task.scenario_id} · v{task.scenario_snapshot_version}</TableCell><TableCell>{task.sampleCount}</TableCell><TableCell>{task.progress}%</TableCell><TableCell><StatusTag status={task.status} />{task.error && <GenerationFailureDiagnostics compact diagnostic={resolveGenerationDiagnostic({ task })} taskId={task.task_id} />}</TableCell><TableCell><IconButton icon={<Eye size={15} />} aria-label={`查看任务 ${task.task_id} 详情`} title="查看任务详情" variant="tertiary" onClick={() => openGenerationTaskDetails(task.task_id)} /></TableCell></TableRow>)}
             {!generationTaskState.loading && !generationTaskState.error && !generationTasks.length && <EmptyRow colSpan={8}>当前授权范围内没有生成任务。</EmptyRow>}
           </DataTable>
+          <div className="table-footer">
+            <span>{pageRangeLabel({ offset: generationTaskPage.offset, itemCount: generationTasks.length, total: generationTaskPage.total })}{generationTaskPage.hasMore ? ' · 还有更早的任务' : ''}</span>
+            <div className="page-navigation">
+              <Button variant="secondary" size="small" disabled={generationTaskPage.offset === 0 || generationTaskState.loading} onClick={() => loadGenerationTaskPage(previousPageOffset({ offset: generationTaskPage.offset, pageSize: DEFAULT_PAGE_SIZE }))}>上一页</Button>
+              <Button variant="secondary" size="small" disabled={!generationTaskPage.hasMore || generationTaskState.loading} onClick={() => loadGenerationTaskPage(generationTaskPage.nextOffset ?? generationTaskPage.offset + DEFAULT_PAGE_SIZE)}>下一页</Button>
+            </div>
+            <span>样本数按任务聚合统计</span>
+          </div>
         </section>
       </TabsContent>
       <TabsContent value="templates" forceMount>
         {!generationTemplateDialog && generationTemplateNotice && <Callout variant="info" title="模板操作已完成" description={generationTemplateNotice} />}
         {!generationTemplateDialog && generationTemplateError && <Callout variant="danger" title="模板操作未完成" description={generationTemplateError} />}
+        {generationTemplateRegistryState.truncated && <Callout variant="warning" title="生成模板列表已截断" description={`服务端仅返回前 ${generationTemplates.length} 个生成模板版本，共 ${generationTemplateRegistryState.total} 个。请收窄模板类型/状态筛选或联系管理员整理模板。`} />}
         <GenerationTemplateLibrary
           DataTable={DataTable}
           EmptyRow={EmptyRow}

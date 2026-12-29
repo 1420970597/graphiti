@@ -1232,6 +1232,159 @@ class DocumentStore:
             ).fetchall()
             return [StoredDocument.model_validate_json(row['payload']) for row in rows]
 
+    def overview_stats(
+        self,
+        corpus_id: str | None = None,
+        *,
+        corpus_ids: set[str] | None = None,
+        group_ids: set[str] | None = None,
+    ) -> dict[str, int]:
+        """Aggregate authorized document work counts in SQL without hydrating rows."""
+
+        filter_sql = self._document_scope_filter(
+            corpus_id, corpus_ids=corpus_ids, group_ids=group_ids
+        )
+        if filter_sql is None:
+            return {
+                'total': 0,
+                'documents_ready_for_ingestion': 0,
+                'documents_failed_ingestion': 0,
+                'unresolved_page_count': 0,
+            }
+        where, parameters = filter_sql
+        unresolved_count_sql = """
+            (
+                SELECT COUNT(*)
+                FROM json_each(
+                    CASE WHEN json_type(payload, '$.pages') = 'array'
+                         THEN json_extract(payload, '$.pages') ELSE '[]' END
+                ) AS page
+                WHERE page.type = 'object'
+                  AND (
+                    CASE WHEN json_type(page.value, '$.ocr_status') = 'text'
+                         THEN json_extract(page.value, '$.ocr_status') END
+                        IN ('pending', 'failed')
+                    OR CASE WHEN json_type(page.value, '$.image_status') = 'text'
+                            THEN json_extract(page.value, '$.image_status') END
+                        IN ('unresolved', 'failed')
+                  )
+            )
+        """
+        with self._lock:
+            row = self._connection.execute(
+                f"""
+                SELECT
+                    COUNT(*) AS total,
+                    COALESCE(SUM(
+                        CASE WHEN parse_status = 'parsed'
+                              AND ingest_status NOT IN ('completed', 'processing', 'failed')
+                              AND unresolved_count = 0 THEN 1 ELSE 0 END
+                    ), 0) AS documents_ready_for_ingestion,
+                    COALESCE(SUM(
+                        CASE WHEN parse_status = 'parsed'
+                              AND ingest_status = 'failed' THEN 1 ELSE 0 END
+                    ), 0) AS documents_failed_ingestion,
+                    COALESCE(SUM(unresolved_count), 0) AS unresolved_page_count
+                FROM (
+                    SELECT
+                        COALESCE(json_extract(payload, '$.status'), 'registered') AS parse_status,
+                        COALESCE(json_extract(payload, '$.ingest_status'), 'not_started')
+                            AS ingest_status,
+                        {unresolved_count_sql} AS unresolved_count
+                    FROM business_documents{where}
+                )
+                """,
+                parameters,
+            ).fetchone()
+        return {
+            'total': int(row['total']) if row is not None else 0,
+            'documents_ready_for_ingestion': int(row['documents_ready_for_ingestion'])
+            if row is not None
+            else 0,
+            'documents_failed_ingestion': int(row['documents_failed_ingestion'])
+            if row is not None
+            else 0,
+            'unresolved_page_count': int(row['unresolved_page_count']) if row is not None else 0,
+        }
+
+    def filter_options(
+        self,
+        corpus_id: str | None = None,
+        *,
+        corpus_ids: set[str] | None = None,
+        group_ids: set[str] | None = None,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        """Return bounded distinct scope options for authorized documents."""
+
+        if limit < 1:
+            raise ValueError('limit must be positive')
+        filter_sql = self._document_scope_filter(
+            corpus_id, corpus_ids=corpus_ids, group_ids=group_ids
+        )
+        if filter_sql is None:
+            return {
+                'corpus_ids': [],
+                'corpus_ids_total': 0,
+                'graph_scopes': [],
+                'graph_scopes_total': 0,
+            }
+        where, parameters = filter_sql
+        corpus_expr = _document_payload_text_sql('corpus_id')
+        graph_expr = _document_payload_text_sql('group_id')
+        base = f'SELECT {corpus_expr} AS corpus_id, {graph_expr} AS graph_scope FROM business_documents{where}'
+
+        def distinct_values(column: str) -> tuple[list[str], int]:
+            query = (
+                f'SELECT DISTINCT {column} AS value FROM ({base}) '
+                "WHERE value IS NOT NULL AND TRIM(value) != ''"
+            )
+            with self._lock:
+                rows = self._connection.execute(
+                    f'{query} ORDER BY value LIMIT ?', [*parameters, limit]
+                ).fetchall()
+                total_row = self._connection.execute(
+                    f'SELECT COUNT(*) AS value_count FROM ({query})', parameters
+                ).fetchone()
+            return (
+                [str(row['value']) for row in rows],
+                int(total_row['value_count']) if total_row is not None else 0,
+            )
+
+        corpus_values, corpus_total = distinct_values('corpus_id')
+        graph_values, graph_total = distinct_values('graph_scope')
+        return {
+            'corpus_ids': corpus_values,
+            'corpus_ids_total': corpus_total,
+            'graph_scopes': graph_values,
+            'graph_scopes_total': graph_total,
+        }
+
+    def graph_scope_options(
+        self,
+        corpus_id: str | None = None,
+        *,
+        corpus_ids: set[str] | None = None,
+        group_ids: set[str] | None = None,
+    ) -> list[str]:
+        """Return every distinct authorized document graph scope using SQL only."""
+
+        filter_sql = self._document_scope_filter(
+            corpus_id, corpus_ids=corpus_ids, group_ids=group_ids
+        )
+        if filter_sql is None:
+            return []
+        where, parameters = filter_sql
+        graph_expr = _document_payload_text_sql('group_id')
+        base = f'SELECT {graph_expr} AS value FROM business_documents{where}'
+        query = (
+            f'SELECT DISTINCT value FROM ({base}) '
+            "WHERE value IS NOT NULL AND TRIM(value) != '' ORDER BY value"
+        )
+        with self._lock:
+            rows = self._connection.execute(query, parameters).fetchall()
+        return [str(row['value']) for row in rows]
+
     def count_summaries(
         self,
         corpus_id: str | None = None,

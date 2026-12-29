@@ -9,6 +9,7 @@ import {
   invalidateRequest,
   isCurrentRequest,
 } from './request-state.js'
+import { formatUserFacingError } from './user-facing-errors.js'
 
 // Account session reads and self-service writes are stateful across awaits:
 // a late response from an old account or dialog must not settle into the
@@ -56,7 +57,7 @@ export function createAccountSessionActions({
       setSessionsState({ loading: false, error: '' })
     }).catch((error) => {
       if (!isCurrentRead()) return
-      setSessionsState({ loading: false, error: error.message })
+      setSessionsState({ loading: false, error: formatUserFacingError(error) })
     })
   }
 
@@ -82,7 +83,7 @@ export function createAccountSessionActions({
       }
       reloadSessions()
     } catch (error) {
-      if (isCurrentOperation()) notify('danger', `撤销会话失败：${error.message}`)
+      if (isCurrentOperation()) notify('danger', formatUserFacingError(error, { prefix: '撤销会话失败' }))
     } finally {
       if (settleDialogOperation(sessionActionOperation.current, operation, sessionEpoch.current)) {
         setSessionAction('')
@@ -104,7 +105,7 @@ export function createAccountSessionActions({
       if (!isCurrentOperation()) return
       reloadSessions()
     } catch (error) {
-      if (isCurrentOperation()) notify('danger', `撤销其他会话失败：${error.message}`)
+      if (isCurrentOperation()) notify('danger', formatUserFacingError(error, { prefix: '撤销其他会话失败' }))
     } finally {
       if (settleDialogOperation(sessionActionOperation.current, operation, sessionEpoch.current)) {
         setSessionAction('')
@@ -148,7 +149,7 @@ export function createAccountSessionActions({
       setPasswordState({ saving: false, error: '', success: '密码已更新，其他会话已撤销。' })
       reloadSessions()
     } catch (error) {
-      if (isCurrentOperation()) setPasswordState({ saving: false, error: error.message, success: '' })
+      if (isCurrentOperation()) setPasswordState({ saving: false, error: formatUserFacingError(error, { prefix: '修改密码失败' }), success: '' })
     } finally {
       settleDialogOperation(passwordOperation.current, operation, sessionEpoch.current)
     }

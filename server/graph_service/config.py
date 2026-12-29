@@ -1,5 +1,6 @@
+import re
 from functools import lru_cache
-from typing import Annotated
+from typing import Annotated, Any
 
 from dotenv import load_dotenv
 from fastapi import Depends
@@ -10,6 +11,10 @@ from pydantic_settings import BaseSettings, SettingsConfigDict  # type: ignore
 # is in server/.venv, so its search also found server/.env first. load_dotenv() does
 # not replace a variable that is set, and Settings reads names without case, as before.
 load_dotenv()
+
+ENVIRONMENT_SECRET_PROVIDER = 'env-settings.v1'
+SECRET_PROVIDER_SCHEMA_VERSION = 'secret-provider.v1'
+_ROTATION_ID_PATTERN = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$')
 
 
 class Settings(BaseSettings):
@@ -44,6 +49,10 @@ class Settings(BaseSettings):
     business_storage_path: str = Field('business-data/documents')
     business_auth_bootstrap_username: str | None = Field(None)
     business_auth_bootstrap_password: SecretStr | None = Field(None, repr=False, exclude=True)
+    # Versioned env-backed secret boundary and operator rotation label. The
+    # rotation label is safe metadata and must never carry credential values.
+    business_secret_provider: str = Field(ENVIRONMENT_SECRET_PROVIDER)
+    business_secret_rotation_id: str | None = Field(None)
     business_auth_token_ttl_seconds: int = Field(43200, ge=60, le=604800)
     business_session_cookie_name: str = Field('graphiti_business_session')
     business_csrf_cookie_name: str = Field('graphiti_business_csrf')
@@ -77,6 +86,36 @@ class Settings(BaseSettings):
     @classmethod
     def normalize_optional_settings(cls, value: str | None) -> str | None:
         return value.strip() or None if value is not None else None
+
+    @field_validator('business_secret_provider')
+    @classmethod
+    def validate_secret_provider(cls, value: str) -> str:
+        provider = value.strip()
+        if provider != ENVIRONMENT_SECRET_PROVIDER:
+            raise ValueError(
+                'unsupported secret provider; configure BUSINESS_SECRET_PROVIDER=env-settings.v1'
+            )
+        return provider
+
+    @field_validator('business_secret_rotation_id')
+    @classmethod
+    def normalize_secret_rotation_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        rotation_id = value.strip()
+        if not rotation_id:
+            return None
+        if not _ROTATION_ID_PATTERN.fullmatch(rotation_id):
+            raise ValueError('business_secret_rotation_id must be 1-64 safe identifier characters')
+        return rotation_id
+
+    def safe_snapshot(self) -> dict[str, Any]:
+        """Return a serializable configuration snapshot without credential values."""
+
+        return self.model_dump(mode='json')
+
+    def configuration_snapshot(self) -> dict[str, Any]:
+        return self.safe_snapshot()
 
     model_config = SettingsConfigDict(env_file='.env', extra='ignore')
 
