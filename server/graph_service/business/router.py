@@ -41,6 +41,8 @@ from graph_service.business.models import (
 from graph_service.business.repository import (
     BusinessRepository,
     GenerationTemplateConflictError,
+    GenerationTemplateReviewSeparationError,
+    GenerationTemplateSubmitterUnknownError,
     GenerationTemplateTransitionError,
     GenerationTemplateVersionConflictError,
     IdempotencyConflictError,
@@ -546,6 +548,8 @@ async def submit_generation_template_for_review(
         )
     except KeyError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
+    except GenerationTemplateReviewSeparationError as error:
+        raise HTTPException(status_code=403, detail=str(error)) from error
     except GenerationTemplateTransitionError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
 
@@ -573,6 +577,10 @@ async def review_generation_template(
         )
     except KeyError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
+    except GenerationTemplateSubmitterUnknownError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except GenerationTemplateReviewSeparationError as error:
+        raise HTTPException(status_code=403, detail=str(error)) from error
     except GenerationTemplateTransitionError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     except ValueError as error:

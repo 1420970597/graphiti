@@ -38,6 +38,8 @@ from graph_service.business.models import (
 from graph_service.business.repository import (
     BusinessRepository,
     GenerationTemplateConflictError,
+    GenerationTemplateReviewSeparationError,
+    GenerationTemplateSubmitterUnknownError,
     GenerationTemplateTransitionError,
     GenerationTemplateVersionConflictError,
 )
@@ -437,6 +439,255 @@ def test_generation_template_transition_rolls_back_when_audit_write_fails(tmp_pa
         repository.close()
 
 
+def test_generation_template_review_separation_is_atomic_and_requires_distinct_ids(
+    tmp_path,
+) -> None:
+    repository = BusinessRepository(
+        str(tmp_path / 'generation-template-separation.db'),
+        scenario_review_separation=True,
+    )
+    try:
+        template = repository.create_generation_template(
+            GenerationTemplateCreate(
+                template_kind=GenerationTemplateKind.THINK,
+                name='Separated template',
+                content='按步骤整理证据。',
+            ),
+            actor='admin-a',
+        )
+
+        def status_audit_count() -> int:
+            return int(
+                repository._connection.execute(
+                    'SELECT COUNT(*) AS total FROM audit_events '
+                    "WHERE action = 'generation_template_status_changed'"
+                ).fetchone()['total']
+            )
+
+        assert status_audit_count() == 0
+        for missing_actor_id in (None, '   '):
+            with pytest.raises(
+                GenerationTemplateReviewSeparationError,
+                match='submission requires a stable authenticated user id',
+            ):
+                repository.submit_generation_template_for_review(
+                    template.template_id,
+                    1,
+                    actor='submitter-a',
+                    actor_id=missing_actor_id,
+                )
+            current = repository.get_generation_template(template.template_id, 1)
+            assert current is not None
+            assert current.status is TemplateStatus.DRAFT
+            assert current.submitted_at is None
+            assert status_audit_count() == 0
+            assert repository._connection.in_transaction is False
+
+        submitted = repository.submit_generation_template_for_review(
+            template.template_id,
+            1,
+            actor='submitter-a',
+            actor_id='user-submitter',
+        )
+        assert submitted.status is TemplateStatus.IN_REVIEW
+        assert status_audit_count() == 1
+
+        for missing_actor_id in (None, '   '):
+            with pytest.raises(
+                GenerationTemplateReviewSeparationError,
+                match='review requires a stable authenticated user id',
+            ):
+                repository.review_generation_template(
+                    template.template_id,
+                    1,
+                    approved=True,
+                    actor='reviewer-a',
+                    actor_id=missing_actor_id,
+                )
+            current = repository.get_generation_template(template.template_id, 1)
+            assert current is not None
+            assert current.status is TemplateStatus.IN_REVIEW
+            assert current.reviewed_by is None
+            assert status_audit_count() == 1
+            assert repository._connection.in_transaction is False
+
+        with pytest.raises(
+            GenerationTemplateReviewSeparationError,
+            match='submitter cannot review this submission',
+        ):
+            repository.review_generation_template(
+                template.template_id,
+                1,
+                approved=True,
+                actor='same-actor',
+                actor_id='user-submitter',
+            )
+        current = repository.get_generation_template(template.template_id, 1)
+        assert current is not None
+        assert current.status is TemplateStatus.IN_REVIEW
+        assert current.reviewed_by is None
+        assert status_audit_count() == 1
+        assert repository._connection.in_transaction is False
+
+        approved = repository.review_generation_template(
+            template.template_id,
+            1,
+            approved=True,
+            actor='distinct-reviewer',
+            actor_id='user-reviewer',
+            note='已核对模板。',
+        )
+        assert approved.status is TemplateStatus.APPROVED
+        assert approved.reviewed_by == 'distinct-reviewer'
+        assert approved.review_note == '已核对模板。'
+        assert status_audit_count() == 2
+
+        legacy = repository.create_generation_template(
+            GenerationTemplateCreate(
+                template_kind=GenerationTemplateKind.THINK,
+                name='Missing submitter template',
+                content='按步骤整理证据。',
+            )
+        )
+        repository.submit_generation_template_for_review(
+            legacy.template_id,
+            1,
+            actor='submitter-b',
+            actor_id='user-submitter-b',
+        )
+        repository._connection.execute(
+            'UPDATE generation_templates SET submitted_by_user_id = NULL '
+            'WHERE template_id = ? AND version = 1',
+            (str(legacy.template_id),),
+        )
+        repository._connection.commit()
+        with pytest.raises(GenerationTemplateSubmitterUnknownError, match='no trusted submitter'):
+            repository.review_generation_template(
+                legacy.template_id,
+                1,
+                approved=True,
+                actor='reviewer-b',
+                actor_id='user-reviewer-b',
+            )
+        current_legacy = repository.get_generation_template(legacy.template_id, 1)
+        assert current_legacy is not None
+        assert current_legacy.status is TemplateStatus.IN_REVIEW
+        assert current_legacy.reviewed_by is None
+        assert repository._connection.in_transaction is False
+
+        resubmitted = repository.submit_generation_template_for_review(
+            legacy.template_id,
+            1,
+            actor='submitter-c',
+            actor_id='user-submitter-c',
+        )
+        assert resubmitted.status is TemplateStatus.IN_REVIEW
+        decided = repository.review_generation_template(
+            legacy.template_id,
+            1,
+            approved=True,
+            actor='reviewer-b',
+            actor_id='user-reviewer-b',
+        )
+        assert decided.status is TemplateStatus.APPROVED
+        assert decided.reviewed_by == 'reviewer-b'
+    finally:
+        repository.close()
+
+
+def test_generation_template_review_separation_follows_shared_setting(tmp_path) -> None:
+    default_repository = BusinessRepository(
+        str(tmp_path / 'generation-template-default-separation.db')
+    )
+    try:
+        template = default_repository.create_generation_template(
+            GenerationTemplateCreate(
+                template_kind=GenerationTemplateKind.THINK,
+                name='Default separation template',
+                content='按步骤整理证据。',
+            )
+        )
+        submitted = default_repository.submit_generation_template_for_review(
+            template.template_id,
+            1,
+            actor='submitter-a',
+            actor_id=None,
+        )
+        assert submitted.status is TemplateStatus.IN_REVIEW
+        reviewed = default_repository.review_generation_template(
+            template.template_id,
+            1,
+            approved=True,
+            actor='reviewer-a',
+            actor_id=None,
+        )
+        assert reviewed.status is TemplateStatus.APPROVED
+        assert reviewed.reviewed_by == 'reviewer-a'
+    finally:
+        default_repository.close()
+
+    enabled_repository = BusinessRepository(
+        str(tmp_path / 'generation-template-enabled-setting.db'),
+        scenario_review_separation=True,
+    )
+    try:
+        template = enabled_repository.create_generation_template(
+            GenerationTemplateCreate(
+                template_kind=GenerationTemplateKind.ANSWER,
+                name='Configured separation template',
+                content='按公文结构回答。',
+            )
+        )
+        with pytest.raises(GenerationTemplateReviewSeparationError):
+            enabled_repository.submit_generation_template_for_review(
+                template.template_id, 1, actor='submitter', actor_id=None
+            )
+        enabled_repository.submit_generation_template_for_review(
+            template.template_id, 1, actor='submitter', actor_id='user-submitter'
+        )
+        with pytest.raises(GenerationTemplateReviewSeparationError):
+            enabled_repository.review_generation_template(
+                template.template_id,
+                1,
+                approved=True,
+                actor='same-user',
+                actor_id='user-submitter',
+            )
+        approved = enabled_repository.review_generation_template(
+            template.template_id,
+            1,
+            approved=True,
+            actor='reviewer',
+            actor_id='user-reviewer',
+        )
+        assert approved.status is TemplateStatus.APPROVED
+
+        enabled_repository.update_system_settings(
+            {'scenario_review_separation': False}, actor='settings-admin'
+        )
+        disabled_template = enabled_repository.create_generation_template(
+            GenerationTemplateCreate(
+                template_kind=GenerationTemplateKind.THINK,
+                name='Disabled by setting template',
+                content='按步骤整理证据。',
+            )
+        )
+        enabled_repository.submit_generation_template_for_review(
+            disabled_template.template_id, 1, actor='submitter', actor_id=None
+        )
+        disabled_review = enabled_repository.review_generation_template(
+            disabled_template.template_id,
+            1,
+            approved=True,
+            actor='self-reviewer',
+            actor_id='user-submitter',
+        )
+        assert disabled_review.status is TemplateStatus.APPROVED
+        assert disabled_review.reviewed_by == 'self-reviewer'
+    finally:
+        enabled_repository.close()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ('operation', 'role', 'expected_status'),
@@ -551,6 +802,225 @@ async def test_generation_template_operation_role_matrix(
             else:
                 raise AssertionError(operation)
         assert response.status_code == expected_status, response.text
+    finally:
+        repository.close()
+
+
+@pytest.mark.asyncio
+async def test_generation_template_api_enforces_submitter_reviewer_separation(tmp_path) -> None:
+    repository = BusinessRepository(
+        str(tmp_path / 'generation-template-api-separation.db'),
+        scenario_review_separation=True,
+    )
+    admin = _principal(
+        role=BusinessRole.SYSTEM_ADMIN,
+        subject='api-admin',
+        graph_scopes=None,
+    )
+    try:
+        async with _template_api(repository, admin) as (client, current):
+            created = await client.post(
+                '/api/v1/generation/templates',
+                json={
+                    'template_kind': 'answer',
+                    'name': 'Separated answer template',
+                    'content': '按公文结构回答。',
+                },
+            )
+            assert created.status_code == 201, created.text
+            template_id = created.json()['template_id']
+            missing_id_admin = BusinessPrincipal(
+                subject='admin-without-id',
+                user_id=None,
+                roles={BusinessRole.SYSTEM_ADMIN},
+                graph_scopes=None,
+                corpus_ids=None,
+            )
+            current['principal'] = missing_id_admin
+            missing_submit_id = await client.post(
+                f'/api/v1/generation/templates/{template_id}/versions/1/submit'
+            )
+            assert missing_submit_id.status_code == 403
+            assert 'submission requires a stable authenticated user id' in missing_submit_id.text
+            assert (
+                repository.get_generation_template(UUID(template_id), 1).status
+                is TemplateStatus.DRAFT
+            )
+
+            same_actor = BusinessPrincipal(
+                subject='same-actor',
+                user_id='user-same',
+                roles={BusinessRole.DATA_ADMIN, BusinessRole.REVIEWER},
+                graph_scopes=None,
+                corpus_ids=None,
+            )
+            current['principal'] = same_actor
+            submitted = await client.post(
+                f'/api/v1/generation/templates/{template_id}/versions/1/submit'
+            )
+            assert submitted.status_code == 200, submitted.text
+            assert submitted.json()['status'] == 'in_review'
+
+            self_review = await client.post(
+                f'/api/v1/generation/templates/{template_id}/versions/1/review',
+                json={'approved': True},
+            )
+            assert self_review.status_code == 403
+            assert 'submitter cannot review this submission' in self_review.text
+            pending = repository.get_generation_template(UUID(template_id), 1)
+            assert pending is not None
+            assert pending.status is TemplateStatus.IN_REVIEW
+            assert pending.reviewed_by is None
+
+            missing_id_reviewer = BusinessPrincipal(
+                subject='reviewer-without-id',
+                user_id=None,
+                roles={BusinessRole.REVIEWER},
+                graph_scopes={'books-graph'},
+                corpus_ids={'books'},
+            )
+            current['principal'] = missing_id_reviewer
+            missing_review_id = await client.post(
+                f'/api/v1/generation/templates/{template_id}/versions/1/review',
+                json={'approved': True},
+            )
+            assert missing_review_id.status_code == 403
+            assert 'review requires a stable authenticated user id' in missing_review_id.text
+
+            same_id_reviewer = BusinessPrincipal(
+                subject='same-user-reviewer',
+                user_id='user-same',
+                roles={BusinessRole.REVIEWER},
+                graph_scopes={'books-graph'},
+                corpus_ids={'books'},
+            )
+            current['principal'] = same_id_reviewer
+            same_user_review = await client.post(
+                f'/api/v1/generation/templates/{template_id}/versions/1/review',
+                json={'approved': True},
+            )
+            assert same_user_review.status_code == 403
+            assert 'submitter cannot review this submission' in same_user_review.text
+
+            distinct_reviewer = BusinessPrincipal(
+                subject='distinct-reviewer',
+                user_id='user-reviewer',
+                roles={BusinessRole.REVIEWER},
+                graph_scopes={'books-graph'},
+                corpus_ids={'books'},
+            )
+            current['principal'] = distinct_reviewer
+            reviewed = await client.post(
+                f'/api/v1/generation/templates/{template_id}/versions/1/review',
+                json={'approved': True, 'note': '独立审核通过。'},
+            )
+            assert reviewed.status_code == 200, reviewed.text
+            assert reviewed.json()['status'] == 'approved'
+            assert reviewed.json()['reviewed_by'] == 'distinct-reviewer'
+
+            current['principal'] = admin
+            legacy_created = await client.post(
+                '/api/v1/generation/templates',
+                json={
+                    'template_kind': 'think',
+                    'name': 'Missing submitter answer template',
+                    'content': '按步骤整理证据。',
+                },
+            )
+            assert legacy_created.status_code == 201, legacy_created.text
+            legacy_id = legacy_created.json()['template_id']
+            current['principal'] = admin
+            legacy_submitted = await client.post(
+                f'/api/v1/generation/templates/{legacy_id}/versions/1/submit'
+            )
+            assert legacy_submitted.status_code == 200, legacy_submitted.text
+            repository._connection.execute(
+                'UPDATE generation_templates SET submitted_by_user_id = NULL '
+                'WHERE template_id = ? AND version = 1',
+                (legacy_id,),
+            )
+            repository._connection.commit()
+            current['principal'] = distinct_reviewer
+            missing_submitter = await client.post(
+                f'/api/v1/generation/templates/{legacy_id}/versions/1/review',
+                json={'approved': True},
+            )
+            assert missing_submitter.status_code == 409
+            assert 'no trusted submitter record' in missing_submitter.text
+            pending_legacy = repository.get_generation_template(UUID(legacy_id), 1)
+            assert pending_legacy is not None
+            assert pending_legacy.status is TemplateStatus.IN_REVIEW
+            assert pending_legacy.reviewed_by is None
+
+            current['principal'] = admin
+            recovered = await client.post(
+                f'/api/v1/generation/templates/{legacy_id}/versions/1/submit'
+            )
+            assert recovered.status_code == 200, recovered.text
+            current['principal'] = distinct_reviewer
+            recovered_review = await client.post(
+                f'/api/v1/generation/templates/{legacy_id}/versions/1/review',
+                json={'approved': True},
+            )
+            assert recovered_review.status_code == 200, recovered_review.text
+            assert recovered_review.json()['status'] == 'approved'
+
+            audit_rows = repository._connection.execute(
+                'SELECT action, actor FROM audit_events ORDER BY event_id'
+            ).fetchall()
+            assert [row['action'] for row in audit_rows].count(
+                'generation_template_status_changed'
+            ) == 5
+            assert repository._connection.in_transaction is False
+    finally:
+        repository.close()
+
+
+@pytest.mark.asyncio
+async def test_generation_template_api_disabled_separation_keeps_compatible_behavior(
+    tmp_path,
+) -> None:
+    repository = BusinessRepository(str(tmp_path / 'generation-template-api-default-separation.db'))
+    admin = BusinessPrincipal(
+        subject='admin-without-id',
+        user_id=None,
+        roles={BusinessRole.SYSTEM_ADMIN},
+        graph_scopes=None,
+        corpus_ids=None,
+    )
+    try:
+        async with _template_api(repository, admin) as (client, current):
+            created = await client.post(
+                '/api/v1/generation/templates',
+                json={
+                    'template_kind': 'think',
+                    'name': 'Default separation API template',
+                    'content': '按步骤整理证据。',
+                },
+            )
+            assert created.status_code == 201, created.text
+            template_id = created.json()['template_id']
+            submitted = await client.post(
+                f'/api/v1/generation/templates/{template_id}/versions/1/submit'
+            )
+            assert submitted.status_code == 200, submitted.text
+            assert submitted.json()['status'] == 'in_review'
+
+            current['principal'] = BusinessPrincipal(
+                subject='same-reviewer',
+                user_id=None,
+                roles={BusinessRole.REVIEWER},
+                graph_scopes={'books-graph'},
+                corpus_ids={'books'},
+            )
+            reviewed = await client.post(
+                f'/api/v1/generation/templates/{template_id}/versions/1/review',
+                json={'approved': True},
+            )
+            assert reviewed.status_code == 200, reviewed.text
+            assert reviewed.json()['status'] == 'approved'
+            assert reviewed.json()['reviewed_by'] == 'same-reviewer'
+            assert repository._connection.in_transaction is False
     finally:
         repository.close()
 

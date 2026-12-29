@@ -119,6 +119,22 @@ class GenerationTemplateTransitionError(ValueError):
     """Raised when a generation template lifecycle transition is not allowed."""
 
 
+class GenerationTemplateReviewSeparationError(
+    GenerationTemplateTransitionError, TemplateReviewSeparationError
+):
+    """Raised when generation template submitter/reviewer separation is violated."""
+
+
+class GenerationTemplateSubmitterUnknownError(
+    GenerationTemplateTransitionError, TemplateSubmitterUnknownError
+):
+    """Raised when a generation review has no recorded submitter identity."""
+
+
+def _has_stable_actor_id(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
 class BusinessRepository:
     """SQLite-backed metadata repository for the first business application slice."""
 
@@ -2063,18 +2079,6 @@ class BusinessRepository:
                 template = self.get_generation_template(template_id, version)
                 if template is None:
                     raise KeyError('generation template version not found')
-                allowed_sources = {
-                    TemplateStatus.IN_REVIEW: {TemplateStatus.DRAFT, TemplateStatus.REJECTED},
-                    TemplateStatus.APPROVED: {TemplateStatus.IN_REVIEW},
-                    TemplateStatus.REJECTED: {TemplateStatus.IN_REVIEW},
-                    TemplateStatus.PUBLISHED: {TemplateStatus.APPROVED, TemplateStatus.INACTIVE},
-                    TemplateStatus.INACTIVE: {TemplateStatus.PUBLISHED},
-                }
-                if template.status not in allowed_sources.get(target, set()):
-                    raise GenerationTemplateTransitionError(
-                        f'cannot transition generation template from {template.status.value} '
-                        f'to {target.value}'
-                    )
                 submitter_row = self._connection.execute(
                     'SELECT submitted_by_user_id FROM generation_templates '
                     'WHERE template_id = ? AND version = ?',
@@ -2083,6 +2087,57 @@ class BusinessRepository:
                 recorded_submitter = (
                     submitter_row['submitted_by_user_id'] if submitter_row else None
                 )
+                # Read inside the transaction so a settings change cannot
+                # interleave with the decision it governs.
+                review_separation = self.scenario_review_separation_enabled()
+                allowed_sources = {
+                    TemplateStatus.IN_REVIEW: {TemplateStatus.DRAFT, TemplateStatus.REJECTED},
+                    TemplateStatus.APPROVED: {TemplateStatus.IN_REVIEW},
+                    TemplateStatus.REJECTED: {TemplateStatus.IN_REVIEW},
+                    TemplateStatus.PUBLISHED: {TemplateStatus.APPROVED, TemplateStatus.INACTIVE},
+                    TemplateStatus.INACTIVE: {TemplateStatus.PUBLISHED},
+                }
+                allowed = set(allowed_sources.get(target, set()))
+                if (
+                    target is TemplateStatus.IN_REVIEW
+                    and template.status is TemplateStatus.IN_REVIEW
+                    and review_separation
+                    and not _has_stable_actor_id(recorded_submitter)
+                ):
+                    # A submission recorded without a trusted submitter can be
+                    # resubmitted once so the current actor is recorded explicitly.
+                    allowed.add(TemplateStatus.IN_REVIEW)
+                if template.status not in allowed:
+                    raise GenerationTemplateTransitionError(
+                        f'cannot transition generation template from {template.status.value} '
+                        f'to {target.value}'
+                    )
+                if (
+                    target is TemplateStatus.IN_REVIEW
+                    and review_separation
+                    and not _has_stable_actor_id(actor_id)
+                ):
+                    raise GenerationTemplateReviewSeparationError(
+                        'generation template submission requires a stable authenticated user id'
+                    )
+                if (
+                    target in (TemplateStatus.APPROVED, TemplateStatus.REJECTED)
+                    and review_separation
+                ):
+                    if not _has_stable_actor_id(recorded_submitter):
+                        raise GenerationTemplateSubmitterUnknownError(
+                            'generation template submission has no trusted submitter record; '
+                            'a data administrator must resubmit this version for review'
+                        )
+                    if not _has_stable_actor_id(actor_id):
+                        raise GenerationTemplateReviewSeparationError(
+                            'generation template review requires a stable authenticated user id'
+                        )
+                    if recorded_submitter == actor_id:
+                        raise GenerationTemplateReviewSeparationError(
+                            'generation template review separation: the submitter cannot review '
+                            'this submission; ask another reviewer'
+                        )
                 now = utc_now().isoformat()
                 submitted_at = (
                     now
