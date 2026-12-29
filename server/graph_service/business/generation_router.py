@@ -203,6 +203,7 @@ from graph_service.business.sample_revision import (
     parse_if_match,
     sample_revision_etag,
 )
+from graph_service.business.secret_provider import environment_secret_provider
 from graph_service.business.source_policy import disabled_export_sources
 from graph_service.config import ZepEnvDep
 from graph_service.zep_graphiti import ZepGraphitiDep
@@ -2581,7 +2582,7 @@ async def score_sample(
                 sample=sample,
                 request=request,
                 llm_call=OpenAICompatibleGenerator(
-                    api_key=settings.openai_api_key,
+                    api_key=environment_secret_provider(settings).openai_api_key() or '',
                     base_url=settings.openai_base_url,
                     model_id=settings.model_name,
                 ),
@@ -3171,6 +3172,7 @@ async def export_dataset(
     export_repository: DatasetExportRepositoryDep,
     principal: BusinessPrincipalDep,
     graphiti: ZepGraphitiDep,
+    settings: ZepEnvDep = None,  # type: ignore[assignment]
 ) -> Response:
     code_version, code_version_issue = _production_code_version()
     if code_version_issue:
@@ -3400,6 +3402,7 @@ async def export_dataset(
         media_type=media_type,
         content=content,
         export_download_validity_days=business_repository.export_download_validity_days,
+        settings=settings,
     )
 
     def before_persist() -> None:

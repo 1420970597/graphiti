@@ -1,16 +1,15 @@
 """Business B/S API entry point, isolated from the unauthenticated reference API."""
 
 import asyncio
-import logging
 import random
 from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.encoders import jsonable_encoder
-from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.responses import PlainTextResponse, Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -55,6 +54,13 @@ from graph_service.business.retention import (
 )
 from graph_service.business.router import get_business_repository
 from graph_service.business.router import router as business_router
+from graph_service.business.secret_provider import (
+    configured_secret_values,
+    environment_secret_provider,
+    redact_data,
+    redacting_logger,
+    safe_error_type_name,
+)
 from graph_service.business.source_deletion import ensure_source_deletion_schema
 from graph_service.business.source_deletion_router import (
     INVALID_DELETION_REQUEST_DETAIL,
@@ -74,7 +80,17 @@ _SAFE_HTTP_METHODS = frozenset({'GET', 'HEAD', 'OPTIONS', 'TRACE'})
 # Exact allowlist of authenticated, successful, non-sensitive metadata reads
 # that an operator may opt into sampling. Nothing else is ever sampled.
 _SAMPLEABLE_READ_AUDIT_PATHS = frozenset({'/api/v1/documents/formats'})
-logger = logging.getLogger(__name__)
+logger = redacting_logger(__name__)
+_LOGIN_PATH = '/api/v1/auth/login'
+_SENSITIVE_VALIDATION_FIELD_MARKERS = (
+    'password',
+    'secret',
+    'token',
+    'api_key',
+    'credential',
+    'authorization',
+    'cookie',
+)
 
 
 def _maintenance_sweep_interval(settings: object | None, interval_seconds: float | None) -> float:
@@ -141,8 +157,11 @@ def _run_scheduled_maintenance_once(
         DatasetExportRepository(repository).purge_expired()
     except asyncio.CancelledError:
         raise
-    except Exception:
-        logger.exception('scheduled dataset export expiry cleanup failed')
+    except Exception as error:
+        logger.warning(
+            'scheduled dataset export expiry cleanup failed (error_type=%s)',
+            safe_error_type_name(error),
+        )
     try:
         _run_scheduled_retention(
             repository,
@@ -152,8 +171,11 @@ def _run_scheduled_maintenance_once(
         )
     except asyncio.CancelledError:
         raise
-    except Exception:
-        logger.exception('scheduled business retention sweep failed')
+    except Exception as error:
+        logger.warning(
+            'scheduled business retention sweep failed (error_type=%s)',
+            safe_error_type_name(error),
+        )
 
 
 async def _export_expiry_cleanup_loop(
@@ -186,6 +208,14 @@ async def _export_expiry_cleanup_loop(
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     settings = get_settings()
+    provider_snapshot = environment_secret_provider(settings).snapshot()
+    logger.info(
+        'business API starting with secret provider %s (schema=%s, rotation=%s, revision=%s)',
+        provider_snapshot.provider,
+        provider_snapshot.provider_version,
+        provider_snapshot.rotation_id or 'unlabeled',
+        provider_snapshot.revision,
+    )
     raise_for_fatal_placeholder_settings(settings)
     for name in provider_placeholder_setting_names(settings):
         logger.warning(
@@ -246,48 +276,100 @@ app.add_middleware(BusinessDocumentRegistrationAuthMiddleware)
 app.add_middleware(BusinessRequestBodyLimitMiddleware)
 
 
+_INVALID_LOGIN_REQUEST_DETAIL = 'invalid login request'
+_VALIDATION_ERROR_MAX_ITEMS = 64
+
+
+def _validation_loc_is_sensitive(loc: object) -> bool:
+    if not isinstance(loc, list | tuple):
+        return False
+    return any(
+        isinstance(part, str)
+        and any(marker in part.casefold() for marker in _SENSITIVE_VALIDATION_FIELD_MARKERS)
+        for part in loc
+    )
+
+
+def _sanitize_validation_error(
+    error: dict[str, object],
+    *,
+    strip_body_values: bool,
+    secrets: tuple[str, ...],
+) -> dict[str, object]:
+    if error.get('type') == BUSINESS_REQUEST_LIMIT_ERROR_TYPE:
+        bounded = {
+            'type': error.get('type', ''),
+            'loc': error.get('loc', ()),
+            'msg': error.get('msg', ''),
+        }
+        redacted = redact_data(bounded, secrets)
+        return redacted if isinstance(redacted, dict) else bounded
+    cleaned = dict(error)
+    if strip_body_values or _validation_loc_is_sensitive(cleaned.get('loc')):
+        cleaned.pop('input', None)
+        cleaned.pop('ctx', None)
+    redacted = redact_data(cleaned, secrets)
+    return redacted if isinstance(redacted, dict) else cleaned
+
+
 @app.exception_handler(RequestValidationError)
 async def bounded_business_validation_error(
     request: Request, exc: RequestValidationError
 ) -> Response:
-    """Omit raw values from the bounded request-limit rejections.
+    """Omit raw values from bounded limits and credential-bearing request bodies.
 
     Pydantic attaches the rejected field or whole request body to each
-    validation error as ``input`` (and the message as ``ctx``). For the
-    request-size limits that would echo the payload back and can make the 422
-    itself unserializable, so those entries keep only their bounded metadata.
-    Every other validation error keeps FastAPI's default shape.
-
-    The password-change route is the exception: its body is a credential, so
-    every rejected shape (missing or extra fields, wrong types, invalid
-    Unicode, undecodable JSON) gets one fixed message. Pydantic's ``loc``,
-    ``input`` and ``ctx`` are never read for it - a lone surrogate in ``input``
-    would otherwise crash the default response encoder.
-
-    The document deletion intake POST is bounded the same way: its rejected
-    reason or body is never echoed, so one fixed detail is returned.
+    validation error as ``input`` (and context as ``ctx``). Request-limit
+    errors keep only bounded metadata, credential-bearing routes never echo
+    their body values, and any configured secret value is scrubbed from the
+    remaining error payload. Fixed messages are returned for password-change,
+    login and document-deletion-intake validation failures.
     """
 
-    if request.method == 'POST' and request.url.path == PASSWORD_CHANGE_PATH:
+    path = request.url.path
+    if request.method == 'POST' and path == PASSWORD_CHANGE_PATH:
         return JSONResponse(
             status_code=422,
             content={'detail': INVALID_PASSWORD_CHANGE_DETAIL},
         )
-    if request.method == 'POST' and is_document_deletion_request_path(request.url.path):
+    if request.method == 'POST' and path == _LOGIN_PATH:
+        return JSONResponse(
+            status_code=422,
+            content={'detail': _INVALID_LOGIN_REQUEST_DETAIL},
+        )
+    if request.method == 'POST' and is_document_deletion_request_path(path):
         return JSONResponse(
             status_code=422,
             content={'detail': INVALID_DELETION_REQUEST_DETAIL},
         )
+    strip_body_values = path == '/api/v1/users' or path.startswith('/api/v1/users/')
+    secrets = configured_secret_values()
     errors = exc.errors()
-    if not any(error.get('type') == BUSINESS_REQUEST_LIMIT_ERROR_TYPE for error in errors):
-        return await request_validation_exception_handler(request, exc)
-    bounded = [
-        {'type': error['type'], 'loc': error['loc'], 'msg': error['msg']}
-        if error.get('type') == BUSINESS_REQUEST_LIMIT_ERROR_TYPE
-        else error
+    sanitized = [
+        _sanitize_validation_error(
+            error,
+            strip_body_values=strip_body_values,
+            secrets=secrets,
+        )
         for error in errors
     ]
-    return JSONResponse(status_code=422, content={'detail': jsonable_encoder(bounded)})
+    # Preserve FastAPI's default shape while bounding the response size.
+    if len(sanitized) > _VALIDATION_ERROR_MAX_ITEMS:
+        sanitized = sanitized[:_VALIDATION_ERROR_MAX_ITEMS]
+    encoded = redact_data(jsonable_encoder(sanitized), secrets)
+    return JSONResponse(status_code=422, content={'detail': encoded})
+
+
+@app.exception_handler(StarletteHTTPException)
+async def sanitized_business_http_error(request: Request, exc: StarletteHTTPException) -> Response:
+    """Scrub configured credentials from every HTTP error detail."""
+
+    detail = redact_data(exc.detail, configured_secret_values())
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={'detail': detail},
+        headers=exc.headers,
+    )
 
 
 def _skip_sampled_read_audit(request: Request, response: Response) -> bool:
@@ -443,10 +525,13 @@ class BusinessAPIResponseHeadersMiddleware:
 
         try:
             await self.app(scope, receive, send_with_business_headers)
-        except Exception:
+        except Exception as error:
             if response_started:
                 raise
-            logger.exception('unhandled exception while serving business response')
+            logger.warning(
+                'unhandled exception while serving business response (error_type=%s)',
+                safe_error_type_name(error),
+            )
             await PlainTextResponse('Internal Server Error', status_code=500)(
                 scope, receive, send_with_business_headers
             )

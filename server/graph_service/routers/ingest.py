@@ -1,5 +1,4 @@
 import asyncio
-import logging
 from contextlib import asynccontextmanager
 from functools import partial
 
@@ -7,11 +6,12 @@ from fastapi import APIRouter, FastAPI, status
 from graphiti_core.nodes import EpisodeType  # type: ignore
 from graphiti_core.utils.maintenance.graph_data_operations import clear_data  # type: ignore
 
+from graph_service.business.secret_provider import redacting_logger, safe_error_type_name
 from graph_service.config import ZepEnvDep
 from graph_service.dto import AddEntityNodeRequest, AddMessagesRequest, Message, Result
 from graph_service.zep_graphiti import ZepGraphitiDep, _create_graphiti_client
 
-logger = logging.getLogger(__name__)
+logger = redacting_logger(__name__)
 
 
 class AsyncWorker:
@@ -27,8 +27,11 @@ class AsyncWorker:
                 await job()
             except asyncio.CancelledError:
                 break
-            except Exception:
-                logger.exception('Failed to process queued job')
+            except Exception as error:
+                logger.warning(
+                    'Failed to process queued job (error_type=%s)',
+                    safe_error_type_name(error),
+                )
 
     async def start(self):
         self.task = asyncio.create_task(self.worker())

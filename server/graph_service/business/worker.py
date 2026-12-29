@@ -4,7 +4,6 @@ import asyncio
 import json
 import logging
 import os
-import re
 import signal
 import sqlite3
 import time
@@ -132,10 +131,18 @@ from graph_service.business.sample_returns import (
     SAMPLE_RETURN_REGENERATION_PROVENANCE_DETAIL,
     SampleReturnStore,
 )
+from graph_service.business.secret_provider import (
+    SecretProviderSnapshot,
+    configured_secret_values,
+    environment_secret_provider,
+    redact_text,
+    redacting_logger,
+    safe_error_type_name,
+)
 from graph_service.config import get_settings
 from graph_service.zep_graphiti import _create_graphiti_client, initialize_graphiti
 
-logger = logging.getLogger(__name__)
+logger = redacting_logger(__name__)
 LEASE_SECONDS = 180
 POLL_SECONDS = 1
 DEFAULT_WORKER_CONCURRENCY = 4
@@ -148,7 +155,6 @@ WORKER_HEALTH_HOST = '127.0.0.1'
 WORKER_HEALTH_PORT = 8081
 WORKER_HEALTH_READ_TIMEOUT_SECONDS = 3.0
 MAX_WORKER_HEALTH_REQUEST_BYTES = 8192
-_SAFE_ERROR_TYPE_NAME = re.compile(r'^[A-Za-z_][A-Za-z0-9_]{0,80}$')
 CANCEL_DRAIN_SECONDS = 10.0
 
 
@@ -367,42 +373,13 @@ def _retry_delay_seconds(
     return max(0.0, min(MAX_RETRY_DELAY_SECONDS, delay))
 
 
-def _add_credential(values: set[str], value: Any) -> None:
-    if value is None:
-        return
-    get_secret_value = getattr(value, 'get_secret_value', None)
-    if callable(get_secret_value):
-        value = get_secret_value()
-    if isinstance(value, str) and value:
-        values.add(value)
-
-
 def _configured_model_credentials(settings: Any) -> tuple[str, ...]:
-    values: set[str] = set()
-    for name in (
-        'openai_api_key',
-        'embedding_api_key',
-        'llm_api_key',
-        'model_api_key',
-        'api_key',
-        'neo4j_password',
-        'business_auth_bootstrap_password',
-    ):
-        _add_credential(values, getattr(settings, name, None))
-    settings_dict = getattr(settings, '__dict__', None)
-    if isinstance(settings_dict, dict):
-        for name, value in settings_dict.items():
-            if name.lower().endswith(('api_key', 'password')):
-                _add_credential(values, value)
-    return tuple(sorted(values, key=len, reverse=True))
+    return environment_secret_provider(settings).credential_values()
 
 
 def _redact_credentials(message: str, credentials: Iterable[str] = ()) -> str:
-    redacted = message
-    for credential in sorted(set(credentials), key=len, reverse=True):
-        if credential:
-            redacted = redacted.replace(credential, '[redacted]')
-    return redacted
+    values = tuple(credentials) or configured_secret_values()
+    return redact_text(message, values)
 
 
 class BusinessJobWorker:
@@ -420,6 +397,7 @@ class BusinessJobWorker:
         self.business_repository = business_repository
         self.document_store = document_store
         self.settings = settings
+        self.secret_provider = environment_secret_provider(settings)
         self.user_store = user_store
         self.worker_id = worker_id or f'business-worker-{os.getpid()}'
         concurrency = getattr(settings, 'business_worker_concurrency', DEFAULT_WORKER_CONCURRENCY)
@@ -438,6 +416,37 @@ class BusinessJobWorker:
             f'{self.worker_id}-{slot + 1}' for slot in range(self.concurrency)
         )
         self.stop_requested = asyncio.Event()
+
+    def secret_provider_snapshot(self) -> SecretProviderSnapshot:
+        """Return safe provider metadata without any credential values."""
+
+        return self.secret_provider.snapshot()
+
+    def rotate_credentials(
+        self,
+        settings: Any | None = None,
+        *,
+        rotation_id: str | None = None,
+    ) -> SecretProviderSnapshot:
+        """Rotate the in-process credential boundary before the next job attempt.
+
+        Callers normally pass a freshly loaded Settings object after updating the
+        deployment environment. Replacing credentials at the same provider
+        destination keeps queued provider bindings valid; endpoint/model drift is
+        still rejected by the normal preflight check.
+        """
+
+        if settings is not None:
+            self.settings = settings
+        if rotation_id is None:
+            self.secret_provider = self.secret_provider.rotate(self.settings)
+        else:
+            self.secret_provider = self.secret_provider.rotate(
+                self.settings, rotation_id=rotation_id
+            )
+        return self.secret_provider.snapshot()
+
+    rotate_secret_provider = rotate_credentials
 
     def request_stop(self) -> None:
         """Stop claiming new jobs; in-flight jobs keep running until they finish."""
@@ -934,7 +943,7 @@ class BusinessJobWorker:
             payload.get('generation_parameters', {})
         )
         generator = OpenAICompatibleGenerator(
-            api_key=self.settings.openai_api_key,
+            api_key=self.secret_provider.openai_api_key() or '',
             base_url=provider_config.base_url,
             model_id=model_id,
             parameters=generation_parameters,
@@ -1046,7 +1055,7 @@ class BusinessJobWorker:
         if plan.think is not None:
             progress(THINK_STAGE, 30, {'stage': 'think'})
             think_generator = OpenAICompatibleGenerator(
-                api_key=self.settings.openai_api_key,
+                api_key=self.secret_provider.openai_api_key() or '',
                 base_url=provider_config.base_url,
                 model_id=provider_config.model_id,
                 parameters=plan.think.parameters,
@@ -1058,7 +1067,7 @@ class BusinessJobWorker:
         self.business_repository.update_task(task.task_id, TaskStatus.ANSWER_GENERATION, 65)
         progress(ANSWER_STAGE, 65, {'stage': 'answer'})
         answer_generator = OpenAICompatibleGenerator(
-            api_key=self.settings.openai_api_key,
+            api_key=self.secret_provider.openai_api_key() or '',
             base_url=provider_config.base_url,
             model_id=provider_config.model_id,
             parameters=plan.answer.parameters,
@@ -1251,7 +1260,7 @@ class BusinessJobWorker:
             payload['page_numbers'],
             self.document_store,
             model_id=provider_config.model_id,
-            api_key=self.settings.openai_api_key,
+            api_key=self.secret_provider.openai_api_key() or '',
             base_url=provider_config.base_url,
             job_id=str(job.job_id),
             lease_token=self._token(job),
@@ -1337,8 +1346,12 @@ class BusinessJobWorker:
                 elif job.status is JobStatus.FAILED:
                     self._sync_failed_job(job)
                 self.queue.mark_domain_reconciled(job.job_id)
-            except Exception:
-                logger.exception('could not reconcile domain state for job %s', job.job_id)
+            except Exception as error:
+                logger.warning(
+                    'could not reconcile domain state for job %s (error_type=%s)',
+                    job.job_id,
+                    _bounded_error_type_name(error),
+                )
 
     def _sync_failed_job(self, job: Job) -> None:
         if job.job_type == 'dataset_generation':
@@ -1505,8 +1518,7 @@ def _is_retryable(
 
 
 def _bounded_error_type_name(error: BaseException) -> str:
-    name = type(error).__name__
-    return name if _SAFE_ERROR_TYPE_NAME.fullmatch(name) else 'UnknownError'
+    return safe_error_type_name(error)
 
 
 def _error_status_code(error: BaseException) -> int | None:
@@ -1544,6 +1556,14 @@ def _public_error(
 
 async def main() -> None:
     settings = get_settings()
+    provider_metadata = environment_secret_provider(settings).snapshot()
+    logger.info(
+        'worker starting with secret provider %s (schema=%s, rotation=%s, revision=%s)',
+        provider_metadata.provider,
+        provider_metadata.provider_version,
+        provider_metadata.rotation_id or 'unlabeled',
+        provider_metadata.revision,
+    )
     queue = SQLiteJobQueue(settings.business_database_path)
     repository = BusinessRepository(settings.business_database_path)
     document_store = get_document_store()
