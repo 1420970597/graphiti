@@ -453,3 +453,56 @@ def test_concurrent_same_and_different_task_replays_are_atomic(tmp_path):
     finally:
         for repository in repositories:
             repository.close()
+
+
+def test_legacy_dataset_task_schema_migrates(tmp_path):
+    import sqlite3
+
+    database_path = str(tmp_path / 'legacy-tasks.db')
+    with sqlite3.connect(database_path) as legacy:
+        legacy.executescript(
+            """
+            CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+            INSERT INTO schema_migrations VALUES (8, '2026-01-01T00:00:00');
+            CREATE TABLE dataset_tasks (
+                task_id TEXT PRIMARY KEY,
+                task_type TEXT NOT NULL,
+                scenario_id TEXT NOT NULL,
+                scenario_snapshot_version INTEGER NOT NULL,
+                graph_scope TEXT NOT NULL,
+                status TEXT NOT NULL,
+                progress INTEGER NOT NULL,
+                error TEXT,
+                idempotency_key TEXT UNIQUE,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            INSERT INTO dataset_tasks VALUES
+                ('task-legacy', 'dataset_generation', 'scenario-1', 1, 'scope-1',
+                 'queued', 0, NULL, 'legacy-task-key', '2026-01-01T00:00:00', '2026-01-01T00:00:00');
+            """
+        )
+        legacy.commit()
+
+    repository = BusinessRepository(database_path)
+    try:
+        assert repository._connection.execute(
+            'SELECT 1 FROM schema_migrations WHERE version = 10'
+        ).fetchone() is not None
+        row = repository._connection.execute(
+            "SELECT task_id FROM dataset_tasks WHERE task_id='task-legacy'"
+        ).fetchone()
+        assert row is not None
+        # Global unique gone: a second task with same key by a different actor inserts.
+        repository._connection.execute(
+            'INSERT INTO dataset_tasks '
+            '(task_id, task_type, scenario_id, scenario_snapshot_version, graph_scope, '
+            'status, progress, error, idempotency_key, idempotency_actor, created_at, updated_at) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            ('task-new', 'dataset_generation', 'scenario-1', 1, 'scope-1',
+             'queued', 0, None, 'legacy-task-key', 'bob',
+             '2026-01-01T00:00:00', '2026-01-01T00:00:00'),
+        )
+        repository._connection.commit()
+    finally:
+        repository.close()

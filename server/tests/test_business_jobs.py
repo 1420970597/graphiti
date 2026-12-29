@@ -850,3 +850,83 @@ def test_idempotency_key_legacy_record_replays(tmp_path):
         assert str(replay.job_id) == legacy_job_id
     finally:
         reopened.close()
+
+
+def test_legacy_idempotency_schema_migrates_and_allows_actor_reuse(tmp_path):
+    import sqlite3
+
+    database_path = str(tmp_path / 'legacy-jobs.db')
+    timestamp = '2099-01-01T00:00:00.000000+00:00'
+    with sqlite3.connect(database_path) as legacy:
+        legacy.executescript(
+            f"""
+            CREATE TABLE business_jobs (
+                job_id TEXT PRIMARY KEY,
+                job_type TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                request_hash TEXT NOT NULL,
+                status TEXT NOT NULL,
+                attempt INTEGER NOT NULL,
+                max_attempts INTEGER NOT NULL,
+                progress INTEGER NOT NULL,
+                stage TEXT,
+                error TEXT,
+                result TEXT,
+                domain_reconciled INTEGER NOT NULL DEFAULT 0,
+                idempotency_key TEXT UNIQUE,
+                resource_key TEXT,
+                actor_subject TEXT,
+                lease_owner TEXT,
+                lease_token TEXT,
+                lease_expires_at TEXT,
+                cancellation_requested INTEGER NOT NULL,
+                available_at TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE business_job_queue_migrations (
+                migration TEXT PRIMARY KEY,
+                applied_at TEXT NOT NULL
+            );
+            CREATE TABLE business_job_idempotency_aliases (
+                idempotency_key TEXT PRIMARY KEY,
+                job_id TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            INSERT INTO business_jobs VALUES
+                ('55555555-5555-5555-5555-555555555555', 'generation',
+                 '{{"task_id":"task-1"}}', 'legacy-hash', 'queued', 0, 3, 0, NULL, NULL,
+                 NULL, 0, 'legacy-key', NULL, NULL, NULL, NULL, NULL, 0,
+                 '{timestamp}', '{timestamp}', '{timestamp}');
+            """
+        )
+        legacy.commit()
+
+    queue = SQLiteJobQueue(database_path)
+    try:
+        # Migration applied.
+        assert queue._connection.execute(
+            "SELECT 1 FROM business_job_queue_migrations WHERE migration='idempotency_actor_scope_v1'"
+        ).fetchone() is not None
+        # Legacy row preserved.
+        job = queue.get('55555555-5555-5555-5555-555555555555')
+        assert job is not None
+        # The legacy global UNIQUE constraint is gone: a second row with the
+        # same key but a different actor can be inserted at the SQL level.
+        queue._connection.execute(
+            'INSERT INTO business_jobs '
+            '(job_id, job_type, payload, request_hash, status, attempt, max_attempts, '
+            'progress, stage, error, result, domain_reconciled, idempotency_key, resource_key, '
+            'actor_subject, lease_owner, lease_token, lease_expires_at, cancellation_requested, '
+            'available_at, created_at, updated_at) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            (
+                '66666666-6666-6666-6666-666666666666', 'generation',
+                '{"task_id":"task-2"}', 'other-hash', 'queued', 0, 3, 0, None, None,
+                None, 0, 'legacy-key', None, 'alice', None, None, None, 0,
+                timestamp, timestamp, timestamp,
+            ),
+        )
+        queue._connection.commit()
+    finally:
+        queue.close()

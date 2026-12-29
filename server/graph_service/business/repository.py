@@ -186,11 +186,6 @@ class BusinessRepository:
                     )
                     """,
                     """
-                    CREATE UNIQUE INDEX IF NOT EXISTS dataset_tasks_idempotency_actor_scope
-                        ON dataset_tasks(COALESCE(idempotency_actor, ''), idempotency_key)
-                        WHERE idempotency_key IS NOT NULL
-                    """,
-                    """
                     CREATE INDEX IF NOT EXISTS dataset_samples_task_status
                         ON dataset_samples(task_id, status)
                     """,
@@ -692,6 +687,7 @@ class BusinessRepository:
                         self._connection.execute(
                             'ALTER TABLE dataset_tasks ADD COLUMN idempotency_actor TEXT'
                         )
+                    self._connection.execute('PRAGMA legacy_alter_table = ON')
                     # Rebuild to drop legacy global UNIQUE on idempotency_key.
                     self._connection.execute(
                         'ALTER TABLE dataset_tasks RENAME TO dataset_tasks_legacy_scope'
@@ -722,6 +718,7 @@ class BusinessRepository:
                         'FROM dataset_tasks_legacy_scope'
                     )
                     self._connection.execute('DROP TABLE dataset_tasks_legacy_scope')
+                    self._connection.execute('PRAGMA legacy_alter_table = OFF')
                     self._connection.execute(
                         'CREATE UNIQUE INDEX IF NOT EXISTS dataset_tasks_idempotency_actor_scope '
                         'ON dataset_tasks(COALESCE(idempotency_actor, \'\'), idempotency_key) '

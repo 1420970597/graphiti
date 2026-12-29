@@ -420,3 +420,59 @@ def test_content_digest_is_stable_for_reordered_mappings():
         {'a': [1, {'c': 3, 'd': 4}], 'b': 2}
     )
     assert content_digest({'a': 1}) != content_digest({'a': 2})
+
+
+def test_legacy_model_admission_schema_migrates(tmp_path):
+    import sqlite3
+
+    database_path = str(tmp_path / 'legacy-admission.db')
+    with sqlite3.connect(database_path) as legacy:
+        legacy.executescript(
+            """
+            CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+            INSERT INTO schema_migrations VALUES (8, '2026-01-01T00:00:00');
+            CREATE TABLE business_model_call_admissions (
+                admission_id TEXT PRIMARY KEY,
+                idempotency_key TEXT UNIQUE,
+                actor_subject TEXT NOT NULL,
+                operation TEXT NOT NULL,
+                request_hash TEXT NOT NULL,
+                resource_ref TEXT NOT NULL,
+                status TEXT NOT NULL,
+                outcome TEXT,
+                lease_token TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL
+            );
+            INSERT INTO business_model_call_admissions VALUES
+                ('adm-1', 'legacy-key', 'alice', 'document_page_enrichment', 'a'*64,
+                 'document:doc-1:page:1', 'completed', 'outcome-1', 'token-1',
+                 '2026-01-01T00:00:00', '2026-01-01T00:00:00', '2026-01-02T00:00:00');
+            """
+        )
+        legacy.commit()
+
+    repository = BusinessRepository(database_path)
+    try:
+        assert repository._connection.execute(
+            'SELECT 1 FROM schema_migrations WHERE version = 9'
+        ).fetchone() is not None
+        # Legacy row preserved.
+        row = repository._connection.execute(
+            "SELECT admission_id FROM business_model_call_admissions WHERE admission_id='adm-1'"
+        ).fetchone()
+        assert row is not None
+        # Global unique gone: a second admission with same key by another actor inserts.
+        repository._connection.execute(
+            'INSERT INTO business_model_call_admissions '
+            '(admission_id, idempotency_key, actor_subject, operation, request_hash, '
+            'resource_ref, status, outcome, lease_token, created_at, updated_at, expires_at) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            ('adm-2', 'legacy-key', 'bob', 'document_page_enrichment', 'b' * 64,
+             'document:doc-2:page:1', 'completed', 'outcome-2', 'token-2',
+             '2026-01-01T00:00:00', '2026-01-01T00:00:00', '2026-01-02T00:00:00'),
+        )
+        repository._connection.commit()
+    finally:
+        repository.close()

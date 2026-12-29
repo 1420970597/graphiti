@@ -451,6 +451,12 @@ class SQLiteJobQueue:
         ).fetchone()
         if applied is not None:
             return
+        self._connection.execute('PRAGMA legacy_alter_table = ON')
+        legacy_columns = {
+            row['name']
+            for row in self._connection.execute('PRAGMA table_info(business_jobs)')
+        }
+        has_resource_identity = 'resource_identity' in legacy_columns
         # Rebuild business_jobs without the legacy global UNIQUE on idempotency_key.
         self._connection.execute(
             'ALTER TABLE business_jobs RENAME TO business_jobs_legacy_idempotency'
@@ -487,11 +493,16 @@ class SQLiteJobQueue:
             'max_attempts', 'progress', 'stage', 'error', 'result',
             'domain_reconciled', 'idempotency_key', 'resource_key', 'actor_subject',
             'lease_owner', 'lease_token', 'lease_expires_at', 'cancellation_requested',
-            'available_at', 'created_at', 'updated_at', 'resource_identity',
+            'available_at', 'created_at', 'updated_at',
         ]
+        if has_resource_identity:
+            columns.append('resource_identity')
+        select_columns = list(columns)
+        if not has_resource_identity:
+            select_columns = [c if c != 'resource_identity' else 'NULL' for c in select_columns]
         self._connection.execute(
             'INSERT INTO business_jobs (' + ', '.join(columns) + ') '
-            'SELECT ' + ', '.join(columns) + ' FROM business_jobs_legacy_idempotency'
+            'SELECT ' + ', '.join(select_columns) + ' FROM business_jobs_legacy_idempotency'
         )
         self._connection.execute('DROP TABLE business_jobs_legacy_idempotency')
         # Rebuild aliases without the legacy PRIMARY KEY on idempotency_key.
@@ -514,6 +525,7 @@ class SQLiteJobQueue:
             'LEFT JOIN business_jobs AS j ON j.job_id = a.job_id'
         )
         self._connection.execute('DROP TABLE business_job_idempotency_aliases_legacy')
+        self._connection.execute('PRAGMA legacy_alter_table = OFF')
         self._connection.execute(
             'INSERT INTO business_job_queue_migrations (migration, applied_at) VALUES (?, ?)',
             (migration, _iso(_utc_now())),
