@@ -914,13 +914,13 @@ def test_synthetic_and_scenario_clarification_turns_validate_provenance() -> Non
     validate_sample(scenario_field, require_approved=False)
 
 
-def test_single_turn_exporters_reject_multi_turn_samples_explicitly() -> None:
+def test_multi_turn_export_support_is_explicit_per_format() -> None:
     values = _sample_values()
     values['status'] = DatasetStatus.APPROVED
     sample = DatasetSample.model_validate(values)
 
-    with pytest.raises(DatasetValidationError, match='multi-turn'):
-        SftShareGptExporter.to_records([sample])
+    records = SftShareGptExporter.to_records([sample])
+    assert records[0]['metadata']['schema_version'] == 'sharegpt.multi-turn.v1'
     with pytest.raises(DatasetValidationError, match='multi-turn'):
         training_content_projection(sample, format_name='alpaca', include_think=True)
 

@@ -34,13 +34,17 @@ from business_core.datasets import (
     SftAlpacaExporter,
     SftShareGptExporter,
     conversation_metadata_validation_errors,
+    dataset_export_schema_version,
     duplicate_training_content_groups,
     duplicate_training_content_message,
+    export_selection_mode_error,
     iter_jsonl_export_records,
     project_llamafactory_trainer_zip,
     validate_dpo_preference,
     validate_export_content,
+    validate_export_sample_format,
     validate_export_sample_limits,
+    validate_export_selection_format,
     validate_sample,
 )
 from business_core.documents import EvidenceRef
@@ -271,15 +275,10 @@ class ExportArtifactTooLarge(RuntimeError):
     pass
 
 
-def _dataset_schema_version(format_name: str) -> str:
-    return {
-        'alpaca': SftAlpacaExporter.schema_version,
-        'sharegpt': SftShareGptExporter.schema_version,
-        'grpo': GrpoExporter.schema_version,
-        'dpo': DpoExporter.schema_version,
-        'llamafactory_sft': LlamaFactorySftExporter.schema_version,
-        'llamafactory_dpo': LlamaFactoryDpoExporter.schema_version,
-    }[format_name]
+def _dataset_schema_version(
+    format_name: str, samples: list[DatasetSample] | tuple[DatasetSample, ...] = ()
+) -> str:
+    return dataset_export_schema_version(format_name, samples)
 
 
 def _required_correction_document_ids(
@@ -1409,6 +1408,7 @@ _JSONL_EXPORTERS = {
 
 
 def _ensure_unique_training_content(samples: list[DatasetSample], request: ExportRequest) -> None:
+    validate_export_selection_format(samples, format_name=request.format)
     duplicates = duplicate_training_content_groups(
         samples,
         format_name=request.format,
@@ -1520,17 +1520,18 @@ def _validate_export_sample_for_preview(
     return errors[:20], serialized_bytes
 
 
-def _export_sample_validation_errors(sample: DatasetSample) -> list[str]:
+def _export_sample_validation_errors(sample: DatasetSample, format_name: str) -> list[str]:
     """Validate one sample before its artifact is written.
 
     Format correctness is validated once on the finished artifact by the target
-    reader, so this only runs the shared sample checks and the stage source
-    provenance checks that the reader cannot see.
+    reader, so this only runs the shared sample checks, the format's multi-turn
+    support gate, and the stage source provenance checks the reader cannot see.
     """
 
     errors: list[str] = []
     try:
         validate_sample(sample)
+        validate_export_sample_format(sample, format_name=format_name)
     except DatasetValidationError as error:
         errors.append(str(error)[:500])
     errors.extend(_stage_source_validation_errors(sample))
@@ -1808,11 +1809,14 @@ async def preview_dataset_export(
     eligible_samples: list[DatasetSample] = []
     eligible_serialized_bytes: list[int] = []
     invalid_count = 0
+    mixed_mode_error = export_selection_mode_error(samples, format_name=request.format)
     for sample in samples:
         try:
             errors, serialized_bytes = _validate_export_sample_for_preview(sample, request)
         except ExportPreflightUnavailable as error:
             raise HTTPException(status_code=501, detail=str(error)) from error
+        if mixed_mode_error is not None:
+            errors.append(mixed_mode_error[:500])
         errors.extend(_export_sample_binding_errors(sample, business_repository))
         errors.extend(_sample_scope_errors(sample, principal, document_store, business_repository))
         errors.extend(_relation_review_errors(sample, business_repository))
@@ -1891,7 +1895,7 @@ async def preview_dataset_export(
         warnings.append(code_version_issue)
     return DatasetExportPreview(
         format=request.format,
-        schema_version=_dataset_schema_version(request.format),
+        schema_version=_dataset_schema_version(request.format, samples),
         trainer_only=request.trainer_only,
         matching_approved_sample_count=len(samples),
         eligible_sample_count=eligible_count,
@@ -3024,7 +3028,7 @@ async def export_dataset(
     sample_failures = []
     export_samples: list[DatasetSample] = []
     for sample in samples:
-        failures = _export_sample_validation_errors(sample)
+        failures = _export_sample_validation_errors(sample, request.format)
         failures.extend(_export_sample_binding_errors(sample, business_repository))
         failures.extend(
             _sample_scope_errors(sample, principal, document_store, business_repository)
@@ -3051,7 +3055,7 @@ async def export_dataset(
         'llamafactory_sft': ('application/zip', 'zip'),
         'llamafactory_dpo': ('application/zip', 'zip'),
     }[request.format]
-    schema_version = _dataset_schema_version(request.format)
+    schema_version = _dataset_schema_version(request.format, export_samples)
     try:
         content = _serialize_export_samples_bounded(export_samples, request)
     except ExportArtifactTooLarge as error:
@@ -3234,7 +3238,7 @@ async def export_dataset(
             current = repository.get(expected.sample_id)
             if current is None or current.status is not DatasetStatus.APPROVED:
                 raise ValueError('dataset sample changed during export; retry export')
-            validation_errors = _export_sample_validation_errors(current)
+            validation_errors = _export_sample_validation_errors(current, request.format)
             if validation_errors:
                 raise ValueError(validation_errors[0])
             if current.model_dump() != expected.model_dump():

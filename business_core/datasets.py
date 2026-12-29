@@ -1,8 +1,11 @@
-"""Single-turn training-data contracts and format exporters.
+"""Training-data contracts and versioned format exporters.
 
 The internal model keeps provenance and review state alongside generated content. The
 exporters intentionally operate on approved samples by default and expose the schema
-version in every result so a downstream training job can reproduce its input.
+version in every result so a downstream training job can reproduce its input. Single-turn
+formats keep their established schemas; ShareGPT additionally supports the versioned
+multi-turn conversation mapping while the other single-turn formats reject multi-turn
+samples explicitly before export.
 """
 
 from __future__ import annotations
@@ -19,7 +22,15 @@ from io import BytesIO
 from typing import Any, Literal, TypeGuard, get_args
 from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, LargeZipFile, ZipFile, ZipInfo
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    TypeAdapter,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from business_core.clarification import (
     ClarificationTurnContext,
@@ -1058,10 +1069,35 @@ def read_alpaca_jsonl(
     return records
 
 
+def _is_sharegpt_multi_turn_record(record: Mapping[str, Any]) -> bool:
+    """Route multi-turn ShareGPT records to their versioned validator.
+
+    Legacy single-turn artifacts keep their existing validation path and error
+    wording. A record that declares the multi-turn schema, embeds the canonical
+    conversation, or labels itself multi-turn is validated strictly as
+    multi-turn (including malformed or unknown schema versions).
+    """
+
+    metadata = record.get('metadata')
+    if not isinstance(metadata, Mapping):
+        return False
+    return (
+        metadata.get('schema_version') == SHAREGPT_MULTI_TURN_SCHEMA_VERSION
+        or 'conversation' in metadata
+        or metadata.get('output_mode') == ConversationMode.MULTI_TURN.value
+    )
+
+
 def read_sharegpt_jsonl(
     content: bytes | str, *, require_approved: bool = True
 ) -> list[dict[str, Any]]:
-    """Read and validate ShareGPT single-turn JSONL exported by this package."""
+    """Read and validate ShareGPT single-turn or multi-turn JSONL.
+
+    The reader remains backward compatible with ``sharegpt.single-turn.v4`` and
+    historical ``sharegpt.single-turn.v3`` artifacts. Records carrying the
+    versioned ``sharegpt.multi-turn.v1`` schema are validated together with
+    their embedded canonical ``conversation.multi-turn.v1`` payload.
+    """
 
     records = _read_jsonl(content, format_name='ShareGPT')
     required = {'conversations', 'metadata'}
@@ -1071,6 +1107,14 @@ def read_sharegpt_jsonl(
             raise DatasetValidationError(f'ShareGPT record {index} is missing required fields')
         if set(record) - required:
             raise DatasetValidationError(f'ShareGPT record {index} contains unexpected fields')
+        if _is_sharegpt_multi_turn_record(record):
+            _validate_sharegpt_multi_turn_record(
+                record,
+                index=index,
+                require_approved=require_approved,
+                seen_sample_ids=seen_sample_ids,
+            )
+            continue
         conversations = record.get('conversations')
         if not isinstance(conversations, list) or len(conversations) not in (2, 3):
             raise DatasetValidationError(
@@ -1495,6 +1539,7 @@ class GenerationStageProvenance(BaseModel):
 
 
 CONVERSATION_SCHEMA_VERSION = 'conversation.multi-turn.v1'
+SHAREGPT_MULTI_TURN_SCHEMA_VERSION = 'sharegpt.multi-turn.v1'
 MULTI_TURN_SAMPLE_SCHEMA_VERSION = 'dataset.sample.v3'
 MULTI_TURN_STEP_SCHEMA_VERSION = 'multi-turn-step.v1'
 MAX_CONVERSATION_TURNS = 64
@@ -2896,6 +2941,17 @@ def validate_sample(
                             str(error).removeprefix(f'conversation turn {turn.turn_id} evidence: ')
                         )
                         break
+                for label, stage in (
+                    ('think_provenance', turn.think_provenance),
+                    ('answer_provenance', turn.answer_provenance),
+                ):
+                    if stage is not None and (
+                        not _is_nonblank(stage.model_id) or not _is_nonblank(stage.prompt_version)
+                    ):
+                        failures.append(
+                            f'conversation turn {turn.turn_id} {label} requires nonblank '
+                            'model_id and prompt_version'
+                        )
     seen_completion_ids: set[str] = set()
     for completion in sample.completions:
         if not _is_nonblank(completion.completion_id):
@@ -3248,18 +3304,91 @@ def duplicate_training_content_message(
     )
 
 
-def _require_single_turn_export_sample(sample: DatasetSample) -> None:
-    if sample.output_mode is ConversationMode.MULTI_TURN or sample.conversation is not None:
-        raise DatasetValidationError(
-            f'{sample.sample_id}: multi-turn conversation samples require a versioned '
-            'multi-turn export schema and cannot be exported as single-turn'
-        )
+_EXPORT_FORMAT_LABELS = {
+    'alpaca': 'Alpaca JSONL',
+    'sharegpt': 'ShareGPT JSONL',
+    'grpo': 'GRPO Parquet',
+    'dpo': 'DPO JSONL',
+    'llamafactory_sft': 'LLaMA-Factory SFT ZIP',
+    'llamafactory_dpo': 'LLaMA-Factory DPO ZIP',
+}
+
+
+def _is_multi_turn_export_sample(sample: DatasetSample) -> bool:
+    return sample.output_mode is ConversationMode.MULTI_TURN or sample.conversation is not None
+
+
+def validate_export_sample_format(sample: DatasetSample, *, format_name: str) -> None:
+    """Reject multi-turn samples for formats without a versioned mapping."""
+
+    if format_name not in _EXPORT_FORMAT_LABELS:
+        raise DatasetValidationError(f'unsupported dataset export format: {format_name}')
+    if not _is_multi_turn_export_sample(sample):
+        return
+    if format_name == 'sharegpt':
+        return
+    label = _EXPORT_FORMAT_LABELS[format_name]
+    raise DatasetValidationError(
+        f'{sample.sample_id}: {label} export does not support multi-turn conversation '
+        'samples; use the versioned ShareGPT multi-turn schema or export single-turn samples'
+    )
+
+
+_MIXED_SHAREGPT_ERROR = (
+    'ShareGPT export cannot mix single-turn and multi-turn samples in one '
+    'artifact; export single-turn and multi-turn samples separately'
+)
+
+
+def export_selection_mode_error(
+    samples: Iterable[DatasetSample], *, format_name: str
+) -> str | None:
+    if format_name != 'sharegpt':
+        return None
+    modes = {_is_multi_turn_export_sample(sample) for sample in samples}
+    if len(modes) > 1:
+        return _MIXED_SHAREGPT_ERROR
+    return None
+
+
+def validate_export_selection_format(
+    samples: Iterable[DatasetSample], *, format_name: str
+) -> list[DatasetSample]:
+    """Validate per-sample format support and one consistent schema per artifact."""
+
+    checked = list(samples)
+    for sample in checked:
+        validate_export_sample_format(sample, format_name=format_name)
+    if export_selection_mode_error(checked, format_name=format_name) is not None:
+        raise DatasetValidationError(_MIXED_SHAREGPT_ERROR)
+    return checked
+
+
+def dataset_export_schema_version(format_name: str, samples: Iterable[DatasetSample] = ()) -> str:
+    """Return the artifact schema version for the selected format and samples."""
+
+    mapping = {
+        'alpaca': SftAlpacaExporter.schema_version,
+        'sharegpt': SftShareGptExporter.schema_version,
+        'grpo': GrpoExporter.schema_version,
+        'dpo': DpoExporter.schema_version,
+        'llamafactory_sft': LlamaFactorySftExporter.schema_version,
+        'llamafactory_dpo': LlamaFactoryDpoExporter.schema_version,
+    }
+    if format_name not in mapping:
+        raise DatasetValidationError(f'unsupported dataset export format: {format_name}')
+    if format_name == 'sharegpt' and any(
+        _is_multi_turn_export_sample(sample) for sample in samples
+    ):
+        return SHAREGPT_MULTI_TURN_SCHEMA_VERSION
+    return mapping[format_name]
 
 
 def _checked_samples(
     samples: Iterable[DatasetSample],
     *,
     require_approved: bool,
+    format_name: str,
 ) -> list[DatasetSample]:
     checked = list(samples)
     if not checked:
@@ -3267,10 +3396,12 @@ def _checked_samples(
     seen_sample_ids: set[str] = set()
     for sample in checked:
         validate_sample(sample, require_approved=require_approved)
-        _require_single_turn_export_sample(sample)
+        validate_export_sample_format(sample, format_name=format_name)
         if sample.sample_id in seen_sample_ids:
             raise DatasetValidationError('sample_id values must be unique within an export')
         seen_sample_ids.add(sample.sample_id)
+    if export_selection_mode_error(checked, format_name=format_name) is not None:
+        raise DatasetValidationError(_MIXED_SHAREGPT_ERROR)
     return checked
 
 
@@ -3307,7 +3438,11 @@ def iter_jsonl_export_records(
     exporter with an instruction override.
     """
 
-    for sample in _checked_samples(samples, require_approved=require_approved):
+    for sample in _checked_samples(
+        samples,
+        require_approved=require_approved,
+        format_name=exporter.export_format,
+    ):
         options: dict[str, Any] = {
             'include_think': include_think,
             'require_approved': require_approved,
@@ -3495,6 +3630,428 @@ def _grpo_training_fields(sample: DatasetSample, include_think: bool) -> dict[st
     }
 
 
+def _prepared_multi_turn_conversation(
+    sample: DatasetSample, *, include_think: bool
+) -> DatasetConversation:
+    """Return the conversation to export under the selected think policy.
+
+    Exporting with ``include_think=False`` explicitly removes per-turn think
+    text and provenance, matching the single-turn exporters' opt-out. The
+    conversation is revalidated so the stripped payload cannot violate the
+    canonical contract. ``include_think=True`` keeps the source conversation
+    unchanged, including a no-think conversation generated earlier.
+    """
+
+    conversation = sample.conversation
+    if conversation is None:
+        raise DatasetValidationError(
+            f'{sample.sample_id}: multi-turn export requires a conversation'
+        )
+    if include_think:
+        return conversation
+    has_think = conversation.include_think or any(
+        turn.think is not None or turn.think_provenance is not None for turn in conversation.turns
+    )
+    if not has_think:
+        return conversation
+    try:
+        payload = conversation.model_dump(mode='python')
+        payload['include_think'] = False
+        for turn_payload in payload['turns']:
+            turn_payload['think'] = None
+            turn_payload['think_provenance'] = None
+        return DatasetConversation.model_validate(payload)
+    except (ValidationError, ValueError) as error:
+        raise DatasetValidationError(
+            f'{sample.sample_id}: multi-turn think omission produced an invalid '
+            f'conversation: {error}'
+        ) from error
+
+
+def _render_multi_turn_assistant_value(
+    turn: DatasetConversationTurn, *, include_think: bool, context: str
+) -> str:
+    answer = turn.answer
+    if answer is not None:
+        answer = _require_marker_free(
+            answer, context=f'{context} turn {turn.turn_id}', field='answer'
+        )
+    if include_think and _is_nonblank(turn.think):
+        rendered_think = _require_marker_free(
+            turn.think, context=f'{context} turn {turn.turn_id}', field='think'
+        )
+        if answer is None:
+            return f'{THINK_OPEN_MARKER}{rendered_think}{THINK_CLOSE_MARKER}'
+        return f'{THINK_OPEN_MARKER}{rendered_think}{THINK_CLOSE_MARKER}\n{answer}'
+    if answer is not None:
+        return answer
+    return ''
+
+
+def _sharegpt_tool_call_payload(call: ConversationToolCall) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        'id': call.tool_call_id,
+        'name': call.tool_name,
+        'arguments': call.arguments,
+        'schema_version': call.schema_version,
+        'call_index': call.call_index,
+        'decision_chain_step_ids': list(call.decision_chain_step_ids),
+    }
+    if call.step_id is not None:
+        payload['step_id'] = call.step_id
+    return payload
+
+
+def _sharegpt_multi_turn_messages(
+    conversation: DatasetConversation,
+    *,
+    instruction: str,
+    include_think: bool,
+    context: str,
+) -> list[dict[str, Any]]:
+    """Map ordered canonical turns to the versioned ShareGPT message array.
+
+    Roles map system->system, user->human, assistant->gpt and tool->tool. The
+    sample instruction becomes the leading system message only when the
+    conversation does not already start with a system turn; otherwise the
+    conversation system turn stays the single leading system message and the
+    instruction remains in record metadata. Every turn is represented in order
+    with no flattening: tool calls/results keep their pairing and explicit
+    result provenance, clarification user turns keep trigger/source metadata,
+    and assistant text renders the explicit think block only when requested.
+    """
+
+    messages: list[dict[str, Any]] = []
+    turns = conversation.turns
+    if instruction and (not turns or turns[0].role is not ConversationTurnRole.SYSTEM):
+        messages.append(
+            {
+                'from': 'system',
+                'value': _require_marker_free(instruction, context=context, field='instruction'),
+            }
+        )
+    for turn in turns:
+        turn_context = f'{context} turn {turn.turn_id}'
+        if turn.role is ConversationTurnRole.SYSTEM:
+            assert turn.content is not None
+            messages.append(
+                {
+                    'from': 'system',
+                    'value': _require_marker_free(
+                        turn.content, context=turn_context, field='system content'
+                    ),
+                }
+            )
+        elif turn.role is ConversationTurnRole.USER:
+            assert turn.question is not None
+            message: dict[str, Any] = {
+                'from': 'human',
+                'value': _require_marker_free(
+                    turn.question, context=turn_context, field='question'
+                ),
+            }
+            if turn.clarification is not None:
+                message['clarification'] = turn.clarification.model_dump(
+                    mode='json', exclude_none=True
+                )
+            if turn.user_source is not None:
+                message['user_source'] = turn.user_source.model_dump(mode='json', exclude_none=True)
+            if turn.clarification_trigger_id is not None:
+                message['clarification_trigger_id'] = turn.clarification_trigger_id
+            messages.append(message)
+        elif turn.role is ConversationTurnRole.ASSISTANT:
+            message = {
+                'from': 'gpt',
+                'value': _render_multi_turn_assistant_value(
+                    turn, include_think=include_think, context=context
+                ),
+            }
+            if turn.tool_calls:
+                message['tool_calls'] = [
+                    _sharegpt_tool_call_payload(call) for call in turn.tool_calls
+                ]
+            if turn.clarification_trigger_id is not None:
+                message['clarification_trigger_id'] = turn.clarification_trigger_id
+            messages.append(message)
+        else:
+            assert turn.role is ConversationTurnRole.TOOL
+            assert turn.content is not None
+            message = {
+                'from': 'tool',
+                'value': turn.content,
+                'tool_call_id': turn.tool_call_id,
+                'tool_name': turn.tool_name,
+                'schema_version': turn.schema_version,
+                'call_index': turn.call_index,
+                'tool_result_source': (
+                    turn.tool_result_source.model_dump(mode='json', exclude_none=True)
+                    if turn.tool_result_source is not None
+                    else None
+                ),
+                'decision_chain_step_ids': list(turn.decision_chain_step_ids),
+            }
+            if turn.step_id is not None:
+                message['step_id'] = turn.step_id
+            messages.append(message)
+    return messages
+
+
+def _sharegpt_multi_turn_metadata(
+    sample: DatasetSample,
+    conversation: DatasetConversation,
+    *,
+    include_think: bool,
+) -> dict[str, Any]:
+    metadata = _metadata(sample, SHAREGPT_MULTI_TURN_SCHEMA_VERSION, include_think=include_think)
+    instruction = _instruction_text(sample)
+    question = _require_marker_free(sample.question, context=sample.sample_id, field='question')
+    answer = _require_marker_free(sample.answer, context=sample.sample_id, field='answer')
+    scenario_context = sample.scenario_context
+    if scenario_context:
+        scenario_context = _require_marker_free(
+            scenario_context, context=sample.sample_id, field='scenario_context'
+        )
+    metadata.update(
+        {
+            'output_mode': ConversationMode.MULTI_TURN.value,
+            'conversation_schema_version': conversation.schema_version,
+            'conversation': conversation.model_dump(mode='json', exclude_none=True),
+            'clarification_enabled': conversation.clarification_enabled,
+            'graph_scope': conversation.graph_scope,
+            'instruction': instruction,
+            'scenario_context': scenario_context,
+            'question': question,
+            'answer': answer,
+        }
+    )
+    if include_think and sample.think is not None:
+        metadata['think'] = _require_marker_free(
+            sample.think, context=sample.sample_id, field='think'
+        )
+    for key in (
+        'clarification_contract_version',
+        'clarification_triggers',
+        'clarification_evaluations',
+    ):
+        if key in sample.metadata:
+            value = sample.metadata[key]
+            if not include_think:
+                value = _scrub_think_metadata(value)
+            metadata[key] = value
+    return metadata
+
+
+def _sharegpt_multi_turn_training_projection(
+    sample: DatasetSample, include_think: bool
+) -> dict[str, Any]:
+    conversation = _prepared_multi_turn_conversation(sample, include_think=include_think)
+    return {
+        'conversations': _sharegpt_multi_turn_messages(
+            conversation,
+            instruction=_instruction_text(sample),
+            include_think=include_think,
+            context=sample.sample_id,
+        )
+    }
+
+
+def _sharegpt_message_mismatch_reason(actual: Any, expected: list[dict[str, Any]]) -> str:
+    if not isinstance(actual, list):
+        return 'conversations must be a list'
+    if len(actual) != len(expected):
+        return f'turn count {len(actual)} does not match {len(expected)}'
+    for position, (got, want) in enumerate(zip(actual, expected, strict=True)):
+        if not isinstance(got, dict):
+            return f'turn {position} must be an object'
+        if got.get('from') != want.get('from'):
+            return f'turn {position} role must be {want.get("from")}'
+        for key in (
+            'tool_calls',
+            'tool_call_id',
+            'tool_name',
+            'tool_result_source',
+            'clarification',
+            'user_source',
+            'clarification_trigger_id',
+        ):
+            if (key in got or key in want) and got.get(key) != want.get(key):
+                return f'turn {position} {key} does not match the canonical conversation'
+        if got.get('value') != want.get('value'):
+            return f'turn {position} value does not match the canonical conversation'
+        if set(got) != set(want):
+            return f'turn {position} fields do not match the canonical conversation'
+    return 'message content does not match the canonical conversation'
+
+
+def _validate_sharegpt_multi_turn_record(
+    record: dict[str, Any],
+    *,
+    index: int,
+    require_approved: bool,
+    seen_sample_ids: set[str],
+) -> None:
+    context = f'ShareGPT record {index}'
+    metadata = _require_schema_metadata(
+        record,
+        schema_versions=(SHAREGPT_MULTI_TURN_SCHEMA_VERSION,),
+        index=index,
+    )
+    _validate_jsonl_metadata(
+        metadata,
+        context=context,
+        require_approved=require_approved,
+        seen_sample_ids=seen_sample_ids,
+    )
+    include_think = metadata['include_think']
+    if metadata.get('output_mode') != ConversationMode.MULTI_TURN.value:
+        raise DatasetValidationError(f'{context} metadata.output_mode must be multi_turn')
+    raw_conversation = metadata.get('conversation')
+    if not isinstance(raw_conversation, Mapping):
+        raise DatasetValidationError(f'{context} metadata.conversation must be an object')
+    try:
+        conversation = DatasetConversation.model_validate(dict(raw_conversation))
+    except (ValidationError, ValueError) as error:
+        raise DatasetValidationError(
+            f'{context} metadata.conversation is invalid: {error}'
+        ) from error
+    if metadata.get('conversation_schema_version') != conversation.schema_version:
+        raise DatasetValidationError(
+            f'{context} metadata.conversation_schema_version must match metadata.conversation'
+        )
+    clarification_enabled = metadata.get('clarification_enabled')
+    if not isinstance(clarification_enabled, bool):
+        raise DatasetValidationError(f'{context} metadata.clarification_enabled must be a boolean')
+    if clarification_enabled != conversation.clarification_enabled:
+        raise DatasetValidationError(
+            f'{context} metadata.clarification_enabled must match metadata.conversation'
+        )
+    graph_scope = metadata.get('graph_scope')
+    if not _is_nonblank(graph_scope) or graph_scope != conversation.graph_scope:
+        raise DatasetValidationError(
+            f'{context} metadata.graph_scope must match metadata.conversation graph_scope'
+        )
+    if (
+        metadata.get('scenario_id') != conversation.scenario_id
+        or metadata.get('scenario_version') != conversation.scenario_version
+    ):
+        raise DatasetValidationError(
+            f'{context} scenario id/version must match metadata.conversation'
+        )
+    provenance = metadata.get('provenance')
+    if (
+        not isinstance(provenance, Mapping)
+        or provenance.get('scenario_snapshot_id') != conversation.scenario_snapshot_id
+    ):
+        raise DatasetValidationError(
+            f'{context} metadata.provenance scenario_snapshot_id must match metadata.conversation'
+        )
+    question = metadata.get('question')
+    answer = metadata.get('answer')
+    initial_user = next(
+        (turn for turn in conversation.turns if turn.role is ConversationTurnRole.USER),
+        None,
+    )
+    if initial_user is None or not _is_nonblank(question) or question != initial_user.question:
+        raise DatasetValidationError(
+            f'{context} metadata.question must match the initial user turn'
+        )
+    if not _is_nonblank(answer) or answer != conversation.turns[-1].answer:
+        raise DatasetValidationError(
+            f'{context} metadata.answer must match the final assistant turn'
+        )
+    if conversation.turns[-1].tool_calls:
+        raise DatasetValidationError(
+            f'{context} final assistant turn must be a final answer without tool calls'
+        )
+    instruction = metadata.get('instruction')
+    if not isinstance(instruction, str):
+        raise DatasetValidationError(f'{context} metadata.instruction must be a string')
+    if instruction:
+        _require_marker_free(instruction, context=context, field='metadata.instruction')
+    scenario_context = metadata.get('scenario_context')
+    if not isinstance(scenario_context, str):
+        raise DatasetValidationError(f'{context} metadata.scenario_context must be a string')
+    if scenario_context:
+        _require_marker_free(scenario_context, context=context, field='metadata.scenario_context')
+    final_turn = conversation.turns[-1]
+    if not include_think:
+        if conversation.include_think:
+            raise DatasetValidationError(
+                f'{context} conversation.include_think must be false when metadata.include_think '
+                'is false'
+            )
+        if 'think' in metadata:
+            raise DatasetValidationError(
+                f'{context} metadata.think is not allowed when include_think is false'
+            )
+        if _contains_reserved_think_marker(record):
+            raise DatasetValidationError(
+                f'{context}: record contains a think boundary but metadata.include_think is false'
+            )
+    else:
+        if conversation.include_think:
+            if (
+                'think' not in metadata
+                or not _is_nonblank(metadata.get('think'))
+                or metadata.get('think') != final_turn.think
+            ):
+                raise DatasetValidationError(
+                    f'{context} metadata.think must match the final assistant turn think'
+                )
+        elif 'think' in metadata:
+            raise DatasetValidationError(
+                f'{context} metadata.think requires conversation.include_think enabled'
+            )
+    raw_evidence_refs = metadata.get('evidence_refs')
+    declared_evidence: dict[tuple[str, str], EvidenceRef] = {}
+    if isinstance(raw_evidence_refs, list):
+        for raw_reference in raw_evidence_refs:
+            try:
+                parsed_reference = EvidenceRef.model_validate(raw_reference)
+            except ValidationError as error:
+                raise DatasetValidationError(
+                    f'{context}: evidence_refs contains an invalid evidence reference: {error}'
+                ) from error
+            declared_evidence[(parsed_reference.kind, parsed_reference.source_id)] = (
+                parsed_reference
+            )
+    for turn in conversation.turns:
+        for reference in turn.evidence:
+            _validate_evidence_reference_payload(
+                reference.model_dump(mode='json'),
+                context=f'{context} turn {turn.turn_id} evidence',
+            )
+            expected_reference = declared_evidence.get((reference.kind, reference.source_id))
+            if expected_reference is None or expected_reference != reference:
+                raise DatasetValidationError(
+                    f'{context}: conversation turn evidence must match declared evidence'
+                )
+        for label, stage in (
+            ('think_provenance', turn.think_provenance),
+            ('answer_provenance', turn.answer_provenance),
+        ):
+            if stage is not None and (
+                not _is_nonblank(stage.model_id) or not _is_nonblank(stage.prompt_version)
+            ):
+                raise DatasetValidationError(
+                    f'{context}: turn {turn.turn_id} {label} requires nonblank model_id and '
+                    'prompt_version'
+                )
+    conversations = record.get('conversations')
+    expected_messages = _sharegpt_multi_turn_messages(
+        conversation,
+        instruction=instruction,
+        include_think=include_think,
+        context=context,
+    )
+    if conversations != expected_messages:
+        reason = _sharegpt_message_mismatch_reason(conversations, expected_messages)
+        raise DatasetValidationError(
+            f'{context} conversations must preserve ordered turns, roles, tool pairing, '
+            f'clarification provenance and think policy exactly: {reason}'
+        )
+
+
 TRAINING_CONTENT_FORMATS = frozenset(
     {
         'alpaca',
@@ -3524,10 +4081,12 @@ def training_content_projection(
 
     if format_name not in TRAINING_CONTENT_FORMATS:
         raise DatasetValidationError(f'unsupported dataset export format: {format_name}')
-    _require_single_turn_export_sample(sample)
+    validate_export_sample_format(sample, format_name=format_name)
     if format_name in {'alpaca', 'llamafactory_sft'}:
         return _alpaca_training_fields(sample, include_think, instruction=instruction)
     if format_name == 'sharegpt':
+        if _is_multi_turn_export_sample(sample):
+            return _sharegpt_multi_turn_training_projection(sample, include_think)
         return _sharegpt_training_fields(sample, include_think)
     if format_name in {'dpo', 'llamafactory_dpo'}:
         return _dpo_training_fields(sample, include_think)
@@ -3542,6 +4101,8 @@ class SftAlpacaExporter:
     legacy_schema_versions = ('alpaca.single-turn.v3',)
     readable_schema_versions = (schema_version, *legacy_schema_versions)
 
+    export_format = 'alpaca'
+
     @classmethod
     def to_records(
         cls,
@@ -3551,7 +4112,9 @@ class SftAlpacaExporter:
         require_approved: bool = True,
         instruction: str | None = None,
     ) -> list[dict[str, Any]]:
-        records = _checked_samples(samples, require_approved=require_approved)
+        records = _checked_samples(
+            samples, require_approved=require_approved, format_name=cls.export_format
+        )
         exported: list[dict[str, Any]] = []
         for sample in records:
             record = {
@@ -3577,6 +4140,8 @@ class SftShareGptExporter:
     schema_version = 'sharegpt.single-turn.v4'
     legacy_schema_versions = ('sharegpt.single-turn.v3',)
     readable_schema_versions = (schema_version, *legacy_schema_versions)
+    multi_turn_schema_version = SHAREGPT_MULTI_TURN_SCHEMA_VERSION
+    export_format = 'sharegpt'
 
     @classmethod
     def to_records(
@@ -3586,16 +4151,37 @@ class SftShareGptExporter:
         include_think: bool = True,
         require_approved: bool = True,
     ) -> list[dict[str, Any]]:
-        records = _checked_samples(samples, require_approved=require_approved)
+        records = _checked_samples(
+            samples, require_approved=require_approved, format_name=cls.export_format
+        )
         exported: list[dict[str, Any]] = []
         for sample in records:
-            record = {
-                **_sharegpt_training_fields(sample, include_think),
-                'metadata': _metadata(sample, cls.schema_version, include_think=include_think),
-            }
+            if _is_multi_turn_export_sample(sample):
+                conversation = _prepared_multi_turn_conversation(
+                    sample, include_think=include_think
+                )
+                metadata = _sharegpt_multi_turn_metadata(
+                    sample, conversation, include_think=include_think
+                )
+                record = {
+                    'conversations': _sharegpt_multi_turn_messages(
+                        conversation,
+                        instruction=metadata['instruction'],
+                        include_think=include_think,
+                        context=sample.sample_id,
+                    ),
+                    'metadata': metadata,
+                }
+                format_label = 'ShareGPT multi-turn'
+            else:
+                record = {
+                    **_sharegpt_training_fields(sample, include_think),
+                    'metadata': _metadata(sample, cls.schema_version, include_think=include_think),
+                }
+                format_label = 'ShareGPT SFT'
             if not include_think:
                 _reject_exported_think_markers(
-                    record, context=sample.sample_id, format_name='ShareGPT SFT'
+                    record, context=sample.sample_id, format_name=format_label
                 )
             exported.append(record)
         return exported
@@ -3659,6 +4245,7 @@ class GrpoExporter:
     # per-completion reward association fields were added.
     legacy_schema_versions = ('grpo.parquet.v8', 'grpo.parquet.v7')
     readable_schema_versions = (schema_version, *legacy_schema_versions)
+    export_format = 'grpo'
 
     @classmethod
     def arrow_schema(cls, pa: Any, *, schema_version: str | None = None) -> Any:
@@ -4023,6 +4610,7 @@ class GrpoExporter:
         for sample in samples:
             exported = True
             validate_sample(sample, require_approved=require_approved)
+            validate_export_sample_format(sample, format_name=cls.export_format)
             if sample.sample_id in seen_sample_ids:
                 raise DatasetValidationError('sample_id values must be unique within an export')
             seen_sample_ids.add(sample.sample_id)
@@ -4118,6 +4706,7 @@ class DpoExporter:
     # that old no-system value to null; v5 rejects it at the trust boundary.
     legacy_schema_versions = ('dpo.preference.v4', 'dpo.preference.v3')
     readable_schema_versions = (schema_version, *legacy_schema_versions)
+    export_format = 'dpo'
 
     @classmethod
     def to_records(
@@ -4127,7 +4716,9 @@ class DpoExporter:
         include_think: bool = True,
         require_approved: bool = True,
     ) -> list[dict[str, Any]]:
-        records = _checked_samples(samples, require_approved=require_approved)
+        records = _checked_samples(
+            samples, require_approved=require_approved, format_name=cls.export_format
+        )
         result: list[dict[str, Any]] = []
         for sample in records:
             chosen, rejected, rubric = _resolve_dpo_preference(sample)
@@ -4331,6 +4922,7 @@ class LlamaFactorySftExporter:
 
     schema_version = 'llamafactory.sft.zip.v2'
     dataset_name = LLAMAFACTORY_SFT_DATASET_NAME
+    export_format = 'llamafactory_sft'
 
     @classmethod
     def dataset_info(cls) -> dict[str, Any]:
@@ -4352,7 +4944,11 @@ class LlamaFactorySftExporter:
                 require_approved=require_approved,
                 instruction=instruction,
             )[0]
-            for sample in _checked_samples(samples, require_approved=require_approved)
+            for sample in _checked_samples(
+                samples,
+                require_approved=require_approved,
+                format_name=LlamaFactorySftExporter.export_format,
+            )
         )
         return _llamafactory_zip_bytes(
             _llamafactory_data_bytes(records, dpo=False, format_name='LLaMA-Factory SFT'),
@@ -4366,6 +4962,7 @@ class LlamaFactoryDpoExporter:
 
     schema_version = 'llamafactory.dpo.zip.v2'
     dataset_name = LLAMAFACTORY_DPO_DATASET_NAME
+    export_format = 'llamafactory_dpo'
 
     @classmethod
     def dataset_info(cls) -> dict[str, Any]:
@@ -4383,7 +4980,11 @@ class LlamaFactoryDpoExporter:
             DpoExporter.to_records(
                 [sample], include_think=include_think, require_approved=require_approved
             )[0]
-            for sample in _checked_samples(samples, require_approved=require_approved)
+            for sample in _checked_samples(
+                samples,
+                require_approved=require_approved,
+                format_name=LlamaFactoryDpoExporter.export_format,
+            )
         )
         return _llamafactory_zip_bytes(
             _llamafactory_data_bytes(records, dpo=True, format_name='LLaMA-Factory DPO'),

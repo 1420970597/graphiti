@@ -2,10 +2,14 @@
 
 The canonical conversation contract is ``conversation.multi-turn.v1`` from
 ``business_core.datasets`` (``DatasetConversation``/``DatasetConversationTurn``).
-This module adds export-boundary validation for tool calls/results, clarification
-sources, review approval state, and a deterministic strict-JSONL serializer and
-reader while keeping the existing single-turn readers untouched. Exporter wiring
-for TODO 8.13 is still separate and not claimed here.
+This module validates export-boundary payloads for ordered turns, tool schema and
+call/result pairing, explicit ``tool_result_source`` provenance, clarification
+turns and ``user_source`` provenance, review approval state, and provides a
+deterministic strict-JSONL serializer/reader. It also preserves the extended
+TODO 6.11/6.12 canonical fields (tool schema versions, call indexes, step/decision
+chain bindings, clarification context) while the ShareGPT exporter/reader in
+``business_core.datasets`` wires the versioned multi-turn record contract; other
+single-turn formats reject multi-turn samples explicitly.
 
 Supported JSON Schema subset for declared tool parameters/response:
 ``type`` (string/integer/number/boolean/array/object/null), ``properties``,
@@ -28,16 +32,25 @@ from business_core.datasets import (
     MAX_CONVERSATION_TURNS,
     ConversationMode,
     ConversationTurnRole,
+    DatasetConversation,
     DatasetConversationTurn,
     DatasetStatus,
     DatasetValidationError,
     GenerationStageProvenance,
+    MultiTurnStep,
     _is_nonblank,
     _read_jsonl,
     _strict_json_dumps,
     _strict_json_loads,
 )
 from business_core.documents import EvidenceRef
+from business_core.tool_schemas import ToolSchemaError
+from business_core.tool_schemas import (
+    validate_tool_payload as validate_canonical_tool_payload,
+)
+from business_core.tool_schemas import (
+    validate_tool_schema_definition as validate_canonical_tool_schema,
+)
 
 _MISSING = object()
 
@@ -58,6 +71,18 @@ TOOL_RESULT_PROVENANCE_ORIGINS: tuple[str, ...] = (
     'approved_read_only_source',
 )
 
+CANONICAL_TOOL_RESULT_SOURCE_KINDS: tuple[str, ...] = (
+    'user_provided',
+    'controlled_simulation',
+    'approved_read_only',
+)
+
+CANONICAL_CLARIFICATION_USER_SOURCE_KINDS: tuple[str, ...] = (
+    'user_provided',
+    'synthetic_user_simulator',
+    'scenario_field',
+)
+
 _JSON_SCHEMA_TYPES = frozenset(
     {'string', 'integer', 'number', 'boolean', 'array', 'object', 'null'}
 )
@@ -73,6 +98,7 @@ class ToolSchema(BaseModel):
     model_config = ConfigDict(extra='forbid', populate_by_name=True)
 
     name: str = Field(min_length=1)
+    schema_version: str | None = None
     description: str = ''
     parameters: dict[str, Any] = Field(default_factory=dict)
     response: dict[str, Any] | None = None
@@ -86,6 +112,10 @@ class ToolCall(BaseModel):
     id: str = Field(min_length=1, alias='tool_call_id')
     name: str = Field(min_length=1)
     arguments: dict[str, Any] = Field(default_factory=dict)
+    schema_version: str | None = None
+    call_index: int | None = Field(default=None, ge=0)
+    step_id: str | None = None
+    decision_chain_step_ids: list[str] | None = None
 
 
 class Turn(BaseModel):
@@ -106,8 +136,16 @@ class Turn(BaseModel):
     answer_provenance: GenerationStageProvenance | None = None
     tool_calls: list[ToolCall] = Field(default_factory=list)
     tool_call_id: str | None = None
+    tool_name: str | None = None
+    schema_version: str | None = None
+    call_index: int | None = Field(default=None, ge=0)
+    tool_result_source: dict[str, Any] | None = None
+    step_id: str | None = None
+    decision_chain_step_ids: list[str] | None = None
     response_source: str | None = None
-    clarification: bool = False
+    clarification: bool | dict[str, Any] = False
+    clarification_trigger_id: str | None = None
+    user_source: dict[str, Any] | None = None
     provenance: dict[str, Any] | None = None
 
 
@@ -126,7 +164,11 @@ class MultiTurnConversation(BaseModel):
     include_think: bool
     clarification_enabled: bool = False
     status: DatasetStatus = DatasetStatus.DRAFT
+    decision_chain_id: str | None = None
+    decision_chain_version: int | None = Field(default=None, ge=1)
+    scenario_chain_pair_id: str | None = None
     tools: list[ToolSchema] = Field(default_factory=list)
+    steps: list[dict[str, Any]] | None = None
     turns: list[Turn] = Field(default_factory=list)
     _status_provided: bool = PrivateAttr(default=False)
 
@@ -232,13 +274,17 @@ def _normalize_tool_calls(raw_calls: Any) -> list[Any]:
                 raise MultiTurnValidationError(
                     f'unknown tool call function fields: {sorted(function)}'
                 )
-        flat_name = _take_alias(item, ('name',))
+        flat_name = _take_alias(item, ('name', 'tool_name'))
         flat_arguments = _take_alias(item, ('arguments', 'parameters'))
         name = _merge_alias_pair('tool call name', flat_name, nested_name)
         arguments = _merge_alias_pair('tool call arguments', flat_arguments, nested_arguments)
         call_type = _take_alias(item, ('type',))
         if call_type is not _MISSING and call_type != 'function':
             raise MultiTurnValidationError('tool call type must be function')
+        schema_version = _take_alias(item, ('schema_version',))
+        call_index = _take_alias(item, ('call_index',))
+        step_id = _take_alias(item, ('step_id',))
+        chain_ids = _take_alias(item, ('decision_chain_step_ids',))
         if item:
             raise MultiTurnValidationError(f'unknown tool call fields: {sorted(item)}')
         if call_id is _MISSING or not isinstance(call_id, str) or not call_id.strip():
@@ -257,7 +303,20 @@ def _normalize_tool_calls(raw_calls: Any) -> list[Any]:
             parsed_arguments = arguments
         if not isinstance(parsed_arguments, dict):
             raise MultiTurnValidationError('tool call arguments must be a JSON object')
-        normalized.append({'id': call_id, 'name': name, 'arguments': parsed_arguments})
+        normalized_call: dict[str, Any] = {
+            'id': call_id,
+            'name': name,
+            'arguments': parsed_arguments,
+        }
+        if schema_version is not _MISSING and schema_version is not None:
+            normalized_call['schema_version'] = schema_version
+        if call_index is not _MISSING and call_index is not None:
+            normalized_call['call_index'] = call_index
+        if step_id is not _MISSING and step_id is not None:
+            normalized_call['step_id'] = step_id
+        if chain_ids is not _MISSING and chain_ids is not None:
+            normalized_call['decision_chain_step_ids'] = chain_ids
+        normalized.append(normalized_call)
     return normalized
 
 
@@ -273,8 +332,12 @@ def _normalize_tools(raw_tools: Any) -> list[Any]:
             continue
         item = dict(raw_tool)
         name = _take_alias(item, ('name', 'tool_name'))
-        parameters = _take_alias(item, ('parameters', 'input_schema', 'inputSchema'))
-        response = _take_alias(item, ('response', 'output_schema', 'outputSchema'))
+        parameters = _take_alias(
+            item, ('parameters', 'parameters_schema', 'input_schema', 'inputSchema')
+        )
+        response = _take_alias(
+            item, ('response', 'response_schema', 'output_schema', 'outputSchema')
+        )
         if name is not _MISSING:
             item['name'] = name
         if parameters is not _MISSING:
@@ -300,24 +363,13 @@ def _normalize_role_and_fields(raw_turn: dict[str, Any]) -> Any:
     ):
         if optional_key in item and item[optional_key] is None:
             item.pop(optional_key)
-    if 'clarification_trigger_id' in item:
-        item.pop('clarification_trigger_id')
     clarification = item.get('clarification')
     if 'clarification' in item and clarification is None:
         item.pop('clarification')
-    elif isinstance(clarification, dict):
-        item['clarification'] = True
-    user_source = item.pop('user_source', _MISSING)
-    if isinstance(user_source, dict):
-        source_kind = user_source.get('kind')
-        mapped_source = {
-            'user_provided': 'user',
-            'synthetic_user_simulator': 'synthetic_user',
-            'scenario_field': 'scenario_field',
-        }.get(source_kind, source_kind)
-        if item.get('response_source') is None:
-            item['response_source'] = mapped_source
-    elif user_source is not _MISSING and user_source is not None:
+    user_source = item.get('user_source', _MISSING)
+    if user_source is _MISSING or user_source is None:
+        item.pop('user_source', None)
+    elif not isinstance(user_source, dict):
         raise MultiTurnValidationError('user_source must be an object or null')
     if item.get('decision_chain_step_ids') == []:
         item.pop('decision_chain_step_ids')
@@ -403,6 +455,39 @@ def _normalize_turns(raw_turns: Any) -> list[Any]:
     return normalized
 
 
+def _looks_like_full_canonical_conversation(value: Any) -> bool:
+    """Return whether *value* carries full conversation.multi-turn.v1 fields.
+
+    The older export-boundary payloads carry only the minimal conversation
+    fields; full canonical conversation dumps also carry tool schema versions,
+    step/chain bindings, tool result sources, or structured clarification
+    metadata. Those full payloads are validated through the canonical Pydantic
+    contract before normalization so all tool/clarification invariants apply.
+    """
+
+    if not isinstance(value, dict):
+        return False
+    tools = value.get('tools')
+    if isinstance(tools, list) and any(
+        isinstance(tool, dict) and ('parameters_schema' in tool or 'response_schema' in tool)
+        for tool in tools
+    ):
+        return True
+    turns = value.get('turns')
+    if not isinstance(turns, list):
+        return False
+    for turn in turns:
+        if not isinstance(turn, dict):
+            continue
+        calls = turn.get('tool_calls')
+        if isinstance(calls, list) and any(
+            isinstance(call, dict) and 'tool_call_id' in call and 'tool_name' in call
+            for call in calls
+        ):
+            return True
+    return False
+
+
 def _normalize_payload(payload: Any) -> tuple[dict[str, Any], bool]:
     if isinstance(payload, BaseModel):
         payload = payload.model_dump(mode='json')
@@ -418,6 +503,12 @@ def _normalize_payload(payload: Any) -> tuple[dict[str, Any], bool]:
         original = payload
     if not isinstance(original, dict):
         raise MultiTurnValidationError('multi-turn payload must be a mapping')
+    canonical_candidate = original.get('conversation', original)
+    if _looks_like_full_canonical_conversation(canonical_candidate):
+        try:
+            DatasetConversation.model_validate(canonical_candidate)
+        except (ValidationError, ValueError) as exc:
+            raise MultiTurnValidationError(str(exc)) from exc
     data = dict(original)
 
     outer_metadata = data.pop('metadata', _MISSING)
@@ -596,7 +687,11 @@ def _normalize_payload(payload: Any) -> tuple[dict[str, Any], bool]:
         'include_think',
         'clarification_enabled',
         'status',
+        'decision_chain_id',
+        'decision_chain_version',
+        'scenario_chain_pair_id',
         'tools',
+        'steps',
         'turns',
     }
     for key in list(data.keys()):
@@ -774,9 +869,23 @@ def _validate_schema_definition(schema: Any, *, context: str) -> None:
 def _validate_tool_schema_definition(tool: ToolSchema) -> None:
     if not tool.name.strip():
         raise MultiTurnValidationError('tool name must not be blank')
+    if tool.schema_version is not None and not tool.schema_version.strip():
+        raise MultiTurnValidationError(f'tool {tool.name}: schema_version must not be blank')
     params = tool.parameters or {}
     if not isinstance(params, dict):
         raise MultiTurnValidationError(f'tool {tool.name}: parameters must be an object schema')
+    if tool.schema_version is not None:
+        try:
+            validate_canonical_tool_schema(params, context=f'tool {tool.name} parameters')
+            if tool.response is not None:
+                if not isinstance(tool.response, dict):
+                    raise MultiTurnValidationError(
+                        f'tool {tool.name}: response schema must be an object'
+                    )
+                validate_canonical_tool_schema(tool.response, context=f'tool {tool.name} response')
+        except ToolSchemaError as exc:
+            raise MultiTurnValidationError(str(exc)) from exc
+        return
     if params and params.get('type') not in (None, 'object'):
         raise MultiTurnValidationError(f'tool {tool.name}: parameters type must be object')
     _validate_schema_definition(params, context=f'tool {tool.name} parameters')
@@ -794,6 +903,26 @@ def _validate_stage_provenance(stage: GenerationStageProvenance | None, *, label
 
 
 def _validate_tool_provenance(turn: Turn, *, require_provenance: bool) -> None:
+    if turn.tool_result_source is not None:
+        source = turn.tool_result_source
+        if not isinstance(source, dict):
+            raise MultiTurnValidationError('tool result source must be an object')
+        kind = source.get('kind')
+        if not isinstance(kind, str) or kind not in CANONICAL_TOOL_RESULT_SOURCE_KINDS:
+            raise MultiTurnValidationError(
+                'tool result source kind must be one of '
+                f'{CANONICAL_TOOL_RESULT_SOURCE_KINDS}, got {kind}'
+            )
+        source_ref = source.get('source_ref')
+        if not isinstance(source_ref, str) or not source_ref.strip():
+            raise MultiTurnValidationError('tool result source requires a nonblank source_ref')
+        if turn.provenance is not None:
+            _validate_legacy_tool_provenance(turn, require_provenance=require_provenance)
+        return
+    _validate_legacy_tool_provenance(turn, require_provenance=require_provenance)
+
+
+def _validate_legacy_tool_provenance(turn: Turn, *, require_provenance: bool) -> None:
     provenance = turn.provenance
     if provenance is None:
         if require_provenance:
@@ -838,26 +967,64 @@ def _base_turn_payload(
             else None
         ),
     }
+    if turn.step_id is not None:
+        payload['step_id'] = turn.step_id
+    if turn.decision_chain_step_ids is not None:
+        payload['decision_chain_step_ids'] = list(turn.decision_chain_step_ids)
+    if turn.role is ConversationTurnRole.ASSISTANT and turn.tool_calls:
+        canonical_calls: list[dict[str, Any]] = []
+        for fallback_index, call in enumerate(turn.tool_calls):
+            call_payload: dict[str, Any] = {
+                'tool_call_id': call.id,
+                'tool_name': call.name,
+                'schema_version': call.schema_version or 'export.v1',
+                'arguments': call.arguments,
+                'call_index': (call.call_index if call.call_index is not None else fallback_index),
+                'decision_chain_step_ids': (
+                    list(call.decision_chain_step_ids)
+                    if call.decision_chain_step_ids is not None
+                    else list(turn.decision_chain_step_ids or [])
+                ),
+            }
+            if call.step_id is not None:
+                call_payload['step_id'] = call.step_id
+            elif turn.step_id is not None:
+                call_payload['step_id'] = turn.step_id
+            canonical_calls.append(call_payload)
+        payload['tool_calls'] = canonical_calls
+    if turn.role is ConversationTurnRole.USER and (
+        isinstance(turn.clarification, dict)
+        or turn.user_source is not None
+        or turn.clarification_trigger_id is not None
+    ):
+        if isinstance(turn.clarification, dict):
+            payload['clarification'] = turn.clarification
+        if turn.user_source is not None:
+            payload['user_source'] = turn.user_source
+        if turn.clarification_trigger_id is not None:
+            payload['clarification_trigger_id'] = turn.clarification_trigger_id
     if turn.role is ConversationTurnRole.TOOL:
-        # This export-boundary model normalizes legacy tool payloads that predate
-        # the canonical conversation.multi-turn.v1 pairing fields. Tool call
-        # pairing, schema, and response validation stay in this module; the
-        # canonical turn model only needs a structurally complete tool turn here.
-        provenance = turn.provenance if isinstance(turn.provenance, dict) else {}
-        origin = provenance.get('origin')
-        source_kind = {
-            'approved_read_only_source': 'approved_read_only',
-            'user_provided': 'user_provided',
-            'controlled_simulation': 'controlled_simulation',
-        }.get(origin, 'controlled_simulation')
-        source_ref: Any = (
-            provenance.get('source_id')
-            or provenance.get('source_ref')
-            or provenance.get('origin')
-            or 'export-provenance'
-        )
-        if not isinstance(source_ref, str) or not source_ref.strip():
-            source_ref = 'export-provenance'
+        source = turn.tool_result_source
+        if not isinstance(source, dict):
+            # Legacy tool payloads predate the canonical conversation.multi-turn.v1
+            # pairing fields; derive a structurally complete tool result source so
+            # the canonical turn model can validate the turn itself.
+            provenance = turn.provenance if isinstance(turn.provenance, dict) else {}
+            origin = provenance.get('origin')
+            source_kind = {
+                'approved_read_only_source': 'approved_read_only',
+                'user_provided': 'user_provided',
+                'controlled_simulation': 'controlled_simulation',
+            }.get(origin, 'controlled_simulation')
+            source_ref: Any = (
+                provenance.get('source_id')
+                or provenance.get('source_ref')
+                or provenance.get('origin')
+                or 'export-provenance'
+            )
+            if not isinstance(source_ref, str) or not source_ref.strip():
+                source_ref = 'export-provenance'
+            source = {'kind': source_kind, 'source_ref': source_ref}
         tool_call_id = (
             turn.tool_call_id
             if isinstance(turn.tool_call_id, str) and turn.tool_call_id.strip()
@@ -866,10 +1033,10 @@ def _base_turn_payload(
         payload.update(
             {
                 'tool_call_id': tool_call_id,
-                'tool_name': tool_call_name or 'export-tool',
-                'schema_version': 'export.v1',
-                'call_index': tool_call_index,
-                'tool_result_source': {'kind': source_kind, 'source_ref': source_ref},
+                'tool_name': turn.tool_name or tool_call_name or 'export-tool',
+                'schema_version': turn.schema_version or 'export.v1',
+                'call_index': (turn.call_index if turn.call_index is not None else tool_call_index),
+                'tool_result_source': source,
             }
         )
     return payload
@@ -893,6 +1060,20 @@ def _validate_conversation(conv: MultiTurnConversation, *, require_provenance: b
         raise MultiTurnValidationError(
             'conversation scenario_snapshot_id must match scenario id and version'
         )
+    if (conv.decision_chain_id is None) != (conv.decision_chain_version is None):
+        raise MultiTurnValidationError(
+            'conversation decision_chain_id and decision_chain_version must be paired'
+        )
+    if conv.decision_chain_id is not None and not conv.decision_chain_id.strip():
+        raise MultiTurnValidationError('conversation decision_chain_id must not be blank')
+    if conv.scenario_chain_pair_id is not None and not conv.scenario_chain_pair_id.strip():
+        raise MultiTurnValidationError('conversation scenario_chain_pair_id must not be blank')
+    if conv.steps:
+        for step in conv.steps:
+            try:
+                MultiTurnStep.model_validate(step)
+            except (ValidationError, ValueError) as exc:
+                raise MultiTurnValidationError(str(exc)) from exc
 
     tools_by_name: dict[str, ToolSchema] = {}
     for tool in conv.tools:
@@ -910,6 +1091,14 @@ def _validate_conversation(conv: MultiTurnConversation, *, require_provenance: b
             if call.id not in tool_call_names:
                 tool_call_indices[call.id] = len(tool_call_names)
                 tool_call_names[call.id] = call.name
+    prechecked_call_ids: set[str] = set()
+    for turn in conv.turns:
+        if turn.role is not ConversationTurnRole.ASSISTANT:
+            continue
+        for call in turn.tool_calls:
+            if call.id in prechecked_call_ids:
+                raise MultiTurnValidationError(f'duplicate tool call id: {call.id}')
+            prechecked_call_ids.add(call.id)
     seen_turn_ids: set[str] = set()
     for position, turn in enumerate(conv.turns):
         if not turn.turn_id.strip():
@@ -986,25 +1175,61 @@ def _validate_conversation(conv: MultiTurnConversation, *, require_provenance: b
         if turn.role is not ConversationTurnRole.TOOL:
             if turn.tool_call_id is not None:
                 raise MultiTurnValidationError('tool_call_id is only allowed on tool turns')
+            if (
+                turn.tool_name is not None
+                or turn.schema_version is not None
+                or turn.call_index is not None
+                or turn.tool_result_source is not None
+            ):
+                raise MultiTurnValidationError('tool result fields are only allowed on tool turns')
             if turn.provenance is not None:
                 raise MultiTurnValidationError(
                     'tool result provenance is only allowed on tool turns'
                 )
+        if turn.role not in (ConversationTurnRole.USER, ConversationTurnRole.ASSISTANT) and (
+            turn.clarification_trigger_id is not None
+        ):
+            raise MultiTurnValidationError(
+                'clarification_trigger_id is only allowed on assistant or user turns'
+            )
+        if turn.role is not ConversationTurnRole.USER and (
+            turn.clarification or turn.user_source is not None
+        ):
+            raise MultiTurnValidationError('clarification context is only allowed on user turns')
         if position not in extra_user_positions:
             if turn.response_source is not None:
                 raise MultiTurnValidationError(
                     'response_source is only allowed on clarification user turns'
+                )
+            if turn.user_source is not None:
+                raise MultiTurnValidationError(
+                    'user_source is only allowed on clarification user turns'
                 )
             if turn.clarification:
                 raise MultiTurnValidationError(
                     'clarification flag is only allowed on clarification user turns'
                 )
         else:
-            if not _is_nonblank(turn.response_source):
+            if turn.user_source is not None:
+                if not isinstance(turn.user_source, dict):
+                    raise MultiTurnValidationError('user_source must be an object')
+                kind = turn.user_source.get('kind')
+                if kind not in CANONICAL_CLARIFICATION_USER_SOURCE_KINDS:
+                    raise MultiTurnValidationError(
+                        'clarification user_source kind must be one of '
+                        f'{CANONICAL_CLARIFICATION_USER_SOURCE_KINDS}, got {kind}'
+                    )
+                if not _is_nonblank(turn.user_source.get('source_ref')):
+                    raise MultiTurnValidationError(
+                        'clarification user_source requires a nonblank source_ref'
+                    )
+            elif not _is_nonblank(turn.response_source):
                 raise MultiTurnValidationError(
                     'clarification user turn requires a nonblank response_source'
                 )
-            if turn.response_source not in CLARIFICATION_RESPONSE_SOURCES:
+            if turn.response_source is not None and (
+                turn.response_source not in CLARIFICATION_RESPONSE_SOURCES
+            ):
                 raise MultiTurnValidationError(
                     'clarification response_source must be one of '
                     f'{CLARIFICATION_RESPONSE_SOURCES}, got {turn.response_source}'
@@ -1037,9 +1262,26 @@ def _validate_conversation(conv: MultiTurnConversation, *, require_provenance: b
                     'assistant turn think must be omitted when include_think is disabled'
                 )
 
+    all_calls = [
+        call
+        for turn in conv.turns
+        if turn.role is ConversationTurnRole.ASSISTANT
+        for call in turn.tool_calls
+    ]
+    if any(call.call_index is not None for call in all_calls):
+        if any(call.call_index is None for call in all_calls):
+            raise MultiTurnValidationError(
+                'tool calls must declare call_index consistently when any call does'
+            )
+        for expected_index, call in enumerate(all_calls):
+            if call.call_index != expected_index:
+                raise MultiTurnValidationError(
+                    'tool call order must use contiguous call_index values from 0'
+                )
+
     seen_call_ids: set[str] = set()
     pending: list[str] = []
-    call_tool_names: dict[str, str] = {}
+    call_details: dict[str, ToolCall] = {}
     for turn in conv.turns:
         if pending and turn.role is not ConversationTurnRole.TOOL:
             raise MultiTurnValidationError(
@@ -1053,14 +1295,34 @@ def _validate_conversation(conv: MultiTurnConversation, *, require_provenance: b
                     raise MultiTurnValidationError(f'duplicate tool call id: {call.id}')
                 if call.name not in tools_by_name:
                     raise MultiTurnValidationError(f'unknown tool reference: {call.name}')
+                if call.schema_version is not None and not call.schema_version.strip():
+                    raise MultiTurnValidationError('tool call schema_version must not be blank')
                 tool = tools_by_name[call.name]
-                _validate_against_schema(
-                    call.arguments,
-                    tool.parameters,
-                    context=f'tool call {call.name} arguments',
-                )
+                if (
+                    tool.schema_version is not None
+                    and call.schema_version is not None
+                    and tool.schema_version != call.schema_version
+                ):
+                    raise MultiTurnValidationError(
+                        f'tool call {call.name} schema_version does not match the declared tool'
+                    )
+                if tool.schema_version is not None:
+                    try:
+                        validate_canonical_tool_payload(
+                            call.arguments,
+                            tool.parameters,
+                            context=f'tool call {call.name} arguments',
+                        )
+                    except ToolSchemaError as exc:
+                        raise MultiTurnValidationError(str(exc)) from exc
+                else:
+                    _validate_against_schema(
+                        call.arguments,
+                        tool.parameters,
+                        context=f'tool call {call.name} arguments',
+                    )
                 seen_call_ids.add(call.id)
-                call_tool_names[call.id] = call.name
+                call_details[call.id] = call
                 pending.append(call.id)
         elif turn.role is ConversationTurnRole.TOOL:
             if not pending:
@@ -1071,6 +1333,42 @@ def _validate_conversation(conv: MultiTurnConversation, *, require_provenance: b
             if turn.tool_call_id not in pending:
                 raise MultiTurnValidationError('tool response has no matching tool call')
             pending.remove(turn.tool_call_id)
+            call = call_details.get(turn.tool_call_id)
+            if call is not None:
+                if turn.tool_name is not None and turn.tool_name != call.name:
+                    raise MultiTurnValidationError(
+                        'tool response tool_name must match its tool call'
+                    )
+                if (
+                    turn.schema_version is not None
+                    and call.schema_version is not None
+                    and turn.schema_version != call.schema_version
+                ):
+                    raise MultiTurnValidationError(
+                        'tool response schema_version must match its tool call'
+                    )
+                if (
+                    turn.call_index is not None
+                    and call.call_index is not None
+                    and turn.call_index != call.call_index
+                ):
+                    raise MultiTurnValidationError(
+                        'tool response call_index must match its tool call'
+                    )
+                if (
+                    turn.step_id is not None
+                    and call.step_id is not None
+                    and turn.step_id != call.step_id
+                ):
+                    raise MultiTurnValidationError('tool response step_id must match its tool call')
+                if (
+                    turn.decision_chain_step_ids is not None
+                    and call.decision_chain_step_ids is not None
+                    and turn.decision_chain_step_ids != call.decision_chain_step_ids
+                ):
+                    raise MultiTurnValidationError(
+                        'tool response decision_chain_step_ids must match its tool call'
+                    )
             if isinstance(turn.content, str):
                 try:
                     parsed = _strict_json_loads(turn.content, context='tool response content')
@@ -1080,15 +1378,24 @@ def _validate_conversation(conv: MultiTurnConversation, *, require_provenance: b
                     raise MultiTurnValidationError(str(exc)) from exc
             else:
                 parsed = turn.content
-            tool_name = call_tool_names.get(turn.tool_call_id)
-            if tool_name and tool_name in tools_by_name:
-                tool = tools_by_name[tool_name]
+            if call is not None and call.name in tools_by_name:
+                tool = tools_by_name[call.name]
                 if tool.response is not None:
-                    _validate_against_schema(
-                        parsed,
-                        tool.response,
-                        context=f'tool response {tool_name}',
-                    )
+                    if tool.schema_version is not None:
+                        try:
+                            validate_canonical_tool_payload(
+                                parsed,
+                                tool.response,
+                                context=f'tool response {call.name}',
+                            )
+                        except ToolSchemaError as exc:
+                            raise MultiTurnValidationError(str(exc)) from exc
+                    else:
+                        _validate_against_schema(
+                            parsed,
+                            tool.response,
+                            context=f'tool response {call.name}',
+                        )
             _validate_tool_provenance(turn, require_provenance=require_provenance)
     if pending:
         raise MultiTurnValidationError('assistant tool call has no matching tool response')
