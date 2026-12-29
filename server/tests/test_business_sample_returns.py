@@ -20,6 +20,10 @@ from graph_service.business import worker as worker_module
 from graph_service.business.auth import get_business_user_store
 from graph_service.business.auth_router import router as auth_router
 from graph_service.business.documents_router import get_document_store
+from graph_service.business.evidence_packages import (
+    EVIDENCE_PACKAGE_METADATA_ID_KEY,
+    EVIDENCE_PACKAGE_METADATA_KEYS,
+)
 from graph_service.business.generation import (
     DatasetSampleConflictError,
     DatasetSampleRepository,
@@ -872,15 +876,12 @@ def test_sample_return_request_key_encoding_is_unambiguous():
     assert sample_return_request_key('shared', actor='alice') != sample_return_request_key(
         'shared', actor='bob'
     )
-    assert sample_return_request_key('shared') != sample_return_request_key(
-        'shared', actor=''
+    assert sample_return_request_key('shared') != sample_return_request_key('shared', actor='')
+    assert (
+        legacy_sample_return_request_key('legacy-key')
+        == hashlib.sha256(f'{SAMPLE_RETURN_VERSION}:key:legacy-key'.encode()).hexdigest()
     )
-    assert legacy_sample_return_request_key('legacy-key') == hashlib.sha256(
-        f'{SAMPLE_RETURN_VERSION}:key:legacy-key'.encode()
-    ).hexdigest()
-    assert legacy_sample_return_request_key('legacy-key') != sample_return_request_key(
-        'legacy-key'
-    )
+    assert legacy_sample_return_request_key('legacy-key') != sample_return_request_key('legacy-key')
 
 
 @pytest.mark.asyncio
@@ -905,7 +906,16 @@ async def test_return_rejects_ordinary_rejected_sample(client, business_env):
 @pytest.mark.asyncio
 async def test_return_refuses_samples_appended_to_the_original_task(client, business_env):
     sample, _ = await seed_generated_sample(business_env)
-    appended = sample.model_copy(update={'sample_id': str(uuid5(NAMESPACE_URL, 'appended-child'))})
+    appended = sample.model_copy(
+        update={
+            'sample_id': str(uuid5(NAMESPACE_URL, 'appended-child')),
+            'metadata': {
+                key: value
+                for key, value in sample.metadata.items()
+                if key not in EVIDENCE_PACKAGE_METADATA_KEYS
+            },
+        }
+    )
     business_env.samples.create_many([appended])
     headers = await sign_in(client, 'reviewer-one', REVIEWER_PASSWORD)
     etag = await detail_etag(client, sample.sample_id, headers)
@@ -928,8 +938,14 @@ async def test_return_refuses_legacy_sample_without_stage_sources(client, busine
         key: value
         for key, value in sample.metadata.items()
         if key not in {'stage_sources', 'stage_sources_version'}
+        and key not in EVIDENCE_PACKAGE_METADATA_KEYS
     }
+    package_id = sample.metadata[EVIDENCE_PACKAGE_METADATA_ID_KEY]
     rewrite_stored_sample(business_env.repository, sample.model_copy(update={'metadata': metadata}))
+    connection = business_env.repository._connection
+    connection.execute('DROP TRIGGER immutable_evidence_packages_delete')
+    connection.execute('DELETE FROM evidence_packages WHERE package_id = ?', (package_id,))
+    connection.commit()
     headers = await sign_in(client, 'reviewer-one', REVIEWER_PASSWORD)
     etag = await detail_etag(client, sample.sample_id, headers)
 

@@ -45,6 +45,7 @@ PURE_BUSINESS_MODULES = (
     'export_limits',
     'generation',
     'generation_diagnostics',
+    'evidence_packages',
     'graph_corrections',
     'graph_extraction_profiles',
     'graph_ingestion',

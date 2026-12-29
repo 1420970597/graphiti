@@ -665,6 +665,15 @@ def _assert_expected_schema(connection: sqlite3.Connection) -> None:
             'published_at',
         },
         'dataset_exports': {'export_id', 'created_at', 'payload', 'content', 'archived_at'},
+        'evidence_packages': {
+            'package_id',
+            'schema_version',
+            'task_id',
+            'sample_id',
+            'sha256',
+            'payload',
+            'created_at',
+        },
         'audit_events': {
             'event_id',
             'actor',
@@ -794,6 +803,8 @@ def _assert_expected_schema(connection: sqlite3.Connection) -> None:
         'dataset_tasks_idempotency_actor_scope': ('dataset_tasks', True, True),
         'dataset_exports_created_at': ('dataset_exports', False, False),
         'generation_templates_kind_status': ('generation_templates', False, False),
+        'evidence_packages_sample_id': ('evidence_packages', True, False),
+        'evidence_packages_task_id': ('evidence_packages', False, False),
         'business_jobs_ready': ('business_jobs', False, False),
         'business_jobs_expired_lease': ('business_jobs', False, False),
         'business_jobs_active_resource': ('business_jobs', True, True),
@@ -857,6 +868,8 @@ def _assert_expected_schema(connection: sqlite3.Connection) -> None:
         'immutable_graph_extraction_profiles_delete',
         'immutable_generation_templates_update',
         'immutable_generation_templates_delete',
+        'immutable_evidence_packages_update',
+        'immutable_evidence_packages_delete',
     } <= _triggers(connection)
 
 
@@ -869,7 +882,7 @@ def test_concurrent_api_and_worker_startup_on_fresh_database(tmp_path):
         _assert_expected_schema(connection)
         assert connection.execute(
             'SELECT version FROM schema_migrations ORDER BY version'
-        ).fetchall() == [(version,) for version in [*range(1, 9), 12, 13, 14, 15]]
+        ).fetchall() == [(version,) for version in [*range(1, 9), 12, 13, 14, 15, 16]]
         users = connection.execute(
             'SELECT username, roles_json, corpus_ids_json, graph_scopes_json FROM business_users'
         ).fetchall()
@@ -889,7 +902,7 @@ def test_concurrent_api_and_worker_startup_migrates_legacy_database(tmp_path):
         migrations = connection.execute(
             'SELECT version, applied_at FROM schema_migrations ORDER BY version'
         ).fetchall()
-        assert [row['version'] for row in migrations] == [*range(1, 9), 12, 13, 14, 15]
+        assert [row['version'] for row in migrations] == [*range(1, 9), 12, 13, 14, 15, 16]
         assert migrations[0]['applied_at'] == '2026-01-01T00:00:00+00:00'
 
         template = connection.execute(
