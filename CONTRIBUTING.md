@@ -160,16 +160,18 @@ Here is who does what:
 ## Branch and Version Policy
 
 This repository is developed on a versioned development line. The current business fork
-line is version `1.1.0` (see `pyproject.toml`), while `origin/main` still represents the
-previous stable release (`1.0.0rc1`). `main` must always represent the latest stable
-release; `1.1.0` is **not** released yet and must not be described as released.
+line is version `1.1.0` (see `pyproject.toml`), while `origin/main` still reports
+`1.0.0rc1`, which is a pre-release rather than a stable release. `main` must always
+represent the latest stable release; `1.1.0` is **not** released yet and must not be
+described as released.
 
 ### Version source of truth
 
 - The project version is declared in `pyproject.toml` (`version = "1.1.0"`). Verify this
   value before starting work and before opening a pull request.
-- `origin/main`'s version (`1.0.0rc1`) is the latest released stable version. Do not
-  change `main` to advance or advertise `1.1.0`.
+- `origin/main`'s version (`1.0.0rc1`) is the latest version reported on `main`, but it
+  is a pre-release, not a stable release. Do not change `main` to advance or advertise
+  `1.1.0`, and do not describe `1.0.0rc1` as stable.
 - Never edit `pyproject.toml` (or any other version source) to bump or claim a release as
   part of routine work. Version changes happen only on an approved release branch.
 
