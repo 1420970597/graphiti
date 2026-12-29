@@ -45,6 +45,7 @@ PURE_BUSINESS_MODULES = (
     'ingestion_diagnostics',
     'graph_resolution',
     'graph_review',
+    'graph_search_filters',
     'provenance',
     'retrieval',
     'embedding',

@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import math
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
+from dataclasses import dataclass
 from typing import Annotated, Any, Literal
+from uuid import UUID
 from weakref import WeakKeyDictionary
 
 from business_core.documents import EvidenceRef, SourceLocator
@@ -14,6 +16,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from graph_service.business.auth import (
     BusinessPrincipalDep,
+    BusinessRole,
     get_business_principal,
     require_graph_scope,
     require_roles,
@@ -37,7 +40,10 @@ from graph_service.business.graph_resolution import (
 from graph_service.business.graph_review import relation_evidence_hash
 from graph_service.business.graph_search_filters import (
     MAX_GRAPH_SEARCH_FILTER_LENGTH,
+    MAX_GRAPH_SEARCH_SUBGRAPH_DEPTH,
     GraphSearchFilters,
+    graph_search_scenario_terms,
+    graph_search_subgraph_distances,
 )
 from graph_service.business.provenance import verified_episode_reference
 from graph_service.business.retrieval import (
@@ -205,6 +211,8 @@ class GraphRelation(BaseModel):
     correction_stale: bool = False
     retrieval_rank: int | None = None
     rrf_score: float | None = None
+    matched_filters: list[str] = Field(default_factory=list)
+    subgraph_distance: int | None = None
 
 
 class GraphRelationCorrectionRequest(BaseModel):
@@ -254,6 +262,15 @@ class GraphRelationCorrectionResponse(BaseModel):
     history: list[EndpointCorrection]
 
 
+class GraphSearchDiagnostics(BaseModel):
+    active_filters: list[str] = Field(default_factory=list)
+    authorized_candidates_considered: int = 0
+    matched_candidates: int = 0
+    filtered_out_candidates: int = 0
+    returned_relations: int = 0
+    filter_truncated: bool = False
+
+
 class GraphSearchResult(BaseModel):
     graph_scope: str
     query: str
@@ -263,7 +280,53 @@ class GraphSearchResult(BaseModel):
     unverified_source_count: int
     candidate_limit_reached: bool = False
     candidate_limit: int
+    diagnostics: GraphSearchDiagnostics = Field(default_factory=GraphSearchDiagnostics)
     note: str
+
+
+@dataclass(frozen=True, slots=True)
+class _AuthorizedGraphCandidate:
+    edge: Any
+    evidence: list[GraphEvidence]
+    raw_evidence_sha256: str
+    effective_source_uuid: str
+    effective_target_uuid: str
+    effective_evidence_sha256: str
+    correction: EndpointCorrection | None
+    correction_stale: bool
+    basic_match: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _VerifiedGraphSearchOutcome:
+    result: SearchResults
+    entities: list[GraphEntity]
+    relations: list[GraphRelation]
+    relation_fingerprints: dict[str, str]
+    unverified_source_count: int
+    candidate_limit_reached: bool
+    search_candidate_limit: int
+    diagnostics: GraphSearchDiagnostics
+
+    def _legacy_tuple(self) -> tuple[Any, ...]:
+        return (
+            self.result,
+            self.entities,
+            self.relations,
+            self.relation_fingerprints,
+            self.unverified_source_count,
+            self.candidate_limit_reached,
+            self.search_candidate_limit,
+        )
+
+    def __iter__(self) -> Iterator[Any]:
+        return iter(self._legacy_tuple())
+
+    def __len__(self) -> int:
+        return 7
+
+    def __getitem__(self, index: int | slice) -> Any:
+        return self._legacy_tuple()[index]
 
 
 class GraphExtractionProfileRequest(BaseModel):
@@ -549,6 +612,16 @@ def _raw_edge_rrf_scores(result: Any) -> dict[str, float | None]:
     return scores
 
 
+def _evidence_match_texts(evidence: list[GraphEvidence]) -> tuple[str, ...]:
+    texts: list[str] = []
+    for source in evidence:
+        if source.excerpt:
+            texts.append(source.excerpt)
+        if source.source_title:
+            texts.append(source.source_title)
+    return tuple(texts)
+
+
 async def _search_verified_relations(
     *,
     graphiti: ZepGraphiti,
@@ -560,16 +633,22 @@ async def _search_verified_relations(
     limit: int,
     entity_uuid: str | None = None,
     relation_type: str | None = None,
-) -> tuple[
-    SearchResults,
-    list[GraphEntity],
-    list[GraphRelation],
-    dict[str, str],
-    int,
-    bool,
-    int,
-]:
-    filters = GraphSearchFilters(entity_uuid=entity_uuid, relation_type=relation_type)
+    topic: str | None = None,
+    subgraph_root_uuid: str | None = None,
+    subgraph_depth: int | None = None,
+    scenario_active: bool = False,
+    scenario_terms: tuple[str, ...] = (),
+) -> _VerifiedGraphSearchOutcome:
+    filters = GraphSearchFilters(
+        entity_uuid=entity_uuid,
+        relation_type=relation_type,
+        topic=topic,
+        subgraph_root_uuid=subgraph_root_uuid,
+        subgraph_depth=subgraph_depth,
+        scenario_active=scenario_active,
+        scenario_terms=scenario_terms,
+    )
+    active_filter_names = list(filters.active_names)
     episode_cache: dict[str, GraphEvidence | None] = {}
     document_cache: dict[str, Any | None] = {}
     allowed_corpus_ids = None if principal.can_access_all_scopes else principal.corpus_ids or set()
@@ -585,6 +664,7 @@ async def _search_verified_relations(
     baseline_unverified_source_count: int | None = None
     candidate_limit_reached = False
     search_candidate_limit = 0
+    final_diagnostics = GraphSearchDiagnostics(active_filters=active_filter_names)
     candidate_limits = authorization_search_candidate_limits(limit)
     query_vector = await business_query_vector(
         graphiti,
@@ -611,11 +691,17 @@ async def _search_verified_relations(
         relations = []
         relation_fingerprints = {}
         correction_states = []
+        subgraph_candidates: list[_AuthorizedGraphCandidate] = []
         encountered_unverified_ids: set[str] = set()
         authorized_seen = 0
+        round_authorized_considered = 0
+        round_matched_candidates = 0
+        round_filtered_out = 0
         edge_offset = 0
-        window_edges = min(max(limit - len(relations), 1), _EPISODE_LOOKUP_MAX_WINDOW_EDGES)
-        while edge_offset < len(scoped_edges) and len(relations) < limit:
+        window_edges = min(max(limit, 1), _EPISODE_LOOKUP_MAX_WINDOW_EDGES)
+        while edge_offset < len(scoped_edges) and (
+            filters.subgraph_active or len(relations) < limit
+        ):
             # Until the unfiltered search would have stopped, mirror its window
             # progression and source disclosure exactly. Afterwards, backfill
             # for filtered matches without observing further hidden sources.
@@ -683,7 +769,7 @@ async def _search_verified_relations(
                     get_corrections(repository, graph_scope, missing_correction_ids)
                 )
             for edge, evidence, source_references, raw_evidence_sha256 in candidates:
-                if len(relations) >= limit:
+                if not filters.subgraph_active and len(relations) >= limit:
                     break
                 correction = corrections_cache.get(edge.uuid)
                 if not _correction_dependencies_visible(
@@ -721,12 +807,41 @@ async def _search_verified_relations(
                             target_node_uuid=effective_target_uuid,
                         )
                 authorized_seen += 1
+                round_authorized_considered += 1
+                evidence_texts = _evidence_match_texts(evidence)
+                if filters.subgraph_active:
+                    subgraph_candidates.append(
+                        _AuthorizedGraphCandidate(
+                            edge=edge,
+                            evidence=evidence,
+                            raw_evidence_sha256=raw_evidence_sha256,
+                            effective_source_uuid=effective_source_uuid,
+                            effective_target_uuid=effective_target_uuid,
+                            effective_evidence_sha256=effective_evidence_sha256,
+                            correction=correction,
+                            correction_stale=correction_stale,
+                            basic_match=filters.matches_basic(
+                                source_uuid=effective_source_uuid,
+                                target_uuid=effective_target_uuid,
+                                relation_name=edge.name,
+                                fact=edge.fact[:20_000],
+                                evidence_texts=evidence_texts,
+                            ),
+                        )
+                    )
+                    continue
                 if not filters.matches(
                     source_uuid=effective_source_uuid,
                     target_uuid=effective_target_uuid,
                     relation_name=edge.name,
+                    fact=edge.fact[:20_000],
+                    evidence_texts=evidence_texts,
+                    subgraph_distance=None,
                 ):
+                    if filters.active:
+                        round_filtered_out += 1
                     continue
+                round_matched_candidates += 1
                 relation = GraphRelation(
                     uuid=edge.uuid,
                     name=edge.name,
@@ -741,11 +856,24 @@ async def _search_verified_relations(
                     correction_stale=correction_stale,
                     retrieval_rank=len(relations) + 1,
                     rrf_score=(round_rrf_scores.get(edge.uuid) if include_rrf_scores else None),
+                    matched_filters=active_filter_names,
                 )
                 relations.append(relation)
                 relation_fingerprints[edge.uuid] = effective_evidence_sha256
                 correction_states.append((relation, raw_source_uuid, raw_target_uuid, correction))
             edge_offset += len(window)
+            if filters.subgraph_active:
+                # Candidate-order-independent subgraph matching requires the
+                # bounded candidate set before distances can be resolved.
+                baseline_stopped = baseline_active and authorized_seen >= limit
+                if baseline_active and not baseline_stopped:
+                    if authorized_seen == authorized_before_window:
+                        window_edges = min(window_edges * 2, _EPISODE_LOOKUP_MAX_WINDOW_EDGES)
+                    else:
+                        window_edges = max(limit - authorized_seen, 1)
+                else:
+                    window_edges = _EPISODE_LOOKUP_MAX_WINDOW_EDGES
+                continue
             if len(relations) >= limit:
                 break
             baseline_stopped = baseline_active and authorized_seen >= limit
@@ -760,6 +888,67 @@ async def _search_verified_relations(
                 window_edges = min(window_edges * 2, _EPISODE_LOOKUP_MAX_WINDOW_EDGES)
             else:
                 window_edges = max(limit - len(relations), 1)
+        if filters.subgraph_active:
+            assert filters.subgraph_root_uuid is not None
+            distances = graph_search_subgraph_distances(
+                filters.subgraph_root_uuid,
+                (
+                    (record.effective_source_uuid, record.effective_target_uuid)
+                    for record in subgraph_candidates
+                ),
+                max_depth=filters.effective_subgraph_depth - 1,
+            )
+            for record in subgraph_candidates:
+                source_distance = distances.get(record.effective_source_uuid)
+                target_distance = distances.get(record.effective_target_uuid)
+                endpoint_distances = [
+                    distance
+                    for distance in (source_distance, target_distance)
+                    if distance is not None
+                ]
+                subgraph_distance = min(endpoint_distances) if endpoint_distances else None
+                if not (
+                    record.basic_match
+                    and filters.matches_subgraph(subgraph_distance=subgraph_distance)
+                ):
+                    round_filtered_out += 1
+                    continue
+                round_matched_candidates += 1
+                if len(relations) >= limit:
+                    continue
+                relation = GraphRelation(
+                    uuid=record.edge.uuid,
+                    name=record.edge.name,
+                    fact=record.edge.fact[:20_000],
+                    source_node_uuid=record.effective_source_uuid,
+                    target_node_uuid=record.effective_target_uuid,
+                    evidence_sha256=record.effective_evidence_sha256,
+                    raw_evidence_sha256=(
+                        record.raw_evidence_sha256 if include_raw_digest else None
+                    ),
+                    evidence=record.evidence,
+                    fact_truncated=len(record.edge.fact) > 20_000,
+                    correction_revision=(
+                        record.correction.revision if record.correction is not None else 0
+                    ),
+                    correction_stale=record.correction_stale,
+                    retrieval_rank=len(relations) + 1,
+                    rrf_score=(
+                        round_rrf_scores.get(record.edge.uuid) if include_rrf_scores else None
+                    ),
+                    matched_filters=active_filter_names,
+                    subgraph_distance=subgraph_distance,
+                )
+                relations.append(relation)
+                relation_fingerprints[record.edge.uuid] = record.effective_evidence_sha256
+                correction_states.append(
+                    (
+                        relation,
+                        record.edge.source_node_uuid,
+                        record.edge.target_node_uuid,
+                        record.correction,
+                    )
+                )
         if baseline_unverified_source_count is None and authorized_seen >= limit:
             baseline_unverified_source_count = len(encountered_unverified_ids)
         unverified_source_count = (
@@ -771,6 +960,14 @@ async def _search_verified_relations(
             len(relations) < limit
             and len(scoped_edges) >= candidate_limit
             and candidate_limit == candidate_limits[-1]
+        )
+        final_diagnostics = GraphSearchDiagnostics(
+            active_filters=active_filter_names,
+            authorized_candidates_considered=round_authorized_considered,
+            matched_candidates=round_matched_candidates,
+            filtered_out_candidates=(round_filtered_out if filters.active else 0),
+            returned_relations=len(relations),
+            filter_truncated=filters.active and len(relations) < limit,
         )
         if (
             len(relations) >= limit
@@ -840,16 +1037,16 @@ async def _search_verified_relations(
         for node in result.nodes
         if node.uuid in visible_entity_ids and _in_graph_scope(node, graph_scope)
     ]
-    return (
-        result,
-        entities,
-        relations,
-        relation_fingerprints,
-        unverified_source_count,
-        candidate_limit_reached,
-        search_candidate_limit,
+    return _VerifiedGraphSearchOutcome(
+        result=result,
+        entities=entities,
+        relations=relations,
+        relation_fingerprints=relation_fingerprints,
+        unverified_source_count=unverified_source_count,
+        candidate_limit_reached=candidate_limit_reached,
+        search_candidate_limit=search_candidate_limit,
+        diagnostics=final_diagnostics,
     )
-
 
 def authorize_graph_scope(
     graph_scope: Annotated[str, Query(min_length=1, max_length=200)],
@@ -984,18 +1181,49 @@ async def search_graph(
     relation_type: Annotated[
         str | None, Query(min_length=1, max_length=MAX_GRAPH_SEARCH_FILTER_LENGTH)
     ] = None,
+    topic: Annotated[
+        str | None, Query(min_length=1, max_length=MAX_GRAPH_SEARCH_FILTER_LENGTH)
+    ] = None,
+    subgraph_root_uuid: Annotated[
+        str | None, Query(min_length=1, max_length=MAX_GRAPH_SEARCH_FILTER_LENGTH)
+    ] = None,
+    subgraph_depth: Annotated[
+        int | None, Query(ge=1, le=MAX_GRAPH_SEARCH_SUBGRAPH_DEPTH)
+    ] = None,
+    scenario_id: UUID | None = None,
+    scenario_snapshot_version: Annotated[int | None, Query(ge=1)] = None,
 ) -> GraphSearchResult:
+    if topic is not None and not topic.strip():
+        raise HTTPException(status_code=422, detail='topic must not be blank')
+    if subgraph_root_uuid is not None and not subgraph_root_uuid.strip():
+        raise HTTPException(status_code=422, detail='subgraph_root_uuid must not be blank')
+    if subgraph_depth is not None and subgraph_root_uuid is None:
+        raise HTTPException(status_code=422, detail='subgraph_depth requires subgraph_root_uuid')
+    if (scenario_id is None) != (scenario_snapshot_version is None):
+        raise HTTPException(
+            status_code=422,
+            detail='scenario_id and scenario_snapshot_version must be provided together',
+        )
+    scenario_active = scenario_id is not None and scenario_snapshot_version is not None
+    if scenario_active and not principal.roles.intersection(
+        {BusinessRole.DATA_ADMIN, BusinessRole.DATA_PREPARER, BusinessRole.SYSTEM_ADMIN}
+    ):
+        raise HTTPException(status_code=403, detail='insufficient business role')
+    effective_subgraph_depth = (
+        (1 if subgraph_depth is None else subgraph_depth)
+        if subgraph_root_uuid is not None
+        else None
+    )
     try:
         async with asyncio.timeout(_graph_search_timeout_seconds()):
-            (
-                _,
-                entities,
-                relations,
-                relation_fingerprints,
-                unverified_source_count,
-                candidate_limit_reached,
-                search_candidate_limit,
-            ) = await _search_verified_relations(
+            scenario_terms: tuple[str, ...] = ()
+            if scenario_active:
+                assert scenario_id is not None
+                assert scenario_snapshot_version is not None
+                snapshot = repository.get_snapshot(scenario_id, scenario_snapshot_version)
+                if snapshot is not None and snapshot.graph_scope == graph_scope:
+                    scenario_terms = graph_search_scenario_terms(snapshot.data)
+            outcome = await _search_verified_relations(
                 graphiti=graphiti,
                 document_store=document_store,
                 repository=repository,
@@ -1005,7 +1233,19 @@ async def search_graph(
                 limit=limit,
                 entity_uuid=entity_uuid,
                 relation_type=relation_type,
+                topic=topic,
+                subgraph_root_uuid=subgraph_root_uuid,
+                subgraph_depth=effective_subgraph_depth,
+                scenario_active=scenario_active,
+                scenario_terms=scenario_terms,
             )
+            entities = outcome.entities
+            relations = outcome.relations
+            relation_fingerprints = outcome.relation_fingerprints
+            unverified_source_count = outcome.unverified_source_count
+            candidate_limit_reached = outcome.candidate_limit_reached
+            search_candidate_limit = outcome.search_candidate_limit
+            diagnostics = outcome.diagnostics
         allowed_corpus_ids = (
             None if principal.can_access_all_scopes else principal.corpus_ids or set()
         )
@@ -1062,6 +1302,7 @@ async def search_graph(
         unverified_source_count=unverified_source_count,
         candidate_limit_reached=candidate_limit_reached,
         candidate_limit=search_candidate_limit,
+        diagnostics=diagnostics,
         note=(
             'Source identity, scope, and chunk provenance are checked. Relation meaning is not '
             'independently verified. Results show retrieved objects only, not full graph coverage.'
