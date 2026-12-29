@@ -2,13 +2,21 @@ import { isVerifiedSessionIdentity } from './api-data.js'
 import { parseContentDispositionFileName } from './content-disposition.js'
 import { assertRequestPathLength } from './input-limits.js'
 import { JOB_EVENTS_PAGE_SIZE, jobEventsMetadataFromHeaders, jobListMetadataFromHeaders, withJobEventsMetadata, withJobListMetadata } from './job-pagination.js'
-import { createSessionExpiryGuard, isSessionExpiryExemptPath } from './session-expiry.js'
+import {
+  createSessionExpiryGuard,
+  isIdentityRevalidationExemptPath,
+  isSessionExpiryExemptPath,
+} from './session-expiry.js'
 
 const API_ROOT = '/api/v1'
 const SESSION_TOKEN_KEY = 'graphitiBusinessToken'
+const IDENTITY_REVALIDATION_COOLDOWN_MS = 10_000
 
 const sessionExpiryGuard = createSessionExpiryGuard()
 let sessionExpiryHandler = null
+let identityRefreshHandler = null
+let identityRefreshInFlight = null
+let identityRefreshSettled = null
 let sessionActive = false
 let currentCsrfToken = ''
 
@@ -18,6 +26,15 @@ export function registerSessionExpiryHandler(handler) {
   sessionExpiryHandler = typeof handler === 'function' ? handler : null
   return () => {
     if (sessionExpiryHandler === handler) sessionExpiryHandler = null
+  }
+}
+
+// The workspace registers one handler that publishes a freshly verified
+// identity after a forbidden response reveals a role or scope change.
+export function registerIdentityRefreshHandler(handler) {
+  identityRefreshHandler = typeof handler === 'function' ? handler : null
+  return () => {
+    if (identityRefreshHandler === handler) identityRefreshHandler = null
   }
 }
 
@@ -51,16 +68,79 @@ function csrfToken() {
   return currentCsrfToken || readCookie('graphiti_business_csrf')
 }
 
-// A 401 ends the session only when it belongs to the current one. The session
-// marker is cleared before the handler runs so recovery never depends on it,
-// and the generation check makes concurrent or late 401s transition at most
-// once.
-function expireSessionOnUnauthorized(session, path) {
-  if (isSessionExpiryExemptPath(path)) return
-  if (!sessionExpiryGuard.claim(session, readSessionToken())) return
+function isSameSession(left, right) {
+  return Boolean(
+    left
+    && right
+    && left.token
+    && left.token === right.token
+    && left.generation === right.generation,
+  )
+}
+
+function isCurrentSession(session) {
+  return isSameSession(session, sessionExpiryGuard.capture(readSessionToken()))
+}
+
+// A 401 (or a credential-rejecting revalidation response) ends the session
+// only when it belongs to the current one. The session marker is cleared
+// before the handler runs so recovery never depends on it, and the generation
+// check makes concurrent or late responses transition at most once.
+function endSession(session) {
+  if (!sessionExpiryGuard.claim(session, readSessionToken())) return false
   sessionActive = false
   currentCsrfToken = ''
+  identityRefreshSettled = null
   sessionExpiryHandler?.()
+  return true
+}
+
+function expireSessionOnUnauthorized(session, path) {
+  if (isSessionExpiryExemptPath(path)) return
+  endSession(session)
+}
+
+// A 403 can mean an administrator changed roles or scopes while the current
+// page kept its old identity. Revalidate /me at most once at a time per
+// session, never recursively for /me itself, and not more often than the short
+// cooldown after a completed attempt. The original 403 still settles with its
+// own error; the refreshed identity is published separately.
+function revalidateIdentityOnForbidden(session, path) {
+  if (isIdentityRevalidationExemptPath(path)) return
+  if (!isCurrentSession(session)) return
+  if (identityRefreshInFlight && isSameSession(identityRefreshInFlight.session, session)) return
+  if (
+    identityRefreshSettled
+    && isSameSession(identityRefreshSettled.session, session)
+    && Date.now() - identityRefreshSettled.at < IDENTITY_REVALIDATION_COOLDOWN_MS
+  ) {
+    return
+  }
+
+  const entry = { session, promise: null }
+  entry.promise = (async () => {
+    try {
+      const identity = await request('/me')
+      // A login, logout, expiry, or another session transition supersedes this
+      // response; it must not publish an identity into the new session.
+      if (!isCurrentSession(session)) return null
+      if (!isVerifiedSessionIdentity(identity)) return null
+      identityRefreshHandler?.(identity)
+      return identity
+    } catch (error) {
+      if (!isCurrentSession(session)) return null
+      // A deactivated account or revoked session makes /me itself return a
+      // credential rejection. Expire the same session lifecycle as a 401.
+      if (error?.status === 401 || error?.status === 403) endSession(session)
+      return null
+    } finally {
+      if (identityRefreshInFlight === entry) identityRefreshInFlight = null
+      if (isCurrentSession(session)) {
+        identityRefreshSettled = { session, at: Date.now() }
+      }
+    }
+  })()
+  identityRefreshInFlight = entry
 }
 
 // Every business fetch must settle, including while reading a response body.
@@ -309,6 +389,7 @@ async function request(path, options = {}) {
     readResponse: async (response) => {
       if (!response.ok) {
         if (response.status === 401) expireSessionOnUnauthorized(session, path)
+        else if (response.status === 403) revalidateIdentityOnForbidden(session, path)
         const message = await readErrorMessage(response, `请求失败 (${response.status})`)
         const requestError = new Error(message)
         requestError.status = response.status
@@ -339,6 +420,7 @@ async function requestBlob(path, options = {}) {
     readResponse: async (response) => {
       if (!response.ok) {
         if (response.status === 401) expireSessionOnUnauthorized(session, path)
+        else if (response.status === 403) revalidateIdentityOnForbidden(session, path)
         const message = await readErrorMessage(response, `下载失败 (${response.status})`)
         const error = new Error(message)
         error.status = response.status
@@ -443,6 +525,7 @@ function uploadDocumentWithProgress(form, {
       // workspace and may abort this upload controller.
       settle(reject, error)
       if (xhr.status === 401) expireSessionOnUnauthorized(session, '/documents')
+      else if (xhr.status === 403) revalidateIdentityOnForbidden(session, '/documents')
     }
     xhr.onerror = () => settle(reject, new Error('网络错误，上传未完成，请检查连接后重试'))
     xhr.ontimeout = () => settle(reject, createUploadTimeoutError())
@@ -730,12 +813,13 @@ export const datasetsApi = {
   },
   async export(values, options = {}) {
     const session = captureSessionRequest()
+    const headers = { 'Content-Type': 'application/json' }
+    const token = csrfToken()
+    if (token) headers['X-CSRF-Token'] = token
     return fetchBounded(`${API_ROOT}/datasets/export`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(session.token ? { Authorization: `Bearer ${session.token}` } : {}),
-      },
+      credentials: 'same-origin',
+      headers,
       body: JSON.stringify(values),
       signal: options.signal,
     }, {
@@ -743,6 +827,7 @@ export const datasetsApi = {
       readResponse: async (response) => {
         if (!response.ok) {
           if (response.status === 401) expireSessionOnUnauthorized(session, '/datasets/export')
+          else if (response.status === 403) revalidateIdentityOnForbidden(session, '/datasets/export')
           const error = new Error(await readErrorMessage(response, `导出失败 (${response.status})`))
           error.status = response.status
           throw error
@@ -817,8 +902,19 @@ export const authApi = {
       throw error
     }
   },
-  me() {
-    return request('/me')
+  async me() {
+    const session = captureSessionRequest()
+    const identity = await request('/me')
+    // Startup verification also restores the in-memory session marker for an
+    // existing httpOnly cookie session so later 401/403 responses can end the
+    // same session generation. A login/logout/expiry during the request has
+    // already superseded this verification and must not be reactivated.
+    if (!isVerifiedSessionIdentity(identity)) return identity
+    const current = sessionExpiryGuard.capture(readSessionToken())
+    if (session.token === current.token && session.generation === current.generation) {
+      sessionActive = true
+    }
+    return identity
   },
   async logout() {
     sessionActive = false

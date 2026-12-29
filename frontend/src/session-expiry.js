@@ -36,3 +36,13 @@ export function isSessionExpiryExemptPath(path) {
   const pathname = String(path ?? '').split('?')[0]
   return SESSION_EXPIRY_EXEMPT_PATHS.has(pathname)
 }
+
+// A forbidden response may only reflect a role or scope change. The same
+// identity-owned auth routes are exempt from the resulting /me revalidation so
+// a 403 from /me can never recursively start another revalidation request.
+const IDENTITY_REVALIDATION_EXEMPT_PATHS = new Set(['/auth/login', '/auth/logout', '/me'])
+
+export function isIdentityRevalidationExemptPath(path) {
+  const pathname = String(path ?? '').split('?')[0]
+  return IDENTITY_REVALIDATION_EXEMPT_PATHS.has(pathname)
+}
