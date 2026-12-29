@@ -7,6 +7,7 @@ import { Label } from '@openuidev/react-ui/Label'
 import { Tag } from '@openuidev/react-ui/Tag'
 import { documentsApi } from './api.js'
 import { formatDisplayDateTime } from './date-format.js'
+import { formatUserFacingError } from './user-facing-errors.js'
 
 export const DELETION_REQUEST_ADMIN_ROLES = ['data_admin', 'system_admin']
 export const DELETION_REQUEST_MAX_REASON_LENGTH = 2_000
@@ -218,7 +219,9 @@ export function DocumentDeletionRequest({
         setView(null)
         setLoadState({
           loading: false,
-          error: error?.message || '读取删除请求失败。',
+          error: formatUserFacingError(error, {
+            fallback: '读取删除请求失败，请稍后重试；如持续失败，请联系管理员。',
+          }),
         })
       })
     return () => {
@@ -282,7 +285,9 @@ export function DocumentDeletionRequest({
           ...emptySubmitState(),
           error: ambiguous
             ? DELETION_REQUEST_AMBIGUOUS_ERROR
-            : error?.message || '登记删除请求失败。',
+            : formatUserFacingError(error, {
+              fallback: '登记删除请求失败，请稍后重试；如持续失败，请联系管理员。',
+            }),
           ambiguous,
         })
       } else {
@@ -326,7 +331,9 @@ export function DocumentDeletionRequest({
       setReloadToken((value) => value + 1)
       setSubmitState({
         ...emptySubmitState(),
-        error: error?.message || '登记删除请求失败。',
+        error: formatUserFacingError(error, {
+          fallback: '登记删除请求失败，请稍后重试；如持续失败，请联系管理员。',
+        }),
       })
       return
     }
@@ -344,7 +351,9 @@ export function DocumentDeletionRequest({
     }
     setSubmitState({
       ...emptySubmitState(),
-      error: error?.message || '登记删除请求失败。',
+      error: formatUserFacingError(error, {
+        fallback: '登记删除请求失败，请稍后重试；如持续失败，请联系管理员。',
+      }),
     })
   }
 
@@ -359,7 +368,7 @@ export function DocumentDeletionRequest({
         reason,
       })
     } catch (error) {
-      setSubmitState({ ...emptySubmitState(), error: error.message })
+      setSubmitState({ ...emptySubmitState(), error: formatUserFacingError(error) })
       return
     }
     const requestId = ++submitRef.current

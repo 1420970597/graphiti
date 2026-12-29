@@ -150,11 +150,37 @@ test('active ingest job shows one status and keeps progress, cancellation, unres
   assert.match(status, /class="job-progress"/)
   assert.match(status, /<progress[^>]*value="0"/)
   assert.match(text, /2 页待识别/)
-  assert.match(text, /worker warning/)
+  assert.match(text, /图谱入库失败/)
+  assert.doesNotMatch(text, /worker warning/)
   assert.match(text, /处理记录/)
   assert.ok(findButton(status, '取消任务'), 'writers should be able to cancel active ingestion')
   assert.equal(findButton(actions, '写入图谱'), null)
   assert.ok(findButton(actions, '查看详情'))
+})
+
+test('unknown document status and job stage render Chinese fallback labels without raw values', () => {
+  const unknownStatusMarkup = renderRow({
+    document: documentFixture({
+      parse_status: 'synthetic_unknown_parse_status',
+      ingest_status: 'not_started',
+    }),
+    jobs: [],
+  })
+  const unknownStatusText = visibleText(statusCell(unknownStatusMarkup))
+  assert.match(unknownStatusText, /状态待确认/)
+  assert.doesNotMatch(unknownStatusText, /synthetic_unknown_parse_status/)
+
+  const unknownStageMarkup = renderRow({
+    document: documentFixture({ ingest_status: 'processing' }),
+    jobs: [jobFixture({
+      status: 'queued',
+      stage: 'synthetic_unknown_job_stage',
+    })],
+    canWrite: true,
+  })
+  const unknownStageText = visibleText(statusCell(unknownStageMarkup))
+  assert.match(unknownStageText, /阶段待确认/)
+  assert.doesNotMatch(unknownStageText, /synthetic_unknown_job_stage/)
 })
 
 test('read-only viewers see active progress and history without cancel or submit controls', () => {

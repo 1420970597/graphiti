@@ -16,6 +16,7 @@ import {
 } from '../src/request-state.js'
 import { DEFAULT_PAGE_SIZE, pageRequestKey } from '../src/pagination.js'
 import { SCENARIO_SEARCH_MAX_LENGTH, textLimitError } from '../src/input-limits.js'
+import { formatUserFacingError } from '../src/user-facing-errors.js'
 
 const mainSource = readFileSync(new URL('../src/main.jsx', import.meta.url), 'utf8')
 
@@ -113,7 +114,7 @@ function createScenarioHarness({ dialog = { templateId: '' }, formValues = {} } 
     'setScenarioDialog', 'setScenarioSearch', 'scenarioSearchRef', 'setScenarios',
     'setScenarioState', 'scenarioListRequest', 'beginRequest', 'isCurrentRequest',
     'scenarioPage', 'setScenarioPage', 'pageRequestKey', 'DEFAULT_PAGE_SIZE',
-    'textLimitError', 'SCENARIO_SEARCH_MAX_LENGTH',
+    'textLimitError', 'SCENARIO_SEARCH_MAX_LENGTH', 'formatUserFacingError',
     `${searchBody}\n${saveBody}\n${loadBody}\nreturn { saveScenario, loadScenarios }`,
   )
   const handlers = createHandlers(
@@ -154,6 +155,7 @@ function createScenarioHarness({ dialog = { templateId: '' }, formValues = {} } 
     DEFAULT_PAGE_SIZE,
     textLimitError,
     SCENARIO_SEARCH_MAX_LENGTH,
+    formatUserFacingError,
   )
 
   return {
@@ -283,7 +285,8 @@ test('a failed scenario list is reported on the page, not in the closed save dia
 
   assert.equal(harness.scenarioDialog, null)
   assert.equal(harness.scenarioError, '')
-  assert.match(harness.scenarioState.error, /场景列表刷新失败：synthetic list failure/)
+  assert.match(harness.scenarioState.error, /场景列表刷新失败：操作失败，请稍后重试/)
+  assert.doesNotMatch(harness.scenarioState.error, /synthetic list failure/)
 })
 
 test('scenario list success and failure settle only for the newest request and session', async () => {
@@ -300,12 +303,14 @@ test('scenario list success and failure settle only for the newest request and s
   await waitFor(() => harness.listCalls.length === 2)
   harness.listCalls[1].reject(new Error('newest failure'))
   await runB
-  assert.match(harness.scenarioState.error, /newest failure/)
+  assert.match(harness.scenarioState.error, /场景列表刷新失败：操作失败，请稍后重试/)
+  assert.doesNotMatch(harness.scenarioState.error, /newest failure/)
 
   harness.listCalls[0].resolve({ items: ['stale'] })
   await runA
   assert.deepEqual(harness.scenarios, [])
-  assert.match(harness.scenarioState.error, /newest failure/)
+  assert.match(harness.scenarioState.error, /场景列表刷新失败：操作失败，请稍后重试/)
+  assert.doesNotMatch(harness.scenarioState.error, /newest failure/)
 
   const runC = harness.handlers.loadScenarios({ query: '' })
   await waitFor(() => harness.listCalls.length === 3)

@@ -1,5 +1,6 @@
 import React, { useEffect, useId, useRef, useState } from 'react'
 import { loadGraphReviewEvidence } from './graph-review-evidence.js'
+import { formatUserFacingError } from './user-facing-errors.js'
 import './GraphEvidenceSource.css'
 
 export const GRAPH_EVIDENCE_EXCERPT_LIMIT = 140
@@ -283,7 +284,13 @@ export function classifyGraphEvidenceSourceError(error) {
   if (raw.includes('来源记录缺少文档或分块标识')) {
     return { status: 'error', message: raw }
   }
-  return { status: 'error', message: `完整来源读取失败：${raw}` }
+  return {
+    status: 'error',
+    message: formatUserFacingError(error, {
+      prefix: '完整来源读取失败',
+      fallback: '请稍后重试；如持续失败，请联系管理员。',
+    }),
+  }
 }
 
 export async function loadGraphEvidenceChunk(evidence, getChunks) {
