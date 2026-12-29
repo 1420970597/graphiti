@@ -499,6 +499,8 @@ _CANDIDATE_STEP_FINGERPRINT_FIELDS = (
     'missing_dependencies',
     'conflict_reasons',
     'inferred',
+    'source_fact',
+    'evidence_review',
 )
 
 
@@ -544,6 +546,10 @@ def _step_fingerprint_payload(step: Any) -> dict[str, Any]:
         value = getattr(step, field)
         if field in {'source_edge_uuids', 'missing_dependencies', 'conflict_reasons'}:
             payload[field] = list(value)
+        elif field == 'evidence_review':
+            payload[field] = (
+                value.model_dump(mode='json') if value is not None else None
+            )
         else:
             payload[field] = _fingerprint_enum_value(value)
     return payload
