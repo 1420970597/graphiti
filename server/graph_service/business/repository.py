@@ -4,7 +4,7 @@ import hashlib
 import json
 import sqlite3
 import threading
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -55,21 +55,25 @@ SCENARIO_REVIEW_SEPARATION_SETTING = 'scenario_review_separation'
 SYSTEM_SETTING_ENABLED = 'true'
 SYSTEM_SETTING_DISABLED = 'false'
 EXPORT_DOWNLOAD_VALIDITY_DAYS_SETTING = 'export_download_validity_days'
-DATASET_EXPORT_DOWNLOAD_VALIDITY_DAYS_SETTING = 'dataset_export_download_validity_days'
-DOWNLOAD_VALIDITY_DAYS_SETTING = 'download_validity_days'
-EXPORT_RETENTION_DAYS_SETTING = 'export_retention_days'
-DATASET_EXPORT_RETENTION_DAYS_SETTING = 'dataset_export_retention_days'
-EXPORT_DOWNLOAD_VALIDITY_SETTINGS = frozenset(
-    {
-        EXPORT_DOWNLOAD_VALIDITY_DAYS_SETTING,
-        DATASET_EXPORT_DOWNLOAD_VALIDITY_DAYS_SETTING,
-        DOWNLOAD_VALIDITY_DAYS_SETTING,
-        EXPORT_RETENTION_DAYS_SETTING,
-        DATASET_EXPORT_RETENTION_DAYS_SETTING,
-    }
+DEFAULT_EXPORT_DOWNLOAD_VALIDITY_DAYS = 7
+MAX_EXPORT_DOWNLOAD_VALIDITY_DAYS = 3650
+SYSTEM_SETTING_KEYS = frozenset(
+    {SCENARIO_REVIEW_SEPARATION_SETTING, EXPORT_DOWNLOAD_VALIDITY_DAYS_SETTING}
 )
 
-SYSTEM_SETTING_KEYS = frozenset({SCENARIO_REVIEW_SEPARATION_SETTING}) | EXPORT_DOWNLOAD_VALIDITY_SETTINGS
+
+def validate_export_download_validity_days(value: object) -> int:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or value < 1
+        or value > MAX_EXPORT_DOWNLOAD_VALIDITY_DAYS
+    ):
+        raise ValueError(
+            'export_download_validity_days must be an integer between 1 and '
+            f'{MAX_EXPORT_DOWNLOAD_VALIDITY_DAYS}'
+        )
+    return value
 
 
 def _has_persisted_instantiation(row: sqlite3.Row) -> bool:
@@ -100,20 +104,6 @@ class TemplateSubmitterUnknownError(TemplateTransitionError):
     """Raised when a review needs a recorded submitter but the submission has none."""
 
 
-class _CallableInt(int):
-    """An int that can also be called like a no-argument method."""
-
-    def __call__(self, *args, **kwargs):
-        return int(self)
-
-
-class _CallableTimedelta(timedelta):
-    """A timedelta that can also be called like a no-argument method."""
-
-    def __call__(self, *args, **kwargs):
-        return timedelta(days=self.days, seconds=self.seconds, microseconds=self.microseconds)
-
-
 class BusinessRepository:
     """SQLite-backed metadata repository for the first business application slice."""
 
@@ -123,44 +113,14 @@ class BusinessRepository:
         *,
         scenario_review_separation: bool = False,
         read_only: bool = False,
-        export_download_validity_days: int | None = None,
-        download_validity_days: int | None = None,
-        dataset_export_download_validity_days: int | None = None,
-        export_download_validity: object | None = None,
-        export_retention_days: int | None = None,
+        export_download_validity_days: int = DEFAULT_EXPORT_DOWNLOAD_VALIDITY_DAYS,
     ) -> None:
         self.database_path = database_path
         self.scenario_review_separation = scenario_review_separation
         self.read_only = read_only
-        resolved = None
-        for candidate in (
-            export_download_validity_days,
-            download_validity_days,
-            dataset_export_download_validity_days,
-            export_retention_days,
-        ):
-            if candidate is not None:
-                resolved = candidate
-                break
-        if resolved is None and export_download_validity is not None:
-            value = export_download_validity
-            if hasattr(value, 'days'):
-                resolved = getattr(value, 'days', None)
-            elif hasattr(value, 'total_seconds'):
-                resolved = int(value.total_seconds() // 86400)
-            else:
-                resolved = value
-        if resolved is None:
-            resolved = 7
-        try:
-            resolved_int = int(resolved)
-        except (TypeError, ValueError):
-            resolved_int = 7
-        if resolved_int < 1:
-            resolved_int = 7
-        if resolved_int > 3650:
-            resolved_int = 3650
-        self._export_download_validity_days_default = resolved_int
+        self._export_download_validity_days_default = validate_export_download_validity_days(
+            export_download_validity_days
+        )
 
         self._lock = threading.RLock()
         if read_only:
@@ -940,43 +900,19 @@ class BusinessRepository:
             return self.scenario_review_separation
         return stored['value'] == SYSTEM_SETTING_ENABLED
 
-    def _resolve_export_download_validity_days(self) -> int:
-        settings = self.get_system_settings()
-        for key in EXPORT_DOWNLOAD_VALIDITY_SETTINGS:
-            stored = settings.get(key)
-            if stored is None:
-                continue
-            try:
-                value = int(stored['value'])
-            except (TypeError, ValueError):
-                continue
-            if 1 <= value <= 3650:
-                return value
-        return self._export_download_validity_days_default
-
     @property
-    def export_download_validity_days(self) -> _CallableInt:
-        return _CallableInt(self._resolve_export_download_validity_days())
-
-    @property
-    def download_validity_days(self) -> _CallableInt:
-        return self.export_download_validity_days
-
-    @property
-    def dataset_export_download_validity_days(self) -> _CallableInt:
-        return self.export_download_validity_days
-
-    @property
-    def export_retention_days(self) -> _CallableInt:
-        return self.export_download_validity_days
-
-    @property
-    def export_download_validity(self) -> _CallableTimedelta:
-        return _CallableTimedelta(days=self._resolve_export_download_validity_days())
-
-    @property
-    def download_validity(self) -> _CallableTimedelta:
-        return self.export_download_validity
+    def export_download_validity_days(self) -> int:
+        stored = self.get_system_settings().get(EXPORT_DOWNLOAD_VALIDITY_DAYS_SETTING)
+        if stored is None:
+            return self._export_download_validity_days_default
+        try:
+            value = int(stored['value'])
+        except (TypeError, ValueError) as error:
+            raise ValueError(
+                'stored export_download_validity_days must be an integer between 1 and '
+                f'{MAX_EXPORT_DOWNLOAD_VALIDITY_DAYS}'
+            ) from error
+        return validate_export_download_validity_days(value)
 
     def update_system_settings(
         self,
@@ -991,24 +927,10 @@ class BusinessRepository:
             raise ValueError(f'unknown system setting: {sorted(unknown)[0]}')
         normalized: dict[str, str] = {}
         for key, value in values.items():
-            if key in EXPORT_DOWNLOAD_VALIDITY_SETTINGS:
-                try:
-                    days = int(value)
-                except (TypeError, ValueError) as error:
-                    raise ValueError(
-                        f'{key} must be an integer number of days'
-                    ) from error
-                if days < 1 or days > 3650:
-                    raise ValueError(
-                        f'{key} must be between 1 and 3650 days'
-                    )
-                normalized[key] = str(days)
+            if key == EXPORT_DOWNLOAD_VALIDITY_DAYS_SETTING:
+                normalized[key] = str(validate_export_download_validity_days(value))
             else:
-                if not isinstance(value, bool):
-                    raise ValueError(f'{key} must be a boolean')
-                normalized[key] = (
-                    SYSTEM_SETTING_ENABLED if value else SYSTEM_SETTING_DISABLED
-                )
+                normalized[key] = SYSTEM_SETTING_ENABLED if value else SYSTEM_SETTING_DISABLED
         with self._lock:
             self._connection.execute('BEGIN IMMEDIATE')
             try:

@@ -16,11 +16,14 @@ from graph_service.business.export_limits import (
     MAX_RETAINED_EXPORT_BYTES_PER_ACTOR,
 )
 from graph_service.business.models import utc_now
-from graph_service.business.repository import BusinessRepository
+from graph_service.business.repository import (
+    DEFAULT_EXPORT_DOWNLOAD_VALIDITY_DAYS as DEFAULT_EXPORT_DOWNLOAD_VALIDITY_DAYS,
+    MAX_EXPORT_DOWNLOAD_VALIDITY_DAYS as MAX_EXPORT_DOWNLOAD_VALIDITY_DAYS,
+    BusinessRepository,
+    validate_export_download_validity_days,
+)
 
-EXPORT_RETENTION = timedelta(days=7)
-DEFAULT_EXPORT_DOWNLOAD_VALIDITY_DAYS = 7
-MAX_EXPORT_DOWNLOAD_VALIDITY_DAYS = 3650
+EXPORT_RETENTION = timedelta(days=DEFAULT_EXPORT_DOWNLOAD_VALIDITY_DAYS)
 _EXPORT_ID_NAMESPACE = UUID('75b8de62-e10f-40ed-9e80-0aca31b2f317')
 _EXPORT_INITIAL_AUDIT_ACTIONS = ('dataset_export_created', 'dataset_export_downloaded')
 
@@ -87,18 +90,6 @@ class DatasetExportRepository:
     def __init__(self, business_repository: BusinessRepository) -> None:
         self.business_repository = business_repository
         self.connection = business_repository._connection
-
-    @property
-    def export_download_validity_days(self):
-        return self.business_repository.export_download_validity_days
-
-    @property
-    def download_validity_days(self):
-        return self.export_download_validity_days
-
-    @property
-    def export_download_validity(self):
-        return self.business_repository.export_download_validity
 
     def _record_initial_audits(self, manifest: DatasetExportManifest) -> None:
         for action in _EXPORT_INITIAL_AUDIT_ACTIONS:
@@ -584,69 +575,10 @@ def new_export_manifest(
     file_name: str,
     media_type: str,
     content: bytes,
-    download_validity_days: int | None = None,
-    export_download_validity_days: int | None = None,
-    download_validity: int | timedelta | None = None,
-    export_download_validity: int | timedelta | None = None,
-    export_retention: timedelta | None = None,
-    business_repository: Any | None = None,
-    repository: Any | None = None,
-    export_repository: Any | None = None,
+    export_download_validity_days: int = DEFAULT_EXPORT_DOWNLOAD_VALIDITY_DAYS,
 ) -> DatasetExportManifest:
+    validity_days = validate_export_download_validity_days(export_download_validity_days)
     created_at = utc_now()
-
-    def _coerce_days(value: object) -> int | None:
-        if value is None:
-            return None
-        if isinstance(value, timedelta):
-            return max(1, int(value.total_seconds() // 86400))
-        try:
-            return int(value)
-        except (TypeError, ValueError):
-            return None
-
-    resolved_days: int | None = None
-    for candidate in (
-        download_validity_days,
-        export_download_validity_days,
-        download_validity,
-        export_download_validity,
-    ):
-        resolved_days = _coerce_days(candidate)
-        if resolved_days is not None:
-            break
-    if resolved_days is None and export_retention is not None:
-        resolved_days = _coerce_days(export_retention)
-    if resolved_days is None:
-        repo = business_repository or repository
-        if repo is None and export_repository is not None:
-            repo = getattr(export_repository, 'business_repository', None)
-        if repo is not None:
-            for attr in (
-                'export_download_validity_days',
-                'download_validity_days',
-            ):
-                getter = getattr(repo, attr, None)
-                if callable(getter):
-                    try:
-                        resolved_days = _coerce_days(getter())
-                        if resolved_days is not None:
-                            break
-                    except Exception:
-                        resolved_days = None
-                elif getter is not None:
-                    resolved_days = _coerce_days(getter)
-                    if resolved_days is not None:
-                        break
-    if resolved_days is None:
-        resolved_days = max(
-            1, int(EXPORT_RETENTION.total_seconds() // 86400)
-        ) if EXPORT_RETENTION.total_seconds() >= 86400 else DEFAULT_EXPORT_DOWNLOAD_VALIDITY_DAYS
-    if resolved_days < 1 or resolved_days > MAX_EXPORT_DOWNLOAD_VALIDITY_DAYS:
-        raise ValueError(
-            'export download validity must be between 1 and '
-            f'{MAX_EXPORT_DOWNLOAD_VALIDITY_DAYS} days'
-        )
 
     manifest = DatasetExportManifest(
         export_id=UUID(int=0),
@@ -669,7 +601,7 @@ def new_export_manifest(
         file_name=file_name,
         media_type=media_type,
         created_at=created_at,
-        expires_at=created_at + timedelta(days=resolved_days),
+        expires_at=created_at + timedelta(days=validity_days),
     )
     return manifest.model_copy(
         update={'export_id': uuid5(_EXPORT_ID_NAMESPACE, _export_request_sha256(manifest))}
