@@ -2944,24 +2944,34 @@ export function AppContent({ sessionEpoch }) {
       templateId: template.template_id,
       expectedVersion: template.version,
       title: `新建「${template.name}」的版本`,
+      schema_version: template.schema_version ?? 'scenario.template.v1',
       name: template.name,
       description: template.description ?? '',
       initial_situation: JSON.stringify(template.initial_situation ?? {}, null, 2),
       forces: JSON.stringify(template.forces ?? [], null, 2),
       objectives: JSON.stringify(template.objectives ?? [], null, 2),
       constraints: JSON.stringify(template.constraints ?? [], null, 2),
+      stages: JSON.stringify(template.stages ?? [], null, 2),
       parameters: JSON.stringify(template.parameters ?? {}, null, 2),
+      units: JSON.stringify(template.units ?? {}, null, 2),
+      unit_system: template.unit_system ?? '',
+      source: JSON.stringify(template.source ?? {}, null, 2),
       source_reference: template.source_reference ?? '',
     } : {
       templateId: '',
       title: '新建场景模板',
+      schema_version: 'scenario.template.v1',
       name: '',
       description: '',
       initial_situation: '{}',
       forces: '[]',
       objectives: '[]',
       constraints: '[]',
+      stages: '[]',
       parameters: '{}',
+      units: '{}',
+      unit_system: '',
+      source: '{}',
       source_reference: '',
     })
   }
@@ -3007,7 +3017,10 @@ export function AppContent({ sessionEpoch }) {
       const initialSituation = readJson('initial_situation', {})
       const objectives = readJson('objectives', [])
       const constraints = readJson('constraints', [])
+      const stages = readJson('stages', [])
       const parameters = readJson('parameters', {})
+      const units = readJson('units', {})
+      const source = readJson('source', {})
       if (!Array.isArray(forces) || !forces.every(isJsonObject)) {
         throw new Error('兵力配置必须是对象数组')
       }
@@ -3020,17 +3033,31 @@ export function AppContent({ sessionEpoch }) {
       if (!Array.isArray(constraints) || !constraints.every((value) => typeof value === 'string' && value.trim())) {
         throw new Error('约束条件必须是非空文本列表')
       }
+      if (!Array.isArray(stages) || !stages.every(isJsonObject)) {
+        throw new Error('阶段配置必须是对象数组')
+      }
       if (!parameters || Array.isArray(parameters) || typeof parameters !== 'object') {
         throw new Error('参数必须是 JSON 对象')
       }
+      if (!units || Array.isArray(units) || typeof units !== 'object') {
+        throw new Error('计量单位必须是 JSON 对象')
+      }
+      if (!source || Array.isArray(source) || typeof source !== 'object') {
+        throw new Error('结构化来源必须是 JSON 对象')
+      }
       values = {
+        schema_version: String(form.get('schema_version') ?? 'scenario.template.v1').trim() || 'scenario.template.v1',
         name: scenarioName.value,
         description: String(form.get('description') ?? '').trim(),
         initial_situation: initialSituation,
         forces,
         objectives: objectives.map((value) => value.trim()),
         constraints: constraints.map((value) => value.trim()),
+        stages,
         parameters,
+        units,
+        unit_system: String(form.get('unit_system') ?? '').trim(),
+        source,
         source_reference: String(form.get('source_reference') ?? '').trim(),
       }
     } catch (error) {
@@ -5757,6 +5784,14 @@ export function ScenarioDraftForm({
     <details className="advanced-fields scenario-advanced-parameters">
       <summary>扩展参数 JSON</summary>
       <Field label="扩展参数对象"><TextArea name="parameters" defaultValue={dialog.parameters} rows={4} required /></Field>
+    </details>
+    <details className="advanced-fields scenario-advanced-parameters">
+      <summary>阶段 / 单位 / 结构化来源 JSON（可选）</summary>
+      <input type="hidden" name="schema_version" value={dialog.schema_version ?? 'scenario.template.v1'} readOnly />
+      <Field label="阶段配置 JSON 数组"><TextArea name="stages" defaultValue={dialog.stages ?? '[]'} rows={4} spellCheck="false" /></Field>
+      <Field label="计量单位 JSON 对象"><TextArea name="units" defaultValue={dialog.units ?? '{}'} rows={4} spellCheck="false" /></Field>
+      <Field label="单位体系"><Input name="unit_system" defaultValue={dialog.unit_system ?? ''} maxLength={100} placeholder="如 metric 或自定义体系" /></Field>
+      <Field label="结构化来源 JSON 对象"><TextArea name="source" defaultValue={dialog.source ?? '{}'} rows={4} spellCheck="false" /></Field>
     </details>
     <Field label="来源说明"><Input name="source_reference" defaultValue={dialog.source_reference} maxLength={500} placeholder="引用或补充说明" /></Field>
     {error && <Callout variant="danger" title="保存失败" description={error} />}
