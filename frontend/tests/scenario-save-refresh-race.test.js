@@ -49,7 +49,7 @@ async function waitFor(predicate) {
   assert.fail('synthetic request did not start')
 }
 
-function createScenarioHarness() {
+function createScenarioHarness({ dialog = { templateId: '' }, formValues = {} } = {}) {
   const scenarioSaveOperation = createDialogOperationState()
   const scenarioListRequest = createRequestState()
   const sessionEpoch = { current: 1 }
@@ -57,21 +57,41 @@ function createScenarioHarness() {
   const scenarioNameInput = { current: { focus() {} } }
   const createCalls = []
   const listCalls = []
-  let scenarioDialog = { templateId: '' }
+  let scenarioDialog = { ...dialog }
   let scenarioSaving = false
   let scenarioError = ''
   let scenarios = []
   let scenarioState = { loading: false, error: '' }
   let scenarioPage = { offset: 0, hasMore: false, total: 0 }
+  const formEntries = {
+    name: 'Synthetic scenario',
+    description: '',
+    initial_situation: '{}',
+    forces: '[]',
+    objectives: '[]',
+    constraints: '[]',
+    stages: '[]',
+    parameters: '{}',
+    units: '{}',
+    unit_system: '',
+    source: '{}',
+    schema_version: 'scenario.template.v1',
+    source_reference: '',
+    ...formValues,
+  }
 
   const scenariosApi = {
-    create: () => {
+    create: (values) => {
       const request = deferred()
+      request.values = values
       createCalls.push(request)
       return request.promise
     },
-    createVersion: () => {
+    createVersion: (templateId, values, expectedVersion) => {
       const request = deferred()
+      request.templateId = templateId
+      request.values = values
+      request.expectedVersion = expectedVersion
       createCalls.push(request)
       return request.promise
     },
@@ -103,16 +123,7 @@ function createScenarioHarness() {
     () => ({ valid: true, value: 'Synthetic scenario' }),
     class SyntheticFormData {
       get(key) {
-        return {
-          name: 'Synthetic scenario',
-          description: '',
-          initial_situation: '{}',
-          forces: '[]',
-          objectives: '[]',
-          constraints: '[]',
-          parameters: '{}',
-          source_reference: '',
-        }[key] ?? null
+        return formEntries[key] ?? null
       }
     },
     (value) => Boolean(value) && !Array.isArray(value) && typeof value === 'object',
@@ -165,6 +176,67 @@ function createScenarioHarness() {
     },
   }
 }
+
+test('scenario save serializes structured schema fields for creation and new versions', async () => {
+  const structuredForm = {
+    description: '  Structured scenario  ',
+    initial_situation: '{"area":"north"}',
+    forces: '[{"id":"blue"}]',
+    objectives: '["Hold the corridor"]',
+    constraints: '["Avoid damage"]',
+    stages: '[{"id":"s1","name":"Prepare","order":0}]',
+    parameters: '{"sea_state":3}',
+    units: '{"distance":"km"}',
+    unit_system: ' metric ',
+    source: '{"reference":"synthetic-plan"}',
+    schema_version: 'scenario.template.v1',
+    source_reference: '  Synthetic source  ',
+  }
+  const expectedValues = {
+    schema_version: 'scenario.template.v1',
+    name: 'Synthetic scenario',
+    description: 'Structured scenario',
+    initial_situation: { area: 'north' },
+    forces: [{ id: 'blue' }],
+    objectives: ['Hold the corridor'],
+    constraints: ['Avoid damage'],
+    stages: [{ id: 's1', name: 'Prepare', order: 0 }],
+    parameters: { sea_state: 3 },
+    units: { distance: 'km' },
+    unit_system: 'metric',
+    source: { reference: 'synthetic-plan' },
+    source_reference: 'Synthetic source',
+  }
+
+  const createHarness = createScenarioHarness({ formValues: structuredForm })
+  const createRun = createHarness.handlers.saveScenario({
+    preventDefault() {},
+    currentTarget: {},
+  })
+  await waitFor(() => createHarness.createCalls.length === 1)
+  assert.deepEqual(createHarness.createCalls[0].values, expectedValues)
+  createHarness.createCalls[0].resolve({})
+  await waitFor(() => createHarness.listCalls.length === 1)
+  createHarness.listCalls[0].resolve({ items: [] })
+  await createRun
+
+  const versionHarness = createScenarioHarness({
+    dialog: { templateId: 'template-1', expectedVersion: 2 },
+    formValues: structuredForm,
+  })
+  const versionRun = versionHarness.handlers.saveScenario({
+    preventDefault() {},
+    currentTarget: {},
+  })
+  await waitFor(() => versionHarness.createCalls.length === 1)
+  assert.equal(versionHarness.createCalls[0].templateId, 'template-1')
+  assert.equal(versionHarness.createCalls[0].expectedVersion, 2)
+  assert.deepEqual(versionHarness.createCalls[0].values, expectedValues)
+  versionHarness.createCalls[0].resolve({})
+  await waitFor(() => versionHarness.listCalls.length === 1)
+  versionHarness.listCalls[0].resolve({ items: [] })
+  await versionRun
+})
 
 test('a late scenario list from save A cannot overwrite save B list or its state', async () => {
   const harness = createScenarioHarness()

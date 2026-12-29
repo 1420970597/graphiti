@@ -102,7 +102,7 @@
 
 ## 0.9 场景版本、生成覆盖与审核评分
 
-**状态**：场景模板状态为 draft/in_review/approved/rejected/published/inactive，仅已发布版本可实例化。修改生成新版本，使用乐观版本冲突检查。快照不可变，由 SQLite 触发器拒绝更新和删除。实例化支持输入参数、允许覆盖字段（description、initial_situation、forces、objectives、constraints、parameters）和 JSON Pointer 差异。当前校验时间与起止顺序、非负数量/兵力、唯一 ID、force/unit 引用、非空目标/约束；完整单位体系与领域实体引用校验未实现。提交、发布、停用由 `data_admin`/`system_admin` 执行，模板审核由 `reviewer`/`system_admin` 执行。
+**状态**：场景模板状态为 draft/in_review/approved/rejected/published/inactive，仅已发布版本可实例化。修改生成新版本，使用乐观版本冲突检查。快照不可变，由 SQLite 触发器拒绝更新和删除。实例化支持输入参数、允许覆盖字段（description、initial_situation、forces、objectives、constraints、parameters）和 JSON Pointer 差异。`scenario.template.v1`（[scenario_schema.py](../server/graph_service/business/scenario_schema.py)）覆盖元信息、初始态势、兵力/单位、目标/约束、阶段、参数、计量单位/单位体系与结构化来源；校验必填/类型、时间窗与顺序、非负数量/上下界、唯一 ID/别名、force/unit/stage 引用及子集、父子引用与环、单位引用、阶段时间窗/顺序一致性及来源元数据，未知扩展键保留；旧模板缺少新字段保持可读，实例化时补默认值并重新校验。正式领域规则业务签收仍待完成。提交、发布、停用由 `data_admin`/`system_admin` 执行，模板审核由 `reviewer`/`system_admin` 执行。
 
 **生成与审核**：生成任务固定场景快照版本且图范围一致。默认覆盖目标为 `scenario-relevant graph evidence`，覆盖单元当前仅 `graph_edge` 加场景字段证据，`coverage_scope=configured_goal_retrieval_results`，`coverage_exhaustive=false`；有界覆盖缺口迭代为显式可选策略（`coverage-iteration.v1`），`question_count` 是入库样本上限、候选尝试是独立上限（缺省 `question_count × 每目标轮次`），阈值以万分位整数比较，覆盖只按配置目标的已验证候选单元与入库样本答案证据计量，不代表人工接受；生成结果另按配置目标候选证据提供关系类型与主文档来源的候选/已覆盖/未覆盖清单（非穷尽、旧结果兼容）；无全图覆盖矩阵、主题/子图/场景类别维度或问题编辑锁定。样本状态为 draft/needs_review/approved/rejected。`reviewer`/`data_admin`/`system_admin` 可审核，rejected 与 approved preference 需填写理由，DPO 由审核者人工选择。教师评分由 `data_admin`/`data_preparer`/`system_admin` 触发，要求 2–20 个唯一候选，rubric 含维度、归一权重和 0–1 分数；approved/rejected 不可重评分。无独立奖励模型路由、评分校准或人工复核比例规定，教师评分不替代人工审核。
 
