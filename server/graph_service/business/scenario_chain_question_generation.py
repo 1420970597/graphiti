@@ -6,10 +6,11 @@ import json
 import re
 import sqlite3
 from collections.abc import Awaitable, Callable, Iterable
-from datetime import datetime
+from contextlib import suppress
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any
-from uuid import UUID, uuid5
+from uuid import UUID, uuid4, uuid5
 
 from pydantic import ConfigDict, Field, field_validator, model_validator
 
@@ -48,6 +49,7 @@ QUESTION_PROMPT_TEMPLATE_ID = 'chain-scenario-question'
 QUESTION_PROMPT_TEMPLATE_VERSION = 'v1'
 QUESTION_GENERATION_NAMESPACE = UUID('c2f8a8de-6b4f-5a1e-9c2d-8c2b7a4f6e11')
 QUESTION_GENERATION_WAIT_SECONDS = 5.0
+QUESTION_GENERATION_LEASE_SECONDS = 300.0
 QUESTION_MIN_LENGTH = 6
 QUESTION_MAX_LENGTH = 4000
 
@@ -170,6 +172,9 @@ class QuestionGenerationResult(BusinessModel):
     reviewed_at: datetime | None = None
     revision: int = Field(default=1, ge=1)
     attempt: int = Field(default=1, ge=1)
+    attempt_token: str | None = Field(default=None, max_length=128)
+    lease_owner: str | None = Field(default=None, max_length=200)
+    lease_expires_at: datetime | None = None
     review_history: list[QuestionGenerationReviewEvent] = Field(default_factory=list)
     export_eligible: bool = False
     created_at: datetime
@@ -296,6 +301,31 @@ def _sanitize_reason(value: Any) -> str | None:
         return None
     text = ' '.join(text.split())
     return text[:500]
+
+
+def _as_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+def _attempt_lease_expired(
+    result: QuestionGenerationResult,
+    now: datetime | None = None,
+    *,
+    persisted_updated_at: str | None = None,
+) -> bool:
+    current = _as_utc(now or utc_now())
+    lease_delta = timedelta(seconds=float(QUESTION_GENERATION_LEASE_SECONDS))
+    candidate_expiries = [_as_utc(result.updated_at) + lease_delta]
+    if result.lease_expires_at is not None:
+        candidate_expiries.append(_as_utc(result.lease_expires_at))
+    if persisted_updated_at is not None:
+        with suppress(ValueError):
+            candidate_expiries.append(
+                _as_utc(datetime.fromisoformat(persisted_updated_at)) + lease_delta
+            )
+    return min(candidate_expiries) <= current
 
 
 def _resolved_scope(graph_scope: str | None, scope: str | None) -> str | None:
@@ -939,6 +969,24 @@ def _persist_update(
     with repository._lock:
         repository._connection.execute('BEGIN IMMEDIATE')
         try:
+            row = repository._connection.execute(
+                'SELECT payload FROM chain_scenario_question_generations '
+                'WHERE generation_id = ? AND plan_id = ? AND pair_id = ?',
+                (str(result.generation_id), str(result.plan_id), str(result.pair_id)),
+            ).fetchone()
+            current = _row_to_result(row)
+            if current is None:
+                raise RuntimeError('question generation record disappeared during update')
+            if (
+                result.attempt_token is None
+                or current.status is not QuestionGenerationStatus.RUNNING
+                or current.attempt_token != result.attempt_token
+                or current.attempt != result.attempt
+            ):
+                # A stale attempt must never overwrite a newer reclaimed
+                # attempt or terminal result.
+                repository._connection.rollback()
+                return current
             cursor = repository._connection.execute(
                 'UPDATE chain_scenario_question_generations '
                 'SET payload = ?, status = ?, review_status = ?, updated_at = ? '
@@ -969,6 +1017,7 @@ def _persist_update(
                     'review_status': result.review_status.value,
                     'reason': result.reason,
                     'review_reason': result.review_reason,
+                    'attempt': result.attempt,
                 },
             )
             repository._connection.commit()
@@ -1020,7 +1069,8 @@ def _insert_row(
 
 def _read_row_by_pair(repository: BusinessRepository, plan_id: UUID, pair_id: UUID) -> Any:
     return repository._connection.execute(
-        'SELECT payload FROM chain_scenario_question_generations WHERE plan_id = ? AND pair_id = ?',
+        'SELECT payload, updated_at FROM chain_scenario_question_generations '
+        'WHERE plan_id = ? AND pair_id = ?',
         (str(plan_id), str(pair_id)),
     ).fetchone()
 
@@ -1038,12 +1088,19 @@ def _store_failed_atomic(
             row = _read_row_by_pair(repository, failed_skeleton.plan_id, failed_skeleton.pair_id)
             existing = _row_to_result(row)
             if existing is not None:
+                recovered_abandoned = False
                 if existing.status in (
                     QuestionGenerationStatus.PENDING,
                     QuestionGenerationStatus.RUNNING,
                 ):
-                    repository._connection.rollback()
-                    return existing
+                    if not _attempt_lease_expired(
+                        existing,
+                        now=utc_now(),
+                        persisted_updated_at=row['updated_at'],
+                    ):
+                        repository._connection.rollback()
+                        return existing
+                    recovered_abandoned = True
                 failed = _update_result(
                     existing,
                     status=QuestionGenerationStatus.FAILED,
@@ -1058,6 +1115,8 @@ def _store_failed_atomic(
                     review_reason=None,
                     reviewed_by=None,
                     reviewed_at=None,
+                    lease_expires_at=None,
+                    lease_owner=None,
                     export_eligible=False,
                     updated_at=failed_skeleton.updated_at,
                 )
@@ -1091,6 +1150,8 @@ def _store_failed_atomic(
                         'pair_id': str(failed.pair_id),
                         'status': failed.status.value,
                         'reason': failed.reason,
+                        'attempt': failed.attempt,
+                        'recovered_abandoned': recovered_abandoned,
                     },
                 )
                 repository._connection.commit()
@@ -1125,18 +1186,36 @@ def _claim_running_atomic(
     with repository._lock:
         repository._connection.execute('BEGIN IMMEDIATE')
         try:
-            row = _read_row_by_pair(repository, running_skeleton.plan_id, running_skeleton.pair_id)
+            now = utc_now()
+            attempt_token = uuid4().hex
+            lease_owner = (actor or 'system')[:200]
+            lease_expires_at = now + timedelta(seconds=float(QUESTION_GENERATION_LEASE_SECONDS))
+            skeleton = _update_result(
+                running_skeleton,
+                attempt_token=attempt_token,
+                lease_owner=lease_owner,
+                lease_expires_at=lease_expires_at,
+                updated_at=now,
+            )
+            row = _read_row_by_pair(repository, skeleton.plan_id, skeleton.pair_id)
             existing = _row_to_result(row)
             if existing is not None:
                 if not force and existing.status is QuestionGenerationStatus.SUCCEEDED:
                     repository._connection.rollback()
                     return 'reuse', existing
+                recovered_abandoned = False
+                previous_attempt: int | None = None
                 if existing.status in (
                     QuestionGenerationStatus.PENDING,
                     QuestionGenerationStatus.RUNNING,
                 ):
-                    repository._connection.rollback()
-                    return 'inflight', existing
+                    if not _attempt_lease_expired(
+                        existing, now=now, persisted_updated_at=row['updated_at']
+                    ):
+                        repository._connection.rollback()
+                        return 'inflight', existing
+                    recovered_abandoned = True
+                    previous_attempt = existing.attempt
                 claimed = _update_result(
                     existing,
                     status=QuestionGenerationStatus.RUNNING,
@@ -1156,34 +1235,37 @@ def _claim_running_atomic(
                         else existing.revision
                     ),
                     attempt=existing.attempt + 1,
-                    model_id=running_skeleton.model_id,
-                    provider_base_url=running_skeleton.provider_base_url,
-                    provider_config_fingerprint=running_skeleton.provider_config_fingerprint,
-                    generation_parameters=running_skeleton.generation_parameters,
-                    prompt_version=running_skeleton.prompt_version,
-                    prompt_template_id=running_skeleton.prompt_template_id,
-                    prompt_template_version=running_skeleton.prompt_template_version,
-                    prompt_template_sha256=running_skeleton.prompt_template_sha256,
-                    prompt_template_snapshot=running_skeleton.prompt_template_snapshot,
-                    prompt_sha256=running_skeleton.prompt_sha256,
-                    generation_version=running_skeleton.generation_version,
+                    attempt_token=attempt_token,
+                    lease_owner=lease_owner,
+                    lease_expires_at=lease_expires_at,
+                    model_id=skeleton.model_id,
+                    provider_base_url=skeleton.provider_base_url,
+                    provider_config_fingerprint=skeleton.provider_config_fingerprint,
+                    generation_parameters=skeleton.generation_parameters,
+                    prompt_version=skeleton.prompt_version,
+                    prompt_template_id=skeleton.prompt_template_id,
+                    prompt_template_version=skeleton.prompt_template_version,
+                    prompt_template_sha256=skeleton.prompt_template_sha256,
+                    prompt_template_snapshot=skeleton.prompt_template_snapshot,
+                    prompt_sha256=skeleton.prompt_sha256,
+                    generation_version=skeleton.generation_version,
                     validation_errors=[],
                     validated=False,
-                    chain_snapshot=running_skeleton.chain_snapshot,
-                    chain_snapshot_sha256=running_skeleton.chain_snapshot_sha256,
-                    scenario_snapshot=running_skeleton.scenario_snapshot,
-                    scenario_snapshot_sha256=running_skeleton.scenario_snapshot_sha256,
-                    scenario_template_id=running_skeleton.scenario_template_id,
-                    scenario_template_version=running_skeleton.scenario_template_version,
-                    scenario_template_sha256=running_skeleton.scenario_template_sha256,
-                    template_snapshot=running_skeleton.template_snapshot,
-                    template_snapshot_sha256=running_skeleton.template_snapshot_sha256,
-                    scenario_context=running_skeleton.scenario_context,
-                    evidence=list(running_skeleton.evidence),
-                    evidence_package=list(running_skeleton.evidence_package),
-                    coverage_units=list(running_skeleton.coverage_units),
+                    chain_snapshot=skeleton.chain_snapshot,
+                    chain_snapshot_sha256=skeleton.chain_snapshot_sha256,
+                    scenario_snapshot=skeleton.scenario_snapshot,
+                    scenario_snapshot_sha256=skeleton.scenario_snapshot_sha256,
+                    scenario_template_id=skeleton.scenario_template_id,
+                    scenario_template_version=skeleton.scenario_template_version,
+                    scenario_template_sha256=skeleton.scenario_template_sha256,
+                    template_snapshot=skeleton.template_snapshot,
+                    template_snapshot_sha256=skeleton.template_snapshot_sha256,
+                    scenario_context=skeleton.scenario_context,
+                    evidence=list(skeleton.evidence),
+                    evidence_package=list(skeleton.evidence_package),
+                    coverage_units=list(skeleton.coverage_units),
                     export_eligible=False,
-                    updated_at=running_skeleton.updated_at,
+                    updated_at=now,
                 )
                 cursor = repository._connection.execute(
                     'UPDATE chain_scenario_question_generations '
@@ -1213,18 +1295,26 @@ def _claim_running_atomic(
                         'pair_id': str(claimed.pair_id),
                         'status': claimed.status.value,
                         'attempt': claimed.attempt,
+                        'previous_attempt': previous_attempt,
+                        'recovered_abandoned': recovered_abandoned,
+                        'lease_owner': claimed.lease_owner,
+                        'lease_expires_at': (
+                            claimed.lease_expires_at.isoformat()
+                            if claimed.lease_expires_at is not None
+                            else None
+                        ),
                     },
                 )
                 repository._connection.commit()
                 return 'claimed', claimed
             _insert_row(
                 repository,
-                running_skeleton,
+                skeleton,
                 actor=actor,
                 action='chain_scenario_question_generation',
             )
             repository._connection.commit()
-            return 'claimed', running_skeleton
+            return 'claimed', skeleton
         except sqlite3.IntegrityError:
             repository._connection.rollback()
             row = _read_row_by_pair(repository, running_skeleton.plan_id, running_skeleton.pair_id)
@@ -1248,10 +1338,13 @@ async def _wait_for_inflight(
     loop = asyncio.get_running_loop()
     deadline = loop.time() + QUESTION_GENERATION_WAIT_SECONDS
     current = result
+    persisted_updated_at: str | None = None
     while current.status in (
         QuestionGenerationStatus.PENDING,
         QuestionGenerationStatus.RUNNING,
     ):
+        if _attempt_lease_expired(current, persisted_updated_at=persisted_updated_at):
+            break
         remaining = deadline - loop.time()
         if remaining <= 0:
             break
@@ -1261,6 +1354,7 @@ async def _wait_for_inflight(
         parsed = _row_to_result(row)
         if parsed is None:
             break
+        persisted_updated_at = row['updated_at']
         current = parsed
     return current
 
@@ -1593,16 +1687,24 @@ async def generate_question_for_pair(
         updated_at=now,
     )
 
-    claim_state, claimed = _claim_running_atomic(
-        repository,
-        running,
-        actor=actor,
-        force=force,
-    )
-    if claim_state == 'reuse':
-        return claimed
-    if claim_state == 'inflight':
-        return await _wait_for_inflight(repository, claimed)
+    while True:
+        claim_state, claimed = _claim_running_atomic(
+            repository,
+            running,
+            actor=actor,
+            force=force,
+        )
+        if claim_state == 'reuse':
+            return claimed
+        if claim_state == 'claimed':
+            break
+        waited = await _wait_for_inflight(repository, claimed)
+        if waited.status in (
+            QuestionGenerationStatus.PENDING,
+            QuestionGenerationStatus.RUNNING,
+        ) and _attempt_lease_expired(waited):
+            continue
+        return waited
 
     def _failed_from_claimed(
         reason: str, validation_errors: list[str] | None = None
@@ -1617,6 +1719,8 @@ async def generate_question_for_pair(
             validation_errors=list(validation_errors or []),
             validated=False,
             review_status=QuestionReviewStatus.NOT_GENERATABLE,
+            lease_owner=None,
+            lease_expires_at=None,
             export_eligible=False,
             updated_at=utc_now(),
         )
@@ -1638,6 +1742,11 @@ async def generate_question_for_pair(
 
     try:
         response = await llm_call(prompt)
+    except asyncio.CancelledError:
+        cancelled = _failed_from_claimed('question generation cancelled')
+        with suppress(Exception):
+            _persist_update(repository, cancelled, actor=actor)
+        raise
     except Exception as exc:
         reason = _sanitize_reason(exc) or 'question generation failed'
         final = _failed_from_claimed(reason)
@@ -1673,6 +1782,8 @@ async def generate_question_for_pair(
         validation_errors=[],
         validated=True,
         review_status=QuestionReviewStatus.NEEDS_REVIEW,
+        lease_owner=None,
+        lease_expires_at=None,
         export_eligible=False,
         updated_at=utc_now(),
     )
@@ -1681,6 +1792,22 @@ async def generate_question_for_pair(
     with repository._lock:
         repository._connection.execute('BEGIN IMMEDIATE')
         try:
+            row = repository._connection.execute(
+                'SELECT payload FROM chain_scenario_question_generations '
+                'WHERE generation_id = ? AND plan_id = ? AND pair_id = ?',
+                (str(succeeded.generation_id), str(succeeded.plan_id), str(succeeded.pair_id)),
+            ).fetchone()
+            current = _row_to_result(row)
+            if (
+                current is None
+                or current.status is not QuestionGenerationStatus.RUNNING
+                or current.attempt_token != claimed.attempt_token
+                or current.attempt != claimed.attempt
+            ):
+                repository._connection.rollback()
+                if current is not None:
+                    return current
+                raise RuntimeError('question generation record disappeared during finalize')
             current_questions = _existing_question_texts(
                 repository,
                 graph_scope=scope,

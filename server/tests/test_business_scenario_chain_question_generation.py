@@ -11,6 +11,7 @@ import pytest
 from business_core.documents import EvidenceRef, SourceLocator
 from fastapi import HTTPException
 
+import graph_service.business.scenario_chain_question_generation as question_generation_module
 from graph_service.business.auth import BusinessPrincipal, BusinessRole
 from graph_service.business.decision_chains import (
     DecisionChainCorrectionDependency,
@@ -472,6 +473,170 @@ def test_idempotent_retry_and_concurrent_calls(tmp_path) -> None:
         assert retried.original_question == VALID_QUESTION
         assert retried.generation_id == first.generation_id
         assert retry_calls['n'] == 1
+    finally:
+        repository.close()
+
+
+def test_cancelled_generation_releases_running_row_for_retry(tmp_path) -> None:
+    repository = BusinessRepository(str(tmp_path / 'business.db'))
+    try:
+        chain = _make_accepted_chain(repository)
+        snapshot = _make_snapshot(repository)
+        plan = _plan(repository, [chain], [snapshot])
+        pair = plan.entries[0]
+
+        async def scenario() -> None:
+            started = asyncio.Event()
+            blocker = asyncio.Event()
+
+            async def hanging_llm(prompt: str) -> str:
+                started.set()
+                await blocker.wait()
+                return VALID_QUESTION
+
+            task = asyncio.create_task(
+                generate_question_for_pair(
+                    repository,
+                    pair,
+                    graph_scope=SCOPE,
+                    llm_call=hanging_llm,
+                    model_id='test-model',
+                    actor='tester',
+                )
+            )
+            await started.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        asyncio.run(scenario())
+        stored = repository._connection.execute(
+            'SELECT payload, status FROM chain_scenario_question_generations '
+            'WHERE plan_id = ? AND pair_id = ?',
+            (str(plan.plan_id), str(pair.pair_id)),
+        ).fetchone()
+        assert stored is not None
+        assert stored['status'] == 'failed'
+        cancelled = json.loads(stored['payload'])
+        assert cancelled['status'] == 'failed'
+        assert cancelled['reason'] == 'question generation cancelled'
+        assert cancelled['review_status'] == 'not_generatable'
+        assert cancelled['export_eligible'] is False
+        assert cancelled['lease_expires_at'] is None
+        assert cancelled['attempt'] == 1
+        assert cancelled['attempt_token']
+
+        retry_calls = {'n': 0}
+
+        async def retry_llm(prompt: str) -> str:
+            retry_calls['n'] += 1
+            return '应如何调整当前行动以应对取消后的重试？'
+
+        retried = asyncio.run(
+            generate_question_for_pair(
+                repository,
+                pair,
+                graph_scope=SCOPE,
+                llm_call=retry_llm,
+                model_id='test-model',
+                actor='tester',
+            )
+        )
+        assert retry_calls['n'] == 1
+        assert retried.status is QuestionGenerationStatus.SUCCEEDED
+        assert retried.attempt == 2
+        assert retried.question == '应如何调整当前行动以应对取消后的重试？'
+    finally:
+        repository.close()
+
+
+@pytest.mark.parametrize('force', [False, True])
+def test_abandoned_running_generation_is_recovered_and_stale_attempt_cannot_overwrite(
+    tmp_path, monkeypatch, force
+) -> None:
+    monkeypatch.setattr(question_generation_module, 'QUESTION_GENERATION_LEASE_SECONDS', 0.05)
+    repository = BusinessRepository(str(tmp_path / 'business.db'))
+    try:
+        chain = _make_accepted_chain(repository)
+        snapshot = _make_snapshot(repository)
+        plan = _plan(repository, [chain], [snapshot])
+        pair = plan.entries[0]
+
+        async def scenario():
+            started = asyncio.Event()
+            release_stale = asyncio.Event()
+
+            async def stale_llm(prompt: str) -> str:
+                started.set()
+                await release_stale.wait()
+                return '旧尝试的问题是什么？'
+
+            stale_task = asyncio.create_task(
+                generate_question_for_pair(
+                    repository,
+                    pair,
+                    graph_scope=SCOPE,
+                    llm_call=stale_llm,
+                    model_id='test-model',
+                    actor='stale-owner',
+                )
+            )
+            await started.wait()
+            stale_row = repository._connection.execute(
+                'SELECT payload FROM chain_scenario_question_generations '
+                'WHERE plan_id = ? AND pair_id = ?',
+                (str(plan.plan_id), str(pair.pair_id)),
+            ).fetchone()
+            stale_payload = json.loads(stale_row['payload'])
+            assert stale_payload['status'] == 'running'
+            assert stale_payload['attempt_token']
+            assert stale_payload['lease_expires_at']
+            stale_token = stale_payload['attempt_token']
+            await asyncio.sleep(0.1)
+
+            async def recovery_llm(prompt: str) -> str:
+                return '应如何在恢复后确定下一步行动？'
+
+            recovered = await generate_question_for_pair(
+                repository,
+                pair,
+                graph_scope=SCOPE,
+                llm_call=recovery_llm,
+                model_id='test-model',
+                actor='recovery-owner',
+                force=force,
+            )
+            assert recovered.status is QuestionGenerationStatus.SUCCEEDED
+            assert recovered.attempt == 2
+            assert recovered.attempt_token != stale_token
+            assert recovered.question == '应如何在恢复后确定下一步行动？'
+
+            release_stale.set()
+            stale_result = await stale_task
+            assert stale_result.status is QuestionGenerationStatus.SUCCEEDED
+            assert stale_result.attempt_token == recovered.attempt_token
+            assert stale_result.question == recovered.question
+            return recovered
+
+        recovered = asyncio.run(scenario())
+        stored = repository._connection.execute(
+            'SELECT payload, status FROM chain_scenario_question_generations '
+            'WHERE plan_id = ? AND pair_id = ?',
+            (str(plan.plan_id), str(pair.pair_id)),
+        ).fetchone()
+        assert stored['status'] == 'succeeded'
+        final = json.loads(stored['payload'])
+        assert final['question'] == '应如何在恢复后确定下一步行动？'
+        assert final['attempt'] == 2
+        assert final['attempt_token'] == recovered.attempt_token
+        assert final['lease_expires_at'] is None
+        assert (
+            repository._connection.execute(
+                "SELECT COUNT(*) FROM audit_events WHERE action = 'chain_scenario_question_generation' "
+                'AND details_json LIKE \'%"recovered_abandoned":true%\''
+            ).fetchone()[0]
+            == 1
+        )
     finally:
         repository.close()
 

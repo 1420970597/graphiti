@@ -492,7 +492,7 @@
         "server/tests/test_business_scenario_chain_question_generation_api.py",
         "server/tests/test_business_traceability.py"
       ],
-      "gaps": "已实现 TODO 5.10 后端部分：每个 eligible 链路—场景组合生成一个自然语言需求问题；提示词包含链路有序步骤、步骤关系/前置条件与步骤证据，链路作为隐式上下文并持久化完整不可变链路/场景/模板快照、提示词模板版本/哈希/快照、模型/provider 与生成参数 provenance；按 principal 派生并强制 graph scope 与 corpus 可见性（读取、缓存命中、列表分页、生成均校验，以 document_store 复核基础 accessor）；确定性 generation ID + (plan_id, pair_id) 唯一约束与事务抢占/等待实现并发安全幂等，状态含 pending/running/succeeded/failed；计划报告显式包含 ineligible、budget_truncated 组合、失败原因与非穷尽覆盖计数，不静默省略；生成问题做格式/问题句式/答案泄漏、重复、场景/链路绑定与证据可检索校验；问题带 needs_review/approved/rejected/not_generatable 审核态、修订号/历史与 export_eligible 门禁，审核/编辑/拒绝 API 保留原始问题、修订差异与审核记录，并用配置的 provider 集成（OpenAICompatibleGenerator + provider 绑定）执行生成。仍未实现：问题审核/覆盖前端页面（TODO 5.7）、与样本生成/数据集导出的端到端接入、按覆盖缺口迭代停止与跨计划覆盖矩阵（TODO 4.x/5.5/5.11）、多轮 think/answer 与语义事实/蕴含的自动判定（仅提供确定性校验与人工审核门禁）。"
+      "gaps": "已实现 TODO 5.10 后端部分：每个 eligible 链路—场景组合生成一个自然语言需求问题；提示词包含链路有序步骤、步骤关系/前置条件与步骤证据，链路作为隐式上下文并持久化完整不可变链路/场景/模板快照、提示词模板版本/哈希/快照、模型/provider 与生成参数 provenance；按 principal 派生并强制 graph scope 与 corpus 可见性（读取、缓存命中、列表分页、生成均校验，以 document_store 复核基础 accessor）；确定性 generation ID + (plan_id, pair_id) 唯一约束与事务抢占/等待实现并发安全幂等，状态含 pending/running/succeeded/failed；每次 RUNNING 尝试持久化 attempt token、lease owner 与租约过期时间，asyncio 任务取消时清理为 failed（question generation cancelled），租约过期的 abandoned RUNNING 行可被后续调用回收重试，旧尝试因 token 不匹配无法覆盖新尝试结果；尚未接入持久任务队列/租约心跳续租，只提供尝试租约到期恢复与取消清理，不宣称完整 durable job 语义；计划报告显式包含 ineligible、budget_truncated 组合、失败原因与非穷尽覆盖计数，不静默省略；生成问题做格式/问题句式/答案泄漏、重复、场景/链路绑定与证据可检索校验；问题带 needs_review/approved/rejected/not_generatable 审核态、修订号/历史与 export_eligible 门禁，审核/编辑/拒绝 API 保留原始问题、修订差异与审核记录，并用配置的 provider 集成（OpenAICompatibleGenerator + provider 绑定）执行生成。仍未实现：问题审核/覆盖前端页面（TODO 5.7）、与样本生成/数据集导出的端到端接入、按覆盖缺口迭代停止与跨计划覆盖矩阵（TODO 4.x/5.5/5.11）、多轮 think/answer 与语义事实/蕴含的自动判定（仅提供确定性校验与人工审核门禁）。"
     },
     {
       "id": "FR-17",
@@ -977,7 +977,7 @@
         "server/tests/test_business_scenario_chain_question_generation.py",
         "server/tests/test_business_scenario_chain_question_generation_api.py"
       ],
-      "gaps": "已实现 TODO 5.10 后端部分：每个 eligible 组合一个问题、完整快照/模板/模型/提示词 provenance、principal scope/corpus 可见性、事务安全确定性幂等、显式 ineligible/budget_truncated 覆盖与原因报告、生成问题校验与审核状态/导出资格门禁；配置 provider 集成已接入。仍缺问题审核/覆盖前端（5.7）、样本生成/导出端到端接入、5.11 组合级覆盖与部分失败编排、多轮与语义事实/蕴含验证，未宣称完整验收。"
+      "gaps": "已实现 TODO 5.10 后端部分：每个 eligible 组合一个问题、完整快照/模板/模型/提示词 provenance、principal scope/corpus 可见性、事务安全确定性幂等、attempt token/租约到期恢复与取消清理（旧尝试不可覆盖回收后的尝试；不含持久队列/租约心跳）、显式 ineligible/budget_truncated 覆盖与原因报告、生成问题校验与审核状态/导出资格门禁；配置 provider 集成已接入。仍缺问题审核/覆盖前端（5.7）、样本生成/导出端到端接入、5.11 组合级覆盖与部分失败编排、多轮与语义事实/蕴含验证，未宣称完整验收。"
     },
     {
       "id": "AC-17",
