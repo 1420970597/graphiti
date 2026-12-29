@@ -527,7 +527,7 @@ def test_task_idempotency_key_is_scoped_by_actor(repository):
     assert replay.task_id == first.task_id
 
 
-def test_task_legacy_idempotency_key_replays_only_when_same_compatible(repository):
+def test_task_legacy_idempotency_key_fails_closed_for_authenticated_actors(repository):
     snapshot = _published_snapshot(repository)
     other_snapshot = _published_snapshot(repository)
     legacy_task_id = uuid4()
@@ -553,19 +553,27 @@ def test_task_legacy_idempotency_key_replays_only_when_same_compatible(repositor
     )
     repository._connection.commit()
 
-    replayed = repository.create_task(
-        _task_request(snapshot, idempotency_key='legacy-task-shared-key'),
-        actor_subject='carol',
+    # Unscoped internal callers retain historical compatibility.
+    internal_replay = repository.create_task(
+        _task_request(snapshot, idempotency_key='legacy-task-shared-key')
     )
-    assert replayed.task_id == legacy_task_id
+    assert internal_replay.task_id == legacy_task_id
+
+    # Unattributed legacy rows have no verifiable owner, so authenticated
+    # actors fail closed even for identical keys and identical task inputs.
+    for actor_subject in ('carol', 'dave'):
+        with pytest.raises(IdempotencyConflictError):
+            repository.create_task(
+                _task_request(snapshot, idempotency_key='legacy-task-shared-key'),
+                actor_subject=actor_subject,
+            )
     legacy_row = repository._connection.execute(
         'SELECT idempotency_actor FROM dataset_tasks WHERE task_id = ?',
         (str(legacy_task_id),),
     ).fetchone()
     assert legacy_row['idempotency_actor'] is None
 
-    # A different operation or different task input is not proven compatible
-    # and remains a fixed conflict instead of replaying.
+    # Different operations or different task inputs also stay conflicts.
     with pytest.raises(IdempotencyConflictError):
         repository.create_task(
             _task_request(

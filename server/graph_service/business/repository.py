@@ -1744,14 +1744,19 @@ class BusinessRepository:
                             (idempotency_key, actor_subject),
                         ).fetchone()
                         if existing is None:
-                            # Discover unattributed legacy rows for compatibility
-                            # checks; operation and input must still match before
-                            # replaying the persisted task.
-                            existing = self._connection.execute(
+                            # Unattributed legacy task rows carry no persisted
+                            # actor binding to verify ownership, so an
+                            # authenticated caller fails closed instead of
+                            # replaying another account's historical receipt.
+                            legacy_task = self._connection.execute(
                                 'SELECT task_id FROM dataset_tasks '
                                 'WHERE idempotency_key = ? AND idempotency_actor IS NULL',
                                 (idempotency_key,),
                             ).fetchone()
+                            if legacy_task is not None:
+                                raise IdempotencyConflictError(
+                                    'idempotency key has already been used with different task input'
+                                )
                     if existing is not None:
                         task = self.get_task(UUID(existing['task_id']))
                         if task is None:

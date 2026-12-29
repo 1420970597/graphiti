@@ -931,6 +931,18 @@ class SQLiteJobQueue:
                         raise IdempotencyConflictError(
                             'idempotency key is already bound to a different job request'
                         )
+                    if (
+                        existing['actor_subject'] is None
+                        and quota_actor is not None
+                        and self._legacy_job_actor(existing) != quota_actor
+                    ):
+                        # An unattributed legacy row cannot be replayed to an
+                        # authenticated caller unless its persisted payload
+                        # itself binds the exact same actor. Matching request
+                        # content alone does not prove account ownership.
+                        raise IdempotencyConflictError(
+                            'idempotency key is already bound to a different job request'
+                        )
                     return self._job_from_row(existing)
 
             if effective_resource_key is not None:
@@ -962,16 +974,11 @@ class SQLiteJobQueue:
                     # replayed by an authenticated caller when its persisted
                     # request payload proves the same actor; it is never rebound
                     # or replayed across different actors.
-                    same_legacy_actor = False
-                    if active['actor_subject'] is None and quota_actor is not None:
-                        try:
-                            stored_payload = json.loads(active['payload'])
-                        except (TypeError, ValueError):
-                            stored_payload = None
-                        same_legacy_actor = (
-                            isinstance(stored_payload, dict)
-                            and stored_payload.get('actor') == quota_actor
-                        )
+                    same_legacy_actor = (
+                        active['actor_subject'] is None
+                        and quota_actor is not None
+                        and self._legacy_job_actor(active) == quota_actor
+                    )
                     if active['actor_subject'] != quota_actor and not same_legacy_actor:
                         raise ActiveResourceConflictError(self._job_from_row(active))
                     if idempotency_key is not None:
@@ -1073,6 +1080,22 @@ class SQLiteJobQueue:
             'AND aliases.actor_subject IS NULL AND jobs.actor_subject IS NULL',
             (idempotency_key,),
         ).fetchone()
+
+    @staticmethod
+    def _legacy_job_actor(row: sqlite3.Row) -> str | None:
+        """Return the exact persisted actor binding on a legacy job payload.
+
+        Only the stable actor identity stored in the payload is trusted; a
+        malformed payload or missing/blank value carries no owner proof.
+        """
+        try:
+            payload = json.loads(row['payload'])
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(payload, dict):
+            return None
+        actor = payload.get('actor')
+        return actor if isinstance(actor, str) and actor else None
 
     def _bind_idempotency_key(
         self,

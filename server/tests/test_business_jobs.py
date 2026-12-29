@@ -850,21 +850,27 @@ def test_idempotency_key_legacy_record_replays(tmp_path):
             'generation', {'task_id': 'task-1'}, idempotency_key='legacy-shared-key'
         )
         assert str(replay.job_id) == legacy_job_id
-        # An authenticated caller replays the legacy row only for the exact
-        # same operation and request identity, without claiming the old row.
-        compatibly_replayed = reopened.enqueue(
-            'generation',
-            {'task_id': 'task-1'},
-            idempotency_key='legacy-shared-key',
-            quota_actor='carol',
-        )
-        assert str(compatibly_replayed.job_id) == legacy_job_id
+        # This legacy row has no persisted actor binding, so an authenticated
+        # caller fails closed even for the identical key and request.
+        with pytest.raises(IdempotencyConflictError):
+            reopened.enqueue(
+                'generation',
+                {'task_id': 'task-1'},
+                idempotency_key='legacy-shared-key',
+                quota_actor='carol',
+            )
+        with pytest.raises(IdempotencyConflictError):
+            reopened.enqueue(
+                'generation',
+                {'task_id': 'task-1'},
+                idempotency_key='legacy-shared-key',
+                quota_actor='dave',
+            )
         legacy_row = reopened._connection.execute(
             'SELECT actor_subject FROM business_jobs WHERE job_id = ?', (legacy_job_id,)
         ).fetchone()
         assert legacy_row['actor_subject'] is None
-        # A different operation or a different request cannot prove
-        # compatibility and remains a fixed conflict instead of replaying.
+        # A different operation or a different request also remains a conflict.
         with pytest.raises(IdempotencyConflictError):
             reopened.enqueue(
                 'scoring',
@@ -881,6 +887,40 @@ def test_idempotency_key_legacy_record_replays(tmp_path):
             )
     finally:
         reopened.close()
+
+
+def test_authenticated_legacy_job_replays_only_for_exact_payload_actor(tmp_path):
+    queue = SQLiteJobQueue(str(tmp_path / 'jobs.db'))
+    try:
+        payload = {'task_id': 'bound-task', 'actor': 'alice'}
+        legacy = queue.enqueue(
+            'generation',
+            payload,
+            idempotency_key='legacy-bound-key',
+        )
+        assert legacy.actor_subject is None
+
+        # Matching payload actor identity is a trusted binding and replays.
+        replayed = queue.enqueue(
+            'generation',
+            payload,
+            idempotency_key='legacy-bound-key',
+            quota_actor='alice',
+        )
+        assert replayed.job_id == legacy.job_id
+        assert replayed.actor_subject is None
+
+        # Another actor cannot replay the same legacy row even with the exact
+        # same idempotency key and identical request payload.
+        with pytest.raises(IdempotencyConflictError):
+            queue.enqueue(
+                'generation',
+                payload,
+                idempotency_key='legacy-bound-key',
+                quota_actor='bob',
+            )
+    finally:
+        queue.close()
 
 
 def test_active_resource_is_not_rebound_or_replayed_across_actor_scopes(tmp_path):
