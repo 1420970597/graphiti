@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
-from business_core.document_formats import DocumentParseError
+from business_core.document_formats import EMPTY_DOCUMENT_ERROR, DocumentParseError
 from fastapi import HTTPException
 from httpx import ASGITransport, AsyncClient
 
@@ -113,6 +113,7 @@ async def client(document_store, repository, job_queue, monkeypatch) -> AsyncIte
         'or declare a supported charset',
         'DOC extraction failed with exit code -9',
         'PDF content cannot be parsed as a text document',
+        EMPTY_DOCUMENT_ERROR,
     ],
 )
 def test_document_parse_error_catalog_keeps_known_diagnostics(message):

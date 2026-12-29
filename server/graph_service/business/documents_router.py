@@ -18,6 +18,7 @@ from uuid import uuid4
 from weakref import WeakKeyDictionary
 
 from business_core.document_formats import (
+    EMPTY_DOCUMENT_ERROR,
     DocumentParseError,
     parse_text_document_file,
     supported_document_extensions,
@@ -959,8 +960,11 @@ async def register_document(
                     chunking_strategy_version=resolved_strategy_version,
                 )
             )
-            if not chunks and extension != '.pdf':
-                raise HTTPException(status_code=422, detail='document contains no extractable text')
+            # Paginated sources with no text layer (for example an image-only PDF)
+            # stay registrable for page review and OCR. A non-paginated source with
+            # no chunks has no extractable content at all.
+            if not chunks and not pages:
+                raise HTTPException(status_code=422, detail=EMPTY_DOCUMENT_ERROR)
             storage_key = f'{document_id}{extension}'
             storage_path = repository.storage_path / storage_key
             _publish_staged_upload(staged, storage_path)
