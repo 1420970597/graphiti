@@ -124,6 +124,14 @@ from graph_service.business.request_limits import (
     MAX_COVERAGE_GOAL_LENGTH,
     MAX_COVERAGE_GOALS,
     MAX_COVERAGE_GOALS_BYTES,
+    MAX_COVERAGE_TARGET_ID_LENGTH,
+    MAX_COVERAGE_TARGET_LABEL_LENGTH,
+    MAX_COVERAGE_TARGET_MEMBER_COUNT,
+    MAX_COVERAGE_TARGET_MEMBER_LENGTH,
+    MAX_COVERAGE_TARGETS,
+    MAX_COVERAGE_TARGETS_BYTES,
+    MAX_COVERAGE_TARGETS_DEPTH,
+    MAX_COVERAGE_TARGETS_NODES,
     MAX_EXPORT_FILTER_BYTES,
     MAX_EXPORT_FILTER_ENTRY_LENGTH,
     MAX_EXPORT_TASK_ID_LENGTH,
@@ -159,6 +167,25 @@ COVERAGE_ITERATION_VERSION = 'coverage-iteration.v1'
 COVERAGE_ITERATION_MAX_ROUNDS = 4
 COVERAGE_ITERATION_MAX_CANDIDATE_ATTEMPTS = 200
 COVERAGE_THRESHOLD_SCALE = 10_000
+DEFAULT_COVERAGE_GOAL = 'scenario-relevant graph evidence'
+COVERAGE_TARGET_UNIT_TYPES = (
+    'topic',
+    'subgraph',
+    'scenario_type',
+    'business_requirement',
+)
+CoverageTargetUnitType = Literal['topic', 'subgraph', 'scenario_type', 'business_requirement']
+COVERAGE_UNIT_DIMENSIONS = (
+    *COVERAGE_TARGET_UNIT_TYPES,
+    'relation_type',
+    'source',
+)
+COVERAGE_TARGET_FIELD_BY_UNIT_TYPE = {
+    'topic': 'topic_coverage',
+    'subgraph': 'subgraph_coverage',
+    'scenario_type': 'scenario_type_coverage',
+    'business_requirement': 'business_requirement_coverage',
+}
 MULTI_TURN_ORCHESTRATION_VERSION = 'multi-turn.v1'
 MULTI_TURN_STEP_ORCHESTRATION_VERSION = 'multi-turn.v2'
 MULTI_TURN_MAX_ASSISTANT_TURNS = 8
@@ -396,6 +423,99 @@ class CoverageIterationPolicy(BaseModel):
     coverage_threshold: float = Field(default=1.0, ge=0, le=1)
 
 
+class CoverageTarget(BaseModel):
+    """An explicit configured coverage unit target for generation (TODO 5.1/5.2).
+
+    Membership is configured, never inferred from free text. Graph-backed unit
+    types (``topic``, ``subgraph`` and ``business_requirement``) select verified
+    configured-goal candidate edges by explicit edge IDs, relation types,
+    primary source document IDs and/or (for subgraphs) an induced node set.
+    ``scenario_type`` targets match the explicit ``scenario_type`` declared by
+    the task's fixed scenario snapshot.
+    """
+
+    model_config = ConfigDict(extra='forbid', frozen=True)
+
+    unit_type: CoverageTargetUnitType
+    unit_id: str = Field(min_length=1, max_length=MAX_COVERAGE_TARGET_ID_LENGTH)
+    label: str = Field(default='', max_length=MAX_COVERAGE_TARGET_LABEL_LENGTH)
+    goal: str | None = Field(default=None, max_length=MAX_COVERAGE_GOAL_LENGTH)
+    edge_ids: list[str] = Field(default_factory=list, max_length=MAX_COVERAGE_TARGET_MEMBER_COUNT)
+    node_ids: list[str] = Field(default_factory=list, max_length=MAX_COVERAGE_TARGET_MEMBER_COUNT)
+    relation_types: list[str] = Field(
+        default_factory=list, max_length=MAX_COVERAGE_TARGET_MEMBER_COUNT
+    )
+    document_ids: list[str] = Field(
+        default_factory=list, max_length=MAX_COVERAGE_TARGET_MEMBER_COUNT
+    )
+
+    @field_validator('unit_id')
+    @classmethod
+    def normalize_unit_id(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError('unit_id must not be blank')
+        return normalized
+
+    @field_validator('label')
+    @classmethod
+    def normalize_label(cls, value: str) -> str:
+        return value.strip()
+
+    @field_validator('goal')
+    @classmethod
+    def normalize_goal(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError('goal must not be blank when provided')
+        return normalized
+
+    @field_validator('edge_ids', 'node_ids', 'relation_types', 'document_ids')
+    @classmethod
+    def normalize_explicit_members(cls, value: list[str], info: ValidationInfo) -> list[str]:
+        normalized: list[str] = []
+        for item in value:
+            member = item.strip()
+            if not member:
+                raise ValueError(f'{info.field_name} must not contain blank values')
+            if len(member) > MAX_COVERAGE_TARGET_MEMBER_LENGTH:
+                raise ValueError(
+                    f'{info.field_name} entries must be at most '
+                    f'{MAX_COVERAGE_TARGET_MEMBER_LENGTH} characters'
+                )
+            normalized.append(member)
+        if len(normalized) != len(set(normalized)):
+            normalized = sorted(set(normalized))
+        else:
+            normalized.sort()
+        return normalized
+
+    @model_validator(mode='after')
+    def validate_explicit_selectors(self) -> CoverageTarget:
+        has_graph_selectors = bool(
+            self.edge_ids or self.node_ids or self.relation_types or self.document_ids
+        )
+        if self.unit_type == 'scenario_type':
+            if has_graph_selectors:
+                raise ValueError('scenario_type coverage targets do not accept graph selectors')
+            return self
+        if self.unit_type == 'subgraph':
+            if self.relation_types or self.document_ids:
+                raise ValueError('subgraph coverage targets only accept edge_ids and node_ids')
+            if not (self.edge_ids or self.node_ids):
+                raise ValueError('subgraph coverage targets require edge_ids or node_ids')
+            return self
+        if self.node_ids:
+            raise ValueError('node_ids are only supported for subgraph coverage targets')
+        if not (self.edge_ids or self.relation_types or self.document_ids):
+            raise ValueError(
+                f'{self.unit_type} coverage targets require at least one explicit selector'
+            )
+        return self
+
+
 class GenerationRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
@@ -403,6 +523,9 @@ class GenerationRequest(BaseModel):
     scenario_snapshot_version: int = Field(ge=1)
     question_count: int = Field(default=1, ge=1, le=50)
     coverage_goals: list[str] = Field(default_factory=list, max_length=MAX_COVERAGE_GOALS)
+    coverage_targets: list[CoverageTarget] = Field(
+        default_factory=list, max_length=MAX_COVERAGE_TARGETS
+    )
     coverage_iteration: CoverageIterationPolicy | None = None
     think_template_ref: GenerationTemplateReference | None = None
     think_template: str | None = Field(default=None, max_length=10_000)
@@ -439,6 +562,18 @@ class GenerationRequest(BaseModel):
         if len(goals) != len(set(goals)):
             raise ValueError('coverage goals must be unique')
         return goals
+
+    @model_validator(mode='after')
+    def validate_coverage_targets(self) -> GenerationRequest:
+        effective_goals = self.coverage_goals or [DEFAULT_COVERAGE_GOAL]
+        configured_goals = set(effective_goals)
+        for target in self.coverage_targets:
+            if target.goal is not None and target.goal not in configured_goals:
+                raise ValueError('coverage target goal must reference a configured coverage goal')
+        target_keys = [(target.unit_type, target.unit_id) for target in self.coverage_targets]
+        if len(target_keys) != len(set(target_keys)):
+            raise ValueError('coverage targets must be unique per unit_type and unit_id')
+        return self
 
     @model_validator(mode='after')
     def validate_templates(self) -> GenerationRequest:
@@ -633,6 +768,13 @@ def validate_generation_request_limits(request: GenerationRequest) -> Generation
         max_entry_length=MAX_COVERAGE_GOAL_LENGTH,
         max_bytes=MAX_COVERAGE_GOALS_BYTES,
     )
+    validate_json_value(
+        [target.model_dump(mode='json') for target in request.coverage_targets],
+        field_name='coverage_targets',
+        max_bytes=MAX_COVERAGE_TARGETS_BYTES,
+        max_depth=MAX_COVERAGE_TARGETS_DEPTH,
+        max_nodes=MAX_COVERAGE_TARGETS_NODES,
+    )
     return request
 
 
@@ -651,6 +793,8 @@ def generation_request_identity_payload(request: GenerationRequest) -> dict[str,
     """
 
     payload = request.model_dump(mode='json')
+    if not request.coverage_targets:
+        payload.pop('coverage_targets', None)
     if request.coverage_iteration is None:
         payload.pop('coverage_iteration', None)
     # Default single-turn mode keeps the historical request shape and stored hash.
@@ -859,6 +1003,22 @@ class SourceCoverage(BaseModel):
     uncovered_unit_count: int = Field(default=0, ge=0)
 
 
+class ConfiguredCoverageUnit(BaseModel):
+    unit_type: CoverageTargetUnitType
+    unit_id: str
+    label: str = ''
+    goal: str | None = None
+    status: Literal['covered', 'uncovered', 'unsupported']
+    supported: bool = False
+    unsupported_reason: str | None = None
+    candidate_unit_ids: list[str] = Field(default_factory=list)
+    covered_unit_ids: list[str] = Field(default_factory=list)
+    uncovered_unit_ids: list[str] = Field(default_factory=list)
+    candidate_unit_count: int = Field(default=0, ge=0)
+    covered_unit_count: int = Field(default=0, ge=0)
+    uncovered_unit_count: int = Field(default=0, ge=0)
+
+
 class GenerationResult(BaseModel):
     task_id: str
     sample_ids: list[str]
@@ -877,8 +1037,13 @@ class GenerationResult(BaseModel):
     uncovered_coverage_unit_ids: list[str] = Field(default_factory=list)
     relation_type_coverage: list[RelationTypeCoverage] = Field(default_factory=list)
     source_coverage: list[SourceCoverage] = Field(default_factory=list)
+    topic_coverage: list[ConfiguredCoverageUnit] = Field(default_factory=list)
+    subgraph_coverage: list[ConfiguredCoverageUnit] = Field(default_factory=list)
+    scenario_type_coverage: list[ConfiguredCoverageUnit] = Field(default_factory=list)
+    business_requirement_coverage: list[ConfiguredCoverageUnit] = Field(default_factory=list)
+    unsupported_coverage_unit_ids: list[str] = Field(default_factory=list)
     coverage_scope: str = 'configured_goal_retrieval_results'
-    coverage_exhaustive: Literal[False] = False
+    coverage_exhaustive: bool = False
     coverage_iteration: CoverageIterationPolicy | None = None
     question_generation_call_count: int = 0
     candidate_attempt_count: int = 0
@@ -986,6 +1151,7 @@ _GENERATION_REQUEST_FIELDS = frozenset(GenerationRequest.model_fields)
 _LEGACY_GENERATION_REQUEST_FIELDS = _GENERATION_REQUEST_FIELDS - {'coverage_iteration'}
 _OPTIONAL_GENERATION_REQUEST_FIELDS = frozenset(
     {
+        'coverage_targets',
         'coverage_iteration',
         'output_mode',
         'multi_turn_assistant_turns',
@@ -2752,7 +2918,7 @@ class GenerationService:
         if self.sample_repository.list(task_id=task_id):
             raise ValueError('task already has generated samples')
 
-        goals = request.coverage_goals or ['scenario-relevant graph evidence']
+        goals = request.coverage_goals or [DEFAULT_COVERAGE_GOAL]
         if request.question_count < len(goals):
             raise ValueError('question_count must be at least the number of coverage goals')
         existing_scope_questions = self._existing_scope_questions(scope)
@@ -2859,6 +3025,38 @@ class GenerationService:
                     candidate_units_by_id,
                     set(covered_unit_ids),
                 )
+                (
+                    configured_inventories,
+                    unsupported_coverage_unit_ids,
+                ) = _configured_coverage_inventories(
+                    request.coverage_targets,
+                    snapshot,
+                    goals,
+                    goal_evidence,
+                    candidate_units_by_id,
+                    covered_units_by_goal,
+                    set(covered_unit_ids),
+                    supported_counts,
+                    has_samples=bool(sample_ids),
+                )
+                configured_entries = [
+                    entry for entries in configured_inventories.values() for entry in entries
+                ]
+                configured_target_count = len(configured_entries)
+                configured_covered_count = sum(
+                    entry.status == 'covered' for entry in configured_entries
+                )
+                configured_uncovered_count = sum(
+                    entry.status == 'uncovered' for entry in configured_entries
+                )
+                configured_unsupported_count = len(unsupported_coverage_unit_ids)
+                coverage_exhaustive = (
+                    failure is None
+                    and bool(request.coverage_targets)
+                    and all(entry.status == 'covered' for entry in configured_entries)
+                    and not uncovered_unit_ids
+                    and all(item.status == 'covered' for item in coverage)
+                )
                 candidate_units = [
                     candidate_units_by_id[unit_id] for unit_id in sorted(candidate_units_by_id)
                 ]
@@ -2892,6 +3090,20 @@ class GenerationService:
                         if request.coverage_iteration is not None
                         else ''
                     )
+                    configured_note = (
+                        ' Explicit configured coverage targets: '
+                        f'{configured_target_count} configured, '
+                        f'{configured_covered_count} covered, '
+                        f'{configured_uncovered_count} uncovered, '
+                        f'{configured_unsupported_count} unsupported; '
+                        f'coverage_exhaustive={str(coverage_exhaustive).lower()}. '
+                        'Explicit target inventories are derived only from configured selectors '
+                        'and verified configured-goal candidates; exhaustive is true only when '
+                        'every explicit target, configured goal, and retrieved candidate unit is '
+                        'covered, and still does not assert full-graph coverage. '
+                        if configured_entries
+                        else ''
+                    )
                     coverage_note = (
                         'Coverage reports configured-goal retrieval, duplicate questions, and '
                         'questions without supporting evidence. Candidate relationship units are '
@@ -2908,6 +3120,7 @@ class GenerationService:
                         f'Stop reason: {stop_reason}. '
                         f'Uncovered configured goals: '
                         f'{json.dumps(uncovered_goals, ensure_ascii=False)}. '
+                        f'{configured_note}'
                         'This report does not enumerate all graph entities or relationships and '
                         'does not assert exhaustive graph coverage.'
                     )
@@ -2918,12 +3131,24 @@ class GenerationService:
                         unit.model_copy(update={'label': ''}) for unit in candidate_units
                     ]
                     error, summary = failure
+                    configured_failure_note = (
+                        ' Explicit configured coverage targets: '
+                        f'{configured_target_count} configured, '
+                        f'{configured_covered_count} covered, '
+                        f'{configured_uncovered_count} uncovered, '
+                        f'{configured_unsupported_count} unsupported; '
+                        'they are limited to configured-goal candidate evidence and are not '
+                        'exhaustive.'
+                        if configured_entries
+                        else ''
+                    )
                     coverage_note = (
                         f'{error} {summary} '
                         f'Stop reason: {stop_reason}. '
                         'This report covers configured goals only and does not assert '
                         'exhaustive graph coverage. Relation-type and source inventories are '
                         'limited to configured-goal candidate units and are not exhaustive.'
+                        f'{configured_failure_note}'
                     )
                 return GenerationResult(
                     task_id=task_id,
@@ -2943,8 +3168,15 @@ class GenerationService:
                     uncovered_coverage_unit_ids=uncovered_unit_ids,
                     relation_type_coverage=relation_type_coverage,
                     source_coverage=source_coverage,
+                    topic_coverage=configured_inventories['topic_coverage'],
+                    subgraph_coverage=configured_inventories['subgraph_coverage'],
+                    scenario_type_coverage=configured_inventories['scenario_type_coverage'],
+                    business_requirement_coverage=configured_inventories[
+                        'business_requirement_coverage'
+                    ],
+                    unsupported_coverage_unit_ids=unsupported_coverage_unit_ids,
                     coverage_scope='configured_goal_retrieval_results',
-                    coverage_exhaustive=False,
+                    coverage_exhaustive=coverage_exhaustive,
                     coverage_iteration=request.coverage_iteration,
                     question_generation_call_count=sum(question_call_counts.values()),
                     candidate_attempt_count=candidate_attempt_count,
@@ -5756,6 +5988,175 @@ def _coverage_dimension_inventories(
         for key, candidate_ids, covered_ids, uncovered_ids in build_entries(source_buckets)
     ]
     return relation_type_coverage, source_coverage
+
+
+def _snapshot_scenario_type(snapshot: ScenarioSnapshot) -> str | None:
+    value = snapshot.data.get('scenario_type')
+    if not isinstance(value, str):
+        return None
+    normalized = value.strip()
+    return normalized or None
+
+
+def _coverage_target_matches_edge(target: CoverageTarget, reference: EvidenceRef) -> bool:
+    if reference.kind != 'graph_edge':
+        return False
+    if reference.source_id in target.edge_ids:
+        return True
+    if reference.relation_name is not None and reference.relation_name in target.relation_types:
+        return True
+    if reference.document_id is not None and reference.document_id in target.document_ids:
+        return True
+    return bool(
+        target.node_ids
+        and reference.source_node_uuid in target.node_ids
+        and reference.target_node_uuid in target.node_ids
+    )
+
+
+def _configured_coverage_unit(
+    target: CoverageTarget,
+    *,
+    status: Literal['covered', 'uncovered', 'unsupported'],
+    supported: bool,
+    unsupported_reason: str | None = None,
+    candidate_ids: list[str] | None = None,
+    covered_ids: list[str] | None = None,
+    uncovered_ids: list[str] | None = None,
+) -> ConfiguredCoverageUnit:
+    candidates = sorted(candidate_ids or [])
+    covered = sorted(covered_ids or [])
+    uncovered = sorted(uncovered_ids or [])
+    return ConfiguredCoverageUnit(
+        unit_type=target.unit_type,
+        unit_id=target.unit_id,
+        label=target.label,
+        goal=target.goal,
+        status=status,
+        supported=supported,
+        unsupported_reason=unsupported_reason,
+        candidate_unit_ids=candidates,
+        covered_unit_ids=covered,
+        uncovered_unit_ids=uncovered,
+        candidate_unit_count=len(candidates),
+        covered_unit_count=len(covered),
+        uncovered_unit_count=len(uncovered),
+    )
+
+
+def _configured_coverage_inventories(
+    targets: list[CoverageTarget],
+    snapshot: ScenarioSnapshot,
+    goals: list[str],
+    goal_evidence: dict[str, list[EvidenceRef]],
+    candidate_units_by_id: dict[str, CoverageUnit],
+    covered_units_by_goal: dict[str, set[str]],
+    covered_unit_ids: set[str],
+    supported_counts: dict[str, int],
+    *,
+    has_samples: bool,
+) -> tuple[dict[str, list[ConfiguredCoverageUnit]], list[str]]:
+    """Evaluate explicit configured targets only against verified goal candidates.
+
+    Graph-backed targets match candidate verified edges by explicit selectors.
+    Scenario-type targets match the snapshot's explicit ``scenario_type``.
+    Unsupported targets report why no candidate unit could be matched; this is
+    a bounded configured-target report, not a full-graph availability scan.
+    """
+
+    inventories: dict[str, list[ConfiguredCoverageUnit]] = {
+        field_name: [] for field_name in COVERAGE_TARGET_FIELD_BY_UNIT_TYPE.values()
+    }
+    scenario_type = _snapshot_scenario_type(snapshot)
+    for target in targets:
+        if target.unit_type == 'scenario_type':
+            if scenario_type is None:
+                entry = _configured_coverage_unit(
+                    target,
+                    status='unsupported',
+                    supported=False,
+                    unsupported_reason='scenario_type_undeclared',
+                )
+            elif scenario_type != target.unit_id:
+                entry = _configured_coverage_unit(
+                    target,
+                    status='unsupported',
+                    supported=False,
+                    unsupported_reason='scenario_type_mismatch',
+                )
+            elif target.goal is not None and not goal_evidence.get(target.goal):
+                entry = _configured_coverage_unit(
+                    target,
+                    status='unsupported',
+                    supported=False,
+                    unsupported_reason='coverage_goal_no_evidence',
+                )
+            else:
+                scenario_covered = (
+                    supported_counts.get(target.goal, 0) > 0
+                    if target.goal is not None
+                    else has_samples
+                )
+                scenario_unit_id = f'scenario_type:{target.unit_id}'
+                entry = _configured_coverage_unit(
+                    target,
+                    status='covered' if scenario_covered else 'uncovered',
+                    supported=True,
+                    candidate_ids=[scenario_unit_id],
+                    covered_ids=[scenario_unit_id] if scenario_covered else [],
+                    uncovered_ids=[] if scenario_covered else [scenario_unit_id],
+                )
+        else:
+            relevant_goals = [target.goal] if target.goal is not None else list(goals)
+            candidate_ids_set: set[str] = set()
+            for goal in relevant_goals:
+                for reference in goal_evidence.get(goal, []):
+                    if reference.kind != 'graph_edge':
+                        continue
+                    unit_id = f'graph_edge:{reference.source_id}'
+                    if unit_id not in candidate_units_by_id:
+                        continue
+                    if _coverage_target_matches_edge(target, reference):
+                        candidate_ids_set.add(unit_id)
+            covered_pool = (
+                covered_units_by_goal.get(target.goal, set())
+                if target.goal is not None
+                else covered_unit_ids
+            )
+            candidate_ids = sorted(candidate_ids_set)
+            covered_ids = sorted(candidate_ids_set.intersection(covered_pool))
+            uncovered_ids = sorted(candidate_ids_set.difference(covered_pool))
+            if not candidate_ids:
+                reason = (
+                    'coverage_goal_no_evidence'
+                    if target.goal is not None and not goal_evidence.get(target.goal)
+                    else 'no_matching_verified_edge_evidence'
+                )
+                entry = _configured_coverage_unit(
+                    target,
+                    status='unsupported',
+                    supported=False,
+                    unsupported_reason=reason,
+                )
+            else:
+                entry = _configured_coverage_unit(
+                    target,
+                    status='uncovered' if uncovered_ids else 'covered',
+                    supported=True,
+                    candidate_ids=candidate_ids,
+                    covered_ids=covered_ids,
+                    uncovered_ids=uncovered_ids,
+                )
+        inventories[COVERAGE_TARGET_FIELD_BY_UNIT_TYPE[target.unit_type]].append(entry)
+    for entries in inventories.values():
+        entries.sort(key=lambda entry: entry.unit_id)
+    unsupported_coverage_unit_ids = sorted(
+        f'{entry.unit_type}:{entry.unit_id}'
+        for entries in inventories.values()
+        for entry in entries
+        if entry.status == 'unsupported'
+    )
+    return inventories, unsupported_coverage_unit_ids
 
 
 def _parse_question_entries(response: str) -> list[Any]:

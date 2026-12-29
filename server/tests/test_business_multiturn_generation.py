@@ -397,6 +397,7 @@ def test_multi_turn_request_options_validate_and_bind_request_identity(stage_sta
             'output_mode',
             'multi_turn_assistant_turns',
             'clarification_enabled',
+            'coverage_targets',
             'coverage_iteration',
         }
     }

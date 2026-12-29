@@ -1172,6 +1172,7 @@ async def test_scenario_instance_api_persists_inputs_overrides_and_structured_di
         'schema_version': 'scenario.template.v1',
         'name': 'Instantiation base',
         'description': 'Instance copy',
+        'scenario_type': '',
         'initial_situation': {'area': 'north'},
         'forces': [],
         'objectives': ['Hold north'],

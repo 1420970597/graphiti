@@ -76,6 +76,7 @@ class ScenarioTemplateFields(BusinessModel):
     )
     name: str = Field(min_length=1, max_length=200)
     description: str = Field(default='', max_length=2000)
+    scenario_type: str = Field(default='', max_length=200)
     initial_situation: dict[str, Any] = Field(default_factory=dict)
     forces: list[dict[str, Any]] = Field(default_factory=list)
     objectives: list[str] = Field(default_factory=list)
@@ -86,6 +87,14 @@ class ScenarioTemplateFields(BusinessModel):
     unit_system: str = Field(default='', max_length=100)
     source: dict[str, Any] = Field(default_factory=dict)
     source_reference: str = Field(default='', max_length=500)
+
+    @field_validator('scenario_type')
+    @classmethod
+    def normalize_scenario_type(cls, value: str) -> str:
+        normalized = value.strip()
+        if value and not normalized:
+            raise ValueError('scenario_type must not be blank when provided')
+        return normalized
 
     @model_validator(mode='before')
     @classmethod

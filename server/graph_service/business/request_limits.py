@@ -9,6 +9,9 @@ Per-field/per-entry bounds (Unicode code points, like the other Pydantic
 
 - ``GenerationRequest.coverage_goals``: 30 entries (existing), 2,000
   characters per goal, 64 KiB of UTF-8 text in total.
+- ``GenerationRequest.coverage_targets``: 50 explicit target units, 100 members
+  per selector list, 200-character unit IDs, 500-character labels and 256 KiB
+  of compact UTF-8 JSON in total.
 - ``SampleReview.chosen``/``rejected``: 50,000 characters each, matching the
   scoring candidate answer/think bound.
 - ``ExportRequest`` filter lists (``sample_ids``, ``coverage_units``,
@@ -80,6 +83,14 @@ MAX_SCENARIO_TEXT_BYTES = 64 * 1024
 MAX_COVERAGE_GOALS = 30
 MAX_COVERAGE_GOAL_LENGTH = 2_000
 MAX_COVERAGE_GOALS_BYTES = 64 * 1024
+MAX_COVERAGE_TARGETS = 50
+MAX_COVERAGE_TARGET_ID_LENGTH = 200
+MAX_COVERAGE_TARGET_LABEL_LENGTH = 500
+MAX_COVERAGE_TARGET_MEMBER_COUNT = 100
+MAX_COVERAGE_TARGET_MEMBER_LENGTH = 300
+MAX_COVERAGE_TARGETS_BYTES = 256 * 1024
+MAX_COVERAGE_TARGETS_DEPTH = 5
+MAX_COVERAGE_TARGETS_NODES = 50_000
 MAX_SAMPLE_PREFERENCE_LENGTH = 50_000
 MAX_EXPORT_FILTER_ENTRY_LENGTH = 500
 MAX_EXPORT_FILTER_BYTES = 1024 * 1024

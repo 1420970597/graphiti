@@ -203,6 +203,7 @@ def test_scenario_schema_exposes_documented_domain_fields() -> None:
         'schema_version',
         'name',
         'description',
+        'scenario_type',
         'initial_situation',
         'forces',
         'objectives',

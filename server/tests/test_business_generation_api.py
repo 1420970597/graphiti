@@ -2736,6 +2736,11 @@ async def test_generation_reports_no_usable_questions_with_matched_and_unmatched
         'uncovered_coverage_unit_ids',
         'relation_type_coverage',
         'source_coverage',
+        'topic_coverage',
+        'subgraph_coverage',
+        'scenario_type_coverage',
+        'business_requirement_coverage',
+        'unsupported_coverage_unit_ids',
         'coverage_scope',
         'coverage_exhaustive',
         'coverage_iteration',
@@ -6978,6 +6983,7 @@ def test_generation_request_identity_omits_default_policy_and_binds_configured_p
         for key, value in request.model_dump(mode='json').items()
         if key
         not in {
+            'coverage_targets',
             'coverage_iteration',
             'output_mode',
             'multi_turn_assistant_turns',
@@ -7938,6 +7944,7 @@ async def test_generation_one_pass_keeps_historical_prompt_and_stage_metadata(ap
     )
     request = generation_request(snapshot).model_copy(update={'question_count': 2})
     payload = generation_request_identity_payload(request)
+    assert 'coverage_targets' not in payload
     assert 'coverage_iteration' not in payload
     assert 'output_mode' not in payload
     assert 'multi_turn_assistant_turns' not in payload
@@ -7948,6 +7955,7 @@ async def test_generation_one_pass_keeps_historical_prompt_and_stage_metadata(ap
         for key, value in request.model_dump(mode='json').items()
         if key
         not in {
+            'coverage_targets',
             'coverage_iteration',
             'output_mode',
             'multi_turn_assistant_turns',
