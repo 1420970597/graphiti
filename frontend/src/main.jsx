@@ -53,7 +53,7 @@ import { DOCUMENT_SEARCH_MAX_LENGTH, EXTRACTION_INSTRUCTIONS_MAX_LENGTH, GRAPH_S
 
 import { WorkspacePageContent, WorkspacePageErrorBoundary, WorkspaceRootErrorBoundary } from './WorkspaceErrorBoundary.jsx'
 import { WorkspaceToast } from './WorkspaceToast.jsx'
-import { dismissWorkspaceToast, workspaceToastAutoDismissMs } from './workspace-toast.js'
+import { dismissWorkspaceToast, enqueueWorkspaceToast, workspaceToastAutoDismissMs } from './workspace-toast.js'
 import {
   DEFAULT_WORKSPACE_DOCUMENT_TAB,
   WORKSPACE_DOCUMENT_TABS,
@@ -1156,8 +1156,9 @@ export function AppContent({ sessionEpoch }) {
   const [authVerificationError, setAuthVerificationError] = useState('')
   const [identity, setIdentity] = useState(null)
   const [loginOpen, setLoginOpen] = useState(false)
-  const [toast, setToast] = useState(null)
+  const [toasts, setToasts] = useState([])
   const toastSequence = useRef(0)
+  const toastTimers = useRef(new Map())
   const [scenarios, setScenarios] = useState([])
   const [scenarioSearch, setScenarioSearch] = useState('')
   const scenarioSearchRef = useRef(scenarioSearch)
@@ -2098,23 +2099,43 @@ export function AppContent({ sessionEpoch }) {
 
   function notify(variant, text) {
     toastSequence.current += 1
-    setToast({ id: toastSequence.current, variant, text })
+    setToasts((current) => enqueueWorkspaceToast(current, {
+      id: toastSequence.current,
+      variant,
+      text,
+    }))
   }
 
   function dismissToast(id) {
-    setToast((current) => dismissWorkspaceToast(current, id))
+    setToasts((current) => dismissWorkspaceToast(current, id))
   }
 
   useEffect(() => {
-    if (!toast) return undefined
-    const autoDismissMs = workspaceToastAutoDismissMs(toast)
-    if (autoDismissMs === null) return undefined
-    const id = toast.id
-    const timer = window.setTimeout(() => {
-      setToast((current) => dismissWorkspaceToast(current, id))
-    }, autoDismissMs)
-    return () => window.clearTimeout(timer)
-  }, [toast])
+    const timers = toastTimers.current
+    const scheduled = new Set()
+    for (const toast of toasts) {
+      const autoDismissMs = workspaceToastAutoDismissMs(toast)
+      if (autoDismissMs === null) continue
+      scheduled.add(toast.id)
+      if (timers.has(toast.id)) continue
+      const id = toast.id
+      const timer = window.setTimeout(() => {
+        timers.delete(id)
+        setToasts((current) => dismissWorkspaceToast(current, id))
+      }, autoDismissMs)
+      timers.set(id, timer)
+    }
+    for (const [id, timer] of timers) {
+      if (scheduled.has(id)) continue
+      window.clearTimeout(timer)
+      timers.delete(id)
+    }
+  }, [toasts])
+
+  useEffect(() => () => {
+    for (const timer of toastTimers.current.values()) window.clearTimeout(timer)
+    toastTimers.current.clear()
+  }, [])
 
   function navigate(route) {
     const navigated = navigateWorkspaceRoute({
@@ -5041,7 +5062,7 @@ export function AppContent({ sessionEpoch }) {
     setJobHistoryPage({ offset: 0, total: null, nextOffset: null })
     setJobHistoryState({ loading: false, error: '' })
     setIdentity(null)
-    setToast(null)
+    setToasts([])
     setOverviewStats({ loading: false, error: '', pendingReviewCount: null })
     setScenarios([])
     updateScenarioSearch('')
@@ -6005,7 +6026,7 @@ export function AppContent({ sessionEpoch }) {
         <div className="nav-label">工作区</div>
         <nav className="primary-nav" aria-label="主导航">{visibleNavigation.map(({ id, label, icon: Icon }) => <a href={`#${id}`} key={id} title={label} aria-label={label} aria-current={page === id ? 'page' : undefined} className={page === id ? 'nav-link active' : 'nav-link'} onClick={(event) => handleWorkspaceLinkClick(event, () => navigate(id))}><Icon size={17} /><span>{label}</span></a>)}</nav>
         <div className="sidebar-bottom"><div className="user-row"><span className="user-avatar">{(typeof identity?.subject === 'string' && identity.subject.slice(0, 1)) || '访'}</span><div><strong>{(typeof identity?.subject === 'string' && identity.subject) || '未连接'}</strong><small>{normalizeRoleList(identity?.roles).join(' · ') || '未登录'}</small></div></div></div>
-        <div className="toast-region"><WorkspaceToast toast={toast} onDismiss={dismissToast} /></div>
+        <div className="toast-region"><WorkspaceToast toasts={toasts} onDismiss={dismissToast} /></div>
       </aside>
       <main className="main-area" id="main-content" tabIndex={-1}>
         <header className="topbar"><div className="breadcrumb">数据工作区 <span>/</span> {currentNav?.label ?? '系统设置'}</div><div className="topbar-actions"><TopbarSessionAction tokenPresent={tokenPresent} onLogout={logout} onLogin={() => setLoginOpen(true)} /><span className="topbar-date">{formatDisplayDate(new Date())}</span></div></header>
