@@ -1761,11 +1761,12 @@ def _relation_review_errors(
             errors.append(f'graph relation {relation.source_id} source evidence is incomplete')
             continue
         verified_sources = [source for source in sources if source is not None]
+        correction = corrections.get(relation.source_id)
         endpoint_error = _relation_endpoint_validation_error(
             relation,
             verified_sources,
             graph_scope=graph_scope,
-            correction=corrections.get(relation.source_id),
+            correction=correction,
         )
         if endpoint_error is not None:
             errors.append(endpoint_error)
@@ -1779,6 +1780,7 @@ def _relation_review_errors(
             edge_name=relation.relation_name,
             source_node_uuid=relation.source_node_uuid,
             target_node_uuid=relation.target_node_uuid,
+            expected_correction_revision=correction.revision if correction is not None else 0,
         ):
             errors.append(f'graph relation {relation.source_id} lacks a current supporting review')
     return errors

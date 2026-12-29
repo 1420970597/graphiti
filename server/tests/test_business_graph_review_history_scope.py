@@ -31,7 +31,14 @@ from graph_service.business_app import app
 from graph_service.zep_graphiti import get_graphiti
 
 RESTRICTED_CORPUS = 'restricted-books'
-HISTORY_KEYS = {'status', 'reviewer', 'note', 'evidence_sha256', 'updated_at'}
+HISTORY_KEYS = {
+    'status',
+    'reviewer',
+    'note',
+    'evidence_sha256',
+    'correction_revision',
+    'updated_at',
+}
 
 
 @pytest.fixture
@@ -65,11 +72,14 @@ def restore_payload(raw_evidence_sha256: str, *, expected_revision: int) -> dict
     }
 
 
-def review_payload(note: str, evidence_sha256: str) -> dict[str, Any]:
+def review_payload(
+    note: str, evidence_sha256: str, *, expected_revision: int = 0
+) -> dict[str, Any]:
     return {
         'status': 'partially_supported',
         'note': note,
         'expected_evidence_sha256': evidence_sha256,
+        'expected_correction_revision': expected_revision,
     }
 
 
@@ -143,7 +153,7 @@ async def test_restored_relation_history_hides_restricted_merge_note_from_limite
     merged_review = await client.put(
         review_url(edge_a.uuid),
         params={'graph_scope': GRAPH_SCOPE},
-        json=review_payload(secret_note, effective_a),
+        json=review_payload(secret_note, effective_a, expected_revision=1),
     )
     assert merged_review.status_code == 200, merged_review.text
     assert merged_review.json()['history'][0]['note'] == secret_note
@@ -167,7 +177,7 @@ async def test_restored_relation_history_hides_restricted_merge_note_from_limite
     fresh = await client.put(
         review_url(edge_a.uuid),
         params={'graph_scope': GRAPH_SCOPE},
-        json=review_payload(fresh_note, raw_a),
+        json=review_payload(fresh_note, raw_a, expected_revision=2),
     )
     assert fresh.status_code == 200, fresh.text
     assert [item['note'] for item in fresh.json()['history']] == [fresh_note]
@@ -265,7 +275,7 @@ async def test_non_dependency_and_split_review_history_remains_visible(
     split_review = await client.put(
         review_url(split_edge.uuid),
         params={'graph_scope': GRAPH_SCOPE},
-        json=review_payload('Split-only note', split_hash),
+        json=review_payload('Split-only note', split_hash, expected_revision=1),
     )
     assert split_review.status_code == 200, split_review.text
     assert [item['note'] for item in split_review.json()['history']] == ['Split-only note']

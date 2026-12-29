@@ -335,6 +335,9 @@ class BusinessRepository:
                         reviewer TEXT NOT NULL,
                         note TEXT NOT NULL,
                         evidence_sha256 TEXT NOT NULL,
+                        correction_revision INTEGER NOT NULL DEFAULT 0 CHECK (
+                            correction_revision >= 0
+                        ),
                         updated_at TEXT NOT NULL,
                         PRIMARY KEY (graph_scope, edge_uuid)
                     )
@@ -526,6 +529,19 @@ class BusinessRepository:
                     """,
                 ):
                     self._connection.execute(statement)
+                review_columns = {
+                    row['name']
+                    for row in self._connection.execute('PRAGMA table_info(graph_relation_reviews)')
+                }
+                if 'correction_revision' not in review_columns:
+                    # Legacy reviews recorded no correction revision. Keep the
+                    # default 0 instead of assuming the latest revision; an edge
+                    # with corrections must be explicitly re-reviewed.
+                    self._connection.execute(
+                        'ALTER TABLE graph_relation_reviews ADD COLUMN '
+                        'correction_revision INTEGER NOT NULL DEFAULT 0 '
+                        'CHECK (correction_revision >= 0)'
+                    )
                 export_columns = {
                     row['name']
                     for row in self._connection.execute('PRAGMA table_info(dataset_exports)')
@@ -1073,13 +1089,14 @@ class BusinessRepository:
 
     def get_graph_relation_reviews(
         self, graph_scope: str, edge_uuids: list[str]
-    ) -> dict[str, dict[str, str]]:
+    ) -> dict[str, dict[str, Any]]:
         if not edge_uuids:
             return {}
         placeholders = ', '.join('?' for _ in edge_uuids)
         with self._lock:
             rows = self._connection.execute(
-                'SELECT edge_uuid, status, reviewer, note, evidence_sha256, updated_at '
+                'SELECT edge_uuid, status, reviewer, note, evidence_sha256, '
+                'correction_revision, updated_at '
                 'FROM graph_relation_reviews '
                 f'WHERE graph_scope = ? AND edge_uuid IN ({placeholders})',
                 (graph_scope, *edge_uuids),
@@ -1090,6 +1107,7 @@ class BusinessRepository:
                 'reviewer': row['reviewer'],
                 'note': row['note'],
                 'evidence_sha256': row['evidence_sha256'],
+                'correction_revision': int(row['correction_revision']),
                 'updated_at': row['updated_at'],
             }
             for row in rows
@@ -1103,7 +1121,7 @@ class BusinessRepository:
         *,
         document_store: Any | None = None,
         allowed_corpus_ids: set[str] | None = None,
-    ) -> dict[str, list[dict[str, str]]]:
+    ) -> dict[str, list[dict[str, Any]]]:
         if not edge_uuids:
             return {}
         object_refs = [f'{graph_scope}:{edge_uuid}' for edge_uuid in edge_uuids]
@@ -1115,7 +1133,7 @@ class BusinessRepository:
                 'ORDER BY object_ref, event_id DESC',
                 ('graph_relation_reviewed', *object_refs),
             ).fetchall()
-        result: dict[str, list[dict[str, str]]] = {edge_uuid: [] for edge_uuid in edge_uuids}
+        result: dict[str, list[dict[str, Any]]] = {edge_uuid: [] for edge_uuid in edge_uuids}
         limit = max(1, min(per_edge_limit, 100))
         document_cache: dict[str, Any | None] = {}
 
@@ -1173,12 +1191,24 @@ class BusinessRepository:
                 details = {}
             if not dependencies_visible(details):
                 continue
+            raw_correction_revision = details.get('correction_revision', 0)
+            if (
+                isinstance(raw_correction_revision, bool)
+                or not isinstance(raw_correction_revision, int)
+                or raw_correction_revision < 0
+            ):
+                if allowed_corpus_ids is not None:
+                    continue
+                correction_revision = 0
+            else:
+                correction_revision = raw_correction_revision
             result[edge_uuid].append(
                 {
                     'status': str(details.get('status', 'unsupported')),
                     'reviewer': row['actor'],
                     'note': str(details.get('note', '')),
                     'evidence_sha256': str(details.get('evidence_sha256', '')),
+                    'correction_revision': correction_revision,
                     'updated_at': row['created_at'],
                 }
             )
@@ -1195,7 +1225,7 @@ class BusinessRepository:
         evidence_sha256: str,
         expected_correction_revision: int | None = None,
         correction_document_ids: tuple[str, ...] | list[str] | None = None,
-    ) -> dict[str, str]:
+    ) -> dict[str, Any]:
         if status not in {'supported', 'partially_supported', 'unsupported'}:
             raise ValueError('invalid graph relation review status')
         if expected_correction_revision is not None and (
@@ -1225,38 +1255,43 @@ class BusinessRepository:
                     seen_document_ids.add(document_id)
                     normalized_document_ids.append(document_id)
         now = utc_now().isoformat()
-        record = {
-            'status': status,
-            'reviewer': reviewer,
-            'note': note,
-            'evidence_sha256': evidence_sha256,
-            'updated_at': now,
-        }
         with self._lock:
             try:
                 self._connection.execute('BEGIN IMMEDIATE')
-                if expected_correction_revision is not None:
-                    row = self._connection.execute(
-                        'SELECT COALESCE(MAX(revision), 0) AS revision '
-                        'FROM graph_relation_endpoint_corrections '
-                        'WHERE graph_scope = ? AND edge_uuid = ?',
-                        (graph_scope, edge_uuid),
-                    ).fetchone()
-                    current_revision = int(row['revision']) if row is not None else 0
-                    if current_revision != expected_correction_revision:
-                        from graph_service.business.graph_corrections import CorrectionConflict
+                row = self._connection.execute(
+                    'SELECT COALESCE(MAX(revision), 0) AS revision '
+                    'FROM graph_relation_endpoint_corrections '
+                    'WHERE graph_scope = ? AND edge_uuid = ?',
+                    (graph_scope, edge_uuid),
+                ).fetchone()
+                current_revision = int(row['revision']) if row is not None else 0
+                if (
+                    expected_correction_revision is not None
+                    and current_revision != expected_correction_revision
+                ):
+                    from graph_service.business.graph_corrections import CorrectionConflict
 
-                        raise CorrectionConflict(
-                            'graph relation endpoint correction changed from revision '
-                            f'{expected_correction_revision} to {current_revision}'
-                        )
+                    raise CorrectionConflict(
+                        'graph relation endpoint correction changed from revision '
+                        f'{expected_correction_revision} to {current_revision}'
+                    )
+                record = {
+                    'status': status,
+                    'reviewer': reviewer,
+                    'note': note,
+                    'evidence_sha256': evidence_sha256,
+                    'correction_revision': current_revision,
+                    'updated_at': now,
+                }
                 self._connection.execute(
                     'INSERT INTO graph_relation_reviews '
-                    '(graph_scope, edge_uuid, status, reviewer, note, evidence_sha256, updated_at) '
-                    'VALUES (?, ?, ?, ?, ?, ?, ?) '
+                    '(graph_scope, edge_uuid, status, reviewer, note, evidence_sha256, '
+                    'correction_revision, updated_at) '
+                    'VALUES (?, ?, ?, ?, ?, ?, ?, ?) '
                     'ON CONFLICT(graph_scope, edge_uuid) DO UPDATE SET '
                     'status = excluded.status, reviewer = excluded.reviewer, '
                     'note = excluded.note, evidence_sha256 = excluded.evidence_sha256, '
+                    'correction_revision = excluded.correction_revision, '
                     'updated_at = excluded.updated_at',
                     (
                         graph_scope,
@@ -1265,6 +1300,7 @@ class BusinessRepository:
                         reviewer,
                         note,
                         evidence_sha256,
+                        current_revision,
                         now,
                     ),
                 )
@@ -1272,6 +1308,7 @@ class BusinessRepository:
                     'status': status,
                     'note': note,
                     'evidence_sha256': evidence_sha256,
+                    'correction_revision': current_revision,
                 }
                 if normalized_document_ids is not None:
                     audit_details['correction_document_ids'] = normalized_document_ids
@@ -1285,10 +1322,10 @@ class BusinessRepository:
                     details=audit_details,
                 )
                 self._connection.commit()
+                return record
             except BaseException:
                 self._connection.rollback()
                 raise
-        return record
 
     def create_template(self, request: ScenarioTemplateCreate) -> ScenarioTemplate:
         template_id = request.template_id or uuid4()

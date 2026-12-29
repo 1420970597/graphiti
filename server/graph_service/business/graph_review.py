@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from typing import Any
 
 from business_core.documents import EvidenceRef
 
@@ -57,13 +58,14 @@ def relation_evidence_hash(
 def relation_review_blocks_evidence(
     fact: str,
     source_references: list[EvidenceRef],
-    review: dict[str, str] | None,
+    review: dict[str, Any] | None,
     *,
     graph_scope: str | None,
     edge_uuid: str | None,
     edge_name: str | None,
     source_node_uuid: str | None,
     target_node_uuid: str | None,
+    expected_correction_revision: int | None = None,
 ) -> bool:
     if (
         review is None
@@ -78,6 +80,14 @@ def relation_review_blocks_evidence(
     reviewer = review.get('reviewer')
     if not isinstance(reviewer, str) or not reviewer.strip():
         return True
+    if expected_correction_revision is not None:
+        review_revision = review.get('correction_revision')
+        if (
+            isinstance(review_revision, bool)
+            or not isinstance(review_revision, int)
+            or review_revision != expected_correction_revision
+        ):
+            return True
     return bool(
         review.get('status') != 'supported'
         or review.get('evidence_sha256')

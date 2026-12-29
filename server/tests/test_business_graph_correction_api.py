@@ -1208,7 +1208,12 @@ async def test_raw_drift_marks_correction_stale_blocks_review_and_restore_recove
     review = await client.put(
         review_url(edge.uuid),
         params={'graph_scope': GRAPH_SCOPE},
-        json={'status': 'supported', 'note': '', 'expected_evidence_sha256': effective_hash},
+        json={
+            'status': 'supported',
+            'note': '',
+            'expected_evidence_sha256': effective_hash,
+            'expected_correction_revision': 1,
+        },
     )
     assert review.status_code == 200, review.text
     assert review.json()['evidence_sha256'] == effective_hash
@@ -1239,6 +1244,7 @@ async def test_raw_drift_marks_correction_stale_blocks_review_and_restore_recove
             'status': 'supported',
             'note': '',
             'expected_evidence_sha256': new_raw_hash,
+            'expected_correction_revision': 1,
         },
     )
     assert blocked_raw_review.status_code == 409
@@ -1249,6 +1255,7 @@ async def test_raw_drift_marks_correction_stale_blocks_review_and_restore_recove
             'status': 'supported',
             'note': '',
             'expected_evidence_sha256': effective_hash,
+            'expected_correction_revision': 1,
         },
     )
     assert blocked_effective_review.status_code == 409
@@ -1311,6 +1318,7 @@ async def test_raw_drift_marks_correction_stale_blocks_review_and_restore_recove
             'status': 'supported',
             'note': '',
             'expected_evidence_sha256': new_raw_hash,
+            'expected_correction_revision': 2,
         },
     )
     assert fresh_review.status_code == 200, fresh_review.text
@@ -1342,7 +1350,12 @@ async def test_review_uses_effective_digest_and_revision_and_maps_conflicts(
     baseline_review = await client.put(
         review_url(edge.uuid),
         params={'graph_scope': GRAPH_SCOPE},
-        json={'status': 'supported', 'note': '', 'expected_evidence_sha256': raw_hash},
+        json={
+            'status': 'supported',
+            'note': '',
+            'expected_evidence_sha256': raw_hash,
+            'expected_correction_revision': 0,
+        },
     )
     assert baseline_review.status_code == 200, baseline_review.text
     assert (
@@ -1374,6 +1387,7 @@ async def test_review_uses_effective_digest_and_revision_and_maps_conflicts(
             'status': 'supported',
             'note': 'old raw digest',
             'expected_evidence_sha256': raw_hash,
+            'expected_correction_revision': 1,
         },
     )
     assert stale_raw_review.status_code == 409
@@ -1381,7 +1395,7 @@ async def test_review_uses_effective_digest_and_revision_and_maps_conflicts(
     original_save = repository.save_graph_relation_review
     save_calls: list[dict[str, Any]] = []
 
-    def recording_save(**kwargs: Any) -> dict[str, str]:
+    def recording_save(**kwargs: Any) -> dict[str, Any]:
         save_calls.append(dict(kwargs))
         return original_save(**kwargs)
 
@@ -1393,6 +1407,7 @@ async def test_review_uses_effective_digest_and_revision_and_maps_conflicts(
             'status': 'supported',
             'note': 'review uses effective endpoints',
             'expected_evidence_sha256': effective_hash,
+            'expected_correction_revision': 1,
         },
     )
     assert effective_review.status_code == 200, effective_review.text
@@ -1443,6 +1458,7 @@ async def test_review_uses_effective_digest_and_revision_and_maps_conflicts(
             'status': 'supported',
             'note': 'old effective digest after restore',
             'expected_evidence_sha256': effective_hash,
+            'expected_correction_revision': 2,
         },
     )
     assert old_effective_review.status_code == 409
@@ -1453,12 +1469,13 @@ async def test_review_uses_effective_digest_and_revision_and_maps_conflicts(
             'status': 'supported',
             'note': 'fresh review after restore',
             'expected_evidence_sha256': raw_hash,
+            'expected_correction_revision': 2,
         },
     )
     assert fresh_review.status_code == 200, fresh_review.text
     assert save_calls[-1]['expected_correction_revision'] == 2
 
-    def racing_save(**kwargs: Any) -> dict[str, str]:
+    def racing_save(**kwargs: Any) -> dict[str, Any]:
         kwargs['expected_correction_revision'] = 0
         return original_save(**kwargs)
 
@@ -1473,6 +1490,7 @@ async def test_review_uses_effective_digest_and_revision_and_maps_conflicts(
             'status': 'partially_supported',
             'note': 'concurrent correction change',
             'expected_evidence_sha256': raw_hash,
+            'expected_correction_revision': 2,
         },
     )
     assert conflicted.status_code == 409
@@ -1650,6 +1668,7 @@ async def test_review_and_corrections_revalidate_returned_identifiers_and_source
             'status': 'supported',
             'note': '',
             'expected_evidence_sha256': 'a' * 64,
+            'expected_correction_revision': 0,
         },
     )
     assert wrong_episode_get.status_code == 409
@@ -1692,6 +1711,7 @@ async def test_review_and_corrections_revalidate_returned_identifiers_and_source
             'status': 'supported',
             'note': '',
             'expected_evidence_sha256': 'a' * 64,
+            'expected_correction_revision': 0,
         },
     )
     assert wrong_edge_get.status_code == 404
@@ -1792,6 +1812,7 @@ async def test_correction_routes_reject_foreign_edge_and_scope_mismatch(
             'status': 'supported',
             'note': '',
             'expected_evidence_sha256': 'a' * 64,
+            'expected_correction_revision': 0,
         },
     )
     assert foreign_review.status_code == 404
@@ -1809,6 +1830,7 @@ async def test_correction_routes_reject_foreign_edge_and_scope_mismatch(
             'status': 'supported',
             'note': '',
             'expected_evidence_sha256': 'a' * 64,
+            'expected_correction_revision': 0,
         },
     )
     assert unauthorized.status_code == 403
@@ -2033,6 +2055,7 @@ async def test_cross_corpus_merge_hides_corrected_relation_from_restricted_roles
             'status': 'supported',
             'note': 'must not fall back to the original relation',
             'expected_evidence_sha256': raw_a,
+            'expected_correction_revision': 1,
         },
     )
     assert blocked_raw_review.status_code == 409
@@ -2043,6 +2066,7 @@ async def test_cross_corpus_merge_hides_corrected_relation_from_restricted_roles
             'status': 'supported',
             'note': 'must not review a hidden correction',
             'expected_evidence_sha256': effective_a,
+            'expected_correction_revision': 1,
         },
     )
     assert blocked_effective_review.status_code == 409
@@ -2081,6 +2105,7 @@ async def test_cross_corpus_merge_hides_corrected_relation_from_restricted_roles
             'status': 'supported',
             'note': 'reviewer with both corpora can review the correction',
             'expected_evidence_sha256': effective_a,
+            'expected_correction_revision': 1,
         },
     )
     assert allowed_review.status_code == 200, allowed_review.text
@@ -2457,6 +2482,7 @@ async def test_merge_inherits_target_dependency_documents_and_validates_them(
                 'status': 'supported',
                 'note': 'missing correction dependency must not fall back to raw review',
                 'expected_evidence_sha256': digest,
+                'expected_correction_revision': 2,
             },
         )
         assert blocked_review.status_code == 409
@@ -2716,6 +2742,7 @@ async def test_non_completed_dependency_blocks_use_but_allows_admin_recovery(
                 'status': 'supported',
                 'note': 'non-completed dependency cannot be reviewed',
                 'expected_evidence_sha256': digest,
+                'expected_correction_revision': 1,
             },
         )
         assert blocked_review.status_code == 409
@@ -2752,3 +2779,175 @@ async def test_non_completed_dependency_blocks_use_but_allows_admin_recovery(
     assert recovered_relations[edge_a.uuid]['source_node_uuid'] == 'recovery-a1'
     assert recovered_relations[edge_a.uuid]['source_name'] == 'Recovery Alpha'
     assert recovered_relations[edge_a.uuid]['raw_evidence_sha256'] == drifted_raw_a
+
+
+@pytest.mark.asyncio
+async def test_review_requires_current_correction_revision_after_digest_round_trip(
+    client: AsyncClient,
+    repository: BusinessRepository,
+) -> None:
+    document, episode = make_source_fixture(
+        'document-review-roundtrip',
+        f'{CORPUS_ID}:document-review-roundtrip:0',
+        'Round trip review source excerpt',
+    )
+    edge = make_edge(
+        'edge-review-roundtrip',
+        [episode.uuid],
+        source_node_uuid='roundtrip-source',
+        target_node_uuid='roundtrip-target',
+    )
+    graphiti, store = configure_api(
+        edges=[edge],
+        episodes=[episode],
+        documents=[document],
+        roles={BusinessRole.REVIEWER},
+        subject='roundtrip-reviewer',
+    )
+    raw_hash = relation_hash(graphiti, store, edge)
+    baseline = await client.put(
+        review_url(edge.uuid),
+        params={'graph_scope': GRAPH_SCOPE},
+        json={
+            'status': 'supported',
+            'note': 'review at revision zero',
+            'expected_evidence_sha256': raw_hash,
+            'expected_correction_revision': 0,
+        },
+    )
+    assert baseline.status_code == 200, baseline.text
+    assert baseline.json()['correction_revision'] == 0
+
+    invalid_payloads: list[dict[str, Any]] = [
+        {
+            'status': 'supported',
+            'note': '',
+            'expected_evidence_sha256': raw_hash,
+        },
+        {
+            'status': 'supported',
+            'note': '',
+            'expected_evidence_sha256': raw_hash,
+            'expected_correction_revision': -1,
+        },
+        {
+            'status': 'supported',
+            'note': '',
+            'expected_evidence_sha256': raw_hash,
+            'expected_correction_revision': '0',
+        },
+        {
+            'status': 'supported',
+            'note': '',
+            'expected_evidence_sha256': raw_hash,
+            'expected_correction_revision': True,
+        },
+    ]
+    for payload in invalid_payloads:
+        response = await client.put(
+            review_url(edge.uuid),
+            params={'graph_scope': GRAPH_SCOPE},
+            json=payload,
+        )
+        assert response.status_code == 422, (payload, response.text)
+
+    set_principal({BusinessRole.DATA_ADMIN}, subject='roundtrip-admin')
+    split = await client.put(
+        correction_url(edge.uuid),
+        params={'graph_scope': GRAPH_SCOPE},
+        json=split_payload(raw_hash, reason='split before digest round trip'),
+    )
+    assert split.status_code == 200, split.text
+    restored = await client.put(
+        correction_url(edge.uuid),
+        params={'graph_scope': GRAPH_SCOPE},
+        json={
+            'expected_revision': 1,
+            'expected_raw_evidence_sha256': raw_hash,
+            'action': 'restore',
+            'endpoint': 'source',
+            'reason': 'restore digest and revision round trip',
+        },
+    )
+    assert restored.status_code == 200, restored.text
+    assert restored.json()['revision'] == 2
+    assert [item['action'] for item in restored.json()['history']] == ['restore', 'split']
+    assert repository.get_graph_relation_reviews(GRAPH_SCOPE, [edge.uuid]) == {}
+
+    set_principal(
+        {BusinessRole.REVIEWER},
+        subject='roundtrip-reviewer',
+        graph_scopes={GRAPH_SCOPE},
+        corpus_ids={CORPUS_ID},
+    )
+    search = await client.get(
+        '/api/v1/graph/search',
+        params={'graph_scope': GRAPH_SCOPE, 'query': 'round trip review'},
+    )
+    assert search.status_code == 200, search.text
+    relation = search.json()['relations'][0]
+    assert relation['correction_revision'] == 2
+    assert relation['evidence_sha256'] == raw_hash
+    assert relation['evidence_review'] is None
+
+    review_events_before = repository._connection.execute(
+        "SELECT COUNT(*) FROM audit_events WHERE action = 'graph_relation_reviewed'"
+    ).fetchone()[0]
+    stale_review = await client.put(
+        review_url(edge.uuid),
+        params={'graph_scope': GRAPH_SCOPE},
+        json={
+            'status': 'supported',
+            'note': 'stale revision must not reuse restored digest',
+            'expected_evidence_sha256': raw_hash,
+            'expected_correction_revision': 0,
+        },
+    )
+    assert stale_review.status_code == 409
+    assert 'correction changed' in stale_review.json()['detail']
+    assert repository.get_graph_relation_reviews(GRAPH_SCOPE, [edge.uuid]) == {}
+    assert (
+        repository._connection.execute(
+            "SELECT COUNT(*) FROM audit_events WHERE action = 'graph_relation_reviewed'"
+        ).fetchone()[0]
+        == review_events_before
+    )
+
+    fresh_review = await client.put(
+        review_url(edge.uuid),
+        params={'graph_scope': GRAPH_SCOPE},
+        json={
+            'status': 'supported',
+            'note': 'review at restored revision',
+            'expected_evidence_sha256': raw_hash,
+            'expected_correction_revision': 2,
+        },
+    )
+    assert fresh_review.status_code == 200, fresh_review.text
+    fresh = fresh_review.json()
+    assert fresh['correction_revision'] == 2
+    assert fresh['stale'] is False
+    assert [item['note'] for item in fresh['history']] == [
+        'review at restored revision',
+        'review at revision zero',
+    ]
+    assert [item['correction_revision'] for item in fresh['history']] == [2, 0]
+    assert fresh['history'][0]['stale'] is False
+    assert fresh['history'][1]['stale'] is True
+    assert fresh['history'][1]['evidence_sha256'] == raw_hash
+
+    refreshed_search = await client.get(
+        '/api/v1/graph/search',
+        params={'graph_scope': GRAPH_SCOPE, 'query': 'round trip review'},
+    )
+    assert refreshed_search.status_code == 200, refreshed_search.text
+    evidence_review = refreshed_search.json()['relations'][0]['evidence_review']
+    assert evidence_review['correction_revision'] == 2
+    assert evidence_review['stale'] is False
+    assert evidence_review['history'][1]['correction_revision'] == 0
+    assert evidence_review['history'][1]['stale'] is True
+    review_audit = repository._connection.execute(
+        "SELECT details_json FROM audit_events WHERE action = 'graph_relation_reviewed' "
+        'ORDER BY event_id DESC LIMIT 1'
+    ).fetchone()
+    assert json.loads(review_audit['details_json'])['correction_revision'] == 2

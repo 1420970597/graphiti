@@ -213,17 +213,23 @@ class _AcceptedRelationSnapshot:
 
 
 def _review_supports_fingerprint(
-    review: dict[str, str] | None,
+    review: dict[str, Any] | None,
     fingerprint: str,
+    *,
+    correction_revision: int,
 ) -> bool:
     if review is None:
         return False
     reviewer = review.get('reviewer')
+    review_revision = review.get('correction_revision')
     return (
         review.get('status') == 'supported'
         and isinstance(reviewer, str)
         and bool(reviewer.strip())
         and review.get('evidence_sha256') == fingerprint
+        and not isinstance(review_revision, bool)
+        and isinstance(review_revision, int)
+        and review_revision == correction_revision
     )
 
 
@@ -2646,7 +2652,9 @@ class GenerationService:
                             f'relation {edge_id} correction dependencies are no longer accessible'
                         )
                     if not _review_supports_fingerprint(
-                        reviews.get(edge_id), snapshot.review_fingerprint
+                        reviews.get(edge_id),
+                        snapshot.review_fingerprint,
+                        correction_revision=snapshot.revision,
                     ):
                         raise ValueError(
                             f'relation {edge_id} no longer has a current supporting review'
@@ -4394,6 +4402,7 @@ class GenerationService:
             ):
                 continue
             review = reviews.get(edge.uuid)
+            correction_revision = correction.revision if correction is not None else 0
             if relation_review_blocks_evidence(
                 edge.fact,
                 source_refs,
@@ -4403,13 +4412,14 @@ class GenerationService:
                 edge_name=edge.name,
                 source_node_uuid=source_node_uuid,
                 target_node_uuid=target_node_uuid,
+                expected_correction_revision=correction_revision,
             ):
                 continue
             self._record_relation_evidence_snapshot(
                 _AcceptedRelationSnapshot(
                     graph_scope=group_id,
                     edge_uuid=edge.uuid,
-                    revision=correction.revision if correction is not None else 0,
+                    revision=correction_revision,
                     document_ids=correction_document_ids(correction),
                     review_fingerprint=relation_evidence_hash(
                         edge.fact,
