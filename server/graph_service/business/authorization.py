@@ -11,6 +11,8 @@ from enum import StrEnum
 
 from pydantic import BaseModel, Field
 
+from graph_service.business.models import TemplateStatus
+
 
 class BusinessRole(StrEnum):
     DATA_ADMIN = 'data_admin'
@@ -59,6 +61,25 @@ def require_graph_scope(principal: BusinessPrincipal, graph_scope: str) -> None:
         return
     if not principal.graph_scopes or graph_scope not in principal.graph_scopes:
         raise ScopeAuthorizationError('graph scope is not assigned')
+
+
+def generation_template_visible_statuses(
+    principal: BusinessPrincipal,
+) -> set[TemplateStatus] | None:
+    if principal.can_access_all_scopes:
+        return None
+    allowed: set[TemplateStatus] = set()
+    if BusinessRole.DATA_PREPARER in principal.roles or BusinessRole.READ_ONLY in principal.roles:
+        allowed.add(TemplateStatus.PUBLISHED)
+    if BusinessRole.REVIEWER in principal.roles:
+        allowed.add(TemplateStatus.IN_REVIEW)
+    return allowed
+
+
+def can_access_snapshot(principal: BusinessPrincipal, graph_scope: str | None) -> bool:
+    if principal.can_access_all_scopes:
+        return True
+    return graph_scope is not None and graph_scope in (principal.graph_scopes or set())
 
 
 def narrow_corpus_scope(

@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from fastapi.responses import JSONResponse
 
 from graph_service.business.api_dependencies import (
@@ -17,6 +17,10 @@ from graph_service.business.auth import (
     get_business_principal,
     require_graph_scope,
     require_roles,
+)
+from graph_service.business.authorization import (
+    can_access_snapshot,
+    generation_template_visible_statuses,
 )
 from graph_service.business.health import (
     SQLITE_READINESS_TIMEOUT_SECONDS,
@@ -64,19 +68,6 @@ GENERATION_TEMPLATE_WRITE_ROLES = ('data_admin', 'system_admin')
 GENERATION_TEMPLATE_READ_ROLES = (*SCENARIO_ACCESS_ROLES, 'reviewer', 'read_only')
 
 
-def _generation_template_visible_statuses(
-    principal: BusinessPrincipal,
-) -> set[TemplateStatus] | None:
-    if principal.can_access_all_scopes:
-        return None
-    allowed: set[TemplateStatus] = set()
-    if BusinessRole.DATA_PREPARER in principal.roles or BusinessRole.READ_ONLY in principal.roles:
-        allowed.add(TemplateStatus.PUBLISHED)
-    if BusinessRole.REVIEWER in principal.roles:
-        allowed.add(TemplateStatus.IN_REVIEW)
-    return allowed
-
-
 def _require_scenario_catalog_access(
     principal: BusinessPrincipal, graph_scope: str | None = None
 ) -> None:
@@ -90,9 +81,7 @@ def _resolve_instance_graph_scope(principal: BusinessPrincipal, graph_scope: str
 
 
 def _require_snapshot_access(principal: BusinessPrincipal, graph_scope: str | None) -> None:
-    if principal.can_access_all_scopes:
-        return
-    if graph_scope is None or graph_scope not in (principal.graph_scopes or set()):
+    if not can_access_snapshot(principal, graph_scope):
         raise HTTPException(status_code=404, detail='scenario snapshot not found')
 
 
@@ -406,7 +395,7 @@ async def list_generation_templates(
     offset: int = Query(default=0, ge=0),
 ) -> GenerationTemplateList:
     _require_scenario_catalog_access(principal, graph_scope)
-    allowed_statuses = _generation_template_visible_statuses(principal)
+    allowed_statuses = generation_template_visible_statuses(principal)
     items, total = repository.list_generation_templates_page(
         template_status,
         kind=template_kind,
@@ -434,7 +423,7 @@ async def get_generation_template(
     template = repository.get_generation_template(template_id, version)
     if template is None:
         raise HTTPException(status_code=404, detail='generation template not found')
-    allowed_statuses = _generation_template_visible_statuses(principal)
+    allowed_statuses = generation_template_visible_statuses(principal)
     if allowed_statuses is not None and template.status not in allowed_statuses:
         raise HTTPException(status_code=404, detail='generation template not found')
     _require_scenario_catalog_access(principal, graph_scope)
@@ -458,7 +447,7 @@ async def diff_generation_template_versions(
     after = repository.get_generation_template(template_id, to_version)
     if before is None or after is None:
         raise HTTPException(status_code=404, detail='generation template version not found')
-    allowed_statuses = _generation_template_visible_statuses(principal)
+    allowed_statuses = generation_template_visible_statuses(principal)
     if allowed_statuses is not None:
         can_compare_for_review = (
             BusinessRole.REVIEWER in principal.roles
@@ -761,7 +750,10 @@ async def create_dataset_task(
 async def list_dataset_tasks(
     repository: BusinessRepositoryDep,
     principal: BusinessPrincipalDep,
+    response: Response,
     graph_scope: str | None = Query(default=None, min_length=1, max_length=200),
+    limit: int | None = Query(default=None, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
 ) -> list[DatasetTask]:
     if principal.can_access_all_scopes:
         scopes = [graph_scope] if graph_scope else None
@@ -771,7 +763,15 @@ async def list_dataset_tasks(
             scopes = [graph_scope]
         else:
             scopes = principal.graph_scopes or set()
-    return repository.list_tasks(scopes)
+    tasks, total = repository.list_tasks_page(scopes, limit=limit, offset=offset)
+    response.headers['X-Total-Count'] = str(total)
+    response.headers['X-Offset'] = str(offset)
+    if limit is not None:
+        response.headers['X-Limit'] = str(limit)
+    next_offset = offset + len(tasks)
+    if next_offset < total:
+        response.headers['X-Next-Offset'] = str(next_offset)
+    return tasks
 
 
 @router.get('/tasks/{task_id}', response_model=DatasetTask)

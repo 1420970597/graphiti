@@ -119,6 +119,14 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from graph_service.business.audit_integrity import (
+    AuditChainVerificationError,
+    audit_record_errors,
+    export_audit_database,
+    verify_audit_database,
+    verify_audit_export_file,
+    write_audit_checkpoint,
+)
 from graph_service.business.exports import DatasetExportManifest, _export_request_sha256
 from graph_service.business.models import utc_now
 from graph_service.business.repository import BusinessRepository
@@ -632,6 +640,12 @@ class BusinessRetention:
                             'previous_hash': row['previous_hash'],
                             'event_hash': row['event_hash'],
                         }
+                        record_issues = audit_record_errors(record)
+                        if record_issues:
+                            raise ValueError(
+                                f'audit event {event_id} failed integrity validation: '
+                                f'{record_issues[0]["code"]}'
+                            )
                         line = _json_bytes({'record': record})
                         decision = budget.classify(line)
                         if decision == 'fit':
@@ -671,6 +685,17 @@ class BusinessRetention:
                     _remove_publication(publication)
                 raise
         return result
+
+    def verify_audit_chain(self, *, checkpoint: object | None = None) -> dict[str, Any]:
+        return self.repository.verify_audit_chain(checkpoint=checkpoint)
+
+    def create_audit_checkpoint(self, output_path: str | Path | None = None) -> dict[str, Any]:
+        return self.repository.create_audit_checkpoint(output_path)
+
+    def export_audit_chain(
+        self, output_path: str | Path, *, checkpoint: object | None = None
+    ) -> dict[str, Any]:
+        return self.repository.export_audit_chain(output_path, checkpoint=checkpoint)
 
     def read_archive(self, archive_id: str) -> list[dict[str, Any]]:
         """Return the verified records of one archive without changing the database."""
@@ -1553,6 +1578,8 @@ class BusinessRetention:
         total_bytes = 0
         rows = 0
         header_seen = False
+        last_audit_event_id: int | None = None
+        last_audit_event_hash: str | None = None
         with open(data_path, 'rb') as handle:
             while True:
                 line = handle.readline(MAX_ARCHIVE_RECORD_BYTES + 2)
@@ -1586,6 +1613,28 @@ class BusinessRetention:
                 record = entry.get('record') if isinstance(entry, dict) else None
                 if not isinstance(record, dict):
                     raise ValueError(f'malformed retention archive record: {data_path}')
+                if manifest.get('kind') == 'audit_events':
+                    record_issues = audit_record_errors(record)
+                    if record_issues:
+                        raise ValueError(
+                            f'retention archive audit record failed integrity validation: '
+                            f'{data_path}'
+                        )
+                    event_id = int(record['event_id'])
+                    if last_audit_event_id is not None:
+                        if event_id <= last_audit_event_id:
+                            raise ValueError(
+                                f'retention archive audit record ordering is invalid: {data_path}'
+                            )
+                        if (
+                            event_id == last_audit_event_id + 1
+                            and record['previous_hash'] != last_audit_event_hash
+                        ):
+                            raise ValueError(
+                                f'retention archive audit chain link is invalid: {data_path}'
+                            )
+                    last_audit_event_id = event_id
+                    last_audit_event_hash = str(record['event_hash'])
                 rows += 1
                 if rows > expected_rows:
                     raise ValueError(f'retention archive row count mismatch: {data_path}')
@@ -1906,7 +1955,8 @@ def _build_parser() -> argparse.ArgumentParser:
         description=(
             'Bounded retention, verified archival and restore for business sessions, '
             'job events, terminal jobs and export manifests. Audit events are never '
-            'deleted; archive-audit only copies verified records.'
+            'deleted; archive-audit only copies verified records, and verify-audit / '
+            'export-audit / checkpoint-audit check tamper evidence and anchors.'
         ),
     )
     location = argparse.ArgumentParser(add_help=False)
@@ -1949,6 +1999,38 @@ def _build_parser() -> argparse.ArgumentParser:
         'restore', parents=[location], help='restore one verified archive'
     )
     restore.add_argument('--archive-id', required=True)
+    verify_audit = subcommands.add_parser(
+        'verify-audit',
+        parents=[location],
+        help='verify the audit hash chain, append-only triggers and optional checkpoint',
+    )
+    verify_audit.add_argument('--checkpoint', help='audit checkpoint file to verify against')
+    verify_audit.add_argument('--json', action='store_true', help='print machine-readable output')
+    export_audit = subcommands.add_parser(
+        'export-audit',
+        parents=[location],
+        help='export a verified, self-contained audit chain file',
+    )
+    export_audit.add_argument('--output', required=True, help='output audit export file')
+    export_audit.add_argument('--checkpoint', help='audit checkpoint file to verify against')
+    export_audit.add_argument('--json', action='store_true', help='print machine-readable output')
+    checkpoint_audit = subcommands.add_parser(
+        'checkpoint-audit',
+        parents=[location],
+        help='write a verified audit chain checkpoint file',
+    )
+    checkpoint_audit.add_argument('--output', required=True, help='output checkpoint file')
+    checkpoint_audit.add_argument('--json', action='store_true', help='print machine-readable output')
+    verify_audit_export = subcommands.add_parser(
+        'verify-audit-export',
+        parents=[location],
+        help='verify an exported audit file without opening a database',
+    )
+    verify_audit_export.add_argument('--input', required=True, help='audit export file to verify')
+    verify_audit_export.add_argument('--checkpoint', help='audit checkpoint file to verify against')
+    verify_audit_export.add_argument(
+        '--json', action='store_true', help='print machine-readable output'
+    )
     return parser
 
 
@@ -1976,10 +2058,53 @@ def _cursors_from_args(parser: argparse.ArgumentParser, raw: str | None) -> dict
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
-    from graph_service.config import get_settings
+    if args.command == 'verify-audit-export':
+        try:
+            report = verify_audit_export_file(
+                str(args.input), checkpoint=getattr(args, 'checkpoint', None)
+            )
+        except FileNotFoundError as error:
+            parser.error(str(error))
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0 if report['valid'] else 1
+    settings = None
+    database_path = getattr(args, 'database', None)
+    audit_command = args.command in {'verify-audit', 'export-audit', 'checkpoint-audit'}
+    if not audit_command or not database_path:
+        from graph_service.config import get_settings
 
-    settings = get_settings()
-    database_path = args.database or getattr(settings, 'business_database_path', 'business.db')
+        settings = get_settings()
+        database_path = database_path or getattr(settings, 'business_database_path', 'business.db')
+    if args.command == 'verify-audit':
+        try:
+            report = verify_audit_database(
+                str(database_path), checkpoint=getattr(args, 'checkpoint', None)
+            )
+        except FileNotFoundError as error:
+            parser.error(str(error))
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0 if report['valid'] else 1
+    if args.command in {'export-audit', 'checkpoint-audit'}:
+        try:
+            if args.command == 'export-audit':
+                report = export_audit_database(
+                    str(database_path),
+                    str(args.output),
+                    checkpoint=getattr(args, 'checkpoint', None),
+                )
+                print(json.dumps(report, indent=2, sort_keys=True))
+                return 0 if report['valid'] else 1
+            checkpoint = write_audit_checkpoint(str(database_path), str(args.output))
+            print(json.dumps(checkpoint, indent=2, sort_keys=True))
+            return 0
+        except FileNotFoundError as error:
+            parser.error(str(error))
+        except AuditChainVerificationError as error:
+            print(json.dumps(error.report, indent=2, sort_keys=True))
+            return 1
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+    assert settings is not None
     archive_dir = args.archive_dir or getattr(settings, 'business_retention_archive_path', None)
     if not archive_dir:
         archive_dir = str(Path(database_path).parent / DEFAULT_ARCHIVE_DIRNAME)

@@ -1,13 +1,266 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+import json
+from collections.abc import Iterable, Mapping, Sequence
 from hashlib import sha256
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
-from business_core.documents import LEGACY_CHUNKING_STRATEGY_VERSION, EvidenceRef
+from business_core.documents import (
+    LEGACY_CHUNKING_STRATEGY_VERSION,
+    EvidenceRef,
+    RelationProvenance,
+    SourceLocator,
+    SourceProvenance,
+)
 
 EVIDENCE_DECLARATION_FIELDS = ('author', 'source_url', 'authorization_note', 'usage_note')
+
+
+def normalize_episode_ids(episodes: Any) -> tuple[str, ...]:
+    """Return deterministic, de-duplicated episode identifiers from persisted edges.
+
+    Older graph records have stored episode references as a single string, a
+    comma-separated string, or a list that may contain duplicates. Blank and
+    non-string values are ignored rather than treated as sources. Ordered inputs
+    keep first-seen order; unordered sets are sorted first so repeated reads are
+    independent of hash iteration order.
+    """
+    if episodes is None:
+        return ()
+    if isinstance(episodes, str):
+        raw_items: list[Any] = [episodes]
+    elif isinstance(episodes, set | frozenset):
+        raw_items = sorted(episodes, key=lambda item: (type(item).__name__, str(item)))
+    elif isinstance(episodes, Iterable) and not isinstance(episodes, bytes | bytearray | Mapping):
+        raw_items = list(episodes)
+    else:
+        return ()
+
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        if not isinstance(item, str):
+            continue
+        for part in item.split(','):
+            value = part.strip()
+            if not value or value in seen:
+                continue
+            seen.add(value)
+            normalized.append(value)
+    return tuple(normalized)
+
+
+def _nonblank_string(value: Any) -> str | None:
+    if isinstance(value, str):
+        trimmed = value.strip()
+        if trimmed:
+            return trimmed
+    return None
+
+
+def _source_locators(value: Any) -> tuple[SourceLocator, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, Sequence) or isinstance(value, str | bytes | bytearray):
+        return ()
+    locators: list[SourceLocator] = []
+    for item in value:
+        if isinstance(item, SourceLocator):
+            locators.append(item)
+            continue
+        try:
+            locators.append(SourceLocator.model_validate(item))
+        except Exception:
+            return ()
+    return tuple(locators)
+
+
+def source_provenance_from_reference(
+    reference: Any,
+    *,
+    episode_id: str | None = None,
+    ingest_job_id: str | None = None,
+) -> SourceProvenance | None:
+    """Lift a verified EvidenceRef/GraphEvidence-like record into a source record.
+
+    Legacy records without an explicit episode field use an ``episode``
+    reference's ``source_id`` as its episode id. Unknown or malformed location
+    fields are rejected instead of being invented.
+    """
+    if isinstance(reference, SourceProvenance):
+        return reference
+    kind = getattr(reference, 'kind', None)
+    resolved_episode_id = _nonblank_string(episode_id)
+    if resolved_episode_id is None:
+        resolved_episode_id = _nonblank_string(getattr(reference, 'episode_id', None))
+    if resolved_episode_id is None and kind == 'episode':
+        resolved_episode_id = _nonblank_string(getattr(reference, 'source_id', None))
+    document_id = _nonblank_string(getattr(reference, 'document_id', None))
+    chunk_id = _nonblank_string(getattr(reference, 'chunk_id', None))
+    if resolved_episode_id is None and document_id is None and chunk_id is None:
+        return None
+    resolved_ingest_job_id = _nonblank_string(ingest_job_id)
+    if resolved_ingest_job_id is None:
+        resolved_ingest_job_id = _nonblank_string(getattr(reference, 'ingest_job_id', None))
+    try:
+        return SourceProvenance(
+            episode_id=resolved_episode_id,
+            document_id=document_id,
+            source_title=getattr(reference, 'source_title', None),
+            file_sha256=getattr(reference, 'file_sha256', None),
+            page_start=getattr(reference, 'page_start', None),
+            page_end=getattr(reference, 'page_end', None),
+            source_locators=_source_locators(getattr(reference, 'source_locators', ())),
+            parser_version=getattr(reference, 'parser_version', None),
+            chunking_strategy_version=(
+                getattr(reference, 'chunking_strategy_version', None)
+                or LEGACY_CHUNKING_STRATEGY_VERSION
+            ),
+            enrichment_model_ids=tuple(
+                item
+                for item in (getattr(reference, 'enrichment_model_ids', ()) or ())
+                if isinstance(item, str)
+            ),
+            ingest_job_id=resolved_ingest_job_id,
+            author=getattr(reference, 'author', '') or '',
+            source_url=getattr(reference, 'source_url', '') or '',
+            authorization_note=getattr(reference, 'authorization_note', '') or '',
+            usage_note=getattr(reference, 'usage_note', '') or '',
+            excerpt=(getattr(reference, 'excerpt', '') or '')[:10_000],
+            chunk_id=chunk_id,
+            chunk_sha256=getattr(reference, 'chunk_sha256', None),
+        )
+    except Exception:
+        return None
+
+
+def _source_identity(source: SourceProvenance) -> tuple[Any, ...]:
+    if source.episode_id is not None:
+        return ('episode', source.episode_id)
+    locators = tuple(
+        json.dumps(locator.model_dump(mode='json'), sort_keys=True, separators=(',', ':'))
+        for locator in source.source_locators
+    )
+    return (
+        'document-chunk',
+        source.document_id,
+        source.chunk_id,
+        source.page_start,
+        source.page_end,
+        source.chunk_sha256,
+        locators,
+    )
+
+
+def _source_canonical_key(source: SourceProvenance) -> tuple[Any, ...]:
+    locators = tuple(
+        json.dumps(locator.model_dump(mode='json'), sort_keys=True, separators=(',', ':'))
+        for locator in source.source_locators
+    )
+    return (
+        source.document_id or '',
+        source.chunk_id or '',
+        source.page_start or 0,
+        source.page_end or 0,
+        source.episode_id or '',
+        source.chunk_sha256 or '',
+        locators,
+    )
+
+
+def relation_provenance_from_references(
+    references: Sequence[Any],
+    *,
+    sort: bool = True,
+) -> RelationProvenance:
+    """Build canonical multi-source provenance for one fact deterministically.
+
+    Duplicate sources are collapsed by episode id (or document/chunk/location for
+    legacy records without an episode id). The default canonical order sorts by
+    document, chunk, page, and episode identity so equivalent relations produce
+    the same provenance regardless of incoming episode order.
+    """
+    collected: list[SourceProvenance] = []
+    seen: set[tuple[Any, ...]] = set()
+    for reference in references:
+        source = source_provenance_from_reference(reference)
+        if source is None:
+            continue
+        identity = _source_identity(source)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        collected.append(source)
+    if sort:
+        collected.sort(key=_source_canonical_key)
+    return RelationProvenance(
+        sources=tuple(collected),
+        source_count=len(collected),
+    )
+
+
+def episode_source_provenance(
+    episode: Any,
+    *,
+    document_store: Any,
+    graph_scope: str,
+    allowed_corpus_ids: set[str] | None = None,
+) -> SourceProvenance | None:
+    """Resolve one episode's verified single-source provenance for compatibility."""
+    reference = verified_episode_reference(
+        episode,
+        document_store=document_store,
+        graph_scope=graph_scope,
+        allowed_corpus_ids=allowed_corpus_ids,
+    )
+    if reference is None:
+        return None
+    metadata = getattr(episode, 'episode_metadata', None)
+    ingest_job_id = metadata.get('ingest_job_id') if isinstance(metadata, Mapping) else None
+    return source_provenance_from_reference(
+        reference,
+        episode_id=getattr(episode, 'uuid', None),
+        ingest_job_id=ingest_job_id if isinstance(ingest_job_id, str) else None,
+    )
+
+
+def verified_relation_source_references(
+    episodes: Sequence[Any],
+    *,
+    document_store: Any,
+    graph_scope: str,
+    allowed_corpus_ids: set[str] | None = None,
+) -> tuple[EvidenceRef, ...] | None:
+    """Verify every source of a relation within one scope/visibility boundary.
+
+    Returns ordered, de-duplicated references only when every source episode is
+    in scope, complete, and authorized; otherwise ``None`` hides the relation as
+    a whole rather than partially disclosing it.
+    """
+    references: list[EvidenceRef] = []
+    seen_episode_ids: set[str] = set()
+    for episode in episodes:
+        episode_id = getattr(episode, 'uuid', None)
+        if not isinstance(episode_id, str) or not episode_id.strip():
+            return None
+        if episode_id in seen_episode_ids:
+            continue
+        seen_episode_ids.add(episode_id)
+        if getattr(episode, 'group_id', None) != graph_scope:
+            return None
+        reference = verified_episode_reference(
+            episode,
+            document_store=document_store,
+            graph_scope=graph_scope,
+            allowed_corpus_ids=allowed_corpus_ids,
+        )
+        if reference is None:
+            return None
+        references.append(reference)
+    if not references:
+        return None
+    return tuple(references)
 
 
 def _document_declarations(document: Any) -> dict[str, str]:

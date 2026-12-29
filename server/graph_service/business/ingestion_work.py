@@ -8,7 +8,6 @@ imports the HTTP adapter.
 
 from __future__ import annotations
 
-import logging
 import re
 from collections.abc import Callable
 from hashlib import sha256
@@ -62,10 +61,11 @@ from graph_service.business.ingestion_diagnostics import (
     retry_after_headers,
 )
 from graph_service.business.jobs import JobCancelledError, LeaseLostError
+from graph_service.business.secret_provider import redacting_logger, safe_error_type_name
 from graph_service.config import get_settings
 from graph_service.zep_graphiti import ZepGraphiti
 
-logger = logging.getLogger(__name__)
+logger = redacting_logger(__name__)
 
 
 class DocumentSummary(BaseModel):
@@ -445,14 +445,18 @@ async def ingest_document_work(
                         'chunk_status': 'failed',
                         'page_start': failed_chunk.page_start,
                         'page_end': failed_chunk.page_end,
-                        'failure_type': type(error).__name__,
+                        'failure_type': safe_error_type_name(error),
                         **(diagnostic.event_detail() or {}),
                     },
                 )
             except (JobCancelledError, LeaseLostError):
                 raise
-            except Exception:
-                logger.exception('could not persist failed chunk progress for %s', document_id)
+            except Exception as progress_error:
+                logger.warning(
+                    'could not persist failed chunk progress for %s (error_type=%s)',
+                    document_id,
+                    safe_error_type_name(progress_error),
+                )
         if isinstance(error, ValidationError):
             try:
                 issue_summaries = []
@@ -475,7 +479,7 @@ async def ingest_document_work(
             'at chunk %s (pages %s-%s, HTTP %s, validation codes %s, error code %s)',
             document_id,
             document.group_id,
-            type(error).__name__,
+            safe_error_type_name(error),
             failed_chunk.chunk_id if failed_chunk else 'unknown',
             failed_chunk.page_start if failed_chunk else 'unknown',
             failed_chunk.page_end if failed_chunk else 'unknown',

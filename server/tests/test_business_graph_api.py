@@ -501,6 +501,7 @@ async def test_graph_relation_review_is_persisted_and_bound_to_source_snapshot(
             'status': 'partially_supported',
             'note': 'The citation omits the stated intent.',
             'expected_evidence_sha256': expected_fingerprint,
+            'expected_correction_revision': 0,
         },
     )
 
@@ -540,6 +541,7 @@ async def test_graph_relation_review_is_persisted_and_bound_to_source_snapshot(
             'status': 'supported',
             'note': 'The old review cannot authorize a changed endpoint.',
             'expected_evidence_sha256': expected_fingerprint,
+            'expected_correction_revision': 0,
         },
     )
     assert stale_endpoint_review.status_code == 409
@@ -556,6 +558,7 @@ async def test_graph_relation_review_is_persisted_and_bound_to_source_snapshot(
             'status': 'supported',
             'note': 'This stale source cannot support a new review.',
             'expected_evidence_sha256': expected_fingerprint,
+            'expected_correction_revision': 0,
         },
     )
     assert stale.status_code == 409
@@ -575,6 +578,7 @@ async def test_graph_relation_review_is_persisted_and_bound_to_source_snapshot(
             'status': 'supported',
             'note': 'The updated source excerpt supports the relation.',
             'expected_evidence_sha256': moved_fingerprint,
+            'expected_correction_revision': 0,
         },
     )
     assert second_review.status_code == 200
@@ -612,7 +616,11 @@ async def test_graph_relation_review_requires_note_when_evidence_is_not_full(cli
     response = await client.put(
         '/api/v1/graph/relations/edge-1/review',
         params={'graph_scope': 'public-books-graph'},
-        json={'status': 'unsupported', 'expected_evidence_sha256': '0' * 64},
+        json={
+            'status': 'unsupported',
+            'expected_evidence_sha256': '0' * 64,
+            'expected_correction_revision': 0,
+        },
     )
 
     assert response.status_code == 422
@@ -1579,3 +1587,187 @@ async def test_graph_extraction_profile_creation_requires_admin(client):
     )
 
     assert response.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_graph_search_normalizes_legacy_multi_source_episode_provenance(client):
+    documents = [
+        make_source_fixture('document-a', 'chunks:a:0', 'Alpha source', page=7),
+        make_source_fixture('document-b', 'chunks:b:0', 'Beta source', page=2),
+    ]
+    document_a, episode_a = documents[0]
+    document_b, episode_b = documents[1]
+    app.dependency_overrides[get_document_store] = lambda: MultiDocumentStore(
+        [document_a, document_b]
+    )
+    app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
+        subject='admin-reader',
+        roles={BusinessRole.DATA_ADMIN},
+        graph_scopes={GRAPH_SCOPE},
+    )
+
+    def legacy_edge(episodes):
+        return SimpleNamespace(
+            uuid='edge-multi',
+            group_id=GRAPH_SCOPE,
+            name='connected_to',
+            fact='Shared multi-source fact',
+            source_node_uuid='entity-1',
+            target_node_uuid='entity-2',
+            episodes=episodes,
+        )
+
+    graphiti = BatchFakeGraphiti(
+        nodes=[
+            graph_node('entity-1', 'Alpha'),
+            graph_node('entity-2', 'Beta'),
+        ],
+        edges=[legacy_edge(f'{episode_b.uuid}, {episode_a.uuid}, {episode_b.uuid}')],
+        episodes={episode_a.uuid: episode_a, episode_b.uuid: episode_b},
+    )
+    app.dependency_overrides[get_graphiti] = lambda: graphiti
+
+    response = await client.get(
+        '/api/v1/graph/search',
+        params={'graph_scope': GRAPH_SCOPE, 'query': 'shared fact'},
+    )
+
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    relation = payload['relations'][0]
+    assert [item['episode_id'] for item in relation['evidence']] == [
+        episode_b.uuid,
+        episode_a.uuid,
+    ]
+    assert payload['evidence_count'] == 2
+    provenance = relation['provenance']
+    assert provenance['version'] == 1
+    assert provenance['source_count'] == 2
+    assert [source['episode_id'] for source in provenance['sources']] == [
+        episode_a.uuid,
+        episode_b.uuid,
+    ]
+    assert [source['document_id'] for source in provenance['sources']] == [
+        'document-a',
+        'document-b',
+    ]
+    assert [source['chunk_id'] for source in provenance['sources']] == [
+        'chunks:a:0',
+        'chunks:b:0',
+    ]
+    assert [(source['page_start'], source['page_end']) for source in provenance['sources']] == [
+        (7, 7),
+        (2, 2),
+    ]
+    assert relation['evidence_sha256']
+
+    first_hash = relation['evidence_sha256']
+    first_provenance = provenance
+    canonical_graphiti = BatchFakeGraphiti(
+        nodes=[
+            graph_node('entity-1', 'Alpha'),
+            graph_node('entity-2', 'Beta'),
+        ],
+        edges=[legacy_edge([episode_a.uuid, episode_b.uuid])],
+        episodes={episode_a.uuid: episode_a, episode_b.uuid: episode_b},
+    )
+    app.dependency_overrides[get_graphiti] = lambda: canonical_graphiti
+    canonical_response = await client.get(
+        '/api/v1/graph/search',
+        params={'graph_scope': GRAPH_SCOPE, 'query': 'shared fact'},
+    )
+
+    assert canonical_response.status_code == 200, canonical_response.text
+    canonical_relation = canonical_response.json()['relations'][0]
+    assert canonical_relation['evidence_sha256'] == first_hash
+    assert canonical_relation['provenance'] == first_provenance
+
+
+@pytest.mark.asyncio
+async def test_graph_search_reads_single_legacy_episode_string(client):
+    document, episode = make_source_fixture('document-a', 'chunks:a:0', 'Alpha source', page=7)
+    app.dependency_overrides[get_document_store] = lambda: MultiDocumentStore([document])
+    app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
+        subject='admin-reader',
+        roles={BusinessRole.DATA_ADMIN},
+        graph_scopes={GRAPH_SCOPE},
+    )
+    graphiti = BatchFakeGraphiti(
+        nodes=[
+            graph_node('entity-1', 'Alpha'),
+            graph_node('entity-2', 'Beta'),
+        ],
+        edges=[
+            SimpleNamespace(
+                uuid='edge-single',
+                group_id=GRAPH_SCOPE,
+                name='connected_to',
+                fact='Single legacy source fact',
+                source_node_uuid='entity-1',
+                target_node_uuid='entity-2',
+                episodes=episode.uuid,
+            )
+        ],
+        episodes={episode.uuid: episode},
+    )
+    app.dependency_overrides[get_graphiti] = lambda: graphiti
+
+    response = await client.get(
+        '/api/v1/graph/search',
+        params={'graph_scope': GRAPH_SCOPE, 'query': 'legacy fact'},
+    )
+
+    assert response.status_code == 200, response.text
+    relation = response.json()['relations'][0]
+    assert [item['episode_id'] for item in relation['evidence']] == [episode.uuid]
+    assert relation['provenance']['source_count'] == 1
+    assert relation['provenance']['sources'][0]['episode_id'] == episode.uuid
+
+
+@pytest.mark.asyncio
+async def test_graph_search_hides_multi_source_relation_when_any_source_is_unauthorized(client):
+    documents = [
+        make_source_fixture(
+            'document-a', 'chunks:a:0', 'Alpha source', page=7, corpus_id='public-books'
+        ),
+        make_source_fixture(
+            'document-b', 'chunks:b:0', 'Beta source', page=2, corpus_id='restricted-books'
+        ),
+    ]
+    document_a, episode_a = documents[0]
+    document_b, episode_b = documents[1]
+    app.dependency_overrides[get_document_store] = lambda: MultiDocumentStore(
+        [document_a, document_b]
+    )
+    app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
+        subject='restricted-reader',
+        roles={BusinessRole.DATA_PREPARER},
+        corpus_ids={'public-books'},
+        graph_scopes={GRAPH_SCOPE},
+    )
+    graphiti = BatchFakeGraphiti(
+        nodes=[
+            graph_node('entity-1', 'Alpha'),
+            graph_node('entity-2', 'Beta'),
+        ],
+        edges=[graph_edge('edge-multi', [episode_a.uuid, episode_b.uuid])],
+        episodes={episode_a.uuid: episode_a, episode_b.uuid: episode_b},
+    )
+    app.dependency_overrides[get_graphiti] = lambda: graphiti
+
+    response = await client.get(
+        '/api/v1/graph/search',
+        params={'graph_scope': GRAPH_SCOPE, 'query': 'shared fact'},
+    )
+
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload['relations'] == []
+    assert payload['unverified_source_count'] == 1
+    for inaccessible in (
+        document_b.document_id,
+        document_b.title,
+        'chunks:b:0',
+        episode_b.uuid,
+    ):
+        assert inaccessible not in response.text

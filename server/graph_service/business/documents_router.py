@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 import os
 import re
 import sqlite3
@@ -81,6 +80,7 @@ from graph_service.business.api_dependencies import (
     validate_idempotency_key_header,
 )
 from graph_service.business.auth import (
+    BusinessPrincipal,
     BusinessPrincipalDep,
     get_business_principal,
     require_corpus_scope,
@@ -147,6 +147,10 @@ from graph_service.business.public_errors import (
     public_document_parse_error,
 )
 from graph_service.business.request_limits import request_limit_error
+from graph_service.business.secret_provider import (
+    environment_secret_provider,
+    redacting_logger,
+)
 from graph_service.business.upload_admission import (
     DOCUMENT_REGISTRATION_ROLES,
     MAX_CONCURRENT_DOCUMENT_REGISTRATIONS as MAX_CONCURRENT_DOCUMENT_REGISTRATIONS,
@@ -157,7 +161,7 @@ from graph_service.config import ZepEnvDep, get_settings
 router = APIRouter(
     prefix='/api/v1', tags=['documents'], dependencies=[Depends(get_business_principal)]
 )
-logger = logging.getLogger(__name__)
+logger = redacting_logger(__name__)
 MAX_DOCUMENT_BYTES = 512 * 1024 * 1024
 DOCUMENT_UPLOAD_LIMIT_DETAIL = 'document exceeds the 512 MiB upload limit'
 INGEST_ACTIVE_CONFLICT_DETAIL = (
@@ -443,6 +447,15 @@ def _publish_staged_upload(staged: _StagedDocumentUpload, storage_path: Path) ->
 class DocumentFormatsResponse(BaseModel):
     extensions: list[str]
     max_file_bytes: int
+
+
+class DocumentOverviewStats(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    total: int = Field(ge=0)
+    documents_ready_for_ingestion: int = Field(ge=0)
+    documents_failed_ingestion: int = Field(ge=0)
+    unresolved_page_count: int = Field(ge=0)
 
 
 class PageEnrichmentJobsRequest(BaseModel):
@@ -872,33 +885,79 @@ async def list_document_formats() -> DocumentFormatsResponse:
     )
 
 
+def _document_access_scope(
+    principal: BusinessPrincipal,
+    corpus_id: str | None,
+) -> tuple[set[str] | None, set[str] | None] | None:
+    if corpus_id is not None:
+        require_corpus_scope(principal, corpus_id)
+    if principal.can_access_all_scopes:
+        return None, None
+    corpus_ids = set(principal.corpus_ids or set())
+    group_ids = set(principal.graph_scopes or set())
+    if not corpus_ids or not group_ids:
+        return None
+    return corpus_ids, group_ids
+
+
+@router.get('/documents/stats', response_model=DocumentOverviewStats)
+async def get_document_stats(
+    repository: DocumentStoreDep,
+    principal: BusinessPrincipalDep,
+) -> DocumentOverviewStats:
+    scope = _document_access_scope(principal, None)
+    if scope is None:
+        return DocumentOverviewStats(
+            total=0,
+            documents_ready_for_ingestion=0,
+            documents_failed_ingestion=0,
+            unresolved_page_count=0,
+        )
+    corpus_ids, group_ids = scope
+    stats = repository.overview_stats(corpus_ids=corpus_ids, group_ids=group_ids)
+    return DocumentOverviewStats.model_validate(stats)
+
+
 @router.get('/documents', response_model=list[DocumentSummary])
 async def list_documents(
     repository: DocumentStoreDep,
     principal: BusinessPrincipalDep,
+    response: Response,
     corpus_id: str | None = Query(default=None, max_length=200),
     search: str | None = Query(default=None, max_length=200),
     limit: int | None = Query(default=None, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
 ) -> list[DocumentSummary]:
-    if corpus_id is not None:
-        require_corpus_scope(principal, corpus_id)
-    if principal.can_access_all_scopes:
-        corpus_ids = None
-        group_ids = None
-    else:
-        corpus_ids = set(principal.corpus_ids or set())
-        group_ids = set(principal.graph_scopes or set())
-        if not corpus_ids or not group_ids:
-            return []
+    scope = _document_access_scope(principal, corpus_id)
+    if scope is None:
+        response.headers['X-Total-Count'] = '0'
+        response.headers['X-Offset'] = str(offset)
+        if limit is not None:
+            response.headers['X-Limit'] = str(limit)
+        return []
+    corpus_ids, group_ids = scope
+    search_term = search.strip() if search else None
     summaries = repository.list_summaries(
         corpus_id,
         corpus_ids=corpus_ids,
         group_ids=group_ids,
-        search=search.strip() if search else None,
+        search=search_term,
         limit=limit,
         offset=offset,
     )
+    total = repository.count_summaries(
+        corpus_id,
+        corpus_ids=corpus_ids,
+        group_ids=group_ids,
+        search=search_term,
+    )
+    response.headers['X-Total-Count'] = str(total)
+    response.headers['X-Offset'] = str(offset)
+    if limit is not None:
+        response.headers['X-Limit'] = str(limit)
+    next_offset = offset + len(summaries)
+    if next_offset < total:
+        response.headers['X-Next-Offset'] = str(next_offset)
     return [DocumentSummary.model_validate(summary) for summary in summaries]
 
 
@@ -1215,7 +1274,7 @@ async def enrich_document_page(
                 result = await _await_owned_work(
                     run_in_threadpool(
                         OpenAICompatiblePageEnricher(
-                            api_key=settings.openai_api_key,
+                            api_key=environment_secret_provider(settings).openai_api_key() or '',
                             base_url=settings.openai_base_url,
                             model_id=settings.model_name,
                         ).enrich,

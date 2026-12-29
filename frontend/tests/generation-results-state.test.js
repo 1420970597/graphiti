@@ -632,6 +632,8 @@ test('iteration result descriptions distinguish measured coverage from acceptanc
   assert.equal(describeGenerationStopReason('coverage_threshold_met'), '覆盖阈值已达到')
   assert.equal(describeGenerationStopReason('retry_budget_exhausted'), '有界重试轮次已用尽')
   assert.equal(describeGenerationStopReason('candidate_attempt_budget_exhausted'), '候选尝试预算已用尽')
+  assert.equal(describeGenerationStopReason('goal_question_budget_exhausted'), '覆盖目标问题配额已用尽')
+  assert.equal(describeGenerationStopReason('manual_stop'), '已人工停止')
 })
 
 test('generation payload keeps single-turn default and adds explicit multi-turn configuration', () => {

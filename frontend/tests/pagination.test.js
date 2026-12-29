@@ -3,7 +3,10 @@ import test from 'node:test'
 
 import {
   clampPageOffset,
+  listMetadataFromHeaders,
   mergeTaskSampleCounts,
+  readListMetadata,
+  withListMetadata,
   nextPageOffset,
   pageRangeLabel,
   pageRequestKey,
@@ -71,4 +74,32 @@ test('task rows receive one grouped count and default missing tasks to zero', ()
     [0, 0, 0],
   )
   assert.deepEqual(mergeTaskSampleCounts(null, null), [])
+})
+
+test('generic list metadata reads X-Total-Count headers without changing array bodies', () => {
+  const headerValues = {
+    'x-total-count': '60',
+    'x-limit': '25',
+    'x-offset': '25',
+    'x-next-offset': '50',
+  }
+  const headers = { get: (name) => headerValues[String(name).toLowerCase()] ?? null }
+  assert.deepEqual(listMetadataFromHeaders(headers, { limit: 25, offset: 25 }), {
+    total: 60,
+    limit: 25,
+    offset: 25,
+    nextOffset: 50,
+    hasMore: true,
+  })
+  const records = [{ id: 'a' }]
+  withListMetadata(records, { total: 60, hasMore: true })
+  assert.deepEqual(records, [{ id: 'a' }])
+  assert.deepEqual(readListMetadata(records), { total: 60, hasMore: true })
+  assert.deepEqual(listMetadataFromHeaders({ get: () => null }, { limit: 25, offset: 50 }), {
+    total: null,
+    limit: 25,
+    offset: 50,
+    nextOffset: null,
+    hasMore: false,
+  })
 })
