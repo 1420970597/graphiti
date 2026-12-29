@@ -1,6 +1,7 @@
 import { isVerifiedSessionIdentity } from './api-data.js'
 import { parseContentDispositionFileName } from './content-disposition.js'
 import { assertRequestPathLength } from './input-limits.js'
+import { JOB_EVENTS_PAGE_SIZE, jobEventsMetadataFromHeaders, jobListMetadataFromHeaders, withJobEventsMetadata, withJobListMetadata } from './job-pagination.js'
 import { createSessionExpiryGuard, isSessionExpiryExemptPath } from './session-expiry.js'
 
 const API_ROOT = '/api/v1'
@@ -8,6 +9,8 @@ const SESSION_TOKEN_KEY = 'graphitiBusinessToken'
 
 const sessionExpiryGuard = createSessionExpiryGuard()
 let sessionExpiryHandler = null
+let sessionActive = false
+let currentCsrfToken = ''
 
 // The workspace registers one handler that resets private state and shows the
 // login recovery. It returns an unsubscribe for when the workspace unmounts.
@@ -19,20 +22,44 @@ export function registerSessionExpiryHandler(handler) {
 }
 
 function readSessionToken() {
-  return sessionStorage.getItem(SESSION_TOKEN_KEY)
+  return sessionActive ? 'session' : ''
 }
 
 function captureSessionRequest() {
   return sessionExpiryGuard.capture(readSessionToken())
 }
 
-// A 401 ends the session only when it belongs to the current one. The token is
-// cleared before the handler runs so recovery never depends on it, and the
-// generation check makes concurrent or late 401s transition at most once.
+function readCookie(name) {
+  try {
+    const cookieString = globalThis.document?.cookie ?? ''
+    const parts = String(cookieString).split(';')
+    for (const part of parts) {
+      const trimmed = part.trim()
+      if (!trimmed) continue
+      const separator = trimmed.indexOf('=')
+      if (separator < 0) continue
+      if (trimmed.slice(0, separator) !== name) continue
+      return decodeURIComponent(trimmed.slice(separator + 1))
+    }
+  } catch {
+    // Cookie access can be unavailable in restricted contexts.
+  }
+  return ''
+}
+
+function csrfToken() {
+  return currentCsrfToken || readCookie('graphiti_business_csrf')
+}
+
+// A 401 ends the session only when it belongs to the current one. The session
+// marker is cleared before the handler runs so recovery never depends on it,
+// and the generation check makes concurrent or late 401s transition at most
+// once.
 function expireSessionOnUnauthorized(session, path) {
   if (isSessionExpiryExemptPath(path)) return
   if (!sessionExpiryGuard.claim(session, readSessionToken())) return
-  sessionStorage.removeItem(SESSION_TOKEN_KEY)
+  sessionActive = false
+  currentCsrfToken = ''
   sessionExpiryHandler?.()
 }
 
@@ -236,19 +263,25 @@ async function fetchBounded(url, options = {}, { timeoutMs = REQUEST_TIMEOUT_MS,
 }
 
 async function request(path, options = {}) {
-  const { timeoutMs = REQUEST_TIMEOUT_MS, ...fetchOptions } = options
+  const { timeoutMs = REQUEST_TIMEOUT_MS, includeResponseMetadata = false, ...fetchOptions } = options
   // Reject an over-long target before it can become an nginx 414. Search
   // terms are percent-encoded, so multibyte text grows up to nine bytes per
   // character even when the field itself is within its character cap.
   assertRequestPathLength(`${API_ROOT}${path}`)
   const session = captureSessionRequest()
+  const method = String(fetchOptions.method ?? 'GET').toUpperCase()
+  const headers = {
+    ...(fetchOptions.body ? { 'Content-Type': 'application/json' } : {}),
+    ...fetchOptions.headers,
+  }
+  if (WRITE_METHODS.has(method)) {
+    const token = csrfToken()
+    if (token) headers['X-CSRF-Token'] = token
+  }
   return fetchBounded(`${API_ROOT}${path}`, {
     ...fetchOptions,
-    headers: {
-      ...(fetchOptions.body ? { 'Content-Type': 'application/json' } : {}),
-      ...(session.token ? { Authorization: `Bearer ${session.token}` } : {}),
-      ...fetchOptions.headers,
-    },
+    credentials: 'same-origin',
+    headers,
   }, {
     timeoutMs,
     readResponse: async (response) => {
@@ -259,7 +292,8 @@ async function request(path, options = {}) {
         requestError.status = response.status
         throw requestError
       }
-      return response.status === 204 ? null : response.json()
+      const payload = response.status === 204 ? null : await response.json()
+      return includeResponseMetadata ? { data: payload, headers: response.headers } : payload
     },
   })
 }
@@ -268,9 +302,16 @@ async function requestBlob(path, options = {}) {
   const { timeoutMs = REQUEST_TIMEOUT_MS, ...fetchOptions } = options
   assertRequestPathLength(`${API_ROOT}${path}`)
   const session = captureSessionRequest()
+  const method = String(fetchOptions.method ?? 'GET').toUpperCase()
+  const headers = { ...fetchOptions.headers }
+  if (WRITE_METHODS.has(method)) {
+    const token = csrfToken()
+    if (token) headers['X-CSRF-Token'] = token
+  }
   return fetchBounded(`${API_ROOT}${path}`, {
     ...fetchOptions,
-    headers: session.token ? { Authorization: `Bearer ${session.token}` } : {},
+    credentials: 'same-origin',
+    headers,
   }, {
     timeoutMs,
     readResponse: async (response) => {
@@ -337,7 +378,9 @@ function uploadDocumentWithProgress(form, { onProgress, signal } = {}) {
     }
 
     xhr.open('POST', `${API_ROOT}/documents`)
-    if (session.token) xhr.setRequestHeader('Authorization', `Bearer ${session.token}`)
+    xhr.withCredentials = true
+    const uploadCsrfToken = csrfToken()
+    if (uploadCsrfToken) xhr.setRequestHeader('X-CSRF-Token', uploadCsrfToken)
     xhr.upload.onprogress = (event) => {
       sentBytes = event.loaded
       totalBytes = event.lengthComputable ? event.total : null
@@ -479,22 +522,34 @@ export const generationApi = {
 }
 
 export const jobsApi = {
-  list({ status = [], jobType = '', limit = 100 } = {}) {
+  async list({ status = [], jobType = '', limit = 100, offset = 0 } = {}) {
     const parameters = new URLSearchParams()
     for (const value of (Array.isArray(status) ? status : [status])) {
       if (value) parameters.append('status', value)
     }
     if (jobType) parameters.set('job_type', jobType)
     if (limit) parameters.set('limit', String(limit))
+    if (offset) parameters.set('offset', String(offset))
     const query = parameters.size ? `?${parameters}` : ''
-    return request(`/jobs${query}`)
+    const { data, headers } = await request(`/jobs${query}`, { includeResponseMetadata: true })
+    if (!Array.isArray(data)) return data
+    return withJobListMetadata(data, jobListMetadataFromHeaders(headers, { limit, offset }))
   },
   get(jobId) {
     return request(`/jobs/${encodeURIComponent(jobId)}`)
   },
-  events(jobId, limit = 10) {
+  async events(jobId, limit = JOB_EVENTS_PAGE_SIZE, { beforeEventId = null } = {}) {
     const parameters = new URLSearchParams({ limit: String(limit) })
-    return request(`/jobs/${encodeURIComponent(jobId)}/events?${parameters}`)
+    if (beforeEventId) parameters.set('before_event_id', String(beforeEventId))
+    const { data, headers } = await request(
+      `/jobs/${encodeURIComponent(jobId)}/events?${parameters}`,
+      { includeResponseMetadata: true },
+    )
+    if (!Array.isArray(data)) return data
+    return withJobEventsMetadata(
+      data,
+      jobEventsMetadataFromHeaders(headers, { limit }),
+    )
   },
   cancel(jobId) {
     return request(`/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' })
@@ -610,10 +665,11 @@ export const datasetsApi = {
 export const authApi = {
   async login(username, password, { shouldApply = () => true } = {}) {
     if (!shouldApply()) return null
-    sessionStorage.removeItem(SESSION_TOKEN_KEY)
     // Any request still in flight for the previous session must not end the
-    // session this login is about to establish, even if the token value repeats.
+    // session this login is about to establish.
     sessionExpiryGuard.invalidate()
+    sessionActive = false
+    currentCsrfToken = ''
     try {
       const result = await request('/auth/login', {
         method: 'POST',
@@ -623,14 +679,15 @@ export const authApi = {
       if (typeof result?.access_token !== 'string' || !result.access_token) {
         throw new Error('登录响应缺少访问凭据')
       }
-      const identity = await request('/me', {
-        headers: { Authorization: `Bearer ${result.access_token}` },
-      })
+      if (typeof result?.csrf_token === 'string' && result.csrf_token) {
+        currentCsrfToken = result.csrf_token
+      }
+      const identity = await request('/me')
       if (!shouldApply()) return null
       if (!isVerifiedSessionIdentity(identity)) {
         throw new Error('登录响应缺少有效账户信息')
       }
-      sessionStorage.setItem(SESSION_TOKEN_KEY, result.access_token)
+      sessionActive = true
       sessionExpiryGuard.invalidate()
       return identity
     } catch (error) {
@@ -642,10 +699,10 @@ export const authApi = {
     return request('/me')
   },
   async logout() {
-    const pending = request('/auth/logout', { method: 'POST' })
-    sessionStorage.removeItem(SESSION_TOKEN_KEY)
+    sessionActive = false
+    currentCsrfToken = ''
     sessionExpiryGuard.invalidate()
-    await pending
+    await request('/auth/logout', { method: 'POST' })
   },
 }
 

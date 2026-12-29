@@ -66,6 +66,8 @@ class _Upstream(http.server.BaseHTTPRequestHandler):
                     'Content-Disposition': 'attachment; filename="synthetic-export.jsonl"',
                     'Cache-Control': 'private, no-store',
                     'X-Content-Type-Options': 'nosniff',
+                    'X-Frame-Options': 'DENY',
+                    'Referrer-Policy': 'no-referrer',
                 },
             )
             return
@@ -78,6 +80,8 @@ class _Upstream(http.server.BaseHTTPRequestHandler):
                     'WWW-Authenticate': 'Bearer',
                     'Cache-Control': 'no-store',
                     'X-Content-Type-Options': 'nosniff',
+                    'X-Frame-Options': 'DENY',
+                    'Referrer-Policy': 'no-referrer',
                 },
             )
             return
@@ -89,6 +93,8 @@ class _Upstream(http.server.BaseHTTPRequestHandler):
                 'Content-Type': 'application/json',
                 'Cache-Control': 'no-store',
                 'X-Content-Type-Options': 'nosniff',
+                'X-Frame-Options': 'DENY',
+                'Referrer-Policy': 'no-referrer',
             },
         )
 
@@ -102,7 +108,12 @@ class _Upstream(http.server.BaseHTTPRequestHandler):
         self._send(
             200,
             b'{"uploaded": true}',
-            {'Content-Type': 'application/json', 'X-Content-Type-Options': 'nosniff'},
+            {
+                'Content-Type': 'application/json',
+                'X-Content-Type-Options': 'nosniff',
+                'X-Frame-Options': 'DENY',
+                'Referrer-Policy': 'no-referrer',
+            },
         )
 
     def log_message(self, *args: object) -> None:

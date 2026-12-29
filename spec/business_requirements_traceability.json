@@ -164,6 +164,7 @@
       "status": "partial",
       "implementation": [
         "server/graph_service/business/models.py",
+        "server/graph_service/business/scenario_schema.py",
         "server/graph_service/business/repository.py",
         "server/graph_service/business/router.py",
         "frontend/src/main.jsx",
@@ -173,10 +174,12 @@
       ],
       "tests": [
         "server/tests/test_business_api.py",
+        "server/tests/test_business_scenario_schema.py",
         "frontend/tests/scenario-editor-state.test.js",
-        "frontend/tests/scenario-instance-state.test.js"
+        "frontend/tests/scenario-instance-state.test.js",
+        "frontend/tests/scenario-save-refresh-race.test.js"
       ],
-      "gaps": "已实现模板审核/发布/停用、版本差异、显式实例化冻结快照与差异预览，不设来源准入门槛；仍缺完整领域单位/引用校验、场景库页内实例化入口及登录态交互验收。"
+      "gaps": "已实现模板审核/发布/停用、版本差异、显式实例化冻结快照与差异预览，不设来源准入门槛；`scenario.template.v1` schema 已覆盖阶段/单位体系/结构化来源与字段校验；仍缺正式领域规则业务签收、复杂筛选及登录态交互验收。"
     },
     {
       "id": "FR-06",
@@ -272,6 +275,8 @@
       "implementation": [
         "business_core/datasets.py",
         "server/graph_service/business/exports.py",
+        "server/graph_service/business/retention.py",
+        "server/graph_service/business_app.py",
         "server/graph_service/business/generation_router.py",
         "server/graph_service/business/sample_regeneration.py",
         "server/graph_service/business/source_policy.py",
@@ -288,6 +293,8 @@
         "server/tests/test_business_export_integrity.py",
         "server/tests/test_business_export_lifecycle.py",
         "server/tests/test_business_export_boundaries.py",
+        "server/tests/test_business_retention.py",
+        "server/tests/test_business_retention_scheduler.py",
         "server/tests/test_business_source_policy.py",
         "server/tests/test_business_source_deletion.py",
         "tests/business_core/test_datasets.py",
@@ -297,7 +304,7 @@
         "frontend/tests/export-filters.test.js",
         "frontend/tests/document-deletion-request.test.js"
       ],
-      "gaps": "已有审核筛选、导出预检、来源策略、manifest、到期/撤销归档与修订依赖校验；LLaMA-Factory SFT/DPO v2 包装仅含 `data.jsonl` 与 `dataset_info.json`，`metadata_json` 保存导出元数据白名单追溯列且不入训练，旧 `data.json` 包可由项目读取器回读；独立离线容器以合成夹具经 LLaMA-Factory 0.9.5 官方接口实读分词 SFT/DPO 与 think 开/关四组通过（v1 异构同键元数据在官方加载 Arrow 转换失败），正式训练规模与真实已审批样本未验收；已补合成导出边界回归（空集、批次/工作集/产物字节上限与 UTF-8 计量、六格式中文/emoji 往返、单轮/think 开关、审核过滤与证据/provenance，见 `server/tests/test_business_export_boundaries.py`）；仍缺批量审核、正式规模导出及正式审批责任人验收，需业务方指定审批责任人。退回重生成已实现两层后端：不可变退回锚点与强修订，以及由退回记录派生的有界专用任务/单个作业、冻结清单逐字节复核、只重生成 think/answer 的 worker、最终事务内子样本与子血统/结果/审计提交；真实 ASGI/SQLite 回归见 `server/tests/test_business_sample_regeneration.py`，OpenUI、批量审核与运维重试界面仍未实现。"
+      "gaps": "已有审核筛选、导出预检、来源策略、manifest、到期/撤销归档与修订依赖校验；服务端导出筛选按任务、样本 ID 与闭区间、场景快照、覆盖单元、语料库、图谱范围和显式 `review_status` 组合，列表规范化排序并写入 manifest，`review_status` 仅接受 `approved` 且选择层与持久化前复核固定 approved，交集、无匹配、非法状态与跨语料拒绝回归见 `server/tests/test_business_export_integrity.py` 与 `server/tests/test_business_generation_api.py`；前端审核状态选择与样本 ID 范围输入仍待补齐；LLaMA-Factory SFT/DPO v2 包装仅含 `data.jsonl` 与 `dataset_info.json`，`metadata_json` 保存导出元数据白名单追溯列且不入训练，旧 `data.json` 包可由项目读取器回读；独立离线容器以合成夹具经 LLaMA-Factory 0.9.5 官方接口实读分词 SFT/DPO 与 think 开/关四组通过（v1 异构同键元数据在官方加载 Arrow 转换失败），正式训练规模与真实已审批样本未验收；已补合成导出边界回归（空集、批次/工作集/产物字节上限与 UTF-8 计量、六格式中文/emoji 往返、单轮/think 开关、审核过滤与证据/provenance，见 `server/tests/test_business_export_boundaries.py`）；`business-api` 已启动/周期执行导出过期清理和有界保留 sweep（导出产物 BLOB 到期清空、已归档 manifest 按 `BUSINESS_EXPORT_MANIFEST_RETENTION_DAYS` 归档、终态任务行/载荷/幂等别名按 `BUSINESS_JOB_RETENTION_DAYS` 归档删除，失败隔离重试、并发安全，审计只追加不自动删除/轮转，回归见 `server/tests/test_business_retention.py` 与 `server/tests/test_business_retention_scheduler.py`）；仍缺批量审核、正式规模导出、归档文件自动轮转/磁盘告警及正式审批责任人验收，需业务方指定审批责任人。退回重生成已实现两层后端：不可变退回锚点与强修订，以及由退回记录派生的有界专用任务/单个作业、冻结清单逐字节复核、只重生成 think/answer 的 worker、最终事务内子样本与子血统/结果/审计提交；真实 ASGI/SQLite 回归见 `server/tests/test_business_sample_regeneration.py`，OpenUI、批量审核与运维重试界面仍未实现。"
     },
     {
       "id": "FR-11",
@@ -368,9 +375,11 @@
         "frontend/tests/document-list-row.test.js",
         "frontend/tests/ingestion-diagnostics.test.js",
         "server/tests/test_business_provider_config_binding.py",
-        "server/tests/test_business_ingest_failure_diagnostics.py"
+        "server/tests/test_business_ingest_failure_diagnostics.py",
+        "server/tests/test_business_retention.py",
+        "server/tests/test_business_retention_scheduler.py"
       ],
-      "gaps": "解析、评分、导出及直接单页增强仍为同步执行，未成为可恢复队列阶段；隔离 API 排队取消/重提与跨账号只读恢复已验证，仍缺生产环境多副本高可用队列、真实故障恢复演练、完整角色及跨设备浏览器验收。"
+      "gaps": "解析、评分、导出及直接单页增强仍为同步执行，未成为可恢复队列阶段；隔离 API 排队取消/重提与跨账号只读恢复已验证；`business-api` 已周期归档并清理已对账终态任务行/载荷/结果/幂等别名，保留 queued/running/retry_wait、未对账终态和仍拥有样本任务的最新生成作业，保留窗口内活动/保留任务幂等重放不变，失败隔离重试且多连接并发安全（回归见 `server/tests/test_business_retention.py` 与 `server/tests/test_business_retention_scheduler.py`）；仍缺生产环境多副本高可用队列、真实故障恢复演练、完整角色及跨设备浏览器验收。"
     },
     {
       "id": "FR-13",
@@ -483,19 +492,34 @@
       "id": "FR-17",
       "type": "functional",
       "title": "多轮对话与工具交互样本",
-      "status": "planned",
-      "implementation": [],
-      "tests": [],
-      "gaps": "尚未实现 conversation/turn schema、多轮编排、工具 schema/模拟 provenance、澄清开关与轮次级生成/校验/导出（TODO 6.9-6.13）；仅单轮样本已交付。"
+      "status": "partial",
+      "implementation": [
+        "business_core/datasets.py",
+        "server/graph_service/business/generation.py",
+        "business_core/multiturn_validation.py"
+      ],
+      "tests": [
+        "tests/business_core/test_dataset_conversation.py",
+        "server/tests/test_business_multiturn_generation.py",
+        "tests/business_core/test_multiturn_validation.py"
+      ],
+      "gaps": "已实现 conversation.multi-turn.v1 单/多轮样本契约、默认无用户追加输入的多轮 assistant 编排、同范围上下文重检索、场景快照/图谱范围一致性、逐回合 think/answer/evidence provenance、clarification_enabled 记录且不虚构 user 回合以及单轮导出器显式拒绝多轮样本（TODO 6.9/6.10 部分）；另新增 business_core/multiturn_validation.py 导出边界校验切片，对齐 conversation.multi-turn.v1 并覆盖工具 schema/调用响应配对/工具结果来源 allowlist、澄清 response_source、审批默认门禁、别名冲突与严格 JSONL 规范回读（TODO 8.14 部分）。仍缺结构化工具调用/响应生成与工具模拟 provenance 生成（6.11）、实际/合成澄清 user 回合生成及来源记录（6.12）、轮次级生成与多轮导出器/其他格式 reader 接线（6.13、8.13），以及 TODO 8.14 的完整集成验收。"
     },
     {
       "id": "FR-18",
       "type": "functional",
       "title": "决策链路驱动的 GRPO 奖励数据",
-      "status": "planned",
-      "implementation": [],
-      "tests": [],
-      "gaps": "尚未实现链路派生 rubric、GRPO reward 关联与校验（TODO 7.9-7.11）；现有 rubric 为任务配置通用评分。"
+      "status": "partial",
+      "implementation": [
+        "business_core/datasets.py",
+        "server/graph_service/business/generation.py",
+        "server/graph_service/business/generation_router.py"
+      ],
+      "tests": [
+        "tests/business_core/test_datasets.py",
+        "server/tests/test_business_generation_api.py"
+      ],
+      "gaps": "已实现 GRPO `grpo.parquet.v9` 逐候选 reward 关联与读取校验（completion_id、prompt/prompt_id、rubric_id/version/hash、teacher_scoring provenance、显式 reward_status 以及对缺省/无效/失败评分不置零），教师评分流程持久化真实 provenance，历史 v8/v7 保持可读；仍缺链路派生 rubric（TODO 7.9）、教师奖励校准/人工一致性验证（TODO 7.11）；当前 rubric 仍为任务配置通用评分，reward 经 prompt_id 与采样级 evidence_sha256 关联证据，无逐 completion 独立证据副本。"
     },
     {
       "id": "AC-01",
@@ -652,6 +676,8 @@
       "title": "场景模板生命周期与版本",
       "status": "partial",
       "implementation": [
+        "server/graph_service/business/models.py",
+        "server/graph_service/business/scenario_schema.py",
         "server/graph_service/business/repository.py",
         "server/graph_service/business/router.py",
         "frontend/src/main.jsx",
@@ -659,9 +685,11 @@
       ],
       "tests": [
         "server/tests/test_business_api.py",
-        "frontend/tests/scenario-editor-state.test.js"
+        "server/tests/test_business_scenario_schema.py",
+        "frontend/tests/scenario-editor-state.test.js",
+        "frontend/tests/scenario-save-refresh-race.test.js"
       ],
-      "gaps": "已实现不设来源准入门槛、模板审核/发布/停用、版本差异、实例冻结差异与不可变快照；仍缺完整领域校验、角色矩阵及场景库页内实例化入口验收。"
+      "gaps": "已实现不设来源准入门槛、模板审核/发布/停用、版本差异、实例冻结差异与不可变快照，以及 `scenario.template.v1` 完整字段校验；仍缺正式领域规则业务签收、完整角色矩阵及登录态交互验收。"
     },
     {
       "id": "AC-07",
@@ -670,6 +698,7 @@
       "status": "partial",
       "implementation": [
         "server/graph_service/business/models.py",
+        "server/graph_service/business/scenario_schema.py",
         "server/graph_service/business/repository.py",
         "server/graph_service/business/router.py",
         "frontend/src/main.jsx",
@@ -678,9 +707,10 @@
       ],
       "tests": [
         "server/tests/test_business_api.py",
+        "server/tests/test_business_scenario_schema.py",
         "frontend/tests/scenario-instance-state.test.js"
       ],
-      "gaps": "已有显式实例化、输入参数与允许字段覆盖校验、JSON Pointer 差异及冻结重放；仍缺完整领域单位、实体引用和跨字段约束，需业务确认领域约束规则后验收。"
+      "gaps": "已有显式实例化、输入参数与允许字段覆盖校验、JSON Pointer 差异及冻结重放，以及 `scenario.template.v1` 的单位体系、引用和跨字段一致性校验；正式领域约束规则业务确认与签收仍待完成。"
     },
     {
       "id": "AC-08",
@@ -785,15 +815,19 @@
         "server/graph_service/business/generation.py",
         "server/graph_service/business/exports.py",
         "server/graph_service/business/generation_router.py",
-        "frontend/src/main.jsx"
+        "frontend/src/main.jsx",
+        "business_core/multiturn_validation.py"
       ],
       "tests": [
+        "tests/business_core/test_dataset_conversation.py",
+        "tests/business_core/test_datasets.py",
+        "server/tests/test_business_multiturn_generation.py",
         "server/tests/test_business_generation_api.py",
         "server/tests/test_business_export_integrity.py",
         "server/tests/test_business_export_boundaries.py",
-        "tests/business_core/test_datasets.py"
+        "tests/business_core/test_multiturn_validation.py"
       ],
-      "gaps": "单轮样本导出已实现；多轮/工具交互/澄清回合 schema、生成与导出 reader 支持规划中，尚未实现（TODO 6.9-6.13）。"
+      "gaps": "单轮样本导出已实现；多轮 conversation/turn 契约与默认 assistant 编排已实现（TODO 6.9/6.10 部分），现有单轮格式在导出前显式拒绝多轮样本而非静默丢弃；另新增聚焦多轮/工具/澄清导出校验与严格 JSONL 规范 reader（TODO 8.14 部分，且对齐 conversation.multi-turn.v1）。仍缺多轮/工具/澄清导出 schema 扩展到各目标格式与向后兼容 reader（TODO 6.13、8.13、8.14），以及生成阶段工具/澄清回合实际内容。"
     },
     {
       "id": "AC-12",
@@ -817,7 +851,7 @@
         "server/tests/test_business_corrected_evidence.py",
         "server/tests/test_business_graph_review_history_scope.py"
       ],
-      "gaps": "已有审核状态、证据/关系复核指纹与修订号、来源声明与禁用来源校验；预检与正式导出重验样本证据、复核及修订依赖，已存归档下载仅检查归档范围、禁用来源、撤销/到期与文件哈希，并支持归档撤销；空证据/无定位/空白 source_id 与空白 provenance/阶段 provenance 的占位校验及审核状态过滤边界回归见 `server/tests/test_business_export_boundaries.py`；仍缺正式审批责任人流程，需业务方指定审批责任人并确认。"
+      "gaps": "已有审核状态、证据/关系复核指纹与修订号、来源声明与禁用来源校验；预检与正式导出重验样本证据、复核及修订依赖，导出选择层与持久化前复核固定 approved，显式 `review_status` 仅接受 approved 且非 approved/未知值返回 422，已存归档下载仅检查归档范围、禁用来源、撤销/到期与文件哈希，并支持归档撤销；空证据/无定位/空白 source_id 与空白 provenance/阶段 provenance 的占位校验及审核状态过滤边界回归见 `server/tests/test_business_export_boundaries.py`，显式审核状态与筛选交集/跨语料拒绝回归见 `server/tests/test_business_export_integrity.py` 与 `server/tests/test_business_generation_api.py`；仍缺正式审批责任人流程，需业务方指定审批责任人并确认。"
     },
     {
       "id": "AC-13",
@@ -858,13 +892,15 @@
         "server/tests/test_business_ingest_source_snapshot.py",
         "server/tests/test_business_ingest_terminal_recovery.py",
         "server/tests/test_business_ingest_cancellation.py",
+        "server/tests/test_business_retention.py",
+        "server/tests/test_business_retention_scheduler.py",
         "tests/driver/test_neo4j_index_cancellation.py",
         "frontend/tests/recent-job-display.test.js",
         "frontend/tests/job-session-state.test.js",
         "frontend/tests/auth-logout.test.js",
         "frontend/tests/document-list-row.test.js"
       ],
-      "gaps": "已有任务原子恢复、租约围栏、失败/取消对账与导出 manifest/归档校验；隔离 API 排队取消/重提与跨账号只读恢复已验证，仍缺生成与入图各失败阶段的完整生产恢复、生产环境多副本高可用队列与真实故障演练、大规模对象存储归档，以及完整角色和跨设备浏览器验收。"
+      "gaps": "已有任务原子恢复、租约围栏、失败/取消对账、导出 manifest/归档校验、终态任务/事件/导出 manifest 的周期有界归档清理及失败重试/幂等恢复/并发回归（`server/tests/test_business_retention.py`、`server/tests/test_business_retention_scheduler.py`）；隔离 API 排队取消/重提与跨账号只读恢复已验证，仍缺生成与入图各失败阶段的完整生产恢复、生产环境多副本高可用队列与真实故障演练、大规模对象存储归档及归档文件轮转，以及完整角色和跨设备浏览器验收。"
     },
     {
       "id": "AC-14",
@@ -901,7 +937,7 @@
         "server/tests/test_business_graph_api.py",
         "frontend/tests/export-filters.test.js"
       ],
-      "gaps": "已有来源/授权/使用声明贯穿解析到内置四种导出及 LLaMA-Factory SFT/DPO v2 ZIP 包装（`metadata_json` 保留导出元数据白名单追溯列且不入训练，GRPO v8 类型化 locator 保留 DOCX 部件路径/角色且历史 v7 产物仍可读）；预检与正式导出重验样本声明、证据与修订依赖，已存归档下载仅检查归档范围、禁用来源、撤销/到期与文件哈希，来源禁用联动归档撤销；六种格式导出往返保留证据字段与 provenance 且拒绝空白证据/来源/provenance 的合成边界回归见 `server/tests/test_business_export_boundaries.py`，独立离线合成夹具经 LLaMA-Factory 0.9.5 官方四组实读分词通过，正式训练规模与真实已审批样本未验收；文档级删除请求仅实现待审核意向登记与有范围状态读取，不执行删除；仍缺处理副本删除、保留期限、审核/批准执行和正式审批责任人，需业务与合规确认。"
+      "gaps": "已有来源/授权/使用声明贯穿解析到内置四种导出及 LLaMA-Factory SFT/DPO v2 ZIP 包装（`metadata_json` 保留导出元数据白名单追溯列且不入训练，GRPO v8 类型化 locator 保留 DOCX 部件路径/角色且历史 v7 产物仍可读）；预检与正式导出重验样本声明、证据与修订依赖，已存归档下载仅检查归档范围、禁用来源、撤销/到期与文件哈希，来源禁用联动归档撤销；六种格式导出往返保留证据字段与 provenance 且拒绝空白证据/来源/provenance 的合成边界回归见 `server/tests/test_business_export_boundaries.py`，独立离线合成夹具经 LLaMA-Factory 0.9.5 官方四组实读分词通过，正式训练规模与真实已审批样本未验收；文档级删除请求仅实现待审核意向登记与有范围状态读取，不执行删除；定时保留 sweep 永不清除或轮转追加式哈希链 `audit_events`，只读 `archive-audit` 保留完整哈希链字段，审计长期轮转/备份由运维策略负责；仍缺处理副本删除、业务批准的保留期限/审计自动轮转、归档文件轮转与磁盘告警、审核/批准执行和正式审批责任人，需业务与合规确认。"
     },
     {
       "id": "AC-15",
@@ -942,7 +978,8 @@
         "frontend/tests/job-session-state.test.js",
         "frontend/tests/auth-logout.test.js",
         "frontend/tests/document-list-mobile-styles.test.js",
-        "frontend/tests/document-list-row.test.js"
+        "frontend/tests/document-list-row.test.js",
+        "server/tests/test_business_cookie_session.py"
       ],
       "gaps": "已有服务端 RBAC/范围校验、会话撤销与前端权限状态，但浏览器验收仍缺完整角色矩阵、跨范围登录态写入/采用与导出全流程、读屏/辅助技术及多设备实测；页面权限与 API 权限一致性也缺所有角色和操作的整站验收。"
     },
@@ -959,28 +996,50 @@
       "id": "AC-17",
       "type": "acceptance",
       "title": "默认 agent 式多轮样本",
-      "status": "planned",
-      "implementation": [],
-      "tests": [],
-      "gaps": "尚未实现多轮编排、轮次级 think/answer 与导出（TODO 6.9-6.13）；仅单轮已交付。"
+      "status": "partial",
+      "implementation": [
+        "business_core/datasets.py",
+        "server/graph_service/business/generation.py",
+        "business_core/multiturn_validation.py"
+      ],
+      "tests": [
+        "tests/business_core/test_dataset_conversation.py",
+        "server/tests/test_business_multiturn_generation.py",
+        "tests/business_core/test_multiturn_validation.py"
+      ],
+      "gaps": "默认 agent 式多轮可从初始 user 问题生成有序 assistant 中间/最终回合，携带上下文、同范围重检索并固定场景快照与图谱范围，逐回合保存 think/answer/evidence/provenance；另新增 conversation.multi-turn.v1 聚焦导出校验与确定性 JSONL 规范回读，覆盖工具调用配对与工具结果来源 allowlist（TODO 8.14 部分）。仍缺逐轮审核/导出器接线、实际结构化工具交互生成、澄清 user 回合生成及多轮导出 reader 集成（TODO 6.11-6.13、8.13、8.14）。"
     },
     {
       "id": "AC-18",
       "type": "acceptance",
       "title": "澄清/需求确认开关",
-      "status": "planned",
-      "implementation": [],
-      "tests": [],
-      "gaps": "尚未实现澄清开关、标记 user 回合与来源记录（TODO 6.12）。"
+      "status": "partial",
+      "implementation": [
+        "business_core/datasets.py",
+        "server/graph_service/business/generation.py",
+        "business_core/multiturn_validation.py"
+      ],
+      "tests": [
+        "tests/business_core/test_dataset_conversation.py",
+        "server/tests/test_business_multiturn_generation.py",
+        "tests/business_core/test_multiturn_validation.py"
+      ],
+      "gaps": "已实现独立 clarification_enabled 请求/会话/元数据开关，关闭时严格拒绝额外 user 回合，开启时默认多轮编排仍确定性不虚构 user 回合；聚焦导出校验要求额外 user 回合跟随 assistant 且携带非空 allowlist response_source（TODO 8.14 部分）。实际/合成澄清 user 回合生成触发规则、内容来源记录、上下文更新及生成阶段集成仍未实现（TODO 6.12、6.13、8.13、8.14）。"
     },
     {
       "id": "AC-19",
       "type": "acceptance",
       "title": "链路驱动的 GRPO 奖励数据",
-      "status": "planned",
-      "implementation": [],
-      "tests": [],
-      "gaps": "尚未实现链路派生 rubric 与 reward 关联/校验（TODO 7.9-7.11）。"
+      "status": "partial",
+      "implementation": [
+        "business_core/datasets.py",
+        "server/graph_service/business/generation.py"
+      ],
+      "tests": [
+        "tests/business_core/test_datasets.py",
+        "server/tests/test_business_generation_api.py"
+      ],
+      "gaps": "GRPO v9 已可验证每个有效 reward 的候选 completion、rubric 版本/哈希、逐维分数/理由、教师版本与 provenance、显式评分状态并拒绝无效/缺省奖励置零；仍缺 rubric 到问题隐含决策链路的可追溯派生（TODO 7.9）及教师奖励校准/人工复核比例（TODO 7.11）。"
     }
   ]
 }

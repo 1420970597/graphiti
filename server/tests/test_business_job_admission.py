@@ -414,16 +414,16 @@ def test_queue_depth_aggregates_statuses_and_actor_usage(tmp_path) -> None:
     queue = SQLiteJobQueue(str(tmp_path / 'jobs.db'))
     try:
         running = queue.enqueue('document_ingest', {'document_id': 'doc-1'}, quota_actor='alice')
-        retrying = queue.enqueue('document_ingest', {'document_id': 'doc-2'}, quota_actor='alice')
-        queue.enqueue('document_ingest', {'document_id': 'doc-3'}, quota_actor='bob')
+        queue.enqueue('document_ingest', {'document_id': 'doc-2'}, quota_actor='alice')
+        bob_job = queue.enqueue('document_ingest', {'document_id': 'doc-3'}, quota_actor='bob')
         claimed_running = queue.claim_next('worker-1')
         assert claimed_running is not None and claimed_running.job_id == running.job_id
-        claimed_retrying = queue.claim_next('worker-2')
-        assert claimed_retrying is not None and claimed_retrying.job_id == retrying.job_id
-        assert claimed_retrying.lease_token is not None
+        claimed_bob = queue.claim_next('worker-2')
+        assert claimed_bob is not None and claimed_bob.job_id == bob_job.job_id
+        assert claimed_bob.lease_token is not None
         queue.fail(
-            retrying.job_id,
-            claimed_retrying.lease_token,
+            claimed_bob.job_id,
+            claimed_bob.lease_token,
             'transient provider failure',
             retryable=True,
         )
@@ -984,13 +984,22 @@ def test_legacy_page_order_request_hash_replays_when_pinned_fields_match(tmp_pat
         )
         assert replay.job_id == legacy.job_id
 
-        with pytest.raises(IdempotencyConflictError):
+        other_operation = queue.enqueue(
+            'other_job_type',
+            normalized_payload,
+            idempotency_key='legacy-key',
+            request_identity_payload=normalized_identity,
+        )
+        assert other_operation.job_id != legacy.job_id
+        assert (
             queue.enqueue(
                 'other_job_type',
                 normalized_payload,
                 idempotency_key='legacy-key',
                 request_identity_payload=normalized_identity,
-            )
+            ).job_id
+            == other_operation.job_id
+        )
 
         with pytest.raises(ActiveResourceConflictError):
             # An unkeyed retry has no request identity to verify the historical
@@ -1031,6 +1040,6 @@ def test_legacy_page_order_request_hash_replays_when_pinned_fields_match(tmp_pat
                 resource_key=resource_key,
                 request_identity_payload={**normalized_identity, 'model_id': 'other-model'},
             )
-        assert len(queue.list_jobs()) == 1
+        assert len(queue.list_jobs()) == 2
     finally:
         queue.close()

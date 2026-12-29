@@ -35,7 +35,7 @@ import { IngestionFailureDiagnostics } from './IngestionFailureDiagnostics.jsx'
 import { GenerationFailureDiagnostics } from './GenerationFailureDiagnostics.jsx'
 import { resolveGenerationDiagnostic } from './generation-diagnostics.js'
 import { beginDialogOperation, createDialogOperationState, invalidateDialogOperation, isCurrentDialogOperation, settleDialogOperation } from './dialog-operation-state.js'
-import { beginRequest, createRequestState, invalidateRequest, isCurrentRequest } from './request-state.js'
+import { beginRequest, createRequestState, invalidateRequest, isCurrentRequest, settleRequest } from './request-state.js'
 import { batchReviewTargets, classifyBatchReviewError, createEmptyBatchReviewState, mergeReviewTokens, pruneBatchReviewSelection, summarizeBatchReviewOutcomes, upsertSampleRows } from './batch-review.js'
 import { INGESTION_STAGE_LABELS, resolveIngestionDiagnostic } from './ingestion-diagnostics.js'
 import { formatExportFailure, formatExportPreparationFailure, formatExportPreviewWarnings, formatExportSampleIssue, formatIngestionFailureToast, formatIngestionSubmitFailure, formatLoginFailure, formatSessionVerificationFailure, isSessionCredentialRejection } from './user-facing-errors.js'
@@ -72,7 +72,8 @@ import {
 } from './workspace-history.js'
 import { buildScenarioInstanceRequest, canInstantiateScenario, createScenarioInstanceFormState, createScenarioInstantiationTarget, describeScenarioInstantiationResult, diffScenarioInstance, scenarioTemplateKey, syncScenarioInstanceFormState, updateScenarioInstanceFormDraft, validateScenarioInstantiationScope } from './scenario-instance-state.js'
 import { canIngestDocument, countPendingReviewStatusCounts, documentDisplayStatus, isActionableIngestFailure, summarizeOverviewWork } from './overview-work-queue.js'
-import { DEFAULT_PAGE_SIZE, EXPORT_HISTORY_PAGE_SIZE, mergeTaskSampleCounts, pageRequestKey, probePageSize, splitProbedPage } from './pagination.js'
+import { DEFAULT_PAGE_SIZE, EXPORT_HISTORY_PAGE_SIZE, mergeTaskSampleCounts, pageRangeLabel, pageRequestKey, previousPageOffset, probePageSize, splitProbedPage } from './pagination.js'
+import { JOB_EVENTS_PAGE_SIZE, JOB_HISTORY_PAGE_SIZE, mergeJobEvents, readJobEventsMetadata, readJobListMetadata } from './job-pagination.js'
 import { GENERATION_UNAVAILABLE_TEXT, buildCoverageIterationRequest, buildGenerationTaskRequest, describeGenerationCoverageInventory, describeGenerationUncoveredCoverageUnits, resolveGenerationRestoreAction, shouldLoadGenerationInstantiation } from './generation-results-state.js'
 
 export { clearSessionBrowserData }
@@ -803,11 +804,23 @@ function describeJobEvent(event) {
   return `${statusLabels[event.event_type] ?? event.stage ?? event.event_type}${failureLabel}`
 }
 
-function JobEventDetails({ job }) {
+export function JobEventDetails({ job }) {
   const [isOpen, setIsOpen] = useState(false)
   const [events, setEvents] = useState([])
+  const [page, setPage] = useState({ total: null, hasMore: false, nextBeforeEventId: null })
   const [loading, setLoading] = useState(false)
+  const [loadingOlder, setLoadingOlder] = useState(false)
   const [error, setError] = useState('')
+  const loadedOlderRef = useRef(false)
+  const jobIdRef = useRef(job.job_id)
+  jobIdRef.current = job.job_id
+
+  useEffect(() => {
+    loadedOlderRef.current = false
+    setEvents([])
+    setPage({ total: null, hasMore: false, nextBeforeEventId: null })
+    setError('')
+  }, [job.job_id])
 
   useEffect(() => {
     if (!isOpen) return undefined
@@ -819,9 +832,19 @@ function JobEventDetails({ job }) {
       if (requestPending) return
       requestPending = true
       try {
-        const result = await jobsApi.events(job.job_id)
+        const result = await jobsApi.events(job.job_id, JOB_EVENTS_PAGE_SIZE)
         if (active) {
-          setEvents(Array.isArray(result) ? result.slice(-10).reverse() : [])
+          setEvents((current) => mergeJobEvents(current, result))
+          const metadata = readJobEventsMetadata(result)
+          if (metadata && !loadedOlderRef.current) {
+            setPage({
+              total: metadata.total,
+              hasMore: metadata.hasMore,
+              nextBeforeEventId: metadata.nextBeforeEventId,
+            })
+          } else if (metadata && metadata.total !== null) {
+            setPage((current) => ({ ...current, total: metadata.total }))
+          }
           setError('')
         }
       } catch (requestError) {
@@ -843,6 +866,37 @@ function JobEventDetails({ job }) {
     }
   }, [isOpen, job.job_id, job.status])
 
+  async function loadOlderEvents() {
+    if (loadingOlder || !page.hasMore || page.nextBeforeEventId === null) return
+    const jobId = job.job_id
+    setLoadingOlder(true)
+    try {
+      const result = await jobsApi.events(jobId, JOB_EVENTS_PAGE_SIZE, {
+        beforeEventId: page.nextBeforeEventId,
+      })
+      if (jobIdRef.current !== jobId) return
+      const metadata = readJobEventsMetadata(result)
+      loadedOlderRef.current = true
+      setEvents((current) => mergeJobEvents(current, result))
+      setPage((current) => (
+        metadata
+          ? {
+              total: metadata.total ?? current.total,
+              hasMore: metadata.hasMore,
+              nextBeforeEventId: metadata.nextBeforeEventId,
+            }
+          : { ...current, hasMore: false, nextBeforeEventId: null }
+      ))
+      setError('')
+    } catch (requestError) {
+      if (jobIdRef.current === jobId) setError(requestError.message)
+    } finally {
+      if (jobIdRef.current === jobId) setLoadingOlder(false)
+    }
+  }
+
+  const total = typeof page.total === 'number' ? page.total : null
+  const truncated = page.hasMore || (total !== null && events.length < total)
   return <details className="job-event-details" onToggle={(event) => setIsOpen(event.currentTarget.open)}>
     <summary>查看处理记录 / 查看日志</summary>
     {loading && events.length === 0 && <div className="job-event-state">正在读取…</div>}
@@ -857,6 +911,10 @@ function JobEventDetails({ job }) {
         <span>{describeJobEvent(event)}</span>
       </li>)}
     </ol>}
+    {(total !== null || truncated) && <div className="job-event-state job-event-page">
+      <span>{total !== null ? `已显示 ${events.length} / 共 ${total} 条记录` : `已显示 ${events.length} 条记录`}{truncated ? '，仅显示部分历史' : ''}</span>
+      {page.hasMore && page.nextBeforeEventId !== null && <Button variant="tertiary" size="small" disabled={loadingOlder} onClick={loadOlderEvents}>{loadingOlder ? '正在读取…' : '加载更早记录'}</Button>}
+    </div>}
   </details>
 }
 
@@ -1094,10 +1152,10 @@ export function AppContent({ sessionEpoch }) {
   }
   pageRef.current = page
   const [tokenPresent, setTokenPresent] = useState(false)
-  const [authChecking, setAuthChecking] = useState(() => Boolean(sessionStorage.getItem(SESSION_TOKEN_KEY)))
+  const [authChecking, setAuthChecking] = useState(true)
   const [authVerificationError, setAuthVerificationError] = useState('')
   const [identity, setIdentity] = useState(null)
-  const [loginOpen, setLoginOpen] = useState(() => !sessionStorage.getItem(SESSION_TOKEN_KEY))
+  const [loginOpen, setLoginOpen] = useState(false)
   const [toast, setToast] = useState(null)
   const toastSequence = useRef(0)
   const [scenarios, setScenarios] = useState([])
@@ -1243,6 +1301,12 @@ export function AppContent({ sessionEpoch }) {
   const [scenarioInstanceFormState, setScenarioInstanceFormState] = useState(() => createScenarioInstanceFormState())
   const [generationTab, setGenerationTab] = useState('configure')
   const [jobs, setJobs] = useState([])
+  const [jobsPage, setJobsPage] = useState({ total: null, limit: 100, offset: 0, nextOffset: null, hasMore: false })
+  const [jobHistoryOpen, setJobHistoryOpen] = useState(false)
+  const [jobHistory, setJobHistory] = useState([])
+  const [jobHistoryPage, setJobHistoryPage] = useState({ offset: 0, total: null, nextOffset: null })
+  const [jobHistoryState, setJobHistoryState] = useState({ loading: false, error: '' })
+  const jobHistoryRequest = useRef(createRequestState())
   // Authoritative job store for this session: it applies every server response
   // synchronously (so late list snapshots reconcile against newer poll/enqueue
   // records) and owns the one terminal side effect per tracked job.
@@ -1421,18 +1485,11 @@ export function AppContent({ sessionEpoch }) {
 
   useEffect(() => {
     clearLegacyJobStorage()
-    const savedToken = sessionStorage.getItem(SESSION_TOKEN_KEY)
-    if (!savedToken) {
-      setAuthChecking(false)
-      setAuthVerificationError('')
-      retrySessionVerificationRef.current = () => {}
-      return undefined
-    }
+    clearSessionBrowserData(undefined, sessionStorage)
     let active = true
     const epoch = sessionEpoch.current
     const verify = () => {
       if (!active || sessionEpoch.current !== epoch) return
-      if (sessionStorage.getItem(SESSION_TOKEN_KEY) !== savedToken) return
       const requestId = authVerificationRequest.current + 1
       authVerificationRequest.current = requestId
       setAuthChecking(true)
@@ -1440,7 +1497,6 @@ export function AppContent({ sessionEpoch }) {
       authApi.me().then((result) => {
         if (!active || sessionEpoch.current !== epoch) return
         if (authVerificationRequest.current !== requestId) return
-        if (sessionStorage.getItem(SESSION_TOKEN_KEY) !== savedToken) return
         if (!isVerifiedSessionIdentity(result)) {
           setAuthChecking(false)
           setTokenPresent(false)
@@ -1457,10 +1513,8 @@ export function AppContent({ sessionEpoch }) {
       }).catch((error) => {
         if (!active || sessionEpoch.current !== epoch) return
         if (authVerificationRequest.current !== requestId) return
-        if (sessionStorage.getItem(SESSION_TOKEN_KEY) !== savedToken) return
         setAuthChecking(false)
         if (isSessionCredentialRejection(error)) {
-          clearSessionBrowserData(undefined, sessionStorage)
           resetPrivateWorkspaceState()
           retrySessionVerificationRef.current = () => {}
           setTokenPresent(false)
@@ -1508,6 +1562,16 @@ export function AppContent({ sessionEpoch }) {
     jobsApi.list({ limit: 100 }).then((remoteJobs) => {
       if (!isCurrentSessionRequest(active, epoch, sessionEpoch.current)) return
       if (!Array.isArray(remoteJobs)) return
+      const metadata = readJobListMetadata(remoteJobs)
+      setJobsPage(metadata
+        ? {
+            total: metadata.total,
+            limit: metadata.limit,
+            offset: metadata.offset,
+            nextOffset: metadata.nextOffset,
+            hasMore: metadata.hasMore,
+          }
+        : { total: null, limit: 100, offset: 0, nextOffset: null, hasMore: false })
       jobSession.applyList(remoteJobs, {
         hasGenerationResult: Boolean(generationResultRef.current),
         snapshotSeq,
@@ -2395,6 +2459,43 @@ export function AppContent({ sessionEpoch }) {
     return jobSession.track(job, context, requestSeq)
   }
 
+  async function loadJobHistory({ offset = 0 } = {}) {
+    if (!tokenPresent || !identity) return
+    const epoch = sessionEpoch.current
+    const key = pageRequestKey({ offset })
+    const request = beginRequest(jobHistoryRequest.current, { sessionEpoch: epoch, key })
+    setJobHistoryState({ loading: true, error: '' })
+    try {
+      const result = await jobsApi.list({ limit: JOB_HISTORY_PAGE_SIZE, offset })
+      if (!settleRequest(jobHistoryRequest.current, request, { sessionEpoch: epoch, key })) return
+      const items = Array.isArray(result) ? result : []
+      const metadata = readJobListMetadata(result)
+      setJobHistory(items)
+      setJobHistoryPage({
+        offset,
+        total: metadata?.total ?? null,
+        nextOffset: metadata?.nextOffset ?? null,
+      })
+      setJobHistoryState({ loading: false, error: '' })
+    } catch (error) {
+      if (!settleRequest(jobHistoryRequest.current, request, { sessionEpoch: epoch, key })) return
+      setJobHistoryState({ loading: false, error: `读取任务历史失败：${error.message}` })
+    }
+  }
+
+  function openJobHistory() {
+    setJobHistoryOpen(true)
+    setJobHistory([])
+    setJobHistoryPage({ offset: 0, total: null, nextOffset: null })
+    loadJobHistory({ offset: 0 })
+  }
+
+  function closeJobHistory() {
+    invalidateRequest(jobHistoryRequest.current)
+    setJobHistoryOpen(false)
+    setJobHistoryState({ loading: false, error: '' })
+  }
+
   async function cancelJob(job) {
     if (!getWorkspaceCapabilities(identity?.roles ?? []).documentWrites) {
       notify('danger', '当前账号无取消任务权限。')
@@ -2954,24 +3055,34 @@ export function AppContent({ sessionEpoch }) {
       templateId: template.template_id,
       expectedVersion: template.version,
       title: `新建「${template.name}」的版本`,
+      schema_version: template.schema_version ?? 'scenario.template.v1',
       name: template.name,
       description: template.description ?? '',
       initial_situation: JSON.stringify(template.initial_situation ?? {}, null, 2),
       forces: JSON.stringify(template.forces ?? [], null, 2),
       objectives: JSON.stringify(template.objectives ?? [], null, 2),
       constraints: JSON.stringify(template.constraints ?? [], null, 2),
+      stages: JSON.stringify(template.stages ?? [], null, 2),
       parameters: JSON.stringify(template.parameters ?? {}, null, 2),
+      units: JSON.stringify(template.units ?? {}, null, 2),
+      unit_system: template.unit_system ?? '',
+      source: JSON.stringify(template.source ?? {}, null, 2),
       source_reference: template.source_reference ?? '',
     } : {
       templateId: '',
       title: '新建场景模板',
+      schema_version: 'scenario.template.v1',
       name: '',
       description: '',
       initial_situation: '{}',
       forces: '[]',
       objectives: '[]',
       constraints: '[]',
+      stages: '[]',
       parameters: '{}',
+      units: '{}',
+      unit_system: '',
+      source: '{}',
       source_reference: '',
     })
   }
@@ -3017,7 +3128,10 @@ export function AppContent({ sessionEpoch }) {
       const initialSituation = readJson('initial_situation', {})
       const objectives = readJson('objectives', [])
       const constraints = readJson('constraints', [])
+      const stages = readJson('stages', [])
       const parameters = readJson('parameters', {})
+      const units = readJson('units', {})
+      const source = readJson('source', {})
       if (!Array.isArray(forces) || !forces.every(isJsonObject)) {
         throw new Error('兵力配置必须是对象数组')
       }
@@ -3030,17 +3144,31 @@ export function AppContent({ sessionEpoch }) {
       if (!Array.isArray(constraints) || !constraints.every((value) => typeof value === 'string' && value.trim())) {
         throw new Error('约束条件必须是非空文本列表')
       }
+      if (!Array.isArray(stages) || !stages.every(isJsonObject)) {
+        throw new Error('阶段配置必须是对象数组')
+      }
       if (!parameters || Array.isArray(parameters) || typeof parameters !== 'object') {
         throw new Error('参数必须是 JSON 对象')
       }
+      if (!units || Array.isArray(units) || typeof units !== 'object') {
+        throw new Error('计量单位必须是 JSON 对象')
+      }
+      if (!source || Array.isArray(source) || typeof source !== 'object') {
+        throw new Error('结构化来源必须是 JSON 对象')
+      }
       values = {
+        schema_version: String(form.get('schema_version') ?? 'scenario.template.v1').trim() || 'scenario.template.v1',
         name: scenarioName.value,
         description: String(form.get('description') ?? '').trim(),
         initial_situation: initialSituation,
         forces,
         objectives: objectives.map((value) => value.trim()),
         constraints: constraints.map((value) => value.trim()),
+        stages,
         parameters,
+        units,
+        unit_system: String(form.get('unit_system') ?? '').trim(),
+        source,
         source_reference: String(form.get('source_reference') ?? '').trim(),
       }
     } catch (error) {
@@ -4513,6 +4641,7 @@ export function AppContent({ sessionEpoch }) {
     invalidateRequest(scenarioListRequest.current)
     invalidateRequest(exportHistoryRequest.current)
     invalidateRequest(exportHistoryAction.current)
+    invalidateRequest(jobHistoryRequest.current)
     authVerificationRequest.current += 1
     extractionProfileRequest.current += 1
     extractionProfileSaveRequest.current += 1
@@ -4538,6 +4667,11 @@ export function AppContent({ sessionEpoch }) {
     clearLegacyJobStorage()
     invalidateSessionRequests()
     setJobs([])
+    setJobsPage({ total: null, limit: 100, offset: 0, nextOffset: null, hasMore: false })
+    setJobHistoryOpen(false)
+    setJobHistory([])
+    setJobHistoryPage({ offset: 0, total: null, nextOffset: null })
+    setJobHistoryState({ loading: false, error: '' })
     setIdentity(null)
     setToast(null)
     setOverviewStats({ loading: false, error: '', pendingReviewCount: null })
@@ -4759,7 +4893,18 @@ export function AppContent({ sessionEpoch }) {
             />
           </section>
           <section className="panel">
-            <div className="panel-heading"><div><h2>最近任务</h2></div><Button variant="tertiary" size="small" onClick={() => navigate('generation')} iconRight={<ArrowRight size={15} />}>任务工作区</Button></div>
+            <div className="panel-heading">
+              <div>
+                <h2>最近任务</h2>
+                <p>{jobs.length > 0
+                  ? `显示最近 ${Math.min(5, jobs.length)} 条${jobsPage.total !== null ? ` / 共 ${jobsPage.total} 条可见任务` : ''}${jobsPage.total !== null && jobsPage.total > jobs.length ? '（任务窗口已截断）' : ''}`
+                  : '任务按服务端稳定排序返回'}</p>
+              </div>
+              <div className="page-actions">
+                <Button variant="tertiary" size="small" onClick={openJobHistory}>全部任务</Button>
+                <Button variant="tertiary" size="small" onClick={() => navigate('generation')} iconRight={<ArrowRight size={15} />}>任务工作区</Button>
+              </div>
+            </div>
             {jobs.length > 0 ? <ul className="recent-job-list">{jobs.slice(0, 5).map((job) => {
               const recentJob = describeRecentJob(job, documents)
               const accessibleLabel = recentJob.idText
@@ -4772,6 +4917,34 @@ export function AppContent({ sessionEpoch }) {
             })}</ul> : <div className="empty-state">暂无后台任务</div>}
           </section>
         </div>
+        {jobHistoryOpen && <Modal title="任务历史" description="按服务端稳定排序分页查看可见任务和更早的处理记录" className="job-history-modal" onClose={closeJobHistory}>
+          {jobHistoryState.error && <Callout variant="danger" title="任务历史读取失败" description={jobHistoryState.error} />}
+          {jobHistoryState.loading && jobHistory.length === 0 && <div className="loading-state">正在读取任务历史…</div>}
+          {!jobHistoryState.loading && !jobHistoryState.error && jobHistory.length === 0 && <div className="empty-state">当前授权范围内没有任务记录。</div>}
+          {jobHistory.length > 0 && <ul className="recent-job-list job-history-list">
+            {jobHistory.map((job) => {
+              const recentJob = describeRecentJob(job, documents)
+              const accessibleLabel = recentJob.idText
+                ? `${recentJob.title}，${recentJob.subtitle}。${recentJob.idText}`
+                : `${recentJob.title}，${recentJob.subtitle}`
+              return <li key={job.job_id} title={recentJob.tooltip} aria-label={accessibleLabel}>
+                <div>
+                  <strong>{recentJob.title}</strong>
+                  <span>{recentJob.subtitle}{job.updated_at ? ` · ${formatDisplayDateTime(job.updated_at)}` : ''}</span>
+                  {['document_ingest', PAGE_ENRICHMENT_JOB_TYPE].includes(job.job_type) && <JobEventDetails job={job} />}
+                </div>
+                <StatusTag status={recentJob.status} label={recentJob.statusLabel || undefined} />
+              </li>
+            })}
+          </ul>}
+          <div className="table-footer job-history-footer">
+            <span>{pageRangeLabel({ offset: jobHistoryPage.offset, itemCount: jobHistory.length, total: jobHistoryPage.total })}{jobHistoryPage.nextOffset !== null ? ' · 还有更早的任务记录' : ''}</span>
+            <div className="page-navigation">
+              <Button variant="secondary" size="small" disabled={jobHistoryPage.offset === 0 || jobHistoryState.loading} onClick={() => loadJobHistory({ offset: previousPageOffset({ offset: jobHistoryPage.offset, pageSize: JOB_HISTORY_PAGE_SIZE }) })}>上一页</Button>
+              <Button variant="secondary" size="small" disabled={jobHistoryPage.nextOffset === null || jobHistoryState.loading} onClick={() => loadJobHistory({ offset: jobHistoryPage.nextOffset })}>{jobHistoryState.loading ? '读取中…' : '下一页'}</Button>
+            </div>
+          </div>
+        </Modal>}
       </>
     )
   }
@@ -5767,6 +5940,14 @@ export function ScenarioDraftForm({
     <details className="advanced-fields scenario-advanced-parameters">
       <summary>扩展参数 JSON</summary>
       <Field label="扩展参数对象"><TextArea name="parameters" defaultValue={dialog.parameters} rows={4} required /></Field>
+    </details>
+    <details className="advanced-fields scenario-advanced-parameters">
+      <summary>阶段 / 单位 / 结构化来源 JSON（可选）</summary>
+      <input type="hidden" name="schema_version" value={dialog.schema_version ?? 'scenario.template.v1'} readOnly />
+      <Field label="阶段配置 JSON 数组"><TextArea name="stages" defaultValue={dialog.stages ?? '[]'} rows={4} spellCheck="false" /></Field>
+      <Field label="计量单位 JSON 对象"><TextArea name="units" defaultValue={dialog.units ?? '{}'} rows={4} spellCheck="false" /></Field>
+      <Field label="单位体系"><Input name="unit_system" defaultValue={dialog.unit_system ?? ''} maxLength={100} placeholder="如 metric 或自定义体系" /></Field>
+      <Field label="结构化来源 JSON 对象"><TextArea name="source" defaultValue={dialog.source ?? '{}'} rows={4} spellCheck="false" /></Field>
     </details>
     <Field label="来源说明"><Input name="source_reference" defaultValue={dialog.source_reference} maxLength={500} placeholder="引用或补充说明" /></Field>
     {error && <Callout variant="danger" title="保存失败" description={error} />}

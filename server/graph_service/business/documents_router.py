@@ -1504,6 +1504,7 @@ async def create_page_enrichment_job(
         'graph_scope': document.group_id,
         'corpus_id': document.corpus_id,
         'page_numbers': page_numbers,
+        'actor': principal.subject,
     }
     payload = {**request_fields, **provider_config.payload_fields()}
     if principal.user_id is not None:
@@ -1625,6 +1626,16 @@ async def ingest_document(
     extraction_profile_snapshot = repository.get_graph_extraction_profile_snapshot(
         document.group_id
     )
+    if not settings.model_name:
+        raise HTTPException(
+            status_code=503, detail='LLM_MODEL_ID is required for document ingestion'
+        )
+    validate_idempotency_key_header(idempotency_key)
+    try:
+        provider_config = bind_provider_config(settings)
+    except ProviderConfigInvalidError as error:
+        raise HTTPException(status_code=503, detail=PROVIDER_CONFIG_INVALID_ERROR) from error
+
     payload = {
         'document_id': document.document_id,
         'allow_unresolved_pages': allow_unresolved_pages,
@@ -1641,6 +1652,7 @@ async def ingest_document(
         ).hexdigest(),
         'graph_extraction_profile': extraction_profile_snapshot,
     }
+    payload.update(provider_config.payload_fields())
     if principal.user_id is not None:
         payload['actor_user_id'] = principal.user_id
     # The persisted account id is execution authorization, not request identity:
@@ -1660,7 +1672,6 @@ async def ingest_document(
         except ValueError as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
 
-    validate_idempotency_key_header(idempotency_key)
     try:
         job = queue.enqueue(
             'document_ingest',

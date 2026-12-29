@@ -10,7 +10,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from starlette.responses import Response
+from starlette.responses import PlainTextResponse, Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from graph_service.business.auth import get_business_user_store
@@ -43,6 +43,13 @@ from graph_service.business.request_body_limit import (
     DocumentRegistrationAdmissionMiddleware,
 )
 from graph_service.business.request_limits import BUSINESS_REQUEST_LIMIT_ERROR_TYPE
+from graph_service.business.retention import (
+    BusinessRetention,
+    RetentionPolicy,
+    RetentionReport,
+    available_retention_kinds,
+    policy_from_settings,
+)
 from graph_service.business.router import get_business_repository
 from graph_service.business.router import router as business_router
 from graph_service.business.source_deletion import ensure_source_deletion_schema
@@ -67,26 +74,109 @@ _SAMPLEABLE_READ_AUDIT_PATHS = frozenset({'/api/v1/documents/formats'})
 logger = logging.getLogger(__name__)
 
 
-async def _export_expiry_cleanup_loop(
-    repository: BusinessRepository, *, interval_seconds: float | None = None
-) -> None:
-    """Periodically purge expired export payloads without stopping the API on failure."""
-
-    interval = (
-        float(EXPORT_CLEANUP_INTERVAL_SECONDS)
-        if interval_seconds is None
-        else float(interval_seconds)
-    )
+def _maintenance_sweep_interval(settings: object | None, interval_seconds: float | None) -> float:
+    if interval_seconds is not None:
+        interval = float(interval_seconds)
+    else:
+        configured = (
+            getattr(settings, 'business_retention_sweep_interval_seconds', None)
+            if settings is not None
+            else None
+        )
+        interval = (
+            float(EXPORT_CLEANUP_INTERVAL_SECONDS) if configured is None else float(configured)
+        )
     if interval <= 0:
-        raise ValueError('export cleanup interval must be positive')
+        raise ValueError('maintenance sweep interval must be positive')
+    return interval
+
+
+def _run_scheduled_retention(
+    repository: BusinessRepository,
+    *,
+    settings: object | None = None,
+    policy: RetentionPolicy | None = None,
+    archive_dir: str | None = None,
+) -> RetentionReport | None:
+    """Run one bounded retention pass for every table family present.
+
+    Missing tables are skipped because the API starts before lazily created
+    queue/identity stores may exist. Existing tables only ever clear rows via
+    the same verified archive transaction used by the CLI, so concurrent API
+    writers, worker restarts and multiple worker replicas stay serialized by
+    SQLite ``BEGIN IMMEDIATE`` and in-process locks.
+    """
+
+    kinds = available_retention_kinds(repository)
+    if not kinds:
+        return None
+    applied_policy = (
+        policy
+        if policy is not None
+        else (policy_from_settings(settings) if settings is not None else RetentionPolicy())
+    )
+    resolved_archive_dir = archive_dir
+    if resolved_archive_dir is None and settings is not None:
+        configured_archive = getattr(settings, 'business_retention_archive_path', None)
+        if isinstance(configured_archive, str) and configured_archive.strip():
+            resolved_archive_dir = configured_archive
+    return BusinessRetention(
+        repository, archive_dir=resolved_archive_dir, policy=applied_policy
+    ).run(kinds=kinds)
+
+
+def _run_scheduled_maintenance_once(
+    repository: BusinessRepository,
+    *,
+    settings: object | None = None,
+    policy: RetentionPolicy | None = None,
+    archive_dir: str | None = None,
+) -> None:
+    """Run export expiry cleanup and retention independently; failures are logged."""
+
+    try:
+        DatasetExportRepository(repository).purge_expired()
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.exception('scheduled dataset export expiry cleanup failed')
+    try:
+        _run_scheduled_retention(
+            repository,
+            settings=settings,
+            policy=policy,
+            archive_dir=archive_dir,
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.exception('scheduled business retention sweep failed')
+
+
+async def _export_expiry_cleanup_loop(
+    repository: BusinessRepository,
+    *,
+    interval_seconds: float | None = None,
+    settings: object | None = None,
+    policy: RetentionPolicy | None = None,
+    archive_dir: str | None = None,
+) -> None:
+    """Periodically purge export payloads and run bounded retention.
+
+    The business API is the single scheduled-maintenance owner. One iteration
+    runs export expiry cleanup and the verified retention sweep independently so
+    a transient failure in either does not stop the other or later retries.
+    """
+
+    interval = _maintenance_sweep_interval(settings, interval_seconds)
     while True:
         await asyncio.sleep(interval)
-        try:
-            DatasetExportRepository(repository).purge_expired()
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.exception('scheduled dataset export expiry cleanup failed')
+        _run_scheduled_maintenance_once(
+            repository,
+            settings=settings,
+            policy=policy,
+            archive_dir=archive_dir,
+        )
 
 
 @asynccontextmanager
@@ -108,9 +198,9 @@ async def lifespan(_: FastAPI):
     repository = get_business_repository()
     ensure_source_policy_schema(repository)
     ensure_source_deletion_schema(repository)
-    DatasetExportRepository(repository).purge_expired()
+    _run_scheduled_maintenance_once(repository, settings=settings)
     await initialize_graphiti(settings)
-    cleanup_task = asyncio.create_task(_export_expiry_cleanup_loop(repository))
+    cleanup_task = asyncio.create_task(_export_expiry_cleanup_loop(repository, settings=settings))
     try:
         yield
     finally:
@@ -268,6 +358,13 @@ def _is_business_api_path(path: str) -> bool:
     return path == '/api/v1' or path.startswith('/api/v1/')
 
 
+_BUSINESS_HEALTH_PATHS = frozenset({'/healthcheck', '/readyz'})
+
+
+def _is_business_response_path(path: str) -> bool:
+    return _is_business_api_path(path) or path in _BUSINESS_HEALTH_PATHS
+
+
 def _ensure_cache_control(headers: list[tuple[bytes, bytes]]) -> None:
     cache_control_indexes = [
         index for index, (name, _) in enumerate(headers) if name.lower() == b'cache-control'
@@ -291,18 +388,16 @@ def _ensure_cache_control(headers: list[tuple[bytes, bytes]]) -> None:
         headers[index] = (name, b'no-store')
 
 
-def _ensure_x_content_type_options(headers: list[tuple[bytes, bytes]]) -> None:
-    x_content_type_options_indexes = [
-        index
-        for index, (name, _) in enumerate(headers)
-        if name.lower() == b'x-content-type-options'
+def _set_single_header(headers: list[tuple[bytes, bytes]], name: bytes, value: bytes) -> None:
+    indexes = [
+        index for index, (header_name, _) in enumerate(headers) if header_name.lower() == name
     ]
-    if not x_content_type_options_indexes:
-        headers.append((b'x-content-type-options', b'nosniff'))
+    if not indexes:
+        headers.append((name, value))
         return
-    first_index = x_content_type_options_indexes[0]
-    headers[first_index] = (headers[first_index][0], b'nosniff')
-    for index in reversed(x_content_type_options_indexes[1:]):
+    first_index = indexes[0]
+    headers[first_index] = (headers[first_index][0], value)
+    for index in reversed(indexes[1:]):
         del headers[index]
 
 
@@ -310,27 +405,43 @@ def _apply_business_api_headers(message: Message) -> None:
     raw_headers = message.get('headers') or []
     headers = [(bytes(name), bytes(value)) for name, value in raw_headers]
     _ensure_cache_control(headers)
-    _ensure_x_content_type_options(headers)
+    _set_single_header(headers, b'x-content-type-options', b'nosniff')
+    _set_single_header(headers, b'referrer-policy', b'no-referrer')
+    _set_single_header(headers, b'x-frame-options', b'DENY')
     message['headers'] = headers
 
 
 class BusinessAPIResponseHeadersMiddleware:
-    """Apply uniform cache and content-sniffing headers to business API responses."""
+    """Apply uniform caching and security headers to business responses."""
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope.get('type') != 'http' or not _is_business_api_path(str(scope.get('path', ''))):
+        if scope.get('type') != 'http' or not _is_business_response_path(
+            str(scope.get('path', ''))
+        ):
             await self.app(scope, receive, send)
             return
 
+        response_started = False
+
         async def send_with_business_headers(message: Message) -> None:
+            nonlocal response_started
             if message.get('type') == 'http.response.start':
+                response_started = True
                 _apply_business_api_headers(message)
             await send(message)
 
-        await self.app(scope, receive, send_with_business_headers)
+        try:
+            await self.app(scope, receive, send_with_business_headers)
+        except Exception:
+            if response_started:
+                raise
+            logger.exception('unhandled exception while serving business response')
+            await PlainTextResponse('Internal Server Error', status_code=500)(
+                scope, receive, send_with_business_headers
+            )
 
 
 # Added after the audit middleware so it wraps audit-generated failures as well.

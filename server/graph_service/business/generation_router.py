@@ -163,6 +163,7 @@ from graph_service.business.sample_returns import (
     SampleReturnStore,
     build_return_input_manifest,
     freeze_return_manifest,
+    legacy_sample_return_request_key,
     new_sample_return_id,
     regeneration_idempotency_key,
     regeneration_task_id,
@@ -398,6 +399,11 @@ async def _matching_export_samples(
     if max_samples is not None and max_samples < 1:
         raise ValueError('max_samples must be positive')
     del graphiti
+    if request.review_status is not None and request.review_status is not DatasetStatus.APPROVED:
+        raise HTTPException(
+            status_code=422,
+            detail='only approved samples can be exported; review_status must be approved',
+        )
     sample_ids = set(request.sample_ids)
     requested_corpora = set(request.corpus_ids)
     for corpus_id in requested_corpora:
@@ -419,7 +425,13 @@ async def _matching_export_samples(
     filter_document_sources = document_sources_share_sqlite(document_store, business_repository)
 
     def matches_post_filters(sample: DatasetSample) -> bool:
+        if sample.status is not DatasetStatus.APPROVED:
+            return False
         if sample_ids and sample.sample_id not in sample_ids:
+            return False
+        if request.sample_id_start is not None and sample.sample_id < request.sample_id_start:
+            return False
+        if request.sample_id_end is not None and sample.sample_id > request.sample_id_end:
             return False
         if requested_graph_scopes and sample.metadata.get('graph_scope') not in (
             requested_graph_scopes
@@ -447,6 +459,8 @@ async def _matching_export_samples(
             task_id=request.task_id,
             status=DatasetStatus.APPROVED,
             sample_ids=request.sample_ids or None,
+            sample_id_start=request.sample_id_start,
+            sample_id_end=request.sample_id_end,
             scenario_id=str(request.scenario_id) if request.scenario_id is not None else None,
             scenario_version=(
                 str(request.scenario_snapshot_version)
@@ -924,10 +938,18 @@ def _sample_export_filter_errors(
     business_repository: BusinessRepository,
 ) -> list[str]:
     errors: list[str] = []
+    if sample.status is not DatasetStatus.APPROVED:
+        errors.append('sample status is no longer approved')
+    if request.review_status is not None and request.review_status is not DatasetStatus.APPROVED:
+        errors.append('requested review status is not exportable')
     if request.task_id is not None and sample.task_id != request.task_id:
         errors.append('sample task no longer matches the export filter')
     if request.sample_ids and sample.sample_id not in request.sample_ids:
         errors.append('sample is no longer selected by the sample_ids filter')
+    if request.sample_id_start is not None and sample.sample_id < request.sample_id_start:
+        errors.append('sample is below the requested sample_id_start filter')
+    if request.sample_id_end is not None and sample.sample_id > request.sample_id_end:
+        errors.append('sample is above the requested sample_id_end filter')
     requested_graph_scopes = set(request.graph_scopes)
     if requested_graph_scopes and sample.metadata.get('graph_scope') not in requested_graph_scopes:
         errors.append('sample graph scope no longer matches the export filter')
@@ -1535,13 +1557,12 @@ async def generate_task_samples(
             pre_insert_guard=validate_request_state,
         )
     except ActiveResourceConflictError as error:
-        raise HTTPException(
-            status_code=409,
-            detail={
-                'message': 'a different generation request is already active for this task',
-                'active_job_id': str(error.job_id),
-            },
-        ) from error
+        detail: dict[str, str] = {
+            'message': 'a different generation request is already active for this task'
+        }
+        if error.actor_subject == principal.subject:
+            detail['active_job_id'] = str(error.job_id)
+        raise HTTPException(status_code=409, detail=detail) from error
     except GenerationRequestConflictError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     except IdempotencyConflictError as error:
@@ -1934,6 +1955,22 @@ async def score_sample(
 
     try:
         async with admission.hold_lease(ticket):
+            evidence_payload = json.dumps(
+                [reference.model_dump(mode='json') for reference in sample.evidence],
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(',', ':'),
+            )
+            evidence_sha256 = hashlib.sha256(evidence_payload.encode()).hexdigest()
+            scoring_recorded_at = utc_now().isoformat()
+            teacher_scoring = {
+                'actor': principal.subject,
+                'model_id': settings.model_name,
+                'prompt_version': 'teacher-score.v1',
+                'rubric_version': request.rubric.version,
+                'evidence_sha256': evidence_sha256,
+                'scored_at': scoring_recorded_at,
+            }
             updated = await score_candidates(
                 sample=sample,
                 request=request,
@@ -1943,25 +1980,11 @@ async def score_sample(
                     model_id=settings.model_name,
                 ),
                 reward_model_version=settings.model_name,
+                teacher_scoring=teacher_scoring,
             )
-            evidence_payload = json.dumps(
-                [reference.model_dump(mode='json') for reference in sample.evidence],
-                ensure_ascii=False,
-                sort_keys=True,
-                separators=(',', ':'),
-            )
-            evidence_sha256 = hashlib.sha256(evidence_payload.encode()).hexdigest()
-            scoring_recorded_at = utc_now().isoformat()
             updated.metadata = {
                 **updated.metadata,
-                'teacher_scoring': {
-                    'actor': principal.subject,
-                    'model_id': settings.model_name,
-                    'prompt_version': 'teacher-score.v1',
-                    'rubric_version': request.rubric.version,
-                    'evidence_sha256': evidence_sha256,
-                    'scored_at': scoring_recorded_at,
-                },
+                'teacher_scoring': teacher_scoring,
             }
             database = business_repository._connection
             with business_repository._lock, database:
@@ -2197,7 +2220,14 @@ async def return_sample_for_regeneration(
     # when the SQLite rows and idempotency record are unchanged.
     await _verify_graph_edges(sample, graphiti, business_repository)
 
-    request_key = sample_return_request_key(idempotency_key) if idempotency_key else None
+    request_key = (
+        sample_return_request_key(idempotency_key, actor=principal.subject)
+        if idempotency_key
+        else None
+    )
+    legacy_request_key = (
+        legacy_sample_return_request_key(idempotency_key) if idempotency_key else None
+    )
 
     database = business_repository._connection
     with business_repository._lock:
@@ -2228,6 +2258,14 @@ async def return_sample_for_regeneration(
             # A concurrent identical retry may have committed while this
             # request waited for the write lock; replay it instead of writing.
             replay = return_store.find_by_request_key(request_key)
+            if (
+                replay is None
+                and legacy_request_key is not None
+                and legacy_request_key != request_key
+            ):
+                legacy_replay = return_store.find_by_request_key(legacy_request_key)
+                if legacy_replay is not None and legacy_replay.actor == principal.subject:
+                    replay = legacy_replay
             if replay is not None:
                 if replay.request_sha256 != request_sha256:
                     raise HTTPException(status_code=409, detail=SAMPLE_RETURN_KEY_REUSED_DETAIL)
@@ -2703,7 +2741,12 @@ async def export_dataset(
         'format': request.format,
         'include_think': request.include_think,
         'status': DatasetStatus.APPROVED.value,
+        'review_status': (
+            request.review_status.value if request.review_status is not None else None
+        ),
         'sample_ids': request.sample_ids,
+        'sample_id_start': request.sample_id_start,
+        'sample_id_end': request.sample_id_end,
         'scenario_id': str(request.scenario_id) if request.scenario_id else None,
         'scenario_snapshot_version': request.scenario_snapshot_version,
         'coverage_units': request.coverage_units,

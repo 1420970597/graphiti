@@ -416,6 +416,40 @@ def _validate_rubric_mapping(payload: Any, *, context: str) -> tuple[set[str], d
     return set(dimensions), normalized_weights
 
 
+def grpo_rubric_hash(payload: Any) -> str:
+    """Compute the canonical SHA-256 hash for a GRPO rubric definition."""
+
+    if not isinstance(payload, Mapping):
+        raise DatasetValidationError('GRPO rubric must be an object')
+    dimensions = _mapping_from(payload.get('dimensions'), label='GRPO rubric dimensions')
+    weights = _mapping_from(payload.get('weights'), label='GRPO rubric weights')
+    if any(not isinstance(value, str) for value in dimensions.values()):
+        raise DatasetValidationError('GRPO rubric dimensions must map strings to descriptions')
+    normalized_weights: dict[str, float] = {}
+    for name, weight in weights.items():
+        if isinstance(weight, bool) or not isinstance(weight, (int, float)):
+            raise DatasetValidationError('GRPO rubric weights must be finite numbers')
+        normalized_weights[name] = float(weight)
+    minimum_score = payload.get('minimum_score')
+    if minimum_score is not None:
+        if isinstance(minimum_score, bool) or not isinstance(minimum_score, (int, float)):
+            raise DatasetValidationError('GRPO rubric minimum_score must be a finite number')
+        minimum_score = float(minimum_score)
+    base = {
+        'version': payload.get('version'),
+        'dimensions': dimensions,
+        'weights': normalized_weights,
+        'minimum_score': minimum_score,
+    }
+    canonical = json.dumps(
+        base,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(',', ':'),
+    )
+    return hashlib.sha256(canonical.encode('utf-8')).hexdigest()
+
+
 def _validate_rubric_model(rubric: Rubric, *, sample_id: str) -> dict[str, float]:
     _, normalized_weights = _validate_rubric_mapping(
         rubric.model_dump(mode='json'), context=sample_id
@@ -465,6 +499,16 @@ def _validate_completion_ids(completions: Iterable[CandidateCompletion], *, samp
         seen.add(completion_id)
 
 
+def _require_completion_reward(
+    completion: CandidateCompletion,
+    *,
+    context: str,
+) -> RewardScore:
+    if completion.reward is None:
+        raise DatasetValidationError(f'{context}: completion reward is required')
+    return completion.reward
+
+
 def _validate_completion_reward(
     sample: DatasetSample,
     completion: CandidateCompletion,
@@ -474,12 +518,13 @@ def _validate_completion_reward(
 ) -> None:
     if sample.rubric is None:
         raise DatasetValidationError(f'{context}: rubric is required')
+    reward = _require_completion_reward(completion, context=context)
     _validate_reward_mapping(
         {
-            'total': completion.reward.total,
-            'dimensions': completion.reward.dimensions,
-            'rationale': completion.reward.rationale,
-            'reward_model_version': completion.reward.reward_model_version,
+            'total': reward.total,
+            'dimensions': reward.dimensions,
+            'rationale': reward.rationale,
+            'reward_model_version': reward.reward_model_version,
         },
         expected_weights=normalized_weights,
         context=context,
@@ -851,6 +896,27 @@ def _validate_record_sample_id(
 
 
 DPO_PREFERENCE_SOURCE = 'teacher_scored_candidates_human_selected'
+GRPO_REWARD_STATUS_VALID = 'valid'
+GRPO_REWARD_STATUS_MISSING = 'missing'
+GRPO_REWARD_STATUS_INVALID = 'invalid'
+GRPO_REWARD_STATUS_FAILED = 'failed'
+GRPO_REWARD_STATUSES = frozenset(
+    {
+        GRPO_REWARD_STATUS_VALID,
+        GRPO_REWARD_STATUS_MISSING,
+        GRPO_REWARD_STATUS_INVALID,
+        GRPO_REWARD_STATUS_FAILED,
+    }
+)
+GRPO_ABSENT_REWARD_STATUSES = GRPO_REWARD_STATUSES - {GRPO_REWARD_STATUS_VALID}
+TEACHER_SCORING_REQUIRED_FIELDS = (
+    'actor',
+    'model_id',
+    'prompt_version',
+    'rubric_version',
+    'evidence_sha256',
+    'scored_at',
+)
 DPO_REVIEW_METADATA_KEYS = (
     'preference_source',
     'chosen_completion_id',
@@ -881,31 +947,54 @@ def _validate_dpo_review_metadata(metadata: Mapping[str, Any], *, context: str) 
     return chosen_id, rejected_id
 
 
+def validate_teacher_scoring_provenance(
+    value: Any,
+    *,
+    rubric_version: str,
+    context: str,
+    label: str = 'teacher_scoring',
+    expected_model_id: str | None = None,
+    string_map: bool = False,
+) -> dict[str, Any]:
+    """Validate teacher-scoring provenance and optionally normalize it for Arrow maps."""
+
+    if not isinstance(value, Mapping):
+        raise DatasetValidationError(f'{context}: {label} metadata is required')
+    normalized: dict[str, Any] = {}
+    for key, item in value.items():
+        if string_map and (not isinstance(key, str) or not isinstance(item, str)):
+            raise DatasetValidationError(
+                f'{context}: {label} entries must be string key/value pairs'
+            )
+        normalized[key] = item
+    for field in TEACHER_SCORING_REQUIRED_FIELDS:
+        if not _is_nonblank(normalized.get(field)):
+            raise DatasetValidationError(f'{context}: {label} metadata requires {field}')
+    if normalized['rubric_version'] != rubric_version:
+        raise DatasetValidationError(
+            f'{context}: {label} rubric_version must match the sample rubric'
+        )
+    if expected_model_id is not None and normalized['model_id'] != expected_model_id:
+        raise DatasetValidationError(
+            f'{context}: {label} model_id must match the reward model version'
+        )
+    if string_map:
+        return {key: str(item) for key, item in normalized.items()}
+    return normalized
+
+
 def _validate_teacher_scoring_metadata(
     metadata: Mapping[str, Any],
     *,
     rubric_version: str,
     context: str,
-) -> None:
-    teacher_scoring = metadata.get('teacher_scoring')
-    if not isinstance(teacher_scoring, Mapping):
-        raise DatasetValidationError(f'{context}: DPO teacher_scoring metadata is required')
-    for field in (
-        'actor',
-        'model_id',
-        'prompt_version',
-        'rubric_version',
-        'evidence_sha256',
-        'scored_at',
-    ):
-        if not _is_nonblank(teacher_scoring.get(field)):
-            raise DatasetValidationError(
-                f'{context}: DPO teacher_scoring metadata requires {field}'
-            )
-    if teacher_scoring.get('rubric_version') != rubric_version:
-        raise DatasetValidationError(
-            f'{context}: DPO teacher_scoring rubric_version must match the sample rubric'
-        )
+) -> dict[str, Any]:
+    return validate_teacher_scoring_provenance(
+        metadata.get('teacher_scoring'),
+        rubric_version=rubric_version,
+        context=context,
+        label='DPO teacher_scoring',
+    )
 
 
 def _require_schema_metadata(
@@ -1096,8 +1185,12 @@ def _validate_grpo_row(
     index: int,
     require_approved: bool,
     seen_sample_ids: set[str],
+    schema_version: str | None = None,
 ) -> None:
     context = f'GRPO record {index}'
+    if schema_version is None:
+        schema_version = GrpoExporter.schema_version
+    is_v9 = schema_version == 'grpo.parquet.v9'
     _validate_export_status(row.get('status'), require_approved=require_approved, context=context)
     review_reason = row.get('review_reason')
     if review_reason is not None and not _is_nonblank(review_reason):
@@ -1117,6 +1210,18 @@ def _validate_grpo_row(
     if not isinstance(rubric_payload, Mapping):
         raise DatasetValidationError(f'{context} requires rubric')
     _, normalized_weights = _validate_rubric_mapping(rubric_payload, context=context)
+    rubric_id: Any = None
+    rubric_hash: Any = None
+    if is_v9:
+        rubric_id = rubric_payload.get('rubric_id')
+        rubric_hash = rubric_payload.get('rubric_hash')
+        if not _is_nonblank(rubric_id):
+            raise DatasetValidationError(f'{context}: rubric_id must not be blank')
+        if not _is_nonblank(rubric_hash):
+            raise DatasetValidationError(f'{context}: rubric_hash must not be blank')
+        expected_rubric_hash = grpo_rubric_hash(rubric_payload)
+        if rubric_hash != expected_rubric_hash:
+            raise DatasetValidationError(f'{context}: rubric_hash must match the rubric')
     completions = row.get('completions')
     if not isinstance(completions, list) or not completions:
         raise DatasetValidationError(f'{context} requires completions')
@@ -1132,14 +1237,92 @@ def _validate_grpo_row(
         seen_completion_ids.add(completion_id)
         if not _is_nonblank(completion.get('text')):
             raise DatasetValidationError(f'{context} completion text must not be blank')
+        completion_context = f'{context} completion {completion_id}'
+        reward_status: Any = None
+        if is_v9:
+            reward_status = completion.get('reward_status')
+            if not _is_nonblank(reward_status):
+                raise DatasetValidationError(f'{context}: reward_status must not be blank')
+            if reward_status not in GRPO_REWARD_STATUSES:
+                raise DatasetValidationError(
+                    f'{context}: reward_status must be valid, invalid, failed, or missing'
+                )
         reward_payload = completion.get('reward')
+        if reward_payload is None:
+            if not is_v9:
+                raise DatasetValidationError(f'{context} completion reward is required')
+            if reward_status == GRPO_REWARD_STATUS_VALID:
+                raise DatasetValidationError(
+                    f'{completion_context}: reward_status valid requires a reward'
+                )
+            continue
         if not isinstance(reward_payload, Mapping):
             raise DatasetValidationError(f'{context} completion reward is required')
+        if is_v9 and reward_status != GRPO_REWARD_STATUS_VALID:
+            raise DatasetValidationError(
+                f'{completion_context}: a present reward requires reward_status valid'
+            )
         _validate_reward_mapping(
             reward_payload,
             expected_weights=normalized_weights,
-            context=f'{context} completion {completion_id}',
+            context=completion_context,
         )
+        if is_v9:
+            reward_completion_id = reward_payload.get('completion_id')
+            if not _is_nonblank(reward_completion_id) or reward_completion_id != completion_id:
+                raise DatasetValidationError(
+                    f'{completion_context}: reward completion_id must match the completion'
+                )
+            reward_prompt = reward_payload.get('prompt')
+            if not _is_nonblank(reward_prompt) or reward_prompt != row.get('prompt'):
+                raise DatasetValidationError(
+                    f'{completion_context}: reward prompt must match the record prompt'
+                )
+            reward_prompt_id = reward_payload.get('prompt_id')
+            if not _is_nonblank(reward_prompt_id) or reward_prompt_id != sample_id:
+                raise DatasetValidationError(
+                    f'{completion_context}: reward prompt_id must match the record sample_id'
+                )
+            reward_rubric_id = reward_payload.get('rubric_id')
+            if not _is_nonblank(reward_rubric_id) or reward_rubric_id != rubric_id:
+                raise DatasetValidationError(
+                    f'{completion_context}: reward rubric_id must match the record rubric'
+                )
+            reward_rubric_version = reward_payload.get('rubric_version')
+            if not _is_nonblank(
+                reward_rubric_version
+            ) or reward_rubric_version != rubric_payload.get('version'):
+                raise DatasetValidationError(
+                    f'{completion_context}: reward rubric_version must match the record rubric'
+                )
+            reward_rubric_hash = reward_payload.get('rubric_hash')
+            if not _is_nonblank(reward_rubric_hash) or reward_rubric_hash != rubric_hash:
+                raise DatasetValidationError(
+                    f'{completion_context}: reward rubric_hash must match the record rubric'
+                )
+            if reward_payload.get('status') != GRPO_REWARD_STATUS_VALID:
+                raise DatasetValidationError(
+                    f'{completion_context}: a present reward requires status valid'
+                )
+            raw_teacher_scoring = reward_payload.get('teacher_scoring')
+            if raw_teacher_scoring is None:
+                raise DatasetValidationError(
+                    f'{completion_context}: reward teacher_scoring metadata is required'
+                )
+            teacher_scoring_payload = _mapping_from(
+                raw_teacher_scoring,
+                label=f'{completion_context}: reward teacher_scoring',
+            )
+            normalized_teacher_scoring = validate_teacher_scoring_provenance(
+                teacher_scoring_payload,
+                rubric_version=rubric_payload.get('version'),
+                context=completion_context,
+                label='reward teacher_scoring',
+                expected_model_id=reward_payload.get('reward_model_version'),
+                string_map=True,
+            )
+            if isinstance(reward_payload, dict):
+                reward_payload['teacher_scoring'] = normalized_teacher_scoring
     _validate_evidence_refs(row.get('evidence_refs'), context=context)
     _validate_provenance_mapping(row.get('provenance'), context=context)
 
@@ -1223,6 +1406,7 @@ def read_grpo_parquet(content: bytes, *, require_approved: bool = True) -> list[
             index=index,
             require_approved=require_approved,
             seen_sample_ids=seen_sample_ids,
+            schema_version=schema_version,
         )
     return rows
 
@@ -1298,6 +1482,283 @@ class GenerationStageProvenance(BaseModel):
     parameters: dict[str, Any] = Field(default_factory=dict)
 
 
+CONVERSATION_SCHEMA_VERSION = 'conversation.multi-turn.v1'
+MULTI_TURN_SAMPLE_SCHEMA_VERSION = 'dataset.sample.v3'
+MAX_CONVERSATION_TURNS = 64
+
+
+class ConversationMode(StrEnum):
+    SINGLE_TURN = 'single_turn'
+    MULTI_TURN = 'multi_turn'
+
+
+class ConversationTurnRole(StrEnum):
+    SYSTEM = 'system'
+    USER = 'user'
+    ASSISTANT = 'assistant'
+    TOOL = 'tool'
+
+
+class DatasetConversationTurn(BaseModel):
+    """One ordered message in a multi-turn dataset conversation.
+
+    User turns carry the question, assistant turns carry optional template
+    reasoning plus the visible answer, and system/tool turns carry their text in
+    ``content``. Every generated turn keeps its own evidence references and
+    generation provenance instead of relying on the sample-level summary.
+    """
+
+    model_config = ConfigDict(extra='forbid')
+
+    turn_index: int = Field(ge=0)
+    turn_id: str = Field(min_length=1, max_length=200)
+    role: ConversationTurnRole
+    question: str | None = None
+    think: str | None = None
+    answer: str | None = None
+    content: str | None = None
+    evidence: list[EvidenceRef] = Field(default_factory=list)
+    depends_on: list[int] = Field(default_factory=list)
+    think_provenance: GenerationStageProvenance | None = None
+    answer_provenance: GenerationStageProvenance | None = None
+
+    @model_validator(mode='after')
+    def validate_turn(self) -> DatasetConversationTurn:
+        if not self.turn_id.strip():
+            raise ValueError('conversation turn id must not be blank')
+        if len(self.depends_on) != len(set(self.depends_on)):
+            raise ValueError('conversation turn depends_on must not contain duplicates')
+        if self.depends_on != sorted(self.depends_on):
+            raise ValueError('conversation turn depends_on must be ordered')
+        if any(index < 0 or index >= self.turn_index for index in self.depends_on):
+            raise ValueError('conversation turn depends_on must reference earlier turns')
+
+        role = self.role
+        if role is ConversationTurnRole.USER:
+            if not _is_nonblank(self.question):
+                raise ValueError('user turn requires a nonblank question')
+            if self.think is not None or self.answer is not None or self.content is not None:
+                raise ValueError('user turn must not include think, answer, or content')
+            if self.think_provenance is not None or self.answer_provenance is not None:
+                raise ValueError('user turn must not include generation provenance')
+            if not self.evidence:
+                raise ValueError('user turn requires at least one evidence reference')
+        elif role is ConversationTurnRole.ASSISTANT:
+            if not _is_nonblank(self.answer):
+                raise ValueError('assistant turn requires a nonblank answer')
+            if self.question is not None or self.content is not None:
+                raise ValueError('assistant turn must not include question or content')
+            if self.think is not None and not self.think.strip():
+                raise ValueError('assistant turn think must not be blank when provided')
+            if self.answer_provenance is None:
+                raise ValueError('assistant turn requires answer_provenance')
+            if (self.think is None) != (self.think_provenance is None):
+                raise ValueError('assistant think and think_provenance must be provided together')
+            if not self.evidence:
+                raise ValueError('assistant turn requires at least one evidence reference')
+        elif role is ConversationTurnRole.SYSTEM:
+            if not _is_nonblank(self.content):
+                raise ValueError('system turn requires nonblank content')
+            if self.question is not None or self.think is not None or self.answer is not None:
+                raise ValueError('system turn must only provide content')
+            if self.think_provenance is not None or self.answer_provenance is not None:
+                raise ValueError('system turn must not include generation provenance')
+        else:
+            if not _is_nonblank(self.content):
+                raise ValueError('tool turn requires nonblank content')
+            if self.question is not None or self.think is not None or self.answer is not None:
+                raise ValueError('tool turn must only provide content')
+            if self.think_provenance is not None:
+                raise ValueError('tool turn must not include think_provenance')
+            if not self.evidence:
+                raise ValueError('tool turn requires at least one evidence reference')
+        return self
+
+
+class DatasetConversation(BaseModel):
+    """Versioned conversation contract carried by a multi-turn dataset sample."""
+
+    model_config = ConfigDict(extra='forbid')
+
+    schema_version: str = Field(default=CONVERSATION_SCHEMA_VERSION, min_length=1)
+    conversation_id: str = Field(min_length=1, max_length=200)
+    mode: ConversationMode = ConversationMode.MULTI_TURN
+    scenario_id: str = Field(min_length=1, max_length=200)
+    scenario_version: str = Field(min_length=1, max_length=100)
+    scenario_snapshot_id: str = Field(min_length=1, max_length=300)
+    graph_scope: str = Field(min_length=1, max_length=200)
+    include_think: bool
+    clarification_enabled: bool = False
+    turns: list[DatasetConversationTurn] = Field(min_length=2, max_length=MAX_CONVERSATION_TURNS)
+
+    @model_validator(mode='after')
+    def validate_conversation(self) -> DatasetConversation:
+        if self.schema_version != CONVERSATION_SCHEMA_VERSION:
+            raise ValueError(f'conversation schema_version must be {CONVERSATION_SCHEMA_VERSION}')
+        if not self.conversation_id.strip():
+            raise ValueError('conversation id must not be blank')
+        if self.mode is not ConversationMode.MULTI_TURN:
+            raise ValueError('conversation mode must be multi_turn')
+        for label, value in (
+            ('scenario_id', self.scenario_id),
+            ('scenario_version', self.scenario_version),
+            ('scenario_snapshot_id', self.scenario_snapshot_id),
+            ('graph_scope', self.graph_scope),
+        ):
+            if not value.strip():
+                raise ValueError(f'conversation {label} must not be blank')
+        expected_snapshot_id = f'{self.scenario_id}:{self.scenario_version}'
+        if self.scenario_snapshot_id != expected_snapshot_id:
+            raise ValueError('conversation scenario_snapshot_id must match scenario id and version')
+
+        seen_ids: set[str] = set()
+        for position, turn in enumerate(self.turns):
+            if turn.turn_index != position:
+                raise ValueError(
+                    'conversation turns must be ordered with contiguous turn_index values from 0'
+                )
+            if turn.turn_id in seen_ids:
+                raise ValueError('conversation turn ids must be unique')
+            seen_ids.add(turn.turn_id)
+            if turn.turn_index == 0 and turn.depends_on:
+                raise ValueError('initial conversation turn must not depend on earlier turns')
+            if turn.turn_index > 0 and turn.turn_index - 1 not in turn.depends_on:
+                raise ValueError('conversation turn must depend on the immediately preceding turn')
+
+        roles = [turn.role for turn in self.turns]
+        if roles.count(ConversationTurnRole.SYSTEM) > 1 or (
+            ConversationTurnRole.SYSTEM in roles and roles[0] is not ConversationTurnRole.SYSTEM
+        ):
+            raise ValueError('system turn is only allowed once at the start of a conversation')
+        non_system_positions = [
+            index for index, role in enumerate(roles) if role is not ConversationTurnRole.SYSTEM
+        ]
+        if not non_system_positions:
+            raise ValueError('conversation requires user and assistant turns')
+        first_dialogue_position = non_system_positions[0]
+        if roles[first_dialogue_position] is not ConversationTurnRole.USER:
+            raise ValueError('conversation must start with a user turn')
+        if roles[-1] is not ConversationTurnRole.ASSISTANT:
+            raise ValueError('conversation must end with an assistant turn')
+        if ConversationTurnRole.ASSISTANT not in roles:
+            raise ValueError('conversation requires at least one assistant turn')
+
+        user_positions = [
+            index for index, role in enumerate(roles) if role is ConversationTurnRole.USER
+        ]
+        if not self.clarification_enabled:
+            if len(user_positions) != 1 or user_positions[0] != first_dialogue_position:
+                raise ValueError(
+                    'extra user turns are not allowed when clarification_enabled is false'
+                )
+        else:
+            for position in user_positions:
+                if position == first_dialogue_position:
+                    continue
+                if position == 0 or roles[position - 1] is not ConversationTurnRole.ASSISTANT:
+                    raise ValueError('clarification user turn must follow an assistant turn')
+        for position, role in enumerate(roles):
+            if role is ConversationTurnRole.TOOL and (
+                position == 0 or roles[position - 1] is not ConversationTurnRole.ASSISTANT
+            ):
+                raise ValueError('tool turn must follow an assistant turn')
+
+        for turn in self.turns:
+            if turn.role is not ConversationTurnRole.ASSISTANT:
+                if turn.think is not None or turn.think_provenance is not None:
+                    raise ValueError('think content is only allowed on assistant turns')
+                continue
+            if self.include_think:
+                if not _is_nonblank(turn.think):
+                    raise ValueError(
+                        'assistant turn think is required when include_think is enabled'
+                    )
+                if turn.think_provenance is None:
+                    raise ValueError(
+                        'assistant turn think_provenance is required when include_think is enabled'
+                    )
+            else:
+                if turn.think is not None or turn.think_provenance is not None:
+                    raise ValueError(
+                        'assistant turn think must be omitted when include_think is disabled'
+                    )
+        return self
+
+
+def _conversation_consistency_errors(sample: Any) -> list[str]:
+    conversation = sample.conversation
+    if sample.output_mode == ConversationMode.SINGLE_TURN:
+        if conversation is not None:
+            return ['single_turn dataset samples must not include a conversation']
+        return []
+    if conversation is None:
+        return ['multi_turn dataset samples require a conversation']
+
+    errors: list[str] = []
+    if conversation.mode != ConversationMode.MULTI_TURN:
+        errors.append('conversation mode must be multi_turn')
+    if (
+        conversation.scenario_id != sample.scenario_id
+        or conversation.scenario_version != sample.scenario_version
+    ):
+        errors.append('conversation scenario version must match the sample')
+    if conversation.scenario_snapshot_id != sample.provenance.scenario_snapshot_id:
+        errors.append('conversation scenario snapshot must match sample provenance')
+    graph_scope = sample.metadata.get('graph_scope')
+    if not isinstance(graph_scope, str) or not graph_scope.strip():
+        errors.append('multi_turn sample metadata requires graph_scope')
+    elif graph_scope != conversation.graph_scope:
+        errors.append('conversation graph_scope must match sample metadata')
+    include_think = sample.metadata.get('include_think')
+    if not isinstance(include_think, bool):
+        errors.append('multi_turn sample metadata requires boolean include_think')
+    elif include_think != conversation.include_think:
+        errors.append('conversation include_think must match sample metadata')
+    metadata_mode = sample.metadata.get('output_mode')
+    if metadata_mode is not None and metadata_mode != sample.output_mode.value:
+        errors.append('sample metadata output_mode must match output_mode')
+
+    turns = conversation.turns
+    user_turns = [turn for turn in turns if turn.role == ConversationTurnRole.USER]
+    if not user_turns:
+        errors.append('conversation requires an initial user turn')
+    elif user_turns[0].question != sample.question:
+        errors.append('sample question must match the initial user turn')
+    if not turns or turns[-1].role != ConversationTurnRole.ASSISTANT:
+        errors.append('conversation must end with an assistant turn')
+    else:
+        final_turn = turns[-1]
+        if final_turn.answer != sample.answer:
+            errors.append('sample answer must match the final assistant turn')
+        if conversation.include_think:
+            if not _is_nonblank(final_turn.think):
+                errors.append(
+                    'final assistant turn think is required when include_think is enabled'
+                )
+            elif sample.think != final_turn.think:
+                errors.append('sample think must match the final assistant turn')
+        else:
+            if final_turn.think is not None:
+                errors.append(
+                    'final assistant turn think must be omitted when include_think is disabled'
+                )
+            if sample.think is not None:
+                errors.append('sample think must be omitted when include_think is disabled')
+
+    declared = {(reference.kind, reference.source_id): reference for reference in sample.evidence}
+    for turn in turns:
+        missing = False
+        for reference in turn.evidence:
+            expected = declared.get((reference.kind, reference.source_id))
+            if expected is None or expected != reference:
+                missing = True
+                break
+        if missing:
+            errors.append('conversation turn evidence must match declared sample evidence')
+            break
+    return errors
+
+
 class GenerationProvenance(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
@@ -1330,6 +1791,14 @@ class RewardScore(BaseModel):
     dimensions: dict[str, float] = Field(default_factory=dict)
     rationale: str = ''
     reward_model_version: str = Field(min_length=1)
+    completion_id: str | None = None
+    prompt: str | None = None
+    prompt_id: str | None = None
+    rubric_id: str | None = None
+    rubric_version: str | None = None
+    rubric_hash: str | None = None
+    teacher_scoring: dict[str, str] | None = None
+    status: str | None = None
 
     @field_validator('total', mode='before')
     @classmethod
@@ -1367,6 +1836,42 @@ class RewardScore(BaseModel):
             raise ValueError('reward_model_version must not be blank')
         return value
 
+    @field_validator(
+        'completion_id',
+        'prompt',
+        'prompt_id',
+        'rubric_id',
+        'rubric_version',
+        'rubric_hash',
+        'status',
+    )
+    @classmethod
+    def validate_optional_link_fields(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError('reward link fields must not be blank')
+        return value
+
+    @field_validator('status')
+    @classmethod
+    def validate_status(cls, value: str | None) -> str | None:
+        if value is not None and value not in GRPO_REWARD_STATUSES:
+            raise ValueError('reward status must be valid, invalid, failed, or missing')
+        return value
+
+    @field_validator('teacher_scoring', mode='before')
+    @classmethod
+    def validate_teacher_scoring_mapping(cls, value: Any) -> dict[str, str] | None:
+        if value is None:
+            return None
+        if not isinstance(value, Mapping):
+            raise ValueError('teacher_scoring must be a string key/value mapping')
+        result: dict[str, str] = {}
+        for key, item in value.items():
+            if not isinstance(key, str) or not isinstance(item, str):
+                raise ValueError('teacher_scoring entries must be string key/value pairs')
+            result[key] = item
+        return result
+
 
 class CandidateCompletion(BaseModel):
     model_config = ConfigDict(extra='forbid')
@@ -1374,7 +1879,8 @@ class CandidateCompletion(BaseModel):
     completion_id: str = Field(min_length=1)
     answer: str = Field(min_length=1)
     think: str | None = None
-    reward: RewardScore
+    reward: RewardScore | None = None
+    reward_status: str | None = None
 
     @field_validator('completion_id')
     @classmethod
@@ -1390,11 +1896,32 @@ class CandidateCompletion(BaseModel):
             raise ValueError('candidate answer must not be blank')
         return value
 
+    @field_validator('reward_status')
+    @classmethod
+    def validate_reward_status(cls, value: str | None) -> str | None:
+        if value is not None and value not in GRPO_REWARD_STATUSES:
+            raise ValueError('reward_status must be valid, invalid, failed, or missing')
+        return value
+
+    @model_validator(mode='after')
+    def validate_reward_coherence(self) -> CandidateCompletion:
+        if self.reward is None:
+            if self.reward_status == GRPO_REWARD_STATUS_VALID:
+                raise ValueError('reward_status valid requires a reward')
+        else:
+            if self.reward_status is not None and self.reward_status != GRPO_REWARD_STATUS_VALID:
+                raise ValueError('a present reward requires reward_status valid')
+            if self.reward.status is not None and self.reward.status != GRPO_REWARD_STATUS_VALID:
+                raise ValueError('a present reward requires status valid')
+        return self
+
 
 class Rubric(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
     version: str = Field(min_length=1)
+    rubric_id: str | None = None
+    rubric_hash: str | None = None
     dimensions: dict[str, str] = Field(min_length=1)
     weights: dict[str, float] = Field(default_factory=dict)
     minimum_score: float | None = None
@@ -1404,6 +1931,13 @@ class Rubric(BaseModel):
     def validate_version(cls, value: str) -> str:
         if not value.strip():
             raise ValueError('rubric version must not be blank')
+        return value
+
+    @field_validator('rubric_id', 'rubric_hash')
+    @classmethod
+    def validate_optional_link_fields(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError('rubric link fields must not be blank')
         return value
 
     @field_validator('dimensions')
@@ -1455,7 +1989,7 @@ class Rubric(BaseModel):
 
 
 class DatasetSample(BaseModel):
-    """Format-neutral, single-turn sample used by all first-release exporters."""
+    """Format-neutral dataset sample supporting single- and multi-turn output."""
 
     model_config = ConfigDict(extra='forbid')
 
@@ -1478,6 +2012,8 @@ class DatasetSample(BaseModel):
     rejected: str | None = None
     review_reason: str | None = Field(default=None, max_length=2_000)
     metadata: dict[str, Any] = Field(default_factory=dict)
+    output_mode: ConversationMode = ConversationMode.SINGLE_TURN
+    conversation: DatasetConversation | None = None
 
     @field_validator('sample_id', 'task_id', 'scenario_id', 'scenario_version')
     @classmethod
@@ -1490,6 +2026,13 @@ class DatasetSample(BaseModel):
     def validate_preference_pair(self) -> DatasetSample:
         if (self.chosen is None) != (self.rejected is None):
             raise ValueError('chosen and rejected must be provided together')
+        return self
+
+    @model_validator(mode='after')
+    def validate_conversation_contract(self) -> DatasetSample:
+        errors = _conversation_consistency_errors(self)
+        if errors:
+            raise ValueError('; '.join(errors))
         return self
 
 
@@ -1524,6 +2067,27 @@ def validate_sample(
         failures.append('answer must not be empty')
     if not sample.question.strip():
         failures.append('question must not be empty')
+    failures.extend(_conversation_consistency_errors(sample))
+    if sample.conversation is not None:
+        try:
+            conversation = DatasetConversation.model_validate(
+                sample.conversation.model_dump(mode='python')
+            )
+        except ValueError as error:
+            failures.append(f'conversation is invalid: {error}')
+        else:
+            for turn in conversation.turns:
+                for reference in turn.evidence:
+                    try:
+                        _validate_evidence_reference_payload(
+                            reference.model_dump(mode='json'),
+                            context=f'conversation turn {turn.turn_id} evidence',
+                        )
+                    except DatasetValidationError as error:
+                        failures.append(
+                            str(error).removeprefix(f'conversation turn {turn.turn_id} evidence: ')
+                        )
+                        break
     seen_completion_ids: set[str] = set()
     for completion in sample.completions:
         if not _is_nonblank(completion.completion_id):
@@ -1589,12 +2153,13 @@ def validate_export_sample_limits(sample: DatasetSample) -> None:
         if any(len(value) > MAX_SAMPLE_COMPLETION_TEXT_CHARS for value in completion_text):
             failures.append('completion text exceeds the export text bound')
             break
-        if len(completion.reward.rationale) > MAX_SAMPLE_COMPLETION_TEXT_CHARS:
-            failures.append('reward rationale exceeds the export text bound')
-            break
-        if len(completion.reward.reward_model_version) > 500:
-            failures.append('reward_model_version exceeds the export identifier bound')
-            break
+        if completion.reward is not None:
+            if len(completion.reward.rationale) > MAX_SAMPLE_COMPLETION_TEXT_CHARS:
+                failures.append('reward rationale exceeds the export text bound')
+                break
+            if len(completion.reward.reward_model_version) > 500:
+                failures.append('reward_model_version exceeds the export identifier bound')
+                break
     if len(sample.evidence) > MAX_SAMPLE_EVIDENCE_COUNT:
         failures.append('evidence exceeds the export evidence count bound')
     else:
@@ -1606,6 +2171,29 @@ def validate_export_sample_limits(sample: DatasetSample) -> None:
         failures.append('coverage_units exceed the export count bound')
     elif any(len(unit) > MAX_SAMPLE_COVERAGE_UNIT_CHARS for unit in sample.coverage_units):
         failures.append('coverage unit exceeds the export text bound')
+    if sample.conversation is not None:
+        if len(sample.conversation.turns) > MAX_CONVERSATION_TURNS:
+            failures.append('conversation turns exceed the export count bound')
+        for turn in sample.conversation.turns:
+            turn_text = [
+                value
+                for value in (turn.question, turn.think, turn.answer, turn.content)
+                if value is not None
+            ]
+            if any(len(value) > MAX_SAMPLE_TEXT_CHARS for value in turn_text):
+                failures.append('conversation turn text exceeds the export text bound')
+                break
+            if len(turn.evidence) > MAX_SAMPLE_EVIDENCE_COUNT:
+                failures.append(
+                    'conversation turn evidence exceeds the export evidence count bound'
+                )
+                break
+            if any(
+                len(reference.model_dump_json().encode('utf-8')) > MAX_SAMPLE_EVIDENCE_REF_BYTES
+                for reference in turn.evidence
+            ):
+                failures.append('conversation turn evidence exceeds the export byte bound')
+                break
     for label, value, limit in (
         ('metadata', sample.metadata, MAX_SAMPLE_METADATA_BYTES),
         (
@@ -1784,6 +2372,14 @@ def duplicate_training_content_message(
     )
 
 
+def _require_single_turn_export_sample(sample: DatasetSample) -> None:
+    if sample.output_mode is ConversationMode.MULTI_TURN or sample.conversation is not None:
+        raise DatasetValidationError(
+            f'{sample.sample_id}: multi-turn conversation samples require a versioned '
+            'multi-turn export schema and cannot be exported as single-turn'
+        )
+
+
 def _checked_samples(
     samples: Iterable[DatasetSample],
     *,
@@ -1795,6 +2391,7 @@ def _checked_samples(
     seen_sample_ids: set[str] = set()
     for sample in checked:
         validate_sample(sample, require_approved=require_approved)
+        _require_single_turn_export_sample(sample)
         if sample.sample_id in seen_sample_ids:
             raise DatasetValidationError('sample_id values must be unique within an export')
         seen_sample_ids.add(sample.sample_id)
@@ -1988,25 +2585,37 @@ def _grpo_training_fields(sample: DatasetSample, include_think: bool) -> dict[st
     """Render the fields that GRPO training and reward computation consume.
 
     GRPO reads the prompt, the rubric used to normalize rewards, and each
-    candidate's rendered text with its reward total and dimension scores.
-    Completion identifiers, reward rationale, the reward model version, row
-    identity, provenance, evidence, and review state are trace or bookkeeping
-    details and are intentionally excluded.
+    candidate's rendered text with its reward total, dimension scores, and
+    explicit reward status. Invalid or missing rewards stay absent instead of
+    being coerced to zero. Completion identifiers, reward rationale, the reward
+    model version, row identity, provenance, evidence, and review state are
+    trace or bookkeeping details and are intentionally excluded.
     """
 
+    completions: list[dict[str, Any]] = []
+    for completion in sample.completions:
+        reward_value: dict[str, Any] | None = None
+        if completion.reward is not None:
+            reward_value = {
+                'total': completion.reward.total,
+                'dimensions': dict(completion.reward.dimensions),
+            }
+        completions.append(
+            {
+                'text': _render_candidate(completion, include_think, context=sample.sample_id),
+                'reward': reward_value,
+                'reward_status': completion.reward_status
+                or (
+                    GRPO_REWARD_STATUS_VALID
+                    if completion.reward is not None
+                    else GRPO_REWARD_STATUS_MISSING
+                ),
+            }
+        )
     return {
         'prompt': _join_input(sample),
         'rubric': sample.rubric.model_dump(mode='json') if sample.rubric is not None else None,
-        'completions': [
-            {
-                'text': _render_candidate(completion, include_think, context=sample.sample_id),
-                'reward': {
-                    'total': completion.reward.total,
-                    'dimensions': dict(completion.reward.dimensions),
-                },
-            }
-            for completion in sample.completions
-        ],
+        'completions': completions,
     }
 
 
@@ -2039,6 +2648,7 @@ def training_content_projection(
 
     if format_name not in TRAINING_CONTENT_FORMATS:
         raise DatasetValidationError(f'unsupported dataset export format: {format_name}')
+    _require_single_turn_export_sample(sample)
     if format_name in {'alpaca', 'llamafactory_sft'}:
         return _alpaca_training_fields(sample, include_think, instruction=instruction)
     if format_name == 'sharegpt':
@@ -2168,10 +2778,10 @@ class _BoundedByteSink:
 
 
 class GrpoExporter:
-    schema_version = 'grpo.parquet.v8'
-    # Historical artifacts stay readable. v7 is the last schema written before
-    # the DOCX part descriptors became typed locator columns.
-    legacy_schema_versions = ('grpo.parquet.v7',)
+    schema_version = 'grpo.parquet.v9'
+    # Historical artifacts stay readable. v8 is the last schema written before
+    # per-completion reward association fields were added.
+    legacy_schema_versions = ('grpo.parquet.v8', 'grpo.parquet.v7')
     readable_schema_versions = (schema_version, *legacy_schema_versions)
 
     @classmethod
@@ -2179,29 +2789,52 @@ class GrpoExporter:
         version = cls.schema_version if schema_version is None else schema_version
         if version not in cls.readable_schema_versions:
             raise ValueError(f'unsupported GRPO Parquet schema version: {version}')
-        rubric_type = pa.struct(
-            [
-                ('version', pa.string()),
-                ('dimensions', pa.map_(pa.string(), pa.string())),
-                ('weights', pa.map_(pa.string(), pa.float64())),
-                ('minimum_score', pa.float64()),
-            ]
-        )
-        reward_type = pa.struct(
-            [
-                ('total', pa.float64()),
-                ('dimensions', pa.map_(pa.string(), pa.float64())),
-                ('rationale', pa.string()),
-                ('reward_model_version', pa.string()),
-            ]
-        )
-        completion_type = pa.struct(
-            [
-                ('completion_id', pa.string()),
-                ('text', pa.string()),
-                ('reward', reward_type),
-            ]
-        )
+        is_v9 = version == 'grpo.parquet.v9'
+        is_v7 = version == 'grpo.parquet.v7'
+
+        rubric_fields = [
+            ('version', pa.string()),
+            ('dimensions', pa.map_(pa.string(), pa.string())),
+            ('weights', pa.map_(pa.string(), pa.float64())),
+            ('minimum_score', pa.float64()),
+        ]
+        if is_v9:
+            rubric_fields = [
+                ('rubric_id', pa.string()),
+                ('rubric_hash', pa.string()),
+            ] + rubric_fields
+        rubric_type = pa.struct(rubric_fields)
+
+        reward_fields = [
+            ('total', pa.float64()),
+            ('dimensions', pa.map_(pa.string(), pa.float64())),
+            ('rationale', pa.string()),
+            ('reward_model_version', pa.string()),
+        ]
+        if is_v9:
+            reward_fields.extend(
+                [
+                    ('completion_id', pa.string()),
+                    ('prompt', pa.string()),
+                    ('prompt_id', pa.string()),
+                    ('rubric_id', pa.string()),
+                    ('rubric_version', pa.string()),
+                    ('rubric_hash', pa.string()),
+                    ('teacher_scoring', pa.map_(pa.string(), pa.string())),
+                    ('status', pa.string()),
+                ]
+            )
+        reward_type = pa.struct(reward_fields)
+
+        completion_fields = [
+            ('completion_id', pa.string()),
+            ('text', pa.string()),
+            ('reward', reward_type),
+        ]
+        if is_v9:
+            completion_fields.append(('reward_status', pa.string()))
+        completion_type = pa.struct(completion_fields)
+
         locator_fields = [
             ('kind', pa.string()),
             ('block_start', pa.int64()),
@@ -2215,7 +2848,7 @@ class GrpoExporter:
             ('row_index', pa.int64()),
             ('enrichment_model_ids', pa.list_(pa.string())),
         ]
-        if version not in cls.legacy_schema_versions:
+        if not is_v7:
             locator_fields.extend(
                 [
                     ('part_path', pa.string()),
@@ -2277,6 +2910,69 @@ class GrpoExporter:
             metadata={b'schema_version': version.encode('ascii')},
         )
 
+    @staticmethod
+    def _validate_reward_links(
+        reward: RewardScore,
+        *,
+        context: str,
+        completion_id: str,
+        prompt_text: str,
+        sample_id: str,
+        rubric_id: str,
+        rubric_version: str,
+        rubric_hash: str,
+    ) -> None:
+        checks = (
+            ('completion_id', reward.completion_id, completion_id, 'completion'),
+            ('prompt', reward.prompt, prompt_text, 'record prompt'),
+            ('prompt_id', reward.prompt_id, sample_id, 'record sample_id'),
+            ('rubric_id', reward.rubric_id, rubric_id, 'record rubric'),
+            ('rubric_version', reward.rubric_version, rubric_version, 'record rubric'),
+            ('rubric_hash', reward.rubric_hash, rubric_hash, 'record rubric'),
+        )
+        for field, supplied, expected, label in checks:
+            if supplied is not None and supplied != expected:
+                raise DatasetValidationError(f'{context}: reward {field} must match the {label}')
+
+    @staticmethod
+    def _resolve_reward_teacher_scoring(
+        reward: RewardScore,
+        *,
+        metadata_teacher_scoring: Mapping[str, Any] | None,
+        expected_model_id: str,
+        rubric_version: str,
+        context: str,
+    ) -> dict[str, str]:
+        reward_teacher_scoring: dict[str, Any] | None = None
+        if reward.teacher_scoring is not None:
+            reward_teacher_scoring = validate_teacher_scoring_provenance(
+                reward.teacher_scoring,
+                rubric_version=rubric_version,
+                context=context,
+                label='reward teacher_scoring',
+                expected_model_id=expected_model_id,
+                string_map=True,
+            )
+        if metadata_teacher_scoring is not None:
+            metadata_validated = validate_teacher_scoring_provenance(
+                metadata_teacher_scoring,
+                rubric_version=rubric_version,
+                context=context,
+                label='teacher_scoring',
+                expected_model_id=expected_model_id,
+                string_map=True,
+            )
+            if reward_teacher_scoring is not None and reward_teacher_scoring != metadata_validated:
+                raise DatasetValidationError(
+                    f'{context}: reward teacher_scoring must match sample teacher_scoring'
+                )
+            return reward_teacher_scoring or metadata_validated
+        if reward_teacher_scoring is None:
+            raise DatasetValidationError(
+                f'{context}: teacher_scoring provenance is required for a GRPO reward'
+            )
+        return reward_teacher_scoring
+
     @classmethod
     def _render_row(cls, sample: DatasetSample, *, include_think: bool) -> dict[str, Any]:
         if sample.rubric is None:
@@ -2287,21 +2983,106 @@ class GrpoExporter:
             )
         normalized_weights = _validate_rubric_model(sample.rubric, sample_id=sample.sample_id)
         _validate_completion_ids(sample.completions, sample_id=sample.sample_id)
+        rubric_payload = sample.rubric.model_dump(mode='json')
+        computed_rubric_hash = grpo_rubric_hash(rubric_payload)
+        if (
+            sample.rubric.rubric_hash is not None
+            and sample.rubric.rubric_hash != computed_rubric_hash
+        ):
+            raise DatasetValidationError(
+                f'{sample.sample_id}: rubric_hash does not match the rubric content'
+            )
+        rubric_id = sample.rubric.rubric_id or sample.rubric.version
+        rubric_payload['rubric_id'] = rubric_id
+        rubric_payload['rubric_hash'] = computed_rubric_hash
+        prompt_text = _join_input(sample)
+
+        metadata_teacher_scoring: dict[str, Any] | None = None
+        if (
+            'teacher_scoring' in sample.metadata
+            and sample.metadata.get('teacher_scoring') is not None
+        ):
+            metadata_teacher_scoring = validate_teacher_scoring_provenance(
+                sample.metadata.get('teacher_scoring'),
+                rubric_version=sample.rubric.version,
+                context=sample.sample_id,
+                label='teacher_scoring',
+                string_map=True,
+            )
+
+        completions: list[dict[str, Any]] = []
         for completion in sample.completions:
+            context = f'{sample.sample_id} completion {completion.completion_id}'
+            if completion.reward is None:
+                reward_status = completion.reward_status or GRPO_REWARD_STATUS_MISSING
+                if reward_status not in GRPO_ABSENT_REWARD_STATUSES:
+                    raise DatasetValidationError(
+                        f'{context}: a completion without a reward requires an absent reward_status'
+                    )
+                completions.append(
+                    {
+                        'completion_id': completion.completion_id,
+                        'text': _render_candidate(
+                            completion, include_think, context=sample.sample_id
+                        ),
+                        'reward': None,
+                        'reward_status': reward_status,
+                    }
+                )
+                continue
             _validate_completion_reward(
                 sample,
                 completion,
                 normalized_weights=normalized_weights,
-                context=f'{sample.sample_id} completion {completion.completion_id}',
+                context=context,
             )
-        completions = [
-            {
-                'completion_id': completion.completion_id,
-                'text': _render_candidate(completion, include_think, context=sample.sample_id),
-                'reward': completion.reward.model_dump(mode='json'),
-            }
-            for completion in sample.completions
-        ]
+            reward = completion.reward
+            if reward is None:
+                raise DatasetValidationError(f'{context}: completion reward is required')
+            if completion.reward_status not in (None, GRPO_REWARD_STATUS_VALID):
+                raise DatasetValidationError(
+                    f'{context}: a present reward requires reward_status valid'
+                )
+            if reward.status not in (None, GRPO_REWARD_STATUS_VALID):
+                raise DatasetValidationError(f'{context}: a present reward requires status valid')
+            cls._validate_reward_links(
+                reward,
+                context=context,
+                completion_id=completion.completion_id,
+                prompt_text=prompt_text,
+                sample_id=sample.sample_id,
+                rubric_id=rubric_id,
+                rubric_version=sample.rubric.version,
+                rubric_hash=computed_rubric_hash,
+            )
+            teacher_scoring = cls._resolve_reward_teacher_scoring(
+                reward,
+                metadata_teacher_scoring=metadata_teacher_scoring,
+                expected_model_id=reward.reward_model_version,
+                rubric_version=sample.rubric.version,
+                context=context,
+            )
+            reward_payload = reward.model_dump(mode='json')
+            reward_payload.update(
+                {
+                    'completion_id': completion.completion_id,
+                    'prompt': prompt_text,
+                    'prompt_id': sample.sample_id,
+                    'rubric_id': rubric_id,
+                    'rubric_version': sample.rubric.version,
+                    'rubric_hash': computed_rubric_hash,
+                    'teacher_scoring': teacher_scoring,
+                    'status': GRPO_REWARD_STATUS_VALID,
+                }
+            )
+            completions.append(
+                {
+                    'completion_id': completion.completion_id,
+                    'text': _render_candidate(completion, include_think, context=sample.sample_id),
+                    'reward': reward_payload,
+                    'reward_status': GRPO_REWARD_STATUS_VALID,
+                }
+            )
         provenance = _provenance_json_value(
             sample.provenance.model_dump(mode='python'),
             context=f'{sample.sample_id}: provenance generation_stages_json',
@@ -2316,10 +3097,10 @@ class GrpoExporter:
         )
         row = {
             'sample_id': sample.sample_id,
-            'prompt': _join_input(sample),
+            'prompt': prompt_text,
             'scenario_id': sample.scenario_id,
             'scenario_version': sample.scenario_version,
-            'rubric': sample.rubric.model_dump(mode='json'),
+            'rubric': rubric_payload,
             'completions': completions,
             'evidence_refs': [
                 {
@@ -2476,16 +3257,22 @@ class DpoExporter:
             chosen, rejected, rubric = _resolve_dpo_preference(sample)
             metadata = _metadata(sample, cls.schema_version, include_think=include_think)
             metadata['rubric'] = rubric.model_dump(mode='json')
-            metadata['rewards'] = [
-                {
-                    'completion_id': completion.completion_id,
-                    'total': completion.reward.total,
-                    'dimensions': dict(completion.reward.dimensions),
-                    'rationale': completion.reward.rationale,
-                    'reward_model_version': completion.reward.reward_model_version,
-                }
-                for completion in sample.completions
-            ]
+            rewards: list[dict[str, Any]] = []
+            for completion in sample.completions:
+                reward = _require_completion_reward(
+                    completion,
+                    context=f'{sample.sample_id} completion {completion.completion_id}',
+                )
+                rewards.append(
+                    {
+                        'completion_id': completion.completion_id,
+                        'total': reward.total,
+                        'dimensions': dict(reward.dimensions),
+                        'rationale': reward.rationale,
+                        'reward_model_version': reward.reward_model_version,
+                    }
+                )
+            metadata['rewards'] = rewards
             record = {
                 **_render_dpo_fields(sample, chosen, rejected, include_think),
                 'metadata': metadata,
@@ -3166,6 +3953,12 @@ def _join_input(sample: DatasetSample) -> str:
         )
         return f'{scenario_context}\n\n问题：{question}'
     return question
+
+
+def grpo_prompt_text(sample: DatasetSample) -> str:
+    """Return the exact prompt text written into a GRPO Parquet row."""
+
+    return _join_input(sample)
 
 
 THINK_METADATA_KEYS = frozenset({'think', 'chosen_think', 'rejected_think'})

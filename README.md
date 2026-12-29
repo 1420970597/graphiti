@@ -235,9 +235,10 @@ Roles are `data_admin`, `data_preparer`, `reviewer`, `read_only`, and `system_ad
 
 All business routes are under `/api/v1` and require a bearer session except `POST /api/v1/auth/login`.
 `GET /healthcheck` is unauthenticated process liveness; `GET /readyz` is unauthenticated bounded readiness for SQLite
-and configured Neo4j (the worker additionally requires fresh worker-loop heartbeats and exposes the same readiness
-check on its loopback health port); `GET /api/v1/health` checks business database readiness and requires a bearer
-session.
+and the configured graph backend (Neo4j, or FalkorDB when `DB_BACKEND=falkordb`) with a very short dependency-result
+cache to coalesce concurrent probes (the worker additionally requires fresh worker-loop heartbeats and exposes the same
+readiness check on its loopback health port); `GET /api/v1/health` checks business database readiness and requires a
+bearer session.
 
 - **Auth/users:** `POST /auth/login`, `POST /auth/logout`, `GET/POST /users`, `PATCH /users/{user_id}`.
 - **Documents/diagnostics:** `POST/GET /documents`, `GET /documents/{document_id}`, `GET /documents/formats`, chunk
@@ -509,10 +510,15 @@ failures.
   citation boundaries, evidence entailment, entity disambiguation, and source/export approvals; locators, OCR text,
   teacher scores, or support flags do not prove correctness.
 - **Storage and scale:** SQLite, local volumes, and the single-node worker are evaluation storage, not high availability
-  or production backup/recovery. Exports are SQLite BLOB archives with seven-day expiry and hourly cleanup; archive
-  downloads recheck manifest visibility, disabled sources, revocation, expiry, and file SHA-256 without re-running
-  sample validation. Coverage diagnostics are not exhaustive; target-framework reader round trips, large-scale
-  queues/storage, and backup/recovery remain incomplete.
+  or production backup/recovery. Exports are SQLite BLOB archives with seven-day expiry; `business-api` is the single
+  scheduled maintenance owner and periodically runs export cleanup plus the bounded verified retention sweep
+  (`BUSINESS_RETENTION_SWEEP_INTERVAL_SECONDS`, session/job-event/terminal-job/export-manifest windows, failed sweeps
+  logged and retried). Active/in-flight/unreconciled jobs and retained idempotency/replay semantics are preserved;
+  terminal jobs are archived before deletion and restore is available through the retention CLI. Audit rows stay
+  append-only and are never deleted or rotated by the automatic sweep; archive files, audit rotation, and disk alerts
+  remain operator responsibilities. Archive downloads recheck manifest visibility, disabled sources, revocation,
+  expiry, and file SHA-256 without re-running sample validation. Coverage diagnostics are not exhaustive;
+  target-framework reader round trips, large-scale queues/storage, and backup/recovery remain incomplete.
 - **Frontend and remaining scope:** the frontend uses pinned OpenUI components in standard React pages, including
   generation; the OpenUI Lang `Renderer` is not mounted or required (the API returns no OpenUI Lang messages). Job
   tracking stays in session memory: after identity confirmation it fetches the latest up to 100 authorized server jobs;

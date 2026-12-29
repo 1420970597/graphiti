@@ -38,6 +38,7 @@ from business_core.datasets import (
     SftShareGptExporter,
     duplicate_training_content_groups,
     duplicate_training_content_message,
+    grpo_rubric_hash,
     project_llamafactory_trainer_zip,
     read_alpaca_jsonl,
     read_dpo_jsonl,
@@ -45,6 +46,8 @@ from business_core.datasets import (
     read_llamafactory_dpo_zip,
     read_llamafactory_sft_zip,
     read_sharegpt_jsonl,
+    training_content_projection,
+    validate_dpo_preference,
     validate_export_content,
     validate_export_sample_limits,
 )
@@ -134,8 +137,21 @@ def _grpo_sample(**overrides: object) -> DatasetSample:
                 ),
             ),
         ],
-        **overrides,
     }
+    values.update(overrides)
+    if 'metadata' not in values:
+        rubric = values.get('rubric')
+        rubric_version = getattr(rubric, 'version', 'rubric-v1')
+        values['metadata'] = {
+            'teacher_scoring': {
+                'actor': 'reviewer-1',
+                'model_id': 'teacher-v1',
+                'prompt_version': 'teacher-score.v1',
+                'rubric_version': rubric_version,
+                'evidence_sha256': 'a' * 64,
+                'scored_at': '2026-12-18T08:00:00+00:00',
+            }
+        }
     return _sample(**values)
 
 
@@ -1729,6 +1745,16 @@ def test_jsonl_readers_preserve_imports_beyond_the_export_selection_limit(
 
 def test_grpo_keeps_each_candidate_paired_with_its_reward_and_rubric() -> None:
     sample = _sample(
+        metadata={
+            'teacher_scoring': {
+                'actor': 'reviewer-1',
+                'model_id': 'reward-1',
+                'prompt_version': 'teacher-score.v1',
+                'rubric_version': 'rubric-2',
+                'evidence_sha256': 'a' * 64,
+                'scored_at': '2026-12-18T08:00:00+00:00',
+            }
+        },
         rubric=Rubric(
             version='rubric-2',
             dimensions={'evidence': 'Evidence use'},
@@ -1774,6 +1800,16 @@ def test_grpo_parquet_keeps_rubric_rewards_and_evidence_as_typed_fields() -> Non
     parquet = pytest.importorskip('pyarrow.parquet')
 
     sample = _sample(
+        metadata={
+            'teacher_scoring': {
+                'actor': 'reviewer-1',
+                'model_id': 'reward-1',
+                'prompt_version': 'teacher-score.v1',
+                'rubric_version': 'rubric-typed',
+                'evidence_sha256': 'a' * 64,
+                'scored_at': '2026-12-18T08:00:00+00:00',
+            }
+        },
         review_reason='Approved after checking source usage and review evidence.',
         evidence=[
             EvidenceRef(
@@ -1874,7 +1910,7 @@ def test_grpo_parquet_keeps_rubric_rewards_and_evidence_as_typed_fields() -> Non
     assert pa.types.is_list(locator_type)
     assert pa.types.is_struct(locator_type.value_type)
     assert locator_type.value_type.field('kind').type == pa.string()
-    assert table.schema.metadata[b'schema_version'] == b'grpo.parquet.v8'
+    assert table.schema.metadata[b'schema_version'] == b'grpo.parquet.v9'
     assert table.column('review_reason')[0].as_py() == sample.review_reason
     provenance = table.column('provenance')[0].as_py()
     exported_stages = json.loads(provenance['generation_stages_json'])
@@ -1985,12 +2021,19 @@ def test_grpo_parquet_preserves_docx_part_locator_fields() -> None:
 
 
 _GRPO_V7_ARTIFACT = Path(__file__).parent / 'fixtures' / 'grpo_v7_c95cabe8.parquet.b64'
+_GRPO_V8_ARTIFACT = Path(__file__).parent / 'fixtures' / 'grpo_v8_e507c615.parquet.b64'
 
 
 def _historical_grpo_v7_artifact() -> bytes:
     """Genuine v7 Parquet bytes from the writer at c95cabe8, before part columns."""
 
     return base64.b64decode(_GRPO_V7_ARTIFACT.read_bytes())
+
+
+def _historical_grpo_v8_artifact() -> bytes:
+    """Genuine v8 Parquet bytes from the writer at e507c615, before per-reward links."""
+
+    return base64.b64decode(_GRPO_V8_ARTIFACT.read_bytes())
 
 
 def test_grpo_reader_accepts_historical_v7_artifact_without_part_fields() -> None:
@@ -2019,6 +2062,34 @@ def test_grpo_reader_accepts_historical_v7_artifact_without_part_fields() -> Non
     validate_export_content('grpo', content)
 
 
+def test_grpo_reader_accepts_historical_v8_artifact_without_reward_links() -> None:
+    from io import BytesIO
+
+    pytest.importorskip('pyarrow')
+    parquet = pytest.importorskip('pyarrow.parquet')
+    content = _historical_grpo_v8_artifact()
+
+    table = parquet.read_table(BytesIO(content))
+    assert table.schema.metadata[b'schema_version'] == b'grpo.parquet.v8'
+    completion_type = table.schema.field('completions').type.value_type
+    reward_type = completion_type.field('reward').type
+    with pytest.raises(KeyError):
+        reward_type.field('completion_id')
+    with pytest.raises(KeyError):
+        completion_type.field('reward_status')
+
+    rows = read_grpo_parquet(content)
+    completion = rows[0]['completions'][0]
+    assert completion['completion_id'] == 'completion-a'
+    assert 'reward_status' not in completion
+    assert completion['reward']['total'] == 0.9
+    assert 'completion_id' not in completion['reward']
+    locators = rows[0]['evidence_refs'][0]['source_locators']
+    assert locators[1]['part_path'] == 'word/header1.xml'
+    assert locators[1]['part_role'] == 'header'
+    validate_export_content('grpo', content)
+
+
 def test_grpo_reader_binds_schema_version_to_physical_schema() -> None:
     from io import BytesIO
 
@@ -2032,15 +2103,21 @@ def test_grpo_reader_binds_schema_version_to_physical_schema() -> None:
         return sink.getvalue().to_pybytes()
 
     v7_content = _historical_grpo_v7_artifact()
-    v8_content = GrpoExporter.to_parquet_bytes([_grpo_sample()])
-    assert parquet.read_table(BytesIO(v8_content)).schema.metadata[b'schema_version'] == (
-        b'grpo.parquet.v8'
+    v8_content = _historical_grpo_v8_artifact()
+    v9_content = GrpoExporter.to_parquet_bytes([_grpo_sample()])
+    assert parquet.read_table(BytesIO(v9_content)).schema.metadata[b'schema_version'] == (
+        b'grpo.parquet.v9'
     )
 
-    # Neither a v8 artifact relabeled as v7 nor a genuine v7 artifact relabeled
-    # as v8 may pass: the declared version must match the physical schema.
+    # Neither a newer artifact relabeled as an older schema nor an older
+    # artifact relabeled as a newer schema may pass: the declared version must
+    # match the physical schema.
     for relabeled in (
+        _relabel(v9_content, b'grpo.parquet.v8'),
+        _relabel(v9_content, b'grpo.parquet.v7'),
+        _relabel(v8_content, b'grpo.parquet.v9'),
         _relabel(v8_content, b'grpo.parquet.v7'),
+        _relabel(v7_content, b'grpo.parquet.v9'),
         _relabel(v7_content, b'grpo.parquet.v8'),
     ):
         with pytest.raises(DatasetValidationError, match='schema'):
@@ -2077,7 +2154,7 @@ def test_grpo_reader_rejects_unknown_schema_version() -> None:
 
     pa = pytest.importorskip('pyarrow')
     parquet = pytest.importorskip('pyarrow.parquet')
-    sample = _sample(
+    sample = _grpo_sample(
         rubric=Rubric(
             version='rubric-version',
             dimensions={'quality': 'quality'},
@@ -2125,7 +2202,21 @@ def test_grpo_reader_preserves_imports_beyond_the_export_selection_limit() -> No
     row = GrpoExporter.to_rows([_grpo_sample()])[0]
     # MAX_EXPORT_SAMPLES bounds one server-side export selection, not a public
     # reader, so a larger external Parquet artifact stays readable.
-    rows = [{**row, 'sample_id': f'sample-{index}'} for index in range(1001)]
+    rows = []
+    for index in range(1001):
+        sample_id = f'sample-{index}'
+        updated_row = {**row, 'sample_id': sample_id}
+        updated_row['completions'] = [
+            {
+                **completion,
+                'reward': {
+                    **completion['reward'],
+                    'prompt_id': sample_id,
+                },
+            }
+            for completion in row['completions']
+        ]
+        rows.append(updated_row)
     content = _parquet_with_rows(rows)
 
     assert len(read_grpo_parquet(content)) == 1001
@@ -6147,3 +6238,281 @@ def test_exporters_and_readers_preserve_valid_unicode_text() -> None:
     payloads = _llamafactory_payloads(zip_bytes)
     assert text in payloads['data.jsonl'].decode('utf-8')
     assert read_llamafactory_sft_zip(zip_bytes)[0]['output'] == text
+
+
+def test_grpo_v9_round_trips_mixed_valid_invalid_and_no_reward() -> None:
+    pytest.importorskip('pyarrow')
+
+    sample = _grpo_sample(
+        completions=[
+            CandidateCompletion(
+                completion_id='completion-a',
+                answer='candidate A',
+                reward=RewardScore(
+                    total=0.9,
+                    dimensions={'quality': 0.9},
+                    rationale='Strong source support',
+                    reward_model_version='teacher-v1',
+                ),
+            ),
+            CandidateCompletion(
+                completion_id='completion-b',
+                answer='candidate B',
+                reward=None,
+                reward_status='invalid',
+            ),
+            CandidateCompletion(
+                completion_id='completion-c',
+                answer='candidate C',
+                reward=None,
+                reward_status='failed',
+            ),
+            CandidateCompletion(
+                completion_id='completion-d',
+                answer='candidate D',
+                reward=None,
+            ),
+        ]
+    )
+    validate_export_sample_limits(sample)
+    content = GrpoExporter.to_parquet_bytes([sample])
+    rows = read_grpo_parquet(content)
+    completions = rows[0]['completions']
+    assert completions[0]['reward']['total'] == 0.9
+    assert completions[0]['reward_status'] == 'valid'
+    assert completions[1]['reward'] is None
+    assert completions[1]['reward_status'] == 'invalid'
+    assert completions[2]['reward'] is None
+    assert completions[2]['reward_status'] == 'failed'
+    assert completions[3]['reward'] is None
+    assert completions[3]['reward_status'] == 'missing'
+    assert [item['completion_id'] for item in completions] == [
+        'completion-a',
+        'completion-b',
+        'completion-c',
+        'completion-d',
+    ]
+    projection = training_content_projection(sample, format_name='grpo', include_think=True)
+    assert [item['reward'] for item in projection['completions']] == [
+        {'total': 0.9, 'dimensions': {'quality': 0.9}},
+        None,
+        None,
+        None,
+    ]
+    assert [item['reward_status'] for item in projection['completions']] == [
+        'valid',
+        'invalid',
+        'failed',
+        'missing',
+    ]
+    groups = duplicate_training_content_groups(
+        [sample, sample.model_copy(update={'sample_id': 'sample-2'})],
+        format_name='grpo',
+        include_think=True,
+    )
+    assert [sample_ids for _, sample_ids in groups] == [['sample-1', 'sample-2']]
+    validate_export_content('grpo', content)
+
+
+def test_grpo_v9_links_every_valid_reward_to_exact_completion_and_provenance() -> None:
+    pytest.importorskip('pyarrow')
+
+    sample = _grpo_sample()
+    row = GrpoExporter.to_rows([sample])[0]
+    rubric_id = sample.rubric.version
+    rubric_hash = grpo_rubric_hash(sample.rubric.model_dump(mode='json'))
+    for completion, exported in zip(sample.completions, row['completions'], strict=True):
+        reward = exported['reward']
+        assert exported['reward_status'] == 'valid'
+        assert reward['status'] == 'valid'
+        assert reward['completion_id'] == completion.completion_id
+        assert reward['prompt'] == row['prompt']
+        assert reward['prompt_id'] == sample.sample_id
+        assert reward['rubric_id'] == rubric_id
+        assert reward['rubric_version'] == sample.rubric.version
+        assert reward['rubric_hash'] == rubric_hash
+        assert reward['teacher_scoring'] == sample.metadata['teacher_scoring']
+        assert reward['teacher_scoring']['model_id'] == reward['reward_model_version']
+    rows = read_grpo_parquet(GrpoExporter.to_parquet_bytes([sample]))
+    teacher_scoring = rows[0]['completions'][0]['reward']['teacher_scoring']
+    assert isinstance(teacher_scoring, dict)
+    assert teacher_scoring == sample.metadata['teacher_scoring']
+    validate_export_content('grpo', GrpoExporter.to_parquet_bytes([sample]))
+
+
+def test_grpo_v9_validates_caller_supplied_links_instead_of_emitting_mismatches() -> None:
+    pytest.importorskip('pyarrow')
+
+    base = _grpo_sample()
+    completion = base.completions[0]
+    assert completion.reward is not None
+    mismatch_cases = [
+        ('completion_id', 'other-completion'),
+        ('prompt', 'wrong prompt'),
+        ('prompt_id', 'other-sample'),
+        ('rubric_id', 'other-rubric'),
+        ('rubric_version', 'other-version'),
+        ('rubric_hash', 'b' * 64),
+    ]
+    for field, value in mismatch_cases:
+        broken_reward = completion.reward.model_copy(update={field: value})
+        broken_completion = completion.model_copy(update={'reward': broken_reward})
+        sample = base.model_copy(update={'completions': [broken_completion, *base.completions[1:]]})
+        with pytest.raises(DatasetValidationError, match=field):
+            GrpoExporter.to_rows([sample])
+        with pytest.raises(DatasetValidationError, match=field):
+            GrpoExporter.to_parquet_bytes([sample])
+
+    # A mismatched rubric hash on the stored rubric is also rejected.
+    broken_rubric = base.model_copy(
+        update={'rubric': base.rubric.model_copy(update={'rubric_hash': 'c' * 64})}
+    )
+    with pytest.raises(DatasetValidationError, match='rubric_hash'):
+        GrpoExporter.to_rows([broken_rubric])
+
+    # Reward-level and sample-level teacher-scoring provenance must agree.
+    other_provenance = {
+        **base.metadata['teacher_scoring'],
+        'actor': 'other-reviewer',
+    }
+    mismatched_provenance_reward = completion.reward.model_copy(
+        update={'teacher_scoring': other_provenance}
+    )
+    mismatched_provenance_sample = base.model_copy(
+        update={
+            'completions': [
+                completion.model_copy(update={'reward': mismatched_provenance_reward}),
+                *base.completions[1:],
+            ]
+        }
+    )
+    with pytest.raises(DatasetValidationError, match='teacher_scoring'):
+        GrpoExporter.to_rows([mismatched_provenance_sample])
+
+    missing_provenance = base.model_copy(update={'metadata': {}})
+    with pytest.raises(DatasetValidationError, match='teacher_scoring provenance is required'):
+        GrpoExporter.to_rows([missing_provenance])
+
+
+def test_grpo_v9_rejects_non_string_teacher_scoring_before_arrow() -> None:
+    pytest.importorskip('pyarrow')
+
+    base = _grpo_sample()
+    metadata_provenance = {
+        **base.metadata['teacher_scoring'],
+        'extra': 7,
+    }
+    bad_metadata = base.model_copy(
+        update={'metadata': {**base.metadata, 'teacher_scoring': metadata_provenance}}
+    )
+    with pytest.raises(DatasetValidationError, match='string key/value'):
+        GrpoExporter.to_rows([bad_metadata])
+    with pytest.raises(DatasetValidationError, match='string key/value'):
+        GrpoExporter.to_parquet_bytes([bad_metadata])
+
+    completion = base.completions[0]
+    assert completion.reward is not None
+    bad_reward = completion.reward.model_copy(
+        update={'teacher_scoring': {**base.metadata['teacher_scoring'], 'extra': 7}}
+    )
+    bad_reward_sample = base.model_copy(
+        update={'completions': [completion.model_copy(update={'reward': bad_reward})]}
+    )
+    with pytest.raises(DatasetValidationError, match='string key/value'):
+        GrpoExporter.to_rows([bad_reward_sample])
+    with pytest.raises(DatasetValidationError, match='string key/value'):
+        GrpoExporter.to_parquet_bytes([bad_reward_sample])
+
+
+def test_grpo_v9_rejects_mismatched_reward_prompt_or_rubric() -> None:
+    sample = _grpo_sample()
+    content = GrpoExporter.to_parquet_bytes([sample])
+
+    cases = [
+        ('rubric_version', 'wrong-rubric'),
+        ('rubric_hash', 'b' * 64),
+        ('prompt', 'wrong prompt'),
+        ('prompt_id', 'wrong-sample'),
+        ('completion_id', 'wrong-completion'),
+        ('status', 'invalid'),
+    ]
+    for field, value in cases:
+        mutated = _rewrite_grpo_parquet(
+            content,
+            lambda rows, field=field, value=value: rows[0]['completions'][0]['reward'].__setitem__(
+                field, value
+            ),
+        )
+        with pytest.raises(DatasetValidationError, match=field):
+            read_grpo_parquet(mutated)
+
+
+def test_grpo_v9_reader_enforces_reward_status_coherence_and_required_links() -> None:
+    sample = _grpo_sample()
+    content = GrpoExporter.to_parquet_bytes([sample])
+
+    def mutate_reward(rows: list[dict[str, Any]], field: str, value: Any) -> None:
+        rows[0]['completions'][0]['reward'][field] = value
+
+    for field in ('completion_id', 'prompt_id', 'rubric_hash', 'teacher_scoring', 'status'):
+        null_value = None
+        mutated = _rewrite_grpo_parquet(
+            content,
+            lambda rows, field=field, value=null_value: mutate_reward(rows, field, value),
+        )
+        with pytest.raises(DatasetValidationError, match=field):
+            read_grpo_parquet(mutated)
+
+    def missing_reward_with_valid_status(rows: list[dict[str, Any]]) -> None:
+        rows[0]['completions'][0]['reward'] = None
+        rows[0]['completions'][0]['reward_status'] = 'valid'
+
+    with pytest.raises(DatasetValidationError, match='requires a reward'):
+        read_grpo_parquet(_rewrite_grpo_parquet(content, missing_reward_with_valid_status))
+
+    def present_reward_with_invalid_status(rows: list[dict[str, Any]]) -> None:
+        rows[0]['completions'][0]['reward_status'] = 'invalid'
+
+    with pytest.raises(DatasetValidationError, match='present reward requires reward_status valid'):
+        read_grpo_parquet(_rewrite_grpo_parquet(content, present_reward_with_invalid_status))
+
+    def missing_reward_status(rows: list[dict[str, Any]]) -> None:
+        rows[0]['completions'][0]['reward'] = None
+        rows[0]['completions'][0]['reward_status'] = None
+
+    with pytest.raises(DatasetValidationError, match='reward_status must not be blank'):
+        read_grpo_parquet(_rewrite_grpo_parquet(content, missing_reward_status))
+
+
+def test_dpo_and_grpo_projections_handle_missing_rewards_without_attribute_errors() -> None:
+    sample = _dpo_sample()
+    completion = sample.completions[0]
+    missing_completion = completion.model_copy(update={'reward': None, 'reward_status': 'missing'})
+    broken = sample.model_copy(
+        update={'completions': [missing_completion, *sample.completions[1:]]}
+    )
+    with pytest.raises(DatasetValidationError, match='reward is required'):
+        validate_dpo_preference(broken)
+    with pytest.raises(DatasetValidationError, match='reward is required'):
+        DpoExporter.to_records([broken])
+    with pytest.raises(DatasetValidationError, match='reward is required'):
+        duplicate_training_content_groups([broken, broken], format_name='dpo', include_think=True)
+
+    grpo_sample = _grpo_sample(
+        completions=[
+            completion.model_copy(update={'reward': None, 'reward_status': 'invalid'}),
+            *[item.model_copy() for item in _grpo_sample().completions[1:]],
+        ]
+    )
+    projection = training_content_projection(grpo_sample, format_name='grpo', include_think=True)
+    assert projection['completions'][0]['reward'] is None
+    assert projection['completions'][0]['reward_status'] == 'invalid'
+    validate_export_sample_limits(grpo_sample)
+
+
+def test_grpo_v9_deterministic_round_trip() -> None:
+    sample = _grpo_sample()
+    first = GrpoExporter.to_parquet_bytes([sample])
+    second = GrpoExporter.to_parquet_bytes([sample])
+    assert first == second
+    assert read_grpo_parquet(first) == read_grpo_parquet(second)

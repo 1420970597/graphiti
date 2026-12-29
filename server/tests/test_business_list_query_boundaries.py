@@ -730,7 +730,9 @@ async def test_job_list_filters_scope_legacy_payloads_and_malformed_rows_in_sql(
     listed = await synthetic_api.client.get('/api/v1/jobs?limit=1')
     assert listed.status_code == 200, listed.text
     assert [item['job_id'] for item in listed.json()] == [str(visible_one.job_id)]
-    assert loaded == [str(visible_one.job_id)]
+    # The page limit restricts returned items, while the total metadata counts
+    # every visible decodable job matching the SQL scope predicates.
+    assert loaded == [str(visible_one.job_id), str(visible_two.job_id)]
     all_visible = await synthetic_api.client.get('/api/v1/jobs')
     assert all_visible.status_code == 200, all_visible.text
     assert [item['job_id'] for item in all_visible.json()] == [
