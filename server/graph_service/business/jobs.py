@@ -1510,9 +1510,7 @@ class SQLiteJobQueue:
                 if last_actor_key is not None:
                     ordered_actor_keys = [
                         actor_key for actor_key in actor_keys if actor_key > last_actor_key
-                    ] + [
-                        actor_key for actor_key in actor_keys if actor_key <= last_actor_key
-                    ]
+                    ] + [actor_key for actor_key in actor_keys if actor_key <= last_actor_key]
 
             def next_valid_row(actor_key: str) -> sqlite3.Row | None:
                 nonlocal quarantined_count
@@ -1532,9 +1530,7 @@ class SQLiteJobQueue:
                     except (AttributeError, TypeError, ValueError) as error:
                         quarantined_count += 1
                         error_name = type(error).__name__
-                        quarantined_errors[error_name] = (
-                            quarantined_errors.get(error_name, 0) + 1
-                        )
+                        quarantined_errors[error_name] = quarantined_errors.get(error_name, 0) + 1
                         rowid = candidate_row['queue_rowid']
                         if first_quarantined_rowid is None:
                             first_quarantined_rowid = rowid
@@ -1561,8 +1557,7 @@ class SQLiteJobQueue:
                     '(error classes: %s; rowid span: %s-%s)',
                     quarantined_count,
                     ', '.join(
-                        f'{name}={quarantined_errors[name]}'
-                        for name in sorted(quarantined_errors)
+                        f'{name}={quarantined_errors[name]}' for name in sorted(quarantined_errors)
                     ),
                     first_quarantined_rowid,
                     last_quarantined_rowid,
@@ -1580,8 +1575,7 @@ class SQLiteJobQueue:
 
             previous_status = JobStatus(row['status'])
             final_recovery = (
-                previous_status is JobStatus.RUNNING
-                and row['attempt'] >= row['max_attempts']
+                previous_status is JobStatus.RUNNING and row['attempt'] >= row['max_attempts']
             )
             lease_token = str(uuid4())
             next_attempt = row['attempt'] if final_recovery else row['attempt'] + 1
@@ -1783,9 +1777,7 @@ class SQLiteJobQueue:
                     updated = connection.execute(
                         'SELECT * FROM business_jobs WHERE job_id = ?', (row['job_id'],)
                     ).fetchone()
-                    self._append_event(
-                        connection, updated, 'cancellation_requested', now=current
-                    )
+                    self._append_event(connection, updated, 'cancellation_requested', now=current)
                     return CancellationOutcome(
                         job=self._job_from_row(updated),
                         effective=True,
@@ -2060,7 +2052,12 @@ class SQLiteJobQueue:
             return
         stage = updated['stage'] if isinstance(updated['stage'], str) else None
         progress = updated['progress']
-        if not isinstance(progress, int) or isinstance(progress, bool) or progress < 0 or progress > 100:
+        if (
+            not isinstance(progress, int)
+            or isinstance(progress, bool)
+            or progress < 0
+            or progress > 100
+        ):
             progress = 0
         attempt = updated['attempt']
         if not isinstance(attempt, int) or isinstance(attempt, bool) or attempt < 0:
@@ -2095,8 +2092,7 @@ class SQLiteJobQueue:
         with self._lock:
             if (
                 self._malformed_list_logged_at is not None
-                and now - self._malformed_list_logged_at
-                < _MALFORMED_LIST_LOG_INTERVAL_SECONDS
+                and now - self._malformed_list_logged_at < _MALFORMED_LIST_LOG_INTERVAL_SECONDS
             ):
                 return
             self._malformed_list_logged_at = now

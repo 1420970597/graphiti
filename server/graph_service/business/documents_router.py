@@ -82,8 +82,6 @@ from graph_service.business.auth import (
     require_graph_scope,
     require_roles,
 )
-from graph_service.business.identity import validate_scope_identifier
-from graph_service.business.request_limits import request_limit_error
 from graph_service.business.document_integrity import (
     CHUNK_INTEGRITY_ERROR,
     MISSING_SOURCE_SNAPSHOT,
@@ -116,6 +114,7 @@ from graph_service.business.graph_ingestion import (
     ingest_document_chunk,
     validate_graph_embedding_dimension,
 )
+from graph_service.business.identity import validate_scope_identifier
 from graph_service.business.ingestion_diagnostics import (
     INGEST_DOCUMENT_IN_PROGRESS,
     INGEST_DOCUMENT_NOT_FOUND,
@@ -176,6 +175,7 @@ from graph_service.business.public_errors import (
     DOCUMENT_PARSE_FAILED_DETAIL,
     public_document_parse_error,
 )
+from graph_service.business.request_limits import request_limit_error
 from graph_service.business.router import BusinessRepositoryDep
 from graph_service.config import ZepEnvDep, get_settings
 from graph_service.zep_graphiti import ZepGraphiti
