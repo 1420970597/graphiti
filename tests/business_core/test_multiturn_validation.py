@@ -961,6 +961,81 @@ def test_proximate_json_errors_are_wrapped():
         )
 
 
+def test_conflicting_turn_id_and_index_aliases_reject():
+    conflict_id = _approved()
+    conflict_id['turns'][0]['turnId'] = 'other-turn-id'
+    with pytest.raises(MultiTurnValidationError, match='conflicting alias fields'):
+        validate_multi_turn_conversation(conflict_id)
+
+    conflict_index = _approved()
+    conflict_index['turns'][0]['index'] = 1
+    with pytest.raises(MultiTurnValidationError, match='conflicting alias fields'):
+        validate_multi_turn_conversation(conflict_index)
+
+
+def test_malformed_role_values_return_controlled_validation_error():
+    for bad_role in (['user'], {'role': 'user'}, 123):
+        payload = _approved()
+        payload['turns'][0]['role'] = bad_role
+        with pytest.raises(MultiTurnValidationError):
+            validate_multi_turn_conversation(payload)
+
+
+def test_unsupported_or_malformed_tool_schema_keywords_fail_closed():
+    minimum_schema = _tool_schema(
+        parameters={
+            'type': 'object',
+            'properties': {'q': {'type': 'integer', 'minimum': 1}},
+            'required': ['q'],
+        }
+    )
+    with pytest.raises(MultiTurnValidationError, match='unsupported keyword'):
+        validate_multi_turn_conversation(
+            _tool_conversation(
+                tools=[minimum_schema],
+                turns=_tool_turns(
+                    calls=[{'id': 'call-1', 'name': 'search', 'arguments': {'q': 0}}]
+                ),
+            )
+        )
+
+    anyof_schema = _tool_schema(
+        parameters={
+            'type': 'object',
+            'properties': {'q': {'anyOf': [{'type': 'string'}, {'type': 'integer'}]}},
+        }
+    )
+    with pytest.raises(MultiTurnValidationError, match='unsupported keyword'):
+        validate_multi_turn_conversation(_tool_conversation(tools=[anyof_schema]))
+
+    for bad_additional in ('false', 1, {'type': 'string'}, None):
+        bad_schema = _tool_schema(
+            parameters={
+                'type': 'object',
+                'properties': {'q': {'type': 'string'}},
+                'additionalProperties': bad_additional,
+            }
+        )
+        with pytest.raises(
+            MultiTurnValidationError, match='additionalProperties must be a boolean'
+        ):
+            validate_multi_turn_conversation(_tool_conversation(tools=[bad_schema]))
+
+    nested_bad = _tool_schema(
+        parameters={
+            'type': 'object',
+            'properties': {
+                'q': {
+                    'type': 'array',
+                    'items': {'type': 'string', 'pattern': '^a'},
+                }
+            },
+        }
+    )
+    with pytest.raises(MultiTurnValidationError, match='unsupported keyword'):
+        validate_multi_turn_conversation(_tool_conversation(tools=[nested_bad]))
+
+
 def test_aliases_callable():
     for fn in (
         validate_turn_sequence,

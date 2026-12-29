@@ -9,7 +9,10 @@ for TODO 8.13 is still separate and not claimed here.
 
 Supported JSON Schema subset for declared tool parameters/response:
 ``type`` (string/integer/number/boolean/array/object/null), ``properties``,
-``required``, ``additionalProperties: false``, ``enum``, and ``items``.
+``required``, boolean ``additionalProperties`` (``false`` rejects undeclared
+properties), ``enum``, and ``items``. Only these keywords are supported;
+unsupported keywords or malformed schema values are rejected before calls or
+responses are validated.
 """
 
 from __future__ import annotations
@@ -287,23 +290,17 @@ def _normalize_role_and_fields(raw_turn: dict[str, Any]) -> Any:
     role = _take_alias(item, ('role', 'from', 'speaker', 'author', 'role_name'))
     if role is not _MISSING:
         role_map = {'human': 'user', 'gpt': 'assistant'}
-        if role in role_map:
+        if isinstance(role, str) and role in role_map:
             role = role_map[role]
         item['role'] = role
     role_value = item.get('role')
-    if 'turn_id' not in item:
-        turn_id = _take_alias(item, ('turnId',))
-        if turn_id is not _MISSING:
-            item['turn_id'] = turn_id
-    else:
-        _take_alias(item, ('turnId',))
+    turn_id = _take_alias(item, ('turn_id', 'turnId'))
+    if turn_id is not _MISSING:
+        item['turn_id'] = turn_id
 
-    if 'turn_index' not in item:
-        turn_index = _take_alias(item, ('index', 'order', 'sequence', 'turn', 'position'))
-        if turn_index is not _MISSING:
-            item['turn_index'] = turn_index
-    else:
-        _take_alias(item, ('index', 'order', 'sequence', 'turn', 'position'))
+    turn_index = _take_alias(item, ('turn_index', 'index', 'order', 'sequence', 'turn', 'position'))
+    if turn_index is not _MISSING:
+        item['turn_index'] = turn_index
 
     if role_value == 'user':
         question = _take_alias(item, ('question', 'value', 'text', 'message', 'output'))
@@ -671,6 +668,63 @@ def _validate_against_schema(value: Any, schema: dict[str, Any] | None, *, conte
                 _validate_against_schema(item, item_schema, context=context)
 
 
+_SUPPORTED_SCHEMA_KEYWORDS = frozenset(
+    {'type', 'properties', 'required', 'additionalProperties', 'enum', 'items'}
+)
+
+
+def _validate_schema_definition(schema: Any, *, context: str) -> None:
+    if not isinstance(schema, dict):
+        raise MultiTurnValidationError(f'{context} schema must be an object')
+    unsupported = sorted(set(schema) - _SUPPORTED_SCHEMA_KEYWORDS)
+    if unsupported:
+        raise MultiTurnValidationError(
+            f'{context} schema uses unsupported keyword(s): {unsupported}'
+        )
+    schema_type = schema.get('type', _MISSING)
+    if schema_type is not _MISSING and (
+        not isinstance(schema_type, str) or schema_type not in _JSON_SCHEMA_TYPES
+    ):
+        raise MultiTurnValidationError(f'{context} schema has unsupported type {schema_type!r}')
+    if 'properties' in schema:
+        if schema_type is not _MISSING and schema_type != 'object':
+            raise MultiTurnValidationError(f'{context} schema properties requires object type')
+        properties = schema['properties']
+        if not isinstance(properties, dict):
+            raise MultiTurnValidationError(f'{context} schema properties must be an object')
+        for key, subschema in properties.items():
+            if not isinstance(key, str):
+                raise MultiTurnValidationError(f'{context} schema property names must be strings')
+            _validate_schema_definition(subschema, context=f'{context}.properties.{key}')
+    if 'required' in schema:
+        if schema_type is not _MISSING and schema_type != 'object':
+            raise MultiTurnValidationError(f'{context} schema required requires object type')
+        required = schema['required']
+        if not isinstance(required, list) or any(
+            not isinstance(field, str) or not field.strip() for field in required
+        ):
+            raise MultiTurnValidationError(
+                f'{context} schema required must be a list of nonblank strings'
+            )
+    if 'additionalProperties' in schema:
+        if schema_type is not _MISSING and schema_type != 'object':
+            raise MultiTurnValidationError(
+                f'{context} schema additionalProperties requires object type'
+            )
+        if not isinstance(schema['additionalProperties'], bool):
+            raise MultiTurnValidationError(
+                f'{context} schema additionalProperties must be a boolean'
+            )
+    if 'enum' in schema:
+        enum_values = schema['enum']
+        if not isinstance(enum_values, list) or not enum_values:
+            raise MultiTurnValidationError(f'{context} schema enum must be a non-empty list')
+    if 'items' in schema:
+        if schema_type is not _MISSING and schema_type != 'array':
+            raise MultiTurnValidationError(f'{context} schema items requires array type')
+        _validate_schema_definition(schema['items'], context=f'{context}.items')
+
+
 def _validate_tool_schema_definition(tool: ToolSchema) -> None:
     if not tool.name.strip():
         raise MultiTurnValidationError('tool name must not be blank')
@@ -679,8 +733,11 @@ def _validate_tool_schema_definition(tool: ToolSchema) -> None:
         raise MultiTurnValidationError(f'tool {tool.name}: parameters must be an object schema')
     if params and params.get('type') not in (None, 'object'):
         raise MultiTurnValidationError(f'tool {tool.name}: parameters type must be object')
-    if tool.response is not None and not isinstance(tool.response, dict):
-        raise MultiTurnValidationError(f'tool {tool.name}: response schema must be an object')
+    _validate_schema_definition(params, context=f'tool {tool.name} parameters')
+    if tool.response is not None:
+        if not isinstance(tool.response, dict):
+            raise MultiTurnValidationError(f'tool {tool.name}: response schema must be an object')
+        _validate_schema_definition(tool.response, context=f'tool {tool.name} response')
 
 
 def _validate_stage_provenance(stage: GenerationStageProvenance | None, *, label: str) -> None:
