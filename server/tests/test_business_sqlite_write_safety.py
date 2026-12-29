@@ -745,6 +745,67 @@ def test_shared_migration_versions_9_to_11_do_not_skip_actor_operation_rebuilds(
         repository.close()
 
 
+def test_task_migration_preserves_existing_idempotency_actor_on_rebuild(tmp_path):
+    import sqlite3
+
+    database_path = str(tmp_path / 'v10-actor-attributed-tasks.db')
+    timestamp = '2026-01-01T00:00:00'
+    with sqlite3.connect(database_path) as legacy:
+        legacy.executescript(
+            f"""
+            CREATE TABLE schema_migrations (
+                version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL
+            );
+            INSERT INTO schema_migrations VALUES
+                (8, '{timestamp}'), (10, '{timestamp}');
+            CREATE TABLE dataset_tasks (
+                task_id TEXT PRIMARY KEY,
+                task_type TEXT NOT NULL,
+                scenario_id TEXT NOT NULL,
+                scenario_snapshot_version INTEGER NOT NULL,
+                graph_scope TEXT NOT NULL,
+                status TEXT NOT NULL,
+                progress INTEGER NOT NULL,
+                error TEXT,
+                idempotency_key TEXT,
+                idempotency_actor TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE UNIQUE INDEX dataset_tasks_idempotency_actor_scope
+                ON dataset_tasks(COALESCE(idempotency_actor, ''), idempotency_key)
+                WHERE idempotency_key IS NOT NULL;
+            INSERT INTO dataset_tasks VALUES
+                ('task-alice', 'dataset_generation', 'scenario-1', 1, 'scope-1',
+                 'queued', 0, NULL, 'shared-key', 'alice', '{timestamp}', '{timestamp}'),
+                ('task-bob', 'dataset_generation', 'scenario-1', 1, 'scope-1',
+                 'queued', 0, NULL, 'shared-key', 'bob', '{timestamp}', '{timestamp}');
+            """
+        )
+        legacy.commit()
+
+    repository = BusinessRepository(database_path)
+    try:
+        assert repository._connection.execute(
+            'SELECT 1 FROM schema_migrations WHERE version = 13'
+        ).fetchone() is not None
+        rows = repository._connection.execute(
+            'SELECT task_id, idempotency_key, idempotency_actor FROM dataset_tasks '
+            'ORDER BY task_id'
+        ).fetchall()
+        assert [tuple(row) for row in rows] == [
+            ('task-alice', 'shared-key', 'alice'),
+            ('task-bob', 'shared-key', 'bob'),
+        ]
+        index_sql = repository._connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' "
+            "AND name = 'dataset_tasks_idempotency_actor_scope'"
+        ).fetchone()['sql']
+        assert 'task_type' in index_sql.lower()
+    finally:
+        repository.close()
+
+
 def test_task_idempotency_key_is_scoped_by_actor(repository):
     snapshot = _published_snapshot(repository)
     first = repository.create_task(

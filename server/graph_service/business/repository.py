@@ -691,7 +691,8 @@ class BusinessRepository:
                         row['name']
                         for row in self._connection.execute('PRAGMA table_info(dataset_tasks)')
                     }
-                    if 'idempotency_actor' not in task_columns:
+                    has_idempotency_actor = 'idempotency_actor' in task_columns
+                    if not has_idempotency_actor:
                         self._connection.execute(
                             'ALTER TABLE dataset_tasks ADD COLUMN idempotency_actor TEXT'
                         )
@@ -716,13 +717,14 @@ class BusinessRepository:
                             updated_at TEXT NOT NULL
                         )'''
                     )
+                    actor_select = 'idempotency_actor' if has_idempotency_actor else 'NULL'
                     self._connection.execute(
                         'INSERT INTO dataset_tasks '
                         '(task_id, task_type, scenario_id, scenario_snapshot_version, graph_scope, '
                         'status, progress, error, idempotency_key, idempotency_actor, created_at, updated_at) '
                         'SELECT task_id, task_type, scenario_id, scenario_snapshot_version, graph_scope, '
                         'status, progress, error, idempotency_key, '
-                        'NULL, created_at, updated_at '
+                        f'{actor_select}, created_at, updated_at '
                         'FROM dataset_tasks_legacy_scope'
                     )
                     self._connection.execute('DROP TABLE dataset_tasks_legacy_scope')
