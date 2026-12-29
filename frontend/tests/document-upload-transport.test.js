@@ -106,6 +106,74 @@ test('upload reports determinate and indeterminate send progress before server p
   await pending
 })
 
+test('upload sets a bounded size-aware timeout and accepts a configured timeout', async () => {
+  restoreTransport = installTransport()
+  const small = documentsApi.upload(syntheticFile(), METADATA)
+  const large = documentsApi.upload(
+    new Blob([new Uint8Array(2 * 1024 * 1024)], { type: 'text/plain' }),
+    METADATA,
+  )
+  const configured = documentsApi.upload(syntheticFile(), METADATA, { timeoutMs: 45_000 })
+  const invalid = documentsApi.upload(syntheticFile(), METADATA, { timeoutMs: 0 })
+
+  const [smallXhr, largeXhr, configuredXhr, invalidXhr] = FakeXMLHttpRequest.instances
+  assert.ok(Number.isFinite(smallXhr.timeout) && smallXhr.timeout >= 10 * 60_000)
+  assert.ok(largeXhr.timeout > smallXhr.timeout)
+  assert.equal(configuredXhr.timeout, 45_000)
+  assert.equal(invalidXhr.timeout, smallXhr.timeout)
+
+  for (const xhr of [smallXhr, largeXhr, configuredXhr, invalidXhr]) {
+    xhr.respond({ status: 201, body: { document_id: 'doc-1' } })
+  }
+  await Promise.all([small, large, configured, invalid])
+})
+
+test('upload timeout rejects with registration-uncertain recovery and preserves progress and metadata', async () => {
+  restoreTransport = installTransport()
+  const events = []
+  const controller = new AbortController()
+  const metadata = {
+    ...METADATA,
+    author: 'Staff college',
+    source_url: 'https://sources.example/book',
+    authorization_note: 'Authorized for offline training.',
+    usage_note: 'Evaluation only.',
+  }
+  const pending = documentsApi.upload(syntheticFile(), metadata, {
+    signal: controller.signal,
+    onProgress: (event) => events.push(event),
+  })
+
+  const [xhr] = FakeXMLHttpRequest.instances
+  assert.ok(Number.isFinite(xhr.timeout) && xhr.timeout > 0)
+  assert.equal(xhr.body.get('author'), 'Staff college')
+  assert.equal(xhr.body.get('source_url'), 'https://sources.example/book')
+  assert.equal(xhr.body.get('authorization_note'), 'Authorized for offline training.')
+  assert.equal(xhr.body.get('usage_note'), 'Evaluation only.')
+
+  xhr.emitUploadProgress({ loaded: 25, total: 100 })
+  xhr.emitUploadLoad()
+  xhr.emitTimeout()
+
+  const error = await captureError(pending)
+  assert.equal(error.name, 'TimeoutError')
+  assert.match(error.message, /上传超时/)
+  assert.match(error.message, /可能.*登记/)
+  assert.match(error.message, /刷新.*确认/)
+  assert.deepEqual(events, [
+    { phase: 'upload', loaded: 25, total: 100 },
+    { phase: 'processing', loaded: 25, total: 100 },
+  ])
+
+  xhr.emitUploadProgress({ loaded: 100, total: 100 })
+  xhr.respond({ status: 201, body: { document_id: 'late-document' } })
+  controller.abort()
+  assert.deepEqual(events, [
+    { phase: 'upload', loaded: 25, total: 100 },
+    { phase: 'processing', loaded: 25, total: 100 },
+  ])
+})
+
 test('upload rejects abort and ignores late progress and completion callbacks', async () => {
   restoreTransport = installTransport()
   const controller = new AbortController()
@@ -116,6 +184,7 @@ test('upload rejects abort and ignores late progress and completion callbacks', 
   })
 
   const [xhr] = FakeXMLHttpRequest.instances
+  assert.ok(Number.isFinite(xhr.timeout) && xhr.timeout > 0)
   controller.abort()
   assert.equal(xhr.aborted, true)
 
