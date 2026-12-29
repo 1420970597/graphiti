@@ -909,7 +909,9 @@ def _extract_pdf_layout(
                     f'{header}: {value}' for header, value in zip(headers, cells, strict=True)
                 )
             else:
-                text = ' | '.join(cells)
+                # A table whose header and cell structure does not align stays as
+                # faithful plain-text cells without inventing empty column labels.
+                text = ' | '.join(cell for cell in cells if cell)
             row_bbox = source_row.bbox
             layout.append(
                 (
@@ -947,21 +949,33 @@ def _extract_pdf_layout(
 def _pair_table_rows(
     table: _PdfTable,
 ) -> tuple[tuple[str, ...], list[tuple[_PdfTableRow, list[str]]]] | None:
-    """Pair extracted cells with source rows without truncating either side."""
+    """Pair extracted cells with source rows without truncating either side.
 
-    headers = tuple(_normalize_cell(value) for value in table.header.names)  # type: ignore[attr-defined]
+    Header names are filtered to non-empty labels, and labels are used only when
+    the header and every kept row have the same column count. Empty headers or
+    ragged rows fall back to plain-text cells so phantom columns cannot pollute
+    chunks or evidence.
+    """
+
+    raw_headers = tuple(_normalize_cell(value) for value in table.header.names)  # type: ignore[attr-defined]
+    headers = tuple(header for header in raw_headers if header)
     raw_rows = [[_normalize_cell(value) for value in row] for row in table.extract()]  # type: ignore[attr-defined]
     source_rows = list(table.rows)  # type: ignore[attr-defined]
     if len(raw_rows) != len(source_rows):
         return None
-    if headers and raw_rows and tuple(raw_rows[0]) == headers:
+    if raw_headers and raw_rows and tuple(raw_rows[0]) == raw_headers:
         raw_rows = raw_rows[1:]
         source_rows = source_rows[1:]
-    return headers, [
+    rows = [
         (source_row, cells)
         for source_row, cells in zip(source_rows, raw_rows, strict=True)
         if any(cells)
     ]
+    if headers and (
+        len(headers) != len(raw_headers) or any(len(cells) != len(raw_headers) for _, cells in rows)
+    ):
+        headers = ()
+    return headers, rows
 
 
 def _text_only_layout(text: str) -> tuple[tuple[str, ...], tuple[PdfLayoutItem, ...]]:

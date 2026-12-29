@@ -55,6 +55,14 @@ QUEUE_CAPACITY_EXCEEDED_ERROR = 'job queue is at capacity; retry later'
 ACTOR_QUOTA_EXCEEDED_ERROR = 'active job limit reached for this account; retry later'
 ACTIVE_RESOURCE_OVERLAP_ERROR = 'requested work overlaps an active job for the same resource'
 
+CANCELLATION_REASON_CANCELLED = 'cancelled'
+CANCELLATION_REASON_REQUESTED = 'cancellation_requested'
+CANCELLATION_REASON_ALREADY_REQUESTED = 'cancellation_already_requested'
+CANCELLATION_REASON_ALREADY_CANCELLED = 'already_cancelled'
+CANCELLATION_REASON_FINAL_STAGE = 'final_stage'
+CANCELLATION_REASON_ALREADY_SUCCEEDED = 'already_succeeded'
+CANCELLATION_REASON_ALREADY_FAILED = 'already_failed'
+
 
 def _active_status_values() -> tuple[str, str, str]:
     return (
@@ -226,6 +234,22 @@ class QueueDepth:
     unreconciled_terminal: int
 
 
+@dataclass(frozen=True)
+class CancellationOutcome:
+    """Request-specific result of one cancellation attempt.
+
+    ``effective`` is true when the job is cancelled or its cancellation is
+    already pending at the next worker boundary. It is false when the request
+    was ignored because the job is terminal or is protected in a final stage.
+    ``reason`` is a fixed machine code that can be returned by the API and
+    recorded in the job event audit trail without exposing payload data.
+    """
+
+    job: Job
+    effective: bool
+    reason: str
+
+
 class JobNotFoundError(JobQueueError):
     pass
 
@@ -364,6 +388,12 @@ class SQLiteJobQueue:
                     CREATE TABLE IF NOT EXISTS business_job_queue_migrations (
                         migration TEXT PRIMARY KEY,
                         applied_at TEXT NOT NULL
+                    )
+                    """,
+                    """
+                    CREATE TABLE IF NOT EXISTS business_job_queue_rotation (
+                        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                        last_actor_key TEXT
                     )
                     """,
                     """
@@ -1486,98 +1516,137 @@ class SQLiteJobQueue:
             quarantined_errors: dict[str, int] = {}
             first_quarantined_rowid: int | None = None
             last_quarantined_rowid: int | None = None
-            while True:
-                row = connection.execute(
-                    'SELECT rowid AS queue_rowid, * FROM business_jobs '
-                    'WHERE cancellation_requested = 0 AND '
-                    '((status IN (?, ?) AND available_at <= ?) OR '
-                    '(status = ? AND lease_expires_at <= ? AND attempt < max_attempts) OR '
-                    '(status = ? AND lease_expires_at <= ? AND job_type = ? '
-                    'AND attempt >= max_attempts)) '
-                    'ORDER BY created_at, job_id LIMIT 1',
-                    (
-                        JobStatus.QUEUED.value,
-                        JobStatus.RETRY_WAIT.value,
-                        current,
-                        JobStatus.RUNNING.value,
-                        current,
-                        JobStatus.RUNNING.value,
-                        current,
-                        'dataset_generation',
-                    ),
+
+            eligible_sql = (
+                'cancellation_requested = 0 AND '
+                '((status IN (?, ?) AND available_at <= ?) OR '
+                '(status = ? AND lease_expires_at <= ? AND attempt < max_attempts) OR '
+                '(status = ? AND lease_expires_at <= ? AND job_type = ? '
+                'AND attempt >= max_attempts))'
+            )
+            eligible_params = (
+                JobStatus.QUEUED.value,
+                JobStatus.RETRY_WAIT.value,
+                current,
+                JobStatus.RUNNING.value,
+                current,
+                JobStatus.RUNNING.value,
+                current,
+                'dataset_generation',
+            )
+            actor_key_sql = (
+                "CASE WHEN actor_subject IS NULL OR actor_subject = '' "
+                "THEN 'unattributed' ELSE 'actor:' || actor_subject END"
+            )
+            actor_key_rows = connection.execute(
+                f'SELECT DISTINCT {actor_key_sql} AS actor_key FROM business_jobs '
+                f'WHERE {eligible_sql}',
+                eligible_params,
+            ).fetchall()
+            actor_keys = sorted({row['actor_key'] for row in actor_key_rows})
+            ordered_actor_keys = actor_keys
+            if actor_keys:
+                rotation = connection.execute(
+                    'SELECT last_actor_key FROM business_job_queue_rotation WHERE singleton = 1'
                 ).fetchone()
-                if row is None:
-                    if quarantined_count:
-                        logger.warning(
-                            'quarantined malformed queued job rows during claim: '
-                            '%d row(s) transitioned to failed for operator repair '
-                            '(error classes: %s; rowid span: %s-%s)',
-                            quarantined_count,
-                            ', '.join(
-                                f'{name}={quarantined_errors[name]}'
-                                for name in sorted(quarantined_errors)
-                            ),
-                            first_quarantined_rowid,
-                            last_quarantined_rowid,
+                last_actor_key = rotation['last_actor_key'] if rotation is not None else None
+                if last_actor_key is not None:
+                    ordered_actor_keys = [
+                        actor_key for actor_key in actor_keys if actor_key > last_actor_key
+                    ] + [
+                        actor_key for actor_key in actor_keys if actor_key <= last_actor_key
+                    ]
+
+            def next_valid_row(actor_key: str) -> sqlite3.Row | None:
+                nonlocal quarantined_count
+                nonlocal first_quarantined_rowid
+                nonlocal last_quarantined_rowid
+                while True:
+                    candidate_row = connection.execute(
+                        f'SELECT rowid AS queue_rowid, * FROM business_jobs '
+                        f'WHERE {actor_key_sql} = ? AND {eligible_sql} '
+                        'ORDER BY created_at, job_id LIMIT 1',
+                        (actor_key, *eligible_params),
+                    ).fetchone()
+                    if candidate_row is None:
+                        return None
+                    try:
+                        self._job_from_row(candidate_row)
+                    except (AttributeError, TypeError, ValueError) as error:
+                        quarantined_count += 1
+                        error_name = type(error).__name__
+                        quarantined_errors[error_name] = (
+                            quarantined_errors.get(error_name, 0) + 1
                         )
-                    return None
+                        rowid = candidate_row['queue_rowid']
+                        if first_quarantined_rowid is None:
+                            first_quarantined_rowid = rowid
+                        last_quarantined_rowid = rowid
+                        self._quarantine_malformed_row(
+                            connection, candidate_row, error, now=current
+                        )
+                        continue
+                    return candidate_row
 
-                # Validate the stored record before mutating it. A malformed
-                # UUID, payload, timestamp, status, or numeric field must not be
-                # claimed, but it must not abort the transaction either: quarantine
-                # it as an explicit terminal failure and continue to the next row.
-                try:
-                    self._job_from_row(row)
-                except (AttributeError, TypeError, ValueError) as error:
-                    quarantined_count += 1
-                    error_name = type(error).__name__
-                    quarantined_errors[error_name] = quarantined_errors.get(error_name, 0) + 1
-                    rowid = row['queue_rowid']
-                    if first_quarantined_rowid is None:
-                        first_quarantined_rowid = rowid
-                    last_quarantined_rowid = rowid
-                    self._quarantine_malformed_row(connection, row, error, now=current)
-                    continue
+            row: sqlite3.Row | None = None
+            chosen_actor_key: str | None = None
+            for actor_key in ordered_actor_keys:
+                candidate_row = next_valid_row(actor_key)
+                if candidate_row is not None:
+                    row = candidate_row
+                    chosen_actor_key = actor_key
+                    break
 
-                previous_status = JobStatus(row['status'])
-                final_recovery = (
-                    previous_status is JobStatus.RUNNING
-                    and row['attempt'] >= row['max_attempts']
-                )
-                lease_token = str(uuid4())
-                next_attempt = row['attempt'] if final_recovery else row['attempt'] + 1
-                connection.execute(
-                    'UPDATE business_jobs SET status = ?, attempt = ?, lease_owner = ?, '
-                    'lease_token = ?, lease_expires_at = ?, updated_at = ? WHERE job_id = ?',
-                    (
-                        JobStatus.RUNNING.value,
-                        next_attempt,
-                        worker_id,
-                        lease_token,
-                        expiry,
-                        current,
-                        row['job_id'],
+            if quarantined_count:
+                logger.warning(
+                    'quarantined malformed queued job rows during claim: '
+                    '%d row(s) transitioned to failed for operator repair '
+                    '(error classes: %s; rowid span: %s-%s)',
+                    quarantined_count,
+                    ', '.join(
+                        f'{name}={quarantined_errors[name]}'
+                        for name in sorted(quarantined_errors)
                     ),
+                    first_quarantined_rowid,
+                    last_quarantined_rowid,
                 )
-                claimed = connection.execute(
-                    'SELECT * FROM business_jobs WHERE job_id = ?', (row['job_id'],)
-                ).fetchone()
-                event_type = 'lease_reclaimed' if previous_status is JobStatus.RUNNING else 'claimed'
-                self._append_event(connection, claimed, event_type, now=current)
-                if quarantined_count:
-                    logger.warning(
-                        'quarantined malformed queued job rows during claim: '
-                        '%d row(s) transitioned to failed for operator repair '
-                        '(error classes: %s; rowid span: %s-%s)',
-                        quarantined_count,
-                        ', '.join(
-                            f'{name}={quarantined_errors[name]}'
-                            for name in sorted(quarantined_errors)
-                        ),
-                        first_quarantined_rowid,
-                        last_quarantined_rowid,
-                    )
-                return self._job_from_row(claimed)
+
+            if row is None or chosen_actor_key is None:
+                return None
+
+            connection.execute(
+                'INSERT INTO business_job_queue_rotation (singleton, last_actor_key) '
+                'VALUES (1, ?) '
+                'ON CONFLICT(singleton) DO UPDATE SET last_actor_key = excluded.last_actor_key',
+                (chosen_actor_key,),
+            )
+
+            previous_status = JobStatus(row['status'])
+            final_recovery = (
+                previous_status is JobStatus.RUNNING
+                and row['attempt'] >= row['max_attempts']
+            )
+            lease_token = str(uuid4())
+            next_attempt = row['attempt'] if final_recovery else row['attempt'] + 1
+            connection.execute(
+                'UPDATE business_jobs SET status = ?, attempt = ?, lease_owner = ?, '
+                'lease_token = ?, lease_expires_at = ?, updated_at = ? WHERE job_id = ?',
+                (
+                    JobStatus.RUNNING.value,
+                    next_attempt,
+                    worker_id,
+                    lease_token,
+                    expiry,
+                    current,
+                    row['job_id'],
+                ),
+            )
+            claimed = connection.execute(
+                'SELECT * FROM business_jobs WHERE job_id = ?', (row['job_id'],)
+            ).fetchone()
+            event_type = 'lease_reclaimed' if previous_status is JobStatus.RUNNING else 'claimed'
+            self._append_event(connection, claimed, event_type, now=current)
+            return self._job_from_row(claimed)
 
     def renew_lease(
         self,
@@ -1661,16 +1730,93 @@ class SQLiteJobQueue:
         if cancelled:
             raise JobCancelledError('job cancellation requested')
 
-    def request_cancel(self, job_id: UUID | str, *, now: datetime | None = None) -> Job:
+    def request_cancel_with_outcome(
+        self, job_id: UUID | str, *, now: datetime | None = None
+    ) -> CancellationOutcome:
         with self._transaction() as connection:
             current = _iso(now or _utc_now())
             row = self._get_row(connection, job_id)
             status = JobStatus(row['status'])
-            if status in {JobStatus.SUCCEEDED, JobStatus.FAILED, JobStatus.CANCELLED}:
-                return self._job_from_row(row)
+            if status is JobStatus.SUCCEEDED:
+                effective = False
+                reason = CANCELLATION_REASON_ALREADY_SUCCEEDED
+                connection.execute(
+                    'UPDATE business_jobs SET updated_at = ? WHERE job_id = ?',
+                    (current, row['job_id']),
+                )
+                updated = connection.execute(
+                    'SELECT * FROM business_jobs WHERE job_id = ?', (row['job_id'],)
+                ).fetchone()
+                self._append_event(
+                    connection,
+                    updated,
+                    'cancellation_ignored',
+                    detail_json=_canonical_json({'reason': reason}),
+                    now=current,
+                )
+                return CancellationOutcome(
+                    job=self._job_from_row(updated), effective=effective, reason=reason
+                )
+            if status is JobStatus.FAILED:
+                effective = False
+                reason = CANCELLATION_REASON_ALREADY_FAILED
+                connection.execute(
+                    'UPDATE business_jobs SET updated_at = ? WHERE job_id = ?',
+                    (current, row['job_id']),
+                )
+                updated = connection.execute(
+                    'SELECT * FROM business_jobs WHERE job_id = ?', (row['job_id'],)
+                ).fetchone()
+                self._append_event(
+                    connection,
+                    updated,
+                    'cancellation_ignored',
+                    detail_json=_canonical_json({'reason': reason}),
+                    now=current,
+                )
+                return CancellationOutcome(
+                    job=self._job_from_row(updated), effective=effective, reason=reason
+                )
+            if status is JobStatus.CANCELLED:
+                return CancellationOutcome(
+                    job=self._job_from_row(row),
+                    effective=True,
+                    reason=CANCELLATION_REASON_ALREADY_CANCELLED,
+                )
             if status is JobStatus.RUNNING:
                 if row['stage'] in _FINAL_STAGES:
-                    return self._job_from_row(row)
+                    effective = False
+                    reason = CANCELLATION_REASON_FINAL_STAGE
+                    connection.execute(
+                        'UPDATE business_jobs SET updated_at = ? WHERE job_id = ?',
+                        (current, row['job_id']),
+                    )
+                    updated = connection.execute(
+                        'SELECT * FROM business_jobs WHERE job_id = ?', (row['job_id'],)
+                    ).fetchone()
+                    self._append_event(
+                        connection,
+                        updated,
+                        'cancellation_ignored',
+                        detail_json=_canonical_json({'reason': reason}),
+                        now=current,
+                    )
+                    return CancellationOutcome(
+                        job=self._job_from_row(updated), effective=effective, reason=reason
+                    )
+                lease_expires_at = row['lease_expires_at']
+                if lease_expires_at is None or lease_expires_at <= current:
+                    self._set_terminal(
+                        connection, row, JobStatus.CANCELLED, 'cancelled', now=current
+                    )
+                    updated = connection.execute(
+                        'SELECT * FROM business_jobs WHERE job_id = ?', (row['job_id'],)
+                    ).fetchone()
+                    return CancellationOutcome(
+                        job=self._job_from_row(updated),
+                        effective=True,
+                        reason=CANCELLATION_REASON_CANCELLED,
+                    )
                 if not row['cancellation_requested']:
                     connection.execute(
                         'UPDATE business_jobs SET cancellation_requested = 1, updated_at = ? '
@@ -1680,10 +1826,32 @@ class SQLiteJobQueue:
                     updated = connection.execute(
                         'SELECT * FROM business_jobs WHERE job_id = ?', (row['job_id'],)
                     ).fetchone()
-                    self._append_event(connection, updated, 'cancellation_requested', now=current)
-            else:
-                self._set_terminal(connection, row, JobStatus.CANCELLED, 'cancelled', now=current)
-        return self.get(job_id)
+                    self._append_event(
+                        connection, updated, 'cancellation_requested', now=current
+                    )
+                    return CancellationOutcome(
+                        job=self._job_from_row(updated),
+                        effective=True,
+                        reason=CANCELLATION_REASON_REQUESTED,
+                    )
+                return CancellationOutcome(
+                    job=self._job_from_row(row),
+                    effective=True,
+                    reason=CANCELLATION_REASON_ALREADY_REQUESTED,
+                )
+            # queued or retry_wait
+            self._set_terminal(connection, row, JobStatus.CANCELLED, 'cancelled', now=current)
+            updated = connection.execute(
+                'SELECT * FROM business_jobs WHERE job_id = ?', (row['job_id'],)
+            ).fetchone()
+            return CancellationOutcome(
+                job=self._job_from_row(updated),
+                effective=True,
+                reason=CANCELLATION_REASON_CANCELLED,
+            )
+
+    def request_cancel(self, job_id: UUID | str, *, now: datetime | None = None) -> Job:
+        return self.request_cancel_with_outcome(job_id, now=now).job
 
     def cancel_revoked_authorization(
         self,
