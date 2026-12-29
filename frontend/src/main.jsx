@@ -3452,6 +3452,7 @@ export function AppContent({ sessionEpoch }) {
           status: graphReviewStatus,
           note: graphReviewNote,
           expected_evidence_sha256: expectedEvidenceSha256,
+          expected_correction_revision: relationCorrectionState(graphReviewDialog).revision,
         },
       )
       if (!isCurrent()) return

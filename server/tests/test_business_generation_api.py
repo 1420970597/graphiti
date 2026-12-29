@@ -160,7 +160,7 @@ def _review_source_reference(**updates: Any) -> EvidenceRef:
 def test_relation_review_requires_current_supporting_evidence(status, is_current, expected):
     source = _review_source_reference()
     fact = '实体甲与实体乙存在关系。'
-    relation_identity = {
+    relation_identity: dict[str, Any] = {
         'graph_scope': 'books-graph',
         'edge_uuid': 'edge-1',
         'edge_name': EDGE_NAME,
@@ -188,7 +188,7 @@ def test_relation_review_requires_current_supporting_evidence(status, is_current
 def test_relation_review_requires_human_reviewer(reviewer):
     source = _review_source_reference()
     fact = '实体甲与实体乙存在关系。'
-    relation_identity = {
+    relation_identity: dict[str, Any] = {
         'graph_scope': 'books-graph',
         'edge_uuid': 'edge-1',
         'edge_name': EDGE_NAME,
@@ -208,7 +208,7 @@ def test_relation_review_requires_human_reviewer(reviewer):
 def test_relation_review_fingerprint_binds_edge_type_endpoints_and_scope():
     source = _review_source_reference()
     fact = '实体甲与实体乙存在关系。'
-    relation_identity = {
+    relation_identity: dict[str, Any] = {
         'graph_scope': 'books-graph',
         'edge_uuid': 'edge-1',
         'edge_name': EDGE_NAME,
@@ -241,7 +241,7 @@ def test_relation_review_fingerprint_binds_edge_type_endpoints_and_scope():
 def test_relation_review_fingerprint_binds_fact_source_episode_and_fingerprints():
     source = _review_source_reference()
     fact = '实体甲与实体乙存在关系。'
-    relation_identity = {
+    relation_identity: dict[str, Any] = {
         'graph_scope': 'books-graph',
         'edge_uuid': 'edge-1',
         'edge_name': EDGE_NAME,
@@ -8228,3 +8228,69 @@ async def test_generation_policy_empty_replies_are_bounded_by_rounds(app_state):
     assert result.candidate_attempt_count == 0
     assert result.candidate_attempt_limit == 2
     assert samples.list(task_id=str(task.task_id)) == []
+
+
+def test_relation_review_requires_matching_correction_revision() -> None:
+    source = _review_source_reference()
+    fact = '实体甲与实体乙存在关系。'
+    relation_identity: dict[str, Any] = {
+        'graph_scope': 'books-graph',
+        'edge_uuid': 'edge-1',
+        'edge_name': EDGE_NAME,
+        'source_node_uuid': SOURCE_NODE_UUID,
+        'target_node_uuid': TARGET_NODE_UUID,
+    }
+    fingerprint = relation_evidence_hash(fact, [source], **relation_identity)
+    review = {
+        'status': 'supported',
+        'reviewer': 'test-reviewer',
+        'evidence_sha256': fingerprint,
+        'correction_revision': 1,
+    }
+    assert (
+        relation_review_blocks_evidence(
+            fact,
+            [source],
+            review,
+            **relation_identity,
+            expected_correction_revision=1,
+        )
+        is False
+    )
+    assert (
+        relation_review_blocks_evidence(
+            fact,
+            [source],
+            review,
+            **relation_identity,
+            expected_correction_revision=2,
+        )
+        is True
+    )
+    for invalid_revision in (None, True, '1', -1, 2):
+        invalid_review = {**review, 'correction_revision': invalid_revision}
+        assert (
+            relation_review_blocks_evidence(
+                fact,
+                [source],
+                invalid_review,
+                **relation_identity,
+                expected_correction_revision=1,
+            )
+            is True
+        )
+    legacy_review = {
+        'status': 'supported',
+        'reviewer': 'test-reviewer',
+        'evidence_sha256': fingerprint,
+    }
+    assert (
+        relation_review_blocks_evidence(
+            fact,
+            [source],
+            legacy_review,
+            **relation_identity,
+            expected_correction_revision=0,
+        )
+        is True
+    )

@@ -178,6 +178,10 @@
 - **`e0225a6`、`e497605` 入图合并与结束标记：** `e0225a6` 在 `require_entity_context` 严格模式只允许同 group、同方向（source→target）、同谓词且规范化事实相同的边合并，候选按 group 隔离，重复/矛盾索引严格整数校验，跨范围忽略，不再默认反向/异名折叠，`root-clean-1221` 与 `876375c` 快照通过。`e497605` 写入前记录最小 `business_graph_ended_edges`（v1，episode 元数据含边 UUID、可空 `invalid_at`/`expired_at`，多次结束取最早失效/最晚过期），只记非本 episode 创建/复用且确实结束的边，不把结束写成来源或佐证；恢复/重放校验范围与时间边界，重复标记、缺失边、仍活跃、超边界、非法时间戳、缺驱动/探针失败均拒绝并保持歧义，无标记保留旧契约。
 - **`11a4c20`、`3b010d1` 存储身份与分块校验：** `11a4c20` 在详情、分块查询、页面图/单页增强与批量 worker 中校验文档身份、来源块、归属范围、非空文本及 `text_sha256`/`file_sha256`（缺失 410、不匹配 409，worker 读原件失败使任务失败，不泄漏原文/摘要、不改存储，页面图 `Cache-Control: private, no-store`）。`3b010d1` 让图谱检索/解析与已存样本/导出证据共用同一分块校验（文档身份/存在、图范围、入图完成、语料授权、`chunk_id` 唯一、归属、非空 UTF-8 文本、正文 SHA-256 与 `text_sha256` 一致，失败不返回原文/摘要），第 5.5 节隔离 lookup/详情核验不等同检索全路径实测。
 
+**关系复核修订号联动**
+
+- `PUT /api/v1/graph/relations/{edge_uuid}/review` 要求必填 `expected_correction_revision`（缺失、布尔、负数或字符串返回 422），路由与仓储保存事务内均核对当前端点修订号，旧修订即使证据摘要一致也返回 409；复核表、审计与复核历史持久化 `correction_revision`，拆分后还原回相同证据摘要时旧修订复核仍按当前修订判定过期，搜索/复核响应历史按当前修订计算 `stale`，生成与导出复核门禁同时核对修订号与证据指纹。旧库启动迁移为复核表补 `correction_revision` 列默认 0 且不推定历史修订（存在修订的旧复核按过期处理需重新复核），缺失修订号的旧审计记录按 0 兼容。回归见 `server/tests/test_business_graph_corrections.py`、`server/tests/test_business_graph_correction_api.py`、`server/tests/test_business_graph_review_history_scope.py`、`server/tests/test_business_generation_api.py` 与 `frontend/tests/graph-search-state.test.js`。本轮容器定向结果：12 个相关服务端测试文件 556 passed，根 `make lint` 与相关服务端文件 Ruff 通过，前端目标测试 21 passed 且 Vite 构建成功（全量前端套件存在与本改动无关的既有会话头断言失败，未作为通过依据）；仅自动化单测，不代表完整人工复核或浏览器验收。
+
 **分块策略、离线比较与界面**
 
 - **`dc42903`、`395a668` 分块策略：** `dc42903` 将边界配置改为显式版本联合，`recursive-boundaries-v2`（段落 → 换行 → 句末 → 子句 → 空白）保持兼容并新增 `recursive-sentence-first-v1`（段落 → 句末 → 换行 → 子句 → 空白），保留表格/章节隔离、长度/重叠上限与精确 locator，未知/legacy 不用于新生成。`395a668` 令 `POST /api/v1/documents`、分块预览/应用接收可选 `chunking_strategy_version`（显式 null/不支持 422，省略用当前策略，`unversioned-legacy` 归默认），预览摘要绑定当前与拟采用策略，应用事务内校验文档身份/来源块/摘要/未入图，OCR 页面重建保留策略并迁移 legacy。
