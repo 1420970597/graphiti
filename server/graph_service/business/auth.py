@@ -6,6 +6,7 @@ from functools import lru_cache
 from typing import Annotated
 
 from fastapi import Depends, HTTPException, Request, status
+from fastapi.concurrency import run_in_threadpool
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
@@ -158,7 +159,7 @@ async def get_business_principal(
                     detail='business CSRF validation failed',
                 )
 
-    user_data = user_store.get_session_user(token)
+    user_data = await run_in_threadpool(user_store.get_session_user, token)
     if user_data is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
