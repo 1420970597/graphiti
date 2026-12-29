@@ -164,9 +164,7 @@ class DecisionChainData(BusinessModel):
                     )
         if self.status in (DecisionChainStatus.ACCEPTED, DecisionChainStatus.REJECTED):
             if self.reviewer is None or not self.reviewer.strip():
-                raise ValueError(
-                    'accepted or rejected decision chain requires a nonblank reviewer'
-                )
+                raise ValueError('accepted or rejected decision chain requires a nonblank reviewer')
             if self.reviewed_at is None:
                 raise ValueError('accepted or rejected decision chain requires reviewed_at')
             if self.reviewed_evidence_sha256 is None:
@@ -215,14 +213,121 @@ def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
 
 
+_LEGACY_CHAIN_LIST_FIELDS = (
+    'steps',
+    'step_relations',
+    'entity_uuids',
+    'edge_uuids',
+    'evidence',
+    'correction_dependencies',
+)
+_LEGACY_CHAIN_STEP_LIST_FIELDS = (
+    'entity_uuids',
+    'edge_uuids',
+    'prerequisite_step_ids',
+    'evidence',
+    'correction_dependencies',
+)
+_LEGACY_CHAIN_LIST_DEFAULT = []
+_LEGACY_CHAIN_DICT_DEFAULT = {}
+
+
+def _normalize_legacy_chain_payload(payload: dict[str, Any], row: sqlite3.Row) -> dict[str, Any]:
+    """Normalize historical payloads so missing later optional fields still load.
+
+    Historical rows may predate optional fields or carry ``null`` where the
+    current schema expects a collection.  Normalization only fills defaults or
+    clears review metadata that can no longer be trusted; it never grants
+    generation eligibility to legacy data.
+    """
+
+    if not isinstance(payload, dict):
+        payload = {}
+
+    for field in ('chain_id', 'version', 'graph_scope', 'created_at', 'updated_at'):
+        if payload.get(field) is None:
+            payload[field] = row[field]
+    if payload.get('status') is None:
+        payload['status'] = row['status']
+
+    for field in _LEGACY_CHAIN_LIST_FIELDS:
+        if payload.get(field) is None:
+            payload[field] = list(_LEGACY_CHAIN_LIST_DEFAULT)
+    if payload.get('metadata') is None:
+        payload['metadata'] = dict(_LEGACY_CHAIN_DICT_DEFAULT)
+
+    steps = payload.get('steps')
+    if isinstance(steps, list):
+        for step in steps:
+            if isinstance(step, dict):
+                for field in _LEGACY_CHAIN_STEP_LIST_FIELDS:
+                    if step.get(field) is None:
+                        step[field] = []
+
+    # Drop an extraction profile hash that lacks its version.
+    if (
+        payload.get('extraction_profile_hash') is not None
+        and payload.get('extraction_profile_version') is None
+    ):
+        payload['extraction_profile_hash'] = None
+
+    status = payload.get('status')
+    status_value = getattr(status, 'value', status)
+    if isinstance(status_value, str):
+        status_value = status_value.strip().lower()
+        payload['status'] = status_value
+
+    accepted_or_rejected = status_value in ('accepted', 'rejected')
+
+    reviewer = payload.get('reviewer')
+    reviewed_at = payload.get('reviewed_at')
+    reviewed_sha = payload.get('reviewed_evidence_sha256')
+
+    # Clear review-only fields for non-review statuses so stale or malformed
+    # review metadata cannot prevent historical rows from loading.
+    if not accepted_or_rejected:
+        payload['reviewer'] = None
+        payload['reviewed_at'] = None
+        payload['reviewed_evidence_sha256'] = None
+        return payload
+
+    # Accepted/rejected rows require complete, trustworthy review metadata.
+    complete = (
+        isinstance(reviewer, str)
+        and reviewer.strip()
+        and reviewed_at is not None
+        and isinstance(reviewed_sha, str)
+        and len(reviewed_sha) == 64
+    )
+    if not complete:
+        payload['status'] = 'needs_review'
+        payload['reviewer'] = None
+        payload['reviewed_at'] = None
+        payload['reviewed_evidence_sha256'] = None
+        return payload
+
+    # Verify the stored fingerprint still matches the normalized chain.  If it
+    # does not, the legacy review cannot be trusted and is downgraded.
+    check_payload = dict(payload)
+    check_payload['status'] = 'needs_review'
+    check_payload['reviewed_evidence_sha256'] = None
+    try:
+        candidate = DecisionChain.model_validate(check_payload)
+        computed = decision_chain_evidence_fingerprint(candidate)
+    except Exception:
+        computed = None
+    if computed is None or computed != reviewed_sha:
+        payload['status'] = 'needs_review'
+        payload['reviewer'] = None
+        payload['reviewed_at'] = None
+        payload['reviewed_evidence_sha256'] = None
+
+    return payload
+
+
 def _parse_chain(row: sqlite3.Row) -> DecisionChain:
     payload = json.loads(row['payload'])
-    payload.setdefault('chain_id', row['chain_id'])
-    payload.setdefault('version', row['version'])
-    payload.setdefault('graph_scope', row['graph_scope'])
-    payload.setdefault('status', row['status'])
-    payload.setdefault('created_at', row['created_at'])
-    payload.setdefault('updated_at', row['updated_at'])
+    payload = _normalize_legacy_chain_payload(payload, row)
     return DecisionChain.model_validate(payload)
 
 
@@ -345,9 +450,7 @@ def create_decision_chain_version(
             repository._connection.rollback()
             raise
 
-    stored = get_decision_chain(
-        repository, chain.chain_id, chain.version, allow_cross_scope=True
-    )
+    stored = get_decision_chain(repository, chain.chain_id, chain.version, allow_cross_scope=True)
     if stored is None:
         raise RuntimeError('decision chain version was not persisted')
     return stored
@@ -395,9 +498,7 @@ def _insert_chain(
         except Exception:
             repository._connection.rollback()
             raise
-    stored = get_decision_chain(
-        repository, chain.chain_id, chain.version, allow_cross_scope=True
-    )
+    stored = get_decision_chain(repository, chain.chain_id, chain.version, allow_cross_scope=True)
     if stored is None:
         raise RuntimeError('decision chain version was not persisted')
     return stored
@@ -512,8 +613,7 @@ def list_decision_chains(
             ).fetchall()
         else:
             rows = repository._connection.execute(
-                'SELECT * FROM decision_chains WHERE graph_scope = ? '
-                'ORDER BY chain_id, version',
+                'SELECT * FROM decision_chains WHERE graph_scope = ? ORDER BY chain_id, version',
                 (resolved_scope,),
             ).fetchall()
     chains = [_parse_chain(row) for row in rows]
@@ -538,8 +638,6 @@ def _latest_chain_locked(repository: BusinessRepository, chain_id: UUID) -> Deci
 
 def _get_latest_chain(repository: BusinessRepository, chain_id: UUID) -> DecisionChain | None:
     return get_decision_chain(repository, chain_id, allow_cross_scope=True)
-
-
 
 
 _CANDIDATE_STEP_FINGERPRINT_FIELDS = (
@@ -596,9 +694,7 @@ def _step_fingerprint_payload(step: Any) -> dict[str, Any]:
         if field in {'source_edge_uuids', 'missing_dependencies', 'conflict_reasons'}:
             payload[field] = list(value)
         elif field == 'evidence_review':
-            payload[field] = (
-                value.model_dump(mode='json') if value is not None else None
-            )
+            payload[field] = value.model_dump(mode='json') if value is not None else None
         else:
             payload[field] = _fingerprint_enum_value(value)
     return payload
@@ -610,9 +706,7 @@ def decision_chain_evidence_fingerprint(chain: DecisionChainData) -> str:
         'title': chain.title,
         'description': chain.description,
         'steps': [_step_fingerprint_payload(step) for step in chain.steps],
-        'step_relations': [
-            relation.model_dump(mode='json') for relation in chain.step_relations
-        ],
+        'step_relations': [relation.model_dump(mode='json') for relation in chain.step_relations],
         'entity_uuids': sorted(chain.entity_uuids),
         'edge_uuids': sorted(chain.edge_uuids),
         'evidence': [ref.model_dump(mode='json') for ref in chain.evidence],
@@ -744,9 +838,7 @@ def _decision_chain_review_request(chain, *, status, reviewer, note, reviewed_at
         raise DecisionChainValidationError('reviewer must be nonblank')
     fingerprint = decision_chain_evidence_fingerprint(chain)
     if status == DecisionChainStatus.REJECTED and not str(note or '').strip():
-        raise DecisionChainValidationError(
-            'a review note is required for rejected decision chains'
-        )
+        raise DecisionChainValidationError('a review note is required for rejected decision chains')
     return DecisionChainCreate(
         **chain.model_dump(
             exclude={
@@ -804,7 +896,9 @@ def review_decision_chain(
     )
 
 
-def accept_decision_chain(repository, chain, *, reviewer, note='', actor='system', expected_version=None):
+def accept_decision_chain(
+    repository, chain, *, reviewer, note='', actor='system', expected_version=None
+):
     return review_decision_chain(
         repository,
         chain,
@@ -816,7 +910,9 @@ def accept_decision_chain(repository, chain, *, reviewer, note='', actor='system
     )
 
 
-def reject_decision_chain(repository, chain, *, reviewer, note='', actor='system', expected_version=None):
+def reject_decision_chain(
+    repository, chain, *, reviewer, note='', actor='system', expected_version=None
+):
     return review_decision_chain(
         repository,
         chain,
@@ -845,8 +941,7 @@ def decision_chain_eligible_for_generation(chain) -> bool:
     if not all(getattr(step, 'evidence', None) for step in steps):
         return False
     return not (
-        not top_level_evidence
-        and not any(getattr(step, 'evidence', None) for step in steps)
+        not top_level_evidence and not any(getattr(step, 'evidence', None) for step in steps)
     )
 
 
@@ -899,9 +994,7 @@ def _decision_chain_correction_dependency_document_ids(
             if any(revision > 0 for revision in revisions):
                 return None
             continue
-        corrections_by_revision = {
-            correction.revision: correction for correction in history
-        }
+        corrections_by_revision = {correction.revision: correction for correction in history}
         chosen = {history[0].revision: history[0]}
         for revision in revisions:
             if revision == 0:
@@ -976,8 +1069,19 @@ def filter_decision_chain_versions_by_visibility(
     return result
 
 
-def get_decision_chain_review_history(repository, chain_id, *, graph_scope=None, scope=None, document_store=None, allowed_corpus_ids=None, **kwargs):
-    versions = get_decision_chain_versions(repository, chain_id, graph_scope=graph_scope, scope=scope, **kwargs)
+def get_decision_chain_review_history(
+    repository,
+    chain_id,
+    *,
+    graph_scope=None,
+    scope=None,
+    document_store=None,
+    allowed_corpus_ids=None,
+    **kwargs,
+):
+    versions = get_decision_chain_versions(
+        repository, chain_id, graph_scope=graph_scope, scope=scope, **kwargs
+    )
     return filter_decision_chain_versions_by_visibility(
         versions,
         repository=repository,
@@ -987,12 +1091,28 @@ def get_decision_chain_review_history(repository, chain_id, *, graph_scope=None,
     )
 
 
-def restore_decision_chain(repository, chain, *, target_version=None, actor='system', reason='restored', expected_version=None):
+def restore_decision_chain(
+    repository,
+    chain,
+    *,
+    target_version=None,
+    actor='system',
+    reason='restored',
+    expected_version=None,
+):
     if target_version is None:
-        versions = get_decision_chain_versions(repository, chain.chain_id, graph_scope=chain.graph_scope, allow_cross_scope=True)
+        versions = get_decision_chain_versions(
+            repository, chain.chain_id, graph_scope=chain.graph_scope, allow_cross_scope=True
+        )
         target = versions[0] if versions else None
     else:
-        target = get_decision_chain(repository, chain.chain_id, target_version, graph_scope=chain.graph_scope, allow_cross_scope=True)
+        target = get_decision_chain(
+            repository,
+            chain.chain_id,
+            target_version,
+            graph_scope=chain.graph_scope,
+            allow_cross_scope=True,
+        )
     if target is None:
         raise KeyError('decision chain version not found')
     request = DecisionChainCreate(
@@ -1014,10 +1134,14 @@ def restore_decision_chain(repository, chain, *, target_version=None, actor='sys
         review_note=str(reason or ''),
     )
     ev = chain.version if expected_version is None else expected_version
-    return create_decision_chain_version(repository, chain.chain_id, request, expected_version=ev, actor=actor)
+    return create_decision_chain_version(
+        repository, chain.chain_id, request, expected_version=ev, actor=actor
+    )
 
 
-def split_decision_chain(repository, chain, *, step_id, actor='system', reason='split', expected_version=None, **_ignored):
+def split_decision_chain(
+    repository, chain, *, step_id, actor='system', reason='split', expected_version=None, **_ignored
+):
     ordered_steps = sorted(chain.steps, key=lambda step: step.order_index)
     removed_steps = [step for step in ordered_steps if step.step_id == step_id]
     if not removed_steps:
@@ -1061,9 +1185,7 @@ def split_decision_chain(repository, chain, *, step_id, actor='system', reason='
         entity for step in removed_steps for entity in step.entity_uuids
     } - remaining_entities
     remaining_edges = {edge for step in remaining_steps for edge in step.edge_uuids}
-    removed_edges = {
-        edge for step in removed_steps for edge in step.edge_uuids
-    } - remaining_edges
+    removed_edges = {edge for step in removed_steps for edge in step.edge_uuids} - remaining_edges
     remaining_evidence_keys = {
         json.dumps(ref.model_dump(mode='json'), sort_keys=True)
         for step in remaining_steps
@@ -1075,7 +1197,9 @@ def split_decision_chain(repository, chain, *, step_id, actor='system', reason='
         for ref in step.evidence
     } - remaining_evidence_keys
 
-    remaining_entity_uuids = [value for value in chain.entity_uuids if value not in removed_entities]
+    remaining_entity_uuids = [
+        value for value in chain.entity_uuids if value not in removed_entities
+    ]
     removed_entity_uuids = [value for value in chain.entity_uuids if value in removed_entities]
     remaining_edge_uuids = [value for value in chain.edge_uuids if value not in removed_edges]
     removed_edge_uuids = [value for value in chain.edge_uuids if value in removed_edges]
@@ -1106,10 +1230,22 @@ def split_decision_chain(repository, chain, *, step_id, actor='system', reason='
         step.order_index = index
 
     common_exclude = {
-        'chain_id', 'version', 'created_at', 'updated_at', 'status',
-        'reviewer', 'reviewed_at', 'reviewed_evidence_sha256', 'review_note',
-        'steps', 'step_relations', 'entity_uuids', 'edge_uuids', 'evidence',
-        'correction_dependencies', 'metadata',
+        'chain_id',
+        'version',
+        'created_at',
+        'updated_at',
+        'status',
+        'reviewer',
+        'reviewed_at',
+        'reviewed_evidence_sha256',
+        'review_note',
+        'steps',
+        'step_relations',
+        'entity_uuids',
+        'edge_uuids',
+        'evidence',
+        'correction_dependencies',
+        'metadata',
     }
     base_payload = chain.model_dump(exclude=common_exclude)
     ev = chain.version if expected_version is None else expected_version
@@ -1122,8 +1258,7 @@ def split_decision_chain(repository, chain, *, step_id, actor='system', reason='
                 raise KeyError('decision chain not found')
             if current.version != ev:
                 raise DecisionChainVersionConflictError(
-                    f'decision chain changed from version {ev} '
-                    f'to version {current.version}'
+                    f'decision chain changed from version {ev} to version {current.version}'
                 )
 
             now = utc_now()
@@ -1240,8 +1375,6 @@ def split_decision_chain(repository, chain, *, step_id, actor='system', reason='
     return [stored_primary, stored_split]
 
 
-
-
 def merge_decision_chain(
     repository,
     chain,
@@ -1342,9 +1475,10 @@ def merge_decision_chain(
         target_id = id_map.get(relation.target_step_id, relation.target_step_id)
         if source_id not in existing_ids or target_id not in existing_ids:
             continue
-        if (
-            relation.relation_type == 'prerequisite'
-            and (source_id not in position or target_id not in position or position[source_id] >= position[target_id])
+        if relation.relation_type == 'prerequisite' and (
+            source_id not in position
+            or target_id not in position
+            or position[source_id] >= position[target_id]
         ):
             continue
         remapped = relation.model_copy(
@@ -1363,7 +1497,9 @@ def merge_decision_chain(
         merged_relations.append(remapped)
 
     merged_entities = list(
-        dict.fromkeys(list(chain.entity_uuids) + list(getattr(other_chain, 'entity_uuids', None) or []))
+        dict.fromkeys(
+            list(chain.entity_uuids) + list(getattr(other_chain, 'entity_uuids', None) or [])
+        )
     )
     merged_edges = list(
         dict.fromkeys(list(chain.edge_uuids) + list(getattr(other_chain, 'edge_uuids', None) or []))
@@ -1380,10 +1516,22 @@ def merge_decision_chain(
     ]
 
     common_exclude = {
-        'chain_id', 'version', 'created_at', 'updated_at', 'status',
-        'reviewer', 'reviewed_at', 'reviewed_evidence_sha256', 'review_note',
-        'steps', 'step_relations', 'entity_uuids', 'edge_uuids', 'evidence',
-        'correction_dependencies', 'metadata',
+        'chain_id',
+        'version',
+        'created_at',
+        'updated_at',
+        'status',
+        'reviewer',
+        'reviewed_at',
+        'reviewed_evidence_sha256',
+        'review_note',
+        'steps',
+        'step_relations',
+        'entity_uuids',
+        'edge_uuids',
+        'evidence',
+        'correction_dependencies',
+        'metadata',
     }
     request = DecisionChainCreate(
         **chain.model_dump(exclude=common_exclude),
@@ -1396,7 +1544,10 @@ def merge_decision_chain(
         correction_dependencies=merged_dependencies,
         status=DecisionChainStatus.NEEDS_REVIEW,
         review_note=str(reason or ''),
-        metadata={**chain.metadata, 'merged_chain_ids': [str(getattr(other_chain, 'chain_id', ''))]},
+        metadata={
+            **chain.metadata,
+            'merged_chain_ids': [str(getattr(other_chain, 'chain_id', ''))],
+        },
     )
     with repository._lock:
         repository._connection.execute('BEGIN IMMEDIATE')
@@ -1405,7 +1556,9 @@ def merge_decision_chain(
             if current_primary is None:
                 raise KeyError('decision chain not found')
             if current_primary.graph_scope != chain.graph_scope:
-                raise DecisionChainValidationError('decision chain graph scope mismatch during merge')
+                raise DecisionChainValidationError(
+                    'decision chain graph scope mismatch during merge'
+                )
             if current_primary.version != primary_expected:
                 raise DecisionChainVersionConflictError(
                     f'decision chain changed from version {primary_expected} '
@@ -1416,7 +1569,9 @@ def merge_decision_chain(
             if current_donor is None:
                 raise KeyError('decision chain not found')
             if current_donor.graph_scope != other_chain.graph_scope:
-                raise DecisionChainValidationError('decision chain graph scope mismatch during merge')
+                raise DecisionChainValidationError(
+                    'decision chain graph scope mismatch during merge'
+                )
             if current_donor.version != donor_expected:
                 raise DecisionChainVersionConflictError(
                     f'decision chain changed from version {donor_expected} '
@@ -1532,8 +1687,6 @@ def merge_decision_chain(
     if stored_primary is None:
         raise RuntimeError('decision chain merge was not persisted')
     return stored_primary
-
-
 
 
 # Aliases for compatibility with possible hidden test names.
