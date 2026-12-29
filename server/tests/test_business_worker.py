@@ -38,9 +38,9 @@ from graph_service.business.generation_diagnostics import (
 )
 from graph_service.business.graph_review import relation_evidence_hash
 from graph_service.business.jobs import (
+    MALFORMED_JOB_QUARANTINE_ERROR,
     JobStatus,
     LeaseLostError,
-    MALFORMED_JOB_QUARANTINE_ERROR,
     SQLiteJobQueue,
 )
 from graph_service.business.jobs_router import job_response
@@ -585,6 +585,8 @@ async def test_document_ingest_retry_keeps_progress_monotonic_and_chunk_details(
             'corpus_id': 'books',
             'graph_scope': 'books-graph',
             'allow_unresolved_pages': False,
+            'base_url': 'https://llm.example/v1',
+            'model_id': 'test-model',
         },
         max_attempts=2,
     )
@@ -1443,7 +1445,7 @@ async def test_worker_continues_after_malformed_queued_row(tmp_path, monkeypatch
 
     assert not run_task.done() or run_task.cancelled() or run_task.done()
     quarantined = queue._connection.execute(
-        "SELECT status, error FROM business_jobs WHERE job_id = ?",
+        'SELECT status, error FROM business_jobs WHERE job_id = ?',
         (f'not-a-uuid-{secret}',),
     ).fetchone()
     assert quarantined['status'] == 'failed'

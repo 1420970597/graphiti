@@ -733,7 +733,7 @@ test('business error paths use localized helpers while preserving session, toast
   )
   assert.ok(previewBody.includes('formatExportPreparationFailure(error)'))
   assert.ok(previewBody.includes("formatExportFailure(error, 'preview')"))
-  const previewRequestStart = previewBody.indexOf('await datasetsApi.preview(request)')
+  const previewRequestStart = previewBody.indexOf('await datasetsApi.preview(request,')
   assert.ok(previewRequestStart > 0)
   const previewRequestCatch = previewBody.slice(previewRequestStart)
   assert.ok(previewRequestCatch.includes("formatExportFailure(error, 'preview')"))

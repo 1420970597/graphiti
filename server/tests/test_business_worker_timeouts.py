@@ -812,6 +812,8 @@ async def test_document_ingest_progress_extends_idle_deadline(worker_env, monkey
             'corpus_id': document.corpus_id,
             'graph_scope': document.group_id,
             'allow_unresolved_pages': False,
+            'base_url': None,
+            'model_id': 'test-model',
         },
     )
 

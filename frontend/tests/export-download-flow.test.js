@@ -195,7 +195,7 @@ test('guards matching preview before confirm and checks session epoch before dow
   const blockedAt = handler.indexOf('if (!availability.canDownload)')
   const confirmAt = handler.indexOf('if (!window.confirm(')
   const epochAt = handler.indexOf('const epoch = sessionEpoch.current')
-  const exportAt = handler.indexOf('await datasetsApi.export(request)')
+  const exportAt = handler.indexOf('await datasetsApi.export(request,')
   const epochGuardAt = handler.indexOf('if (sessionEpoch.current !== epoch) return')
   const createUrlAt = handler.indexOf('URL.createObjectURL(result.blob)')
   const clickAt = handler.indexOf('anchor.click()')

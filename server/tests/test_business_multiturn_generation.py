@@ -615,6 +615,19 @@ async def test_configured_multi_turn_system_and_tool_steps_are_traceable(stage_s
     validate_sample(sample, require_approved=False)
     assert _stage_source_validation_errors(sample) == []
 
+    drifted_conversation = sample.conversation.model_copy(deep=True)
+    call_turn = next(turn for turn in drifted_conversation.turns if turn.tool_calls)
+    assert call_turn.answer_provenance is not None
+    drifted_provenance = call_turn.answer_provenance.model_copy(
+        update={'prompt_version': 'tool-call.v1.tampered'}
+    )
+    call_turn.answer_provenance = drifted_provenance
+    drifted_sample = sample.model_copy(update={'conversation': drifted_conversation})
+    assert any(
+        'invalid tool-call provenance' in error
+        for error in _stage_source_validation_errors(drifted_sample)
+    )
+
 
 @pytest.mark.parametrize(
     'bad_output',
@@ -623,6 +636,9 @@ async def test_configured_multi_turn_system_and_tool_steps_are_traceable(stage_s
         '{"arguments": {"query": 123}}',
         '{"tool_name": "other", "arguments": {"query": "实体甲"}}',
         '{"arguments": {"query": "实体甲", "unexpected": true}}',
+        '{"arguments": {"query": "实体甲"}, "unexpected": true}',
+        '{"tool_name": "lookup", "name": "other", "arguments": {"query": "实体甲"}}',
+        '{"arguments": {"query": "实体甲"}, "parameters": {"query": "实体乙"}}',
     ],
 )
 @pytest.mark.asyncio
@@ -1080,6 +1096,18 @@ async def test_export_validation_rejects_multi_turn_metadata_drift(stage_state):
     )
     with pytest.raises(DatasetValidationError, match='decision_chain_id'):
         validate_sample(chain_drift, require_approved=False)
+
+    provenance_conversation = sample.conversation.model_copy(deep=True)
+    call_turn = next(turn for turn in provenance_conversation.turns if turn.tool_calls)
+    assert call_turn.answer_provenance is not None
+    call_turn.answer_provenance = call_turn.answer_provenance.model_copy(
+        update={'model_id': 'other-model'}
+    )
+    provenance_drift = sample.model_copy(update={'conversation': provenance_conversation})
+    assert any(
+        'invalid tool-call provenance' in error
+        for error in _stage_source_validation_errors(provenance_drift)
+    )
 
 
 def test_single_turn_request_rejects_decision_chain_fields_and_bounds_config(stage_state):

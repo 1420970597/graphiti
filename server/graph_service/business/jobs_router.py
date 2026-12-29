@@ -5,7 +5,7 @@ from functools import lru_cache
 from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel
 
 from graph_service.business.auth import (
@@ -43,6 +43,42 @@ NOT_FOUND_RESPONSE = {
 FORBIDDEN_RESPONSE = {
     'model': ErrorResponse,
     'description': 'Insufficient business role',
+}
+JOB_LIST_PAGE_HEADERS = {
+    'X-Total-Count': {
+        'description': 'Total visible jobs matching the filters',
+        'schema': {'type': 'integer', 'minimum': 0},
+    },
+    'X-Limit': {
+        'description': 'Effective page limit',
+        'schema': {'type': 'integer', 'minimum': 1, 'maximum': 1000},
+    },
+    'X-Offset': {
+        'description': 'Effective zero-based offset within the visible ordered jobs',
+        'schema': {'type': 'integer', 'minimum': 0},
+    },
+    'X-Next-Offset': {
+        'description': 'Offset of the next older visible page; omitted on the final page',
+        'schema': {'type': 'integer', 'minimum': 0},
+    },
+}
+JOB_EVENT_PAGE_HEADERS = {
+    'X-Total-Count': {
+        'description': 'Total persisted events for this visible job',
+        'schema': {'type': 'integer', 'minimum': 0},
+    },
+    'X-Limit': {
+        'description': 'Effective event window limit',
+        'schema': {'type': 'integer', 'minimum': 1, 'maximum': 1000},
+    },
+    'X-Has-More': {
+        'description': 'Whether events older than the returned window remain',
+        'schema': {'type': 'string', 'enum': ['true', 'false']},
+    },
+    'X-Next-Before-Event-Id': {
+        'description': 'Cursor for the next older event window; omitted when no older events remain',
+        'schema': {'type': 'integer', 'minimum': 1},
+    },
 }
 router = APIRouter(
     prefix='/api/v1',
@@ -130,26 +166,32 @@ def _get_document_store():
     return get_document_store()
 
 
-@router.get('/jobs', response_model=list[JobResponse])
+@router.get(
+    '/jobs',
+    response_model=list[JobResponse],
+    responses={200: {'headers': JOB_LIST_PAGE_HEADERS}},
+)
 async def list_jobs(
     queue: JobQueueDep,
     principal: BusinessPrincipalDep,
+    response: Response,
     status_filter: Annotated[list[JobStatus] | None, Query(alias='status')] = None,
     job_type: str | None = Query(default=None, min_length=1, max_length=100),
     limit: int = Query(default=100, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
 ) -> list[JobResponse]:
-    jobs = queue.list_jobs(
+    page = queue.list_jobs_page(
         statuses=set(status_filter) if status_filter else None,
         job_type=job_type,
         limit=limit,
-        offset=0,
+        offset=offset,
         scope_visibility=True,
         can_access_all_scopes=principal.can_access_all_scopes,
         graph_scopes=principal.graph_scopes,
         corpus_ids=principal.corpus_ids,
     )
     visible: list[JobResponse] = []
-    for job in jobs:
+    for job in page.jobs:
         try:
             _require_access(job, principal)
         except HTTPException as error:
@@ -157,6 +199,12 @@ async def list_jobs(
                 continue
             raise
         visible.append(job_response(job))
+    response.headers['X-Total-Count'] = str(page.total)
+    response.headers['X-Limit'] = str(limit)
+    response.headers['X-Offset'] = str(offset)
+    next_offset = offset + len(visible)
+    if next_offset < page.total:
+        response.headers['X-Next-Offset'] = str(next_offset)
     return visible
 
 
@@ -194,17 +242,29 @@ async def get_job(job_id: UUID, queue: JobQueueDep, principal: BusinessPrincipal
 @router.get(
     '/jobs/{job_id}/events',
     response_model=list[JobEvent],
-    responses={404: NOT_FOUND_RESPONSE},
+    responses={200: {'headers': JOB_EVENT_PAGE_HEADERS}, 404: NOT_FOUND_RESPONSE},
 )
 async def list_job_events(
     job_id: UUID,
     queue: JobQueueDep,
     principal: BusinessPrincipalDep,
+    response: Response,
     limit: int = Query(default=100, ge=1, le=1000),
+    before_event_id: int | None = Query(default=None, ge=1),
 ) -> list[JobEvent]:
     job = _get_job(queue, job_id)
     _require_access(job, principal)
-    return queue.list_events(job_id, limit=limit)
+    page = queue.list_events_page(
+        job_id,
+        limit=limit,
+        before_event_id=before_event_id,
+    )
+    response.headers['X-Total-Count'] = str(page.total)
+    response.headers['X-Limit'] = str(limit)
+    response.headers['X-Has-More'] = 'true' if page.has_more else 'false'
+    if page.next_before_event_id is not None:
+        response.headers['X-Next-Before-Event-Id'] = str(page.next_before_event_id)
+    return page.events
 
 
 @router.post(

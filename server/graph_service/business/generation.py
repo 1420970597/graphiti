@@ -17,6 +17,7 @@ from uuid import UUID, uuid4
 import httpx
 from business_core.datasets import (
     CONVERSATION_SCHEMA_VERSION,
+    GRPO_REWARD_STATUS_VALID,
     LLAMAFACTORY_TRAINER_PROJECTION_FORMATS,
     MAX_CONVERSATION_STEPS,
     MAX_CONVERSATION_TOOLS,
@@ -44,6 +45,9 @@ from business_core.datasets import (
     RewardScore,
     Rubric,
     ToolResultSource,
+    grpo_prompt_text,
+    grpo_rubric_hash,
+    validate_teacher_scoring_provenance,
 )
 from business_core.documents import EvidenceRef
 from business_core.tool_schemas import (
@@ -4176,8 +4180,9 @@ async def score_candidates(
     request: ScoreCandidatesRequest,
     llm_call: LLMCall,
     reward_model_version: str,
+    teacher_scoring: Mapping[str, Any],
 ) -> DatasetSample:
-    """Score candidates with the selected rubric and retain model/version provenance."""
+    """Score candidates and persist exact reward, rubric, and teacher provenance links."""
     if sample.status in {DatasetStatus.APPROVED, DatasetStatus.REJECTED}:
         raise ValueError('approved or rejected samples cannot be rescored')
     dimension_names = list(request.rubric.dimensions)
@@ -4194,6 +4199,21 @@ async def score_candidates(
     completion_ids = [candidate.completion_id for candidate in request.candidates]
     if len(completion_ids) != len(set(completion_ids)):
         raise ValueError('completion_id values must be unique')
+    normalized_teacher_scoring = validate_teacher_scoring_provenance(
+        teacher_scoring,
+        rubric_version=request.rubric.version,
+        context=sample.sample_id,
+        label='teacher_scoring',
+        expected_model_id=reward_model_version,
+        string_map=True,
+    )
+    scored_rubric = request.rubric.model_copy(update={'weights': normalized_weights})
+    rubric_payload = scored_rubric.model_dump(mode='json')
+    rubric_id = scored_rubric.rubric_id or scored_rubric.version
+    rubric_hash = grpo_rubric_hash(rubric_payload)
+    if scored_rubric.rubric_hash is not None and scored_rubric.rubric_hash != rubric_hash:
+        raise ValueError('rubric_hash does not match the rubric content')
+    prompt_text = grpo_prompt_text(sample)
     scored: list[CandidateCompletion] = []
     for candidate in request.candidates:
         result = _parse_score(
@@ -4212,12 +4232,21 @@ async def score_candidates(
                     dimensions=result['dimensions'],
                     rationale=result['rationale'],
                     reward_model_version=reward_model_version,
+                    completion_id=candidate.completion_id,
+                    prompt=prompt_text,
+                    prompt_id=sample.sample_id,
+                    rubric_id=rubric_id,
+                    rubric_version=scored_rubric.version,
+                    rubric_hash=rubric_hash,
+                    teacher_scoring=normalized_teacher_scoring,
+                    status=GRPO_REWARD_STATUS_VALID,
                 ),
+                reward_status=GRPO_REWARD_STATUS_VALID,
             )
         )
     return sample.model_copy(
         update={
-            'rubric': request.rubric.model_copy(update={'weights': normalized_weights}),
+            'rubric': scored_rubric,
             'completions': scored,
             'chosen': None,
             'rejected': None,
@@ -4833,11 +4862,14 @@ def _configured_multi_turn_turn_prompt(
     if AvailableContext.EVIDENCE in contexts:
         prompt += f'图谱证据：\n{evidence}'
     prompt += '\n配置步骤：' + json.dumps(_configured_step_payload(step), ensure_ascii=False)
-    system_messages = [
-        turn.content
-        for turn in previous_turns
-        if turn.role is ConversationTurnRole.SYSTEM and _is_nonblank(turn.content)
-    ]
+    system_messages: list[str] = []
+    for turn in previous_turns:
+        if (
+            turn.role is ConversationTurnRole.SYSTEM
+            and isinstance(turn.content, str)
+            and _is_nonblank(turn.content)
+        ):
+            system_messages.append(turn.content)
     if system_messages:
         prompt += '\n系统配置（必须遵守）：\n' + '\n'.join(system_messages)
     previous_messages = _configured_previous_messages(previous_turns, step.available_context)
@@ -4910,6 +4942,19 @@ def _parse_tool_call_response(content: str, *, expected_tool: str) -> dict[str, 
         raise ValueError('multi-turn tool-call model returned invalid JSON') from error
     if not isinstance(parsed, dict):
         raise ValueError('multi-turn tool-call model must return a JSON object')
+    unknown = set(parsed) - {'arguments', 'parameters', 'tool_name', 'name'}
+    if unknown:
+        raise ValueError(
+            f'multi-turn tool-call model returned unexpected field {sorted(unknown)[0]!r}'
+        )
+    if 'tool_name' in parsed and 'name' in parsed and parsed['tool_name'] != parsed['name']:
+        raise ValueError('multi-turn tool-call model returned conflicting tool names')
+    if (
+        'arguments' in parsed
+        and 'parameters' in parsed
+        and parsed['arguments'] != parsed['parameters']
+    ):
+        raise ValueError('multi-turn tool-call model returned conflicting arguments')
     tool_name = parsed.get('tool_name', parsed.get('name'))
     if tool_name is not None and tool_name != expected_tool:
         raise ValueError('multi-turn tool-call model returned unexpected tool_name')
@@ -4919,7 +4964,7 @@ def _parse_tool_call_response(content: str, *, expected_tool: str) -> dict[str, 
     return arguments
 
 
-def _tool_schema_signature(tool: MultiTurnTool) -> str:
+def _tool_schema_signature(tool: ConversationToolDefinition) -> str:
     return json.dumps(
         {
             'name': tool.name,

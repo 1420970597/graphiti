@@ -978,6 +978,16 @@ def test_persisted_multi_turn_metadata_drift_is_rejected() -> None:
     with pytest.raises(ValidationError, match='decision_chain_id'):
         DatasetSample.model_validate(missing_chain_metadata)
 
+    schema_version_drift = _configured_tool_values()
+    schema_version_drift['metadata']['conversation_schema_version'] = 'conversation.multi-turn.v0'
+    with pytest.raises(ValidationError, match='conversation_schema_version'):
+        DatasetSample.model_validate(schema_version_drift)
+
+    assistant_count_drift = _configured_tool_values()
+    assistant_count_drift['metadata']['multi_turn_assistant_turns'] = 9
+    with pytest.raises(ValidationError, match='multi_turn_assistant_turns'):
+        DatasetSample.model_validate(assistant_count_drift)
+
 
 def test_multi_turn_model_bounds_match_export_limits() -> None:
     values = _configured_tool_values()

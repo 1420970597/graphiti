@@ -30,9 +30,10 @@ let graphApi
 let jobsApi
 let samplesApi
 let scenariosApi
+let systemSettingsApi
 let usersApi
 
-const DEFAULT_CHUNK_STRATEGY = 'recursive-boundaries-v2'
+const DEFAULT_CHUNK_STRATEGY = 'recursive-boundaries-v3'
 const SELECTED_CHUNK_STRATEGY = 'recursive-sentence-first-v1'
 
 function memoryStorage() {
@@ -100,6 +101,7 @@ before(async () => {
     jobsApi,
     samplesApi,
     scenariosApi,
+    systemSettingsApi,
     usersApi,
   } = await vite.ssrLoadModule('/src/api.js'))
 })
@@ -164,26 +166,26 @@ function installSyntheticFormData(t) {
 
 async function renderApp(t, { roles = ['system_admin'], identity = {} } = {}) {
   installSyntheticFormData(t)
-  authApi.login = async (username) => ({
-    token: 'synthetic-token',
+  const verifiedIdentity = {
+    subject: 'synthetic-user',
     user_id: 'user-1',
-    username,
+    username: 'synthetic-user',
     roles,
+    corpus_ids: null,
+    graph_scopes: null,
     ...identity,
-  })
+  }
+  authApi.me = async () => verifiedIdentity
+  authApi.login = async () => verifiedIdentity
+  authApi.logout = async () => {}
   documentsApi.formats = async () => ({
     max_file_bytes: 1024 * 1024,
     extensions: ['.md'],
   })
   const harness = createHookHarness(AppContent, { sessionEpoch: { current: 0 } }, { runEffects: false })
-  const loginForm = formWithField(harness.tree, 'username')
-  assert.ok(loginForm, 'login form should render')
-  loginForm.props.onSubmit({
-    preventDefault() {},
-    currentTarget: { entries: [['username', 'synthetic-user'], ['password', 'synthetic-pass']] },
-  })
+  harness.flushEffects()
   await flushPromises()
-  assert.equal(formWithField(harness.tree, 'username'), null, 'login form closes after login')
+  assert.equal(formWithField(harness.tree, 'username'), null, 'login form stays closed for a verified session')
   return harness
 }
 
@@ -846,7 +848,7 @@ async function settleReviewWorkspace(t, harness) {
   const apiSnapshot = new Map()
   for (const api of [
     scenariosApi, documentsApi, samplesApi, usersApi, datasetsApi, graphApi, accountApi,
-    jobsApi, generationApi,
+    jobsApi, generationApi, systemSettingsApi,
   ]) {
     apiSnapshot.set(api, Object.fromEntries(
       Object.entries(api).filter(([, value]) => typeof value === 'function'),
@@ -1905,5 +1907,554 @@ test('scenario library instantiation entry is hidden from roles the API does not
   assert.equal(actions.props.canInstantiateScenarios, false)
   actions.props.onInstantiate(actions.props.scenario)
   assert.equal(instantiateModal(harness), null, 'the entry guard rejects a role the API does not accept')
+  harness.unmount()
+})
+
+function chunkDetailDocument() {
+  return {
+    document_id: 'document-chunk-cancel',
+    corpus_id: 'corpus-1',
+    group_id: 'group-1',
+    source_format: 'md',
+    source_url: '',
+    authorization_note: '',
+    usage_note: '',
+    file_sha256: 'a'.repeat(64),
+    author: 'Synthetic Author',
+    parser_version: 'parser-1',
+    page_count: 0,
+    status: 'parsed',
+    ingest_status: 'not_started',
+    chunking_strategy_version: SELECTED_CHUNK_STRATEGY,
+    chunk_min_characters: 100,
+    chunk_max_characters: 1000,
+    chunk_overlap_characters: 50,
+    chunks: [],
+    pages: [],
+    source_blocks: [{ block_id: 'block-1', sequence: 0, block_type: 'paragraph', text: 'Synthetic block.', locator: { kind: 'paragraph' } }],
+    integrity_report: null,
+  }
+}
+
+function chunkPreviewPayload(profile) {
+  return {
+    chunking_strategy_version: profile.chunking_strategy_version,
+    chunk_min_characters: profile.chunk_min_characters,
+    chunk_max_characters: profile.chunk_max_characters,
+    chunk_overlap_characters: profile.chunk_overlap_characters,
+    source_blocks_sha256: 'e'.repeat(64),
+    preview_sha256: 'f'.repeat(64),
+    chunks: [],
+  }
+}
+
+test('chunk preview and apply cancellation abort requests, render cancelled status, and do not surface stale AbortError', async (t) => {
+  const previousPreview = documentsApi.previewChunkProfile
+  const previousApply = documentsApi.applyChunkProfile
+  t.after(() => {
+    documentsApi.previewChunkProfile = previousPreview
+    documentsApi.applyChunkProfile = previousApply
+  })
+  const previewCalls = []
+  const applyCalls = []
+  documentsApi.previewChunkProfile = (documentId, profile, options) => {
+    const request = deferred()
+    previewCalls.push({ documentId, profile, options, request })
+    return request.promise
+  }
+  documentsApi.applyChunkProfile = (documentId, payload, options) => {
+    const request = deferred()
+    applyCalls.push({ documentId, payload, options, request })
+    return request.promise
+  }
+  let refreshCalls = 0
+  const harness = createHookHarness(DocumentDetailView, {
+    document: chunkDetailDocument(),
+    loading: false,
+    pageOffset: 0,
+    onPageOffsetChange: () => {},
+    selectedPageNumber: null,
+    onSelectedPageChange: () => {},
+    onRefresh: async () => { refreshCalls += 1 },
+    enrichmentJobs: [],
+    onCancelJob: () => {},
+    onEnrichPages: async () => null,
+    onLoadPageImage: async () => {
+      throw new Error('page image loader must not run in this harness')
+    },
+    canWrite: true,
+    canManageExportPolicy: false,
+    onExportPolicySaved: () => {},
+  })
+  const buttonByText = (text) => findElement(harness.tree, (element) => (
+    typeof element.props?.onClick === 'function' && element.props?.children === text
+  ))
+  const buttonByLabel = (label) => findElement(harness.tree, (element) => (
+    typeof element.props?.onClick === 'function' && element.props?.['aria-label'] === label
+  ))
+
+  buttonByText('预览分块').props.onClick()
+  await flushPromises()
+  assert.equal(previewCalls.length, 1)
+  assert.equal(previewCalls[0].options.signal instanceof AbortSignal, true)
+  assert.equal(previewCalls[0].options.signal.aborted, false)
+  const cancelPreview = buttonByLabel('取消预览分块')
+  assert.ok(cancelPreview, 'preview cancel control should be accessible while loading')
+  cancelPreview.props.onClick()
+  assert.equal(previewCalls[0].options.signal.aborted, true)
+  const cancelledPreview = findElement(harness.tree, (element) => element.props?.title === '分块预览已取消')
+  assert.ok(cancelledPreview)
+  assert.match(cancelledPreview.props.description, /已中止本次分块预览/)
+  const abortError = new Error('The operation was aborted.')
+  abortError.name = 'AbortError'
+  previewCalls[0].request.reject(abortError)
+  await flushPromises()
+  assert.ok(findElement(harness.tree, (element) => element.props?.title === '分块预览已取消'))
+  assert.equal(findElement(harness.tree, (element) => element.props?.title === '分块配置未完成'), null)
+
+  buttonByText('预览分块').props.onClick()
+  await flushPromises()
+  previewCalls[1].request.resolve(chunkPreviewPayload(previewCalls[1].profile))
+  await flushPromises()
+  assert.equal(buttonByText('应用配置').props.disabled, false)
+
+  buttonByText('应用配置').props.onClick()
+  await flushPromises()
+  assert.equal(applyCalls.length, 1)
+  assert.equal(applyCalls[0].options.signal instanceof AbortSignal, true)
+  assert.equal(applyCalls[0].options.signal.aborted, false)
+  const cancelApply = buttonByLabel('取消应用分块配置')
+  assert.ok(cancelApply, 'apply cancel control should be accessible while loading')
+  cancelApply.props.onClick()
+  assert.equal(applyCalls[0].options.signal.aborted, true)
+  const cancelledApply = findElement(harness.tree, (element) => element.props?.title === '分块应用已取消')
+  assert.ok(cancelledApply)
+  assert.match(cancelledApply.props.description, /已中止等待应用分块配置/)
+  applyCalls[0].request.reject(abortError)
+  await flushPromises()
+  assert.ok(findElement(harness.tree, (element) => element.props?.title === '分块应用已取消'))
+  assert.equal(findElement(harness.tree, (element) => element.props?.title === '分块配置未完成'), null)
+
+  // A detail refresh supersedes a pending apply: abort it without showing the raw error.
+  buttonByText('应用配置').props.onClick()
+  await flushPromises()
+  assert.equal(applyCalls.length, 2)
+  assert.equal(applyCalls[1].options.signal.aborted, false)
+  buttonByText('刷新详情').props.onClick()
+  assert.equal(applyCalls[1].options.signal.aborted, true)
+  assert.equal(refreshCalls, 1)
+  applyCalls[1].request.reject(abortError)
+  await flushPromises()
+  assert.equal(refreshCalls, 1, 'a stale aborted apply must not trigger another refresh')
+  assert.ok(findElement(harness.tree, (element) => element.props?.title === '分块应用已取消'))
+  assert.equal(findElement(harness.tree, (element) => element.props?.title === '分块配置未完成'), null)
+  harness.unmount()
+})
+
+test('export preview and export abort on navigation and a completed export cannot download after leaving', async (t) => {
+  const previousDocument = globalThis.document
+  const previousCreateObjectURL = URL.createObjectURL
+  const previousRevokeObjectURL = URL.revokeObjectURL
+  const downloads = []
+  globalThis.document = {
+    createElement: () => ({
+      href: '',
+      download: '',
+      click() { downloads.push(this.download) },
+      remove() {},
+    }),
+    body: { append() {} },
+  }
+  URL.createObjectURL = () => 'blob:synthetic-export'
+  URL.revokeObjectURL = () => {}
+  t.after(() => {
+    globalThis.document = previousDocument
+    URL.createObjectURL = previousCreateObjectURL
+    URL.revokeObjectURL = previousRevokeObjectURL
+  })
+
+  const harness = await renderApp(t)
+  await settleReviewWorkspace(t, harness)
+  samplesApi.list = async () => []
+  documentsApi.list = async () => []
+  datasetsApi.listExports = async () => []
+  samplesApi.counts = async () => ({ total: 0, by_status: {}, by_task: {} })
+
+  const previewCalls = []
+  datasetsApi.preview = (values, options) => {
+    const request = deferred()
+    previewCalls.push({ values, options, request })
+    return request.promise
+  }
+  await navigate(harness, '数据集导出')
+  harness.flushEffects()
+  await flushPromises()
+  harness.flushEffects()
+  await flushPromises()
+
+  findInPage(harness, (element) => element.props?.children === '运行预检').props.onClick()
+  await flushPromises()
+  assert.equal(previewCalls.length, 1)
+  assert.equal(previewCalls[0].options.signal instanceof AbortSignal, true)
+  assert.equal(previewCalls[0].options.signal.aborted, false)
+  await navigate(harness, '帮助手册')
+  harness.flushEffects()
+  await flushPromises()
+  assert.equal(previewCalls[0].options.signal.aborted, true)
+  previewCalls[0].request.resolve({
+    matching_approved_sample_count: 1,
+    eligible_sample_count: 1,
+    invalid_sample_count: 0,
+    schema_version: 'synthetic-v1',
+    warnings: [],
+    warning_codes: [],
+    sample_issues: [],
+    sample_issues_truncated: false,
+  })
+  await flushPromises()
+
+  await navigate(harness, '数据集导出')
+  harness.flushEffects()
+  await flushPromises()
+  harness.flushEffects()
+  await flushPromises()
+  datasetsApi.preview = async () => ({
+    matching_approved_sample_count: 1,
+    eligible_sample_count: 1,
+    invalid_sample_count: 0,
+    schema_version: 'synthetic-v1',
+    warnings: [],
+    warning_codes: [],
+    sample_issues: [],
+    sample_issues_truncated: false,
+  })
+  findInPage(harness, (element) => element.props?.children === '运行预检').props.onClick()
+  await flushPromises()
+  const exportForm = findInPage(harness, (element) => (
+    element.type === 'form'
+    && findAllElements(element.props.children, (child) => child.props?.children === '确认并下载').length > 0
+  ))
+  assert.ok(exportForm)
+  const exportCalls = []
+  datasetsApi.export = (values, options) => {
+    const request = deferred()
+    exportCalls.push({ values, options, request })
+    return request.promise
+  }
+  exportForm.props.onSubmit({ preventDefault() {} })
+  await flushPromises()
+  assert.equal(exportCalls.length, 1)
+  assert.equal(exportCalls[0].options.signal instanceof AbortSignal, true)
+  assert.equal(exportCalls[0].options.signal.aborted, false)
+  await navigate(harness, '帮助手册')
+  harness.flushEffects()
+  await flushPromises()
+  assert.equal(exportCalls[0].options.signal.aborted, true)
+  exportCalls[0].request.resolve({
+    blob: 'synthetic-blob',
+    fileName: 'dataset.jsonl',
+    schemaVersion: 'synthetic-v1',
+    artifactKind: 'canonical',
+    projectionSchemaVersion: '',
+    exportId: 'export-1',
+  })
+  await flushPromises()
+  assert.deepEqual(downloads, [], 'a late export completion must not download after route navigation')
+  harness.unmount()
+})
+
+test('graph search cancellation and navigation abort the active request and suppress late results', async (t) => {
+  const harness = await renderApp(t)
+  await settleReviewWorkspace(t, harness)
+  await navigate(harness, '文档与图谱')
+  harness.flushEffects()
+  await flushPromises()
+  const scopeInput = () => findInPage(harness, (element) => element.props?.list === 'graph-scope-options')
+  const queryInput = () => findInPage(harness, (element) => element.props?.placeholder === '输入检索主题')
+  scopeInput().props.onChange({ target: { value: 'scope-a' } })
+  queryInput().props.onChange({ target: { value: 'alpha' } })
+  const calls = []
+  graphApi.search = (scope, query, limit, filters, options) => {
+    const request = deferred()
+    calls.push({ scope, query, limit, filters, options, request })
+    return request.promise
+  }
+  const searchForm = () => findInPage(harness, (element) => (
+    element.type === 'form' && element.props?.className === 'toolbar graph-search-toolbar'
+  ))
+  searchForm().props.onSubmit({ preventDefault() {} })
+  await flushPromises()
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].options.signal instanceof AbortSignal, true)
+  assert.equal(calls[0].options.signal.aborted, false)
+  const cancel = findInPage(harness, (element) => element.props?.children === '取消检索')
+  assert.ok(cancel)
+  cancel.props.onClick()
+  assert.equal(calls[0].options.signal.aborted, true)
+  assert.ok(findInPage(harness, (element) => element.props?.title === '检索已取消'))
+  calls[0].request.resolve(graphSearchResult({ scope: 'scope-a', query: 'alpha' }))
+  await flushPromises()
+  assert.equal(findInPage(harness, (element) => element.type?.name === 'GraphNeighborhood'), null)
+  assert.doesNotMatch(textOf(currentPage(harness)), /检索结果/)
+
+  queryInput().props.onChange({ target: { value: 'beta' } })
+  searchForm().props.onSubmit({ preventDefault() {} })
+  await flushPromises()
+  assert.equal(calls.length, 2)
+  assert.equal(calls[1].options.signal.aborted, false)
+  await navigate(harness, '帮助手册')
+  harness.flushEffects()
+  await flushPromises()
+  assert.equal(calls[1].options.signal.aborted, true)
+  harness.unmount()
+})
+
+function reviewQueueButton(harness, question) {
+  const button = findInPage(harness, (element) => (
+    typeof element.props?.onClick === 'function'
+    && String(element.props?.className ?? '').split(/\s+/).includes('review-queue-item')
+    && textOf(element).includes(question)
+  ))
+  assert.ok(button, `review queue item ${question} should render`)
+  return button
+}
+
+function fillValidScoreCandidates(harness) {
+  const candidateFields = (rows) => findAllInPage(harness, (element) => (
+    element.props?.rows === rows && typeof element.props?.onChange === 'function'
+  ))
+  const answerFields = candidateFields(4)
+  answerFields[1].props.onChange({ target: { value: 'Synthetic second answer.' } })
+}
+
+async function submitScoreForm(harness) {
+  const form = formWithField(currentPage(harness), 'rubric_version')
+  assert.ok(form, 'score form should render')
+  return form.props.onSubmit({
+    preventDefault() {},
+    currentTarget: {
+      entries: [['rubric_version', 'rubric.v1'], ['dimensions', '{"scope":"Scope"}']],
+    },
+  })
+}
+
+test('teacher scoring cancellation aborts score requests, resets across samples, and guards stale failures', async (t) => {
+  const harness = await renderApp(t, { roles: ['data_preparer'] })
+  await settleReviewWorkspace(t, harness)
+  const originalSetTimeout = window.setTimeout
+  let loadPage
+  window.setTimeout = (callback) => { loadPage = callback; return 1 }
+  t.after(() => { window.setTimeout = originalSetTimeout })
+  const details = []
+  samplesApi.page = async () => ({
+    items: [
+      reviewSampleSummary('sample-a', 'First synthetic question'),
+      reviewSampleSummary('sample-b', 'Second synthetic question'),
+    ],
+    total: 2,
+    next_offset: null,
+  })
+  samplesApi.get = async (sampleId, options) => {
+    details.push({ sampleId, options })
+    return reviewSampleDetail({
+      sample_id: sampleId,
+      question: sampleId === 'sample-a' ? 'First synthetic question' : 'Second synthetic question',
+    })
+  }
+  const scoreCalls = []
+  samplesApi.score = (sampleId, body, options) => {
+    const request = deferred()
+    scoreCalls.push({ sampleId, body, options, request })
+    return request.promise
+  }
+  await navigate(harness, '审核与评分')
+  harness.flushEffects()
+  assert.equal(typeof loadPage, 'function')
+  loadPage()
+  await flushPromises()
+  harness.flushEffects()
+  await flushPromises()
+  assert.ok(details[0].options.signal instanceof AbortSignal)
+  fillValidScoreCandidates(harness)
+
+  const pendingA1 = submitScoreForm(harness)
+  await flushPromises()
+  assert.equal(scoreCalls.length, 1)
+  assert.equal(scoreCalls[0].sampleId, 'sample-a')
+  assert.equal(scoreCalls[0].options.signal instanceof AbortSignal, true)
+  assert.equal(scoreCalls[0].options.signal.aborted, false)
+  assert.equal(typeof scoreCalls[0].options.idempotencyKey, 'string')
+  assert.ok(scoreCalls[0].options.idempotencyKey.length > 0)
+
+  findInPage(harness, (element) => element.props?.children === '取消评分').props.onClick()
+  assert.equal(scoreCalls[0].options.signal.aborted, true)
+  assert.ok(findInPage(harness, (element) => element.props?.title === '评分已取消'))
+  scoreCalls[0].request.reject(new Error('synthetic old score failure'))
+  await pendingA1
+  await flushPromises()
+  assert.ok(findInPage(harness, (element) => element.props?.title === '评分已取消'))
+  assert.equal(findInPage(harness, (element) => element.props?.title === '评分失败'), null)
+
+  // Retrying the same sample reuses the idempotency key even after a cancel.
+  const pendingA2 = submitScoreForm(harness)
+  await flushPromises()
+  assert.equal(scoreCalls.length, 2)
+  assert.equal(scoreCalls[1].options.idempotencyKey, scoreCalls[0].options.idempotencyKey)
+  assert.equal(scoreCalls[1].options.signal.aborted, false)
+
+  reviewQueueButton(harness, 'Second synthetic question').props.onClick()
+  harness.flushEffects()
+  await flushPromises()
+  harness.flushEffects()
+  await flushPromises()
+  assert.equal(scoreCalls[1].options.signal.aborted, true, 'changing sample must abort the current score')
+  scoreCalls[1].request.reject(abortErrorForTest())
+  await pendingA2
+  await flushPromises()
+  assert.equal(details.at(-1).sampleId, 'sample-b')
+  assert.equal(details.at(-1).options.signal instanceof AbortSignal, true)
+  assert.equal(details.at(-1).options.signal.aborted, false)
+  assert.equal(findInPage(harness, (element) => element.props?.title === '评分已取消'), null)
+  assert.equal(findInPage(harness, (element) => element.props?.title === '评分失败'), null)
+
+  fillValidScoreCandidates(harness)
+  const pendingB = submitScoreForm(harness)
+  await flushPromises()
+  assert.equal(scoreCalls.length, 3)
+  assert.equal(scoreCalls[2].sampleId, 'sample-b')
+  assert.equal(scoreCalls[2].options.signal.aborted, false)
+  await navigate(harness, '帮助手册')
+  harness.flushEffects()
+  await flushPromises()
+  assert.equal(scoreCalls[2].options.signal.aborted, true, 'navigation must abort the current score')
+  scoreCalls[2].request.reject(abortErrorForTest())
+  await pendingB
+  await flushPromises()
+  harness.unmount()
+})
+
+function abortErrorForTest() {
+  const error = new Error('The operation was aborted.')
+  error.name = 'AbortError'
+  return error
+}
+
+test('logout aborts the active teacher score and resets its cancellation state', async (t) => {
+  const harness = await renderApp(t, { roles: ['data_preparer'] })
+  await settleReviewWorkspace(t, harness)
+  const originalSetTimeout = window.setTimeout
+  let loadPage
+  window.setTimeout = (callback) => { loadPage = callback; return 1 }
+  t.after(() => { window.setTimeout = originalSetTimeout })
+  authApi.logout = async () => {}
+  samplesApi.page = async () => ({
+    items: [reviewSampleSummary('sample-a', 'First synthetic question')],
+    total: 1,
+    next_offset: null,
+  })
+  samplesApi.get = async (sampleId) => reviewSampleDetail({ sample_id: sampleId })
+  const scoreCalls = []
+  samplesApi.score = (sampleId, body, options) => {
+    const request = deferred()
+    scoreCalls.push({ sampleId, body, options, request })
+    return request.promise
+  }
+  await navigate(harness, '审核与评分')
+  harness.flushEffects()
+  loadPage()
+  await flushPromises()
+  harness.flushEffects()
+  await flushPromises()
+  fillValidScoreCandidates(harness)
+  const pending = submitScoreForm(harness)
+  await flushPromises()
+  assert.equal(scoreCalls.length, 1)
+  assert.equal(scoreCalls[0].options.signal.aborted, false)
+  const topbar = findElement(harness.tree, (element) => (
+    typeof element.props?.onLogout === 'function' && typeof element.props?.onLogin === 'function'
+  ))
+  assert.ok(topbar)
+  topbar.props.onLogout()
+  harness.flushEffects()
+  assert.equal(scoreCalls[0].options.signal.aborted, true)
+  scoreCalls[0].request.reject(abortErrorForTest())
+  await pending
+  await flushPromises()
+  assert.ok(formWithField(harness.tree, 'username'), 'login form should be visible after logout')
+  harness.unmount()
+})
+
+test('settings and generation list controllers abort on route navigation', async (t) => {
+  const harness = await renderApp(t)
+  await settleReviewWorkspace(t, harness)
+
+  const usersCalls = []
+  const settingsCalls = []
+  usersApi.list = (options) => {
+    const request = deferred()
+    usersCalls.push({ options, request })
+    return request.promise
+  }
+  systemSettingsApi.get = (options) => {
+    const request = deferred()
+    settingsCalls.push({ options, request })
+    return request.promise
+  }
+  await navigate(harness, '系统设置')
+  harness.flushEffects()
+  await flushPromises()
+  assert.equal(usersCalls.length, 1)
+  assert.equal(settingsCalls.length, 1)
+  assert.equal(usersCalls[0].options.signal instanceof AbortSignal, true)
+  assert.equal(settingsCalls[0].options.signal instanceof AbortSignal, true)
+  assert.equal(usersCalls[0].options.signal.aborted, false)
+  assert.equal(settingsCalls[0].options.signal.aborted, false)
+  await navigate(harness, '帮助手册')
+  harness.flushEffects()
+  await flushPromises()
+  assert.equal(usersCalls[0].options.signal.aborted, true)
+  assert.equal(settingsCalls[0].options.signal.aborted, true)
+  usersCalls[0].request.reject(abortErrorForTest())
+  settingsCalls[0].request.reject(abortErrorForTest())
+  await flushPromises()
+
+  const templateCalls = []
+  const taskListCalls = []
+  const countCalls = []
+  scenariosApi.list = (search, status, options) => {
+    const request = deferred()
+    templateCalls.push({ search, status, options, request })
+    return request.promise
+  }
+  generationApi.listTasks = (options) => {
+    const request = deferred()
+    taskListCalls.push({ options, request })
+    return request.promise
+  }
+  samplesApi.counts = (_params, options) => {
+    const request = deferred()
+    countCalls.push({ options, request })
+    return request.promise
+  }
+  await navigate(harness, '数据生成')
+  harness.flushEffects()
+  await flushPromises()
+  assert.equal(templateCalls.length, 1)
+  assert.equal(taskListCalls.length, 1)
+  assert.equal(countCalls.length, 1)
+  for (const call of [templateCalls[0], taskListCalls[0], countCalls[0]]) {
+    assert.equal(call.options.signal instanceof AbortSignal, true)
+    assert.equal(call.options.signal.aborted, false)
+  }
+  await navigate(harness, '帮助手册')
+  harness.flushEffects()
+  await flushPromises()
+  for (const call of [templateCalls[0], taskListCalls[0], countCalls[0]]) {
+    assert.equal(call.options.signal.aborted, true)
+  }
+  templateCalls[0].request.reject(abortErrorForTest())
+  taskListCalls[0].request.reject(abortErrorForTest())
+  countCalls[0].request.reject(abortErrorForTest())
+  await flushPromises()
   harness.unmount()
 })

@@ -41,6 +41,7 @@ VALIDATION_KEYWORDS = frozenset(
 SUPPORTED_JSON_SCHEMA_KEYWORDS = ANNOTATION_KEYWORDS | VALIDATION_KEYWORDS
 MAX_TOOL_SCHEMA_BYTES = 64 * 1024
 MAX_TOOL_SCHEMA_DEPTH = 16
+MAX_TOOL_PAYLOAD_DEPTH = 64
 MAX_TOOL_PATTERN_LENGTH = 512
 MAX_TOOL_PATTERN_INPUT_LENGTH = 4096
 TOOL_PATTERN_TIMEOUT_SECONDS = 0.01
@@ -51,15 +52,35 @@ class ToolSchemaError(ValueError):
 
 
 def _is_finite_json_value(value: Any) -> bool:
-    if isinstance(value, float):
-        return math.isfinite(value)
-    if isinstance(value, Mapping):
-        return all(
-            isinstance(key, str) and _is_finite_json_value(item) for key, item in value.items()
-        )
-    if isinstance(value, list | tuple):
-        return all(_is_finite_json_value(item) for item in value)
-    return value is None or isinstance(value, str | int | bool)
+    """Return whether *value* is bounded finite UTF-8 JSON without recursion."""
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    while stack:
+        item, depth = stack.pop()
+        if isinstance(item, float):
+            if not math.isfinite(item):
+                return False
+        elif isinstance(item, Mapping):
+            if depth >= MAX_TOOL_PAYLOAD_DEPTH:
+                return False
+            for key, nested in item.items():
+                if not isinstance(key, str):
+                    return False
+                stack.append((nested, depth + 1))
+        elif isinstance(item, list | tuple):
+            if depth >= MAX_TOOL_PAYLOAD_DEPTH:
+                return False
+            for nested in item:
+                stack.append((nested, depth + 1))
+        elif isinstance(item, str):
+            try:
+                item.encode('utf-8')
+            except UnicodeEncodeError:
+                return False
+        elif item is None or isinstance(item, int | bool):
+            continue
+        else:
+            return False
+    return True
 
 
 def _is_finite_json_number(value: Any) -> bool:
@@ -77,7 +98,7 @@ def _json_size(value: Any) -> int:
                 'utf-8'
             )
         )
-    except (TypeError, ValueError, OverflowError, UnicodeEncodeError) as exc:
+    except (TypeError, ValueError, OverflowError, UnicodeEncodeError, RecursionError) as exc:
         raise ToolSchemaError('tool schema must encode as strict UTF-8 JSON') from exc
 
 
@@ -87,7 +108,10 @@ def _validate_schema_node(schema: Any, *, depth: int, location: str) -> None:
     if not isinstance(schema, Mapping):
         raise ToolSchemaError(f'{location}: tool schema must be a JSON object')
     if not _is_finite_json_value(schema):
-        raise ToolSchemaError(f'{location}: tool schema must contain finite JSON values')
+        raise ToolSchemaError(
+            f'{location}: tool schema must contain finite UTF-8 JSON values within the '
+            'supported nesting depth'
+        )
     unknown = sorted(set(schema) - SUPPORTED_JSON_SCHEMA_KEYWORDS)
     if unknown:
         raise ToolSchemaError(f'{location}: unsupported tool schema keyword {unknown[0]!r}')
@@ -195,6 +219,10 @@ def validate_tool_schema_definition(schema: Any, *, context: str = 'tool schema'
     """Validate one bounded JSON-schema object used for tool I/O."""
     if not isinstance(schema, Mapping):
         raise ToolSchemaError(f'{context} must be a JSON object')
+    if not _is_finite_json_value(schema):
+        raise ToolSchemaError(
+            f'{context} must contain finite UTF-8 JSON values within the supported nesting depth'
+        )
     if _json_size(schema) > MAX_TOOL_SCHEMA_BYTES:
         raise ToolSchemaError(f'{context} exceeds the allowed schema size')
     _validate_schema_node(schema, depth=0, location=context)
@@ -265,7 +293,10 @@ def _validate_value(
     path: str,
 ) -> None:
     if not _is_finite_json_value(value):
-        raise ToolSchemaError(f'{path}: tool payload must contain finite JSON values')
+        raise ToolSchemaError(
+            f'{path}: tool payload must contain finite UTF-8 JSON values within the '
+            'supported nesting depth'
+        )
     if 'type' in schema:
         schema_types = schema['type']
         type_names = (schema_types,) if isinstance(schema_types, str) else tuple(schema_types)
@@ -346,7 +377,9 @@ def validate_tool_payload(
 def canonical_json_text(value: Any, *, context: str = 'tool payload') -> str:
     """Serialize a validated tool payload deterministically for turn ``content``."""
     if not _is_finite_json_value(value):
-        raise ToolSchemaError(f'{context} must contain finite JSON values')
+        raise ToolSchemaError(
+            f'{context} must contain finite UTF-8 JSON values within the supported nesting depth'
+        )
     try:
         return json.dumps(
             value,
@@ -355,5 +388,5 @@ def canonical_json_text(value: Any, *, context: str = 'tool payload') -> str:
             separators=(',', ':'),
             allow_nan=False,
         )
-    except (TypeError, ValueError, OverflowError, UnicodeEncodeError) as exc:
+    except (TypeError, ValueError, OverflowError, UnicodeEncodeError, RecursionError) as exc:
         raise ToolSchemaError(f'{context} must encode as strict UTF-8 JSON') from exc
