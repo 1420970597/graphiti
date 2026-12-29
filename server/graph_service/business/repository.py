@@ -624,6 +624,9 @@ class BusinessRepository:
                     'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (8, ?)',
                     (utc_now().isoformat(),),
                 )
+                # Version 14: chain-derived rubric persistence. Versions 9-11
+                # are allocated to shared combination-planning migrations and
+                # versions 12-13 to actor-scoped idempotency migrations.
                 self._connection.execute(
                     """
                     CREATE TABLE IF NOT EXISTS decision_chain_rubrics (
@@ -664,7 +667,7 @@ class BusinessRepository:
                     """
                 )
                 self._connection.execute(
-                    'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (9, ?)',
+                    'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (14, ?)',
                     (utc_now().isoformat(),),
                 )
                 self._connection.commit()

@@ -397,10 +397,14 @@ def test_persistence_version_scope_isolation_review_and_immutability(tmp_path) -
                 'DELETE FROM decision_chain_rubrics WHERE rubric_id = ? AND version = ?',
                 (str(stored.rubric_id), 1),
             )
-        schema_version = repository._connection.execute(
-            'SELECT MAX(version) FROM schema_migrations'
-        ).fetchone()[0]
-        assert schema_version >= 9
+        versions = [
+            row[0]
+            for row in repository._connection.execute(
+                'SELECT version FROM schema_migrations ORDER BY version'
+            ).fetchall()
+        ]
+        assert versions == [*range(1, 9), 14]
+        assert 9 not in versions
     finally:
         repository.close()
 
@@ -750,3 +754,262 @@ def test_dependency_dimension_names_are_unambiguous_with_separator_collisions() 
     assert mapping[('a', 'b->c', 'prerequisite')] != mapping[('a->b', 'c', 'prerequisite')]
     assert mapping[('a', 'b', 'c->d')] != mapping[('a', 'b:c->d', 'prerequisite')]
     validate_chain_rubric(derived, accepted)
+
+
+def _apply_shared_combination_and_actor_migrations(database_path: str) -> None:
+    """Apply representative shared 9-11 and actor-idempotency 12-13 migrations.
+
+    Versions 9-11 come from shared combination-planning schema changes and
+    versions 12-13 rebuild the model-call admission and task idempotency
+    tables. Each block is gated only on its own allocated version, matching
+    the respective initializers.
+    """
+    connection = sqlite3.connect(database_path)
+    connection.row_factory = sqlite3.Row
+    try:
+        connection.execute('BEGIN IMMEDIATE')
+        if (
+            connection.execute('SELECT 1 FROM schema_migrations WHERE version = 9').fetchone()
+            is None
+        ):
+            connection.execute(
+                'CREATE TABLE IF NOT EXISTS combination_plans ('
+                'plan_id TEXT NOT NULL PRIMARY KEY, graph_scope TEXT NOT NULL, '
+                'payload TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)'
+            )
+            connection.execute(
+                'CREATE TABLE IF NOT EXISTS scenario_chain_pairs ('
+                'pair_id TEXT NOT NULL, plan_id TEXT NOT NULL, graph_scope TEXT NOT NULL, '
+                'chain_id TEXT NOT NULL, chain_version INTEGER NOT NULL, '
+                'scenario_id TEXT NOT NULL, scenario_snapshot_version INTEGER NOT NULL, '
+                'payload TEXT NOT NULL, created_at TEXT NOT NULL, '
+                'PRIMARY KEY (plan_id, pair_id))'
+            )
+            for version in (9, 10, 11):
+                connection.execute(
+                    'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)',
+                    (version, '2026-01-01T00:00:00+00:00'),
+                )
+        if (
+            connection.execute('SELECT 1 FROM schema_migrations WHERE version = 12').fetchone()
+            is None
+        ):
+            connection.execute(
+                'ALTER TABLE business_model_call_admissions RENAME TO '
+                'business_model_call_admissions_legacy_scope'
+            )
+            connection.execute(
+                """CREATE TABLE business_model_call_admissions (
+                    admission_id TEXT PRIMARY KEY,
+                    idempotency_key TEXT,
+                    actor_subject TEXT NOT NULL,
+                    operation TEXT NOT NULL,
+                    request_hash TEXT NOT NULL,
+                    resource_ref TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    outcome TEXT,
+                    lease_token TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL
+                )"""
+            )
+            columns = [
+                'admission_id',
+                'idempotency_key',
+                'actor_subject',
+                'operation',
+                'request_hash',
+                'resource_ref',
+                'status',
+                'outcome',
+                'lease_token',
+                'created_at',
+                'updated_at',
+                'expires_at',
+            ]
+            connection.execute(
+                'INSERT INTO business_model_call_admissions (' + ', '.join(columns) + ') '
+                'SELECT ' + ', '.join(columns) + ' '
+                'FROM business_model_call_admissions_legacy_scope'
+            )
+            connection.execute('DROP TABLE business_model_call_admissions_legacy_scope')
+            connection.execute('PRAGMA legacy_alter_table = OFF')
+            connection.execute(
+                'CREATE UNIQUE INDEX IF NOT EXISTS '
+                'business_model_call_admissions_actor_key_scope '
+                'ON business_model_call_admissions(actor_subject, operation, idempotency_key) '
+                'WHERE idempotency_key IS NOT NULL'
+            )
+            connection.execute(
+                'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (12, ?)',
+                ('2026-01-01T00:00:00+00:00',),
+            )
+        if (
+            connection.execute('SELECT 1 FROM schema_migrations WHERE version = 13').fetchone()
+            is None
+        ):
+            task_columns = {
+                row['name'] for row in connection.execute('PRAGMA table_info(dataset_tasks)')
+            }
+            has_idempotency_actor = 'idempotency_actor' in task_columns
+            if not has_idempotency_actor:
+                connection.execute('ALTER TABLE dataset_tasks ADD COLUMN idempotency_actor TEXT')
+            connection.execute('PRAGMA legacy_alter_table = ON')
+            connection.execute('ALTER TABLE dataset_tasks RENAME TO dataset_tasks_legacy_scope')
+            connection.execute(
+                """CREATE TABLE dataset_tasks (
+                    task_id TEXT PRIMARY KEY,
+                    task_type TEXT NOT NULL,
+                    scenario_id TEXT NOT NULL,
+                    scenario_snapshot_version INTEGER NOT NULL,
+                    graph_scope TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    progress INTEGER NOT NULL,
+                    error TEXT,
+                    idempotency_key TEXT,
+                    idempotency_actor TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )"""
+            )
+            actor_select = 'idempotency_actor' if has_idempotency_actor else 'NULL'
+            connection.execute(
+                'INSERT INTO dataset_tasks '
+                '(task_id, task_type, scenario_id, scenario_snapshot_version, graph_scope, '
+                'status, progress, error, idempotency_key, idempotency_actor, updated_at, '
+                'created_at) '
+                'SELECT task_id, task_type, scenario_id, scenario_snapshot_version, '
+                'graph_scope, status, progress, error, idempotency_key, '
+                f'{actor_select}, updated_at, created_at '
+                'FROM dataset_tasks_legacy_scope'
+            )
+            connection.execute('DROP TABLE dataset_tasks_legacy_scope')
+            connection.execute('PRAGMA legacy_alter_table = OFF')
+            connection.execute(
+                'CREATE UNIQUE INDEX IF NOT EXISTS dataset_tasks_idempotency_actor_scope '
+                "ON dataset_tasks(COALESCE(idempotency_actor, ''), task_type, idempotency_key) "
+                'WHERE idempotency_key IS NOT NULL'
+            )
+            connection.execute(
+                'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (13, ?)',
+                ('2026-01-01T00:00:00+00:00',),
+            )
+        connection.execute(
+            'CREATE INDEX IF NOT EXISTS business_model_call_admissions_running '
+            'ON business_model_call_admissions(status, expires_at)'
+        )
+        connection.execute(
+            'CREATE INDEX IF NOT EXISTS business_model_call_admissions_actor '
+            'ON business_model_call_admissions(actor_subject, status)'
+        )
+        connection.execute(
+            'CREATE INDEX IF NOT EXISTS business_model_call_admissions_updated '
+            'ON business_model_call_admissions(updated_at)'
+        )
+        connection.execute(
+            'CREATE UNIQUE INDEX IF NOT EXISTS '
+            'business_model_call_admissions_actor_key_scope '
+            'ON business_model_call_admissions(actor_subject, operation, idempotency_key) '
+            'WHERE idempotency_key IS NOT NULL'
+        )
+        connection.commit()
+    except BaseException:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+def _migration_versions(database_path: str) -> list[int]:
+    with sqlite3.connect(database_path) as connection:
+        return [
+            row[0]
+            for row in connection.execute(
+                'SELECT version FROM schema_migrations ORDER BY version'
+            ).fetchall()
+        ]
+
+
+def test_rubric_and_shared_migrations_apply_in_both_initialization_orders(
+    tmp_path,
+) -> None:
+    rubric_first = str(tmp_path / 'rubric-first.db')
+    repository = BusinessRepository(rubric_first)
+    try:
+        assert _migration_versions(rubric_first) == [*range(1, 9), 14]
+        assert (
+            repository._connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                "AND name = 'decision_chain_rubrics'"
+            ).fetchone()
+            is not None
+        )
+    finally:
+        repository.close()
+    _apply_shared_combination_and_actor_migrations(rubric_first)
+    repository = BusinessRepository(rubric_first)
+    try:
+        assert _migration_versions(rubric_first) == list(range(1, 15))
+        indexes = {
+            row['name']
+            for row in repository._connection.execute(
+                'PRAGMA index_list(business_model_call_admissions)'
+            )
+        }
+        assert 'business_model_call_admissions_actor_key_scope' in indexes
+        task_columns = {
+            row['name']
+            for row in repository._connection.execute('PRAGMA table_info(dataset_tasks)')
+        }
+        assert 'idempotency_actor' in task_columns
+        assert repository._connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'combination_plans'"
+        ).fetchone()
+        assert repository._connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'decision_chain_rubrics'"
+        ).fetchone()
+    finally:
+        repository.close()
+
+    other_migrations_first = str(tmp_path / 'other-first.db')
+    repository = BusinessRepository(other_migrations_first)
+    try:
+        # Recreate a base database initialized before the rubric migration was
+        # introduced, then let the shared migrations run before rubric 14.
+        repository._connection.execute(
+            'DROP TRIGGER IF EXISTS immutable_decision_chain_rubrics_update'
+        )
+        repository._connection.execute(
+            'DROP TRIGGER IF EXISTS immutable_decision_chain_rubrics_delete'
+        )
+        repository._connection.execute('DROP TABLE decision_chain_rubrics')
+        repository._connection.execute('DELETE FROM schema_migrations WHERE version = 14')
+        repository._connection.commit()
+    finally:
+        repository.close()
+    _apply_shared_combination_and_actor_migrations(other_migrations_first)
+    assert _migration_versions(other_migrations_first) == list(range(1, 14))
+    repository = BusinessRepository(other_migrations_first)
+    try:
+        assert _migration_versions(other_migrations_first) == list(range(1, 15))
+        assert repository._connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'decision_chain_rubrics'"
+        ).fetchone()
+        triggers = {
+            row['name']
+            for row in repository._connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'trigger'"
+            )
+        }
+        assert {
+            'immutable_decision_chain_rubrics_update',
+            'immutable_decision_chain_rubrics_delete',
+        } <= triggers
+        task_columns = {
+            row['name']
+            for row in repository._connection.execute('PRAGMA table_info(dataset_tasks)')
+        }
+        assert 'idempotency_actor' in task_columns
+    finally:
+        repository.close()
