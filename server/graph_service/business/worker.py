@@ -49,6 +49,7 @@ from graph_service.business.generation import (
     OpenAICompatibleGenerator,
     has_unverifiable_generation_stop_reason,
     is_generation_request_conflict_error,
+    manual_stop_termination_for_job_payload,
     recover_existing_generation_result,
     resolve_existing_generation_request,
     validate_generation_result_owner,
@@ -93,6 +94,7 @@ from graph_service.business.job_authorization import (
 from graph_service.business.jobs import (
     Job,
     JobCancelledError,
+    JobNotFoundError,
     JobStatus,
     LeaseLostError,
     SQLiteJobQueue,
@@ -963,6 +965,17 @@ class BusinessJobWorker:
                     watch=watch,
                 )
 
+            def on_termination(termination: dict[str, Any]) -> None:
+                try:
+                    self.queue.record_generation_termination(
+                        job.job_id,
+                        termination,
+                        lease_token=self._token(job),
+                        replace=True,
+                    )
+                except (LeaseLostError, JobNotFoundError, ValueError, sqlite3.Error):
+                    logger.warning('could not record generation termination for job %s', job.job_id)
+
             service = GenerationService(
                 business_repository=self.business_repository,
                 sample_repository=samples,
@@ -974,6 +987,7 @@ class BusinessJobWorker:
                 generation_parameters=generation_parameters,
                 check_cancelled=check_cancelled,
                 on_progress=progress,
+                on_termination=on_termination,
                 defer_task_failure=True,
                 job_id=str(job.job_id),
                 job_lease_token=self._token(job),
@@ -1369,6 +1383,18 @@ class BusinessJobWorker:
             if task_id is None:
                 logger.warning('could not synchronize cancellation for job %s', job.job_id)
                 return
+            if job.error in {None, 'cancelled'}:
+                try:
+                    termination = manual_stop_termination_for_job_payload(
+                        job.payload,
+                        stage=job.stage,
+                        progress=job.progress,
+                    )
+                    self.queue.record_generation_termination(
+                        job.job_id, termination.model_dump(mode='json')
+                    )
+                except (LeaseLostError, JobNotFoundError, ValueError, sqlite3.Error):
+                    logger.warning('could not record generation termination for job %s', job.job_id)
             self.business_repository.reconcile_generation_task(
                 task_id,
                 job_id=job.job_id,

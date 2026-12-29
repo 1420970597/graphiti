@@ -958,6 +958,15 @@ async def test_worker_cancellation_precedes_empty_question_diagnostic(tmp_path, 
     assert cancelled.status is JobStatus.CANCELLED
     assert cancelled.domain_reconciled is True
     assert cancelled.result is None
+    events = queue.list_events(job.job_id)
+    assert events[-1].event_type == 'cancelled'
+    termination = events[-1].detail
+    assert termination is not None
+    assert termination['category'] == 'manual_stop'
+    assert termination['reason'] == 'manual_stop'
+    assert termination['manual_stop'] is True
+    assert termination['question_budget'] == 1
+    assert termination['persisted_sample_count'] == 0
     cancelled_task = repository.get_task(task.task_id)
     assert cancelled_task is not None
     assert cancelled_task.status is TaskStatus.CANCELLED
