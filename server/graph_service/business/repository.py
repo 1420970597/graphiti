@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
+from business_core.data_models import Corpus
+
 from graph_service.business.jobs import (
     GENERATION_JOB_TYPE,
     GENERATION_TASK_JOB_FILTER,
@@ -861,6 +863,51 @@ class BusinessRepository:
                     'CREATE INDEX IF NOT EXISTS generation_templates_kind_status '
                     'ON generation_templates(template_kind, status, updated_at DESC)'
                 )
+
+                # Version 15: versioned immutable corpus contract records.
+                applied = self._connection.execute(
+                    'SELECT 1 FROM schema_migrations WHERE version = 15'
+                ).fetchone()
+                if applied is None:
+                    self._connection.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS business_corpora (
+                            corpus_id TEXT NOT NULL,
+                            version INTEGER NOT NULL CHECK (version >= 1),
+                            group_id TEXT NOT NULL,
+                            schema_version TEXT NOT NULL,
+                            payload TEXT NOT NULL,
+                            created_at TEXT NOT NULL,
+                            PRIMARY KEY (corpus_id, version)
+                        )
+                        """
+                    )
+                    self._connection.execute(
+                        """
+                        CREATE INDEX IF NOT EXISTS business_corpora_group
+                            ON business_corpora(group_id, corpus_id, version)
+                        """
+                    )
+                    self._connection.execute(
+                        """
+                        CREATE TRIGGER IF NOT EXISTS immutable_business_corpora_update
+                        BEFORE UPDATE ON business_corpora BEGIN
+                            SELECT RAISE(ABORT, 'corpus versions are immutable');
+                        END
+                        """
+                    )
+                    self._connection.execute(
+                        """
+                        CREATE TRIGGER IF NOT EXISTS immutable_business_corpora_delete
+                        BEFORE DELETE ON business_corpora BEGIN
+                            SELECT RAISE(ABORT, 'corpus versions are immutable');
+                        END
+                        """
+                    )
+                    self._connection.execute(
+                        'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (15, ?)',
+                        (utc_now().isoformat(),),
+                    )
 
                 # Both the model-call and task actor-scope migrations rebuild
                 # their tables, dropping every index attached to the old table.
@@ -2564,6 +2611,103 @@ class BusinessRepository:
             except BaseException:
                 self._connection.rollback()
                 raise
+
+    def create_corpus(self, corpus: Corpus) -> Corpus:
+        if corpus.version != 1:
+            raise ValueError('a new corpus must start at version 1')
+        with self._lock:
+            self._connection.execute('BEGIN IMMEDIATE')
+            try:
+                existing = self._connection.execute(
+                    'SELECT 1 FROM business_corpora WHERE corpus_id = ? LIMIT 1',
+                    (corpus.corpus_id,),
+                ).fetchone()
+                if existing is not None:
+                    raise ValueError('corpus already exists; create a new version instead')
+                created_at = corpus.created_at or utc_now()
+                stored = corpus.model_copy(update={'created_at': created_at})
+                self._connection.execute(
+                    'INSERT INTO business_corpora '
+                    '(corpus_id, version, group_id, schema_version, payload, created_at) '
+                    'VALUES (?, ?, ?, ?, ?, ?)',
+                    (
+                        stored.corpus_id,
+                        stored.version,
+                        stored.group_id,
+                        stored.schema_version,
+                        stored.model_dump_json(),
+                        created_at.isoformat(),
+                    ),
+                )
+                self._connection.commit()
+                return stored
+            except BaseException:
+                self._connection.rollback()
+                raise
+
+    def create_corpus_version(self, corpus: Corpus) -> Corpus:
+        with self._lock:
+            self._connection.execute('BEGIN IMMEDIATE')
+            try:
+                current_row = self._connection.execute(
+                    'SELECT payload FROM business_corpora WHERE corpus_id = ? '
+                    'ORDER BY version DESC LIMIT 1',
+                    (corpus.corpus_id,),
+                ).fetchone()
+                if current_row is None:
+                    raise KeyError('corpus not found')
+                current = Corpus.model_validate_json(current_row['payload'])
+                if corpus.version != current.version + 1:
+                    raise ValueError('corpus version must increment by one from the latest version')
+                if corpus.group_id != current.group_id:
+                    raise ValueError('corpus group_id cannot change across versions')
+                created_at = corpus.created_at or utc_now()
+                stored = corpus.model_copy(update={'created_at': created_at})
+                self._connection.execute(
+                    'INSERT INTO business_corpora '
+                    '(corpus_id, version, group_id, schema_version, payload, created_at) '
+                    'VALUES (?, ?, ?, ?, ?, ?)',
+                    (
+                        stored.corpus_id,
+                        stored.version,
+                        stored.group_id,
+                        stored.schema_version,
+                        stored.model_dump_json(),
+                        created_at.isoformat(),
+                    ),
+                )
+                self._connection.commit()
+                return stored
+            except BaseException:
+                self._connection.rollback()
+                raise
+
+    def get_corpus(self, corpus_id: str, version: int | None = None) -> Corpus | None:
+        with self._lock:
+            if version is None:
+                row = self._connection.execute(
+                    'SELECT payload FROM business_corpora WHERE corpus_id = ? '
+                    'ORDER BY version DESC LIMIT 1',
+                    (corpus_id,),
+                ).fetchone()
+            else:
+                row = self._connection.execute(
+                    'SELECT payload FROM business_corpora WHERE corpus_id = ? AND version = ?',
+                    (corpus_id, version),
+                ).fetchone()
+        return Corpus.model_validate_json(row['payload']) if row is not None else None
+
+    def list_corpora(self) -> list[Corpus]:
+        with self._lock:
+            rows = self._connection.execute(
+                'SELECT corpus.payload FROM business_corpora AS corpus '
+                'JOIN (SELECT corpus_id, MAX(version) AS version '
+                'FROM business_corpora GROUP BY corpus_id) AS latest '
+                'ON corpus.corpus_id = latest.corpus_id '
+                'AND corpus.version = latest.version '
+                'ORDER BY corpus.corpus_id'
+            ).fetchall()
+        return [Corpus.model_validate_json(row['payload']) for row in rows]
 
     @staticmethod
     def _template_from_row(row: sqlite3.Row) -> ScenarioTemplate:

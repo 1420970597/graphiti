@@ -33,6 +33,7 @@ PURE_BUSINESS_MODULES = (
     'document_integrity',
     'repository',
     'models',
+    'data_model_contracts',
     'request_limits',
     'scenario_schema',
     'identity',
