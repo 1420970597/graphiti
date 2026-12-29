@@ -100,10 +100,12 @@ export function formatRewardScore(reward) {
 
 export function bestCompletionRewardTotal(completions) {
   if (!Array.isArray(completions)) return null
-  const totals = completions
-    .map((completion) => normalizeRewardTotal(isRecord(completion?.reward) ? completion.reward.total : null))
-    .filter((total) => total !== null)
-  return totals.length ? Math.max(...totals) : null
+  let best = null
+  for (const completion of completions) {
+    const total = normalizeRewardTotal(isRecord(completion?.reward) ? completion.reward.total : null)
+    if (total !== null && (best === null || total > best)) best = total
+  }
+  return best
 }
 
 export function formatBestCompletionReward(completions) {

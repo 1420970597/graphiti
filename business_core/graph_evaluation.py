@@ -17,13 +17,14 @@ from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Literal, TypeVar
+from typing import Annotated, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from business_core.documents import SourceLocator
 
 MetricLabel = TypeVar('MetricLabel', bound=Hashable)
+EvidenceEntailment = Literal['entailed', 'not_entailed', 'ambiguous']
 MAX_GRAPH_GOLD_SET_BYTES = 32 * 1024 * 1024
 
 
@@ -63,6 +64,61 @@ class EntityTypeMetrics:
 
 
 @dataclass(frozen=True, slots=True)
+class EntityNormalizationMetrics:
+    """Caller-labeled entity normalization counts.
+
+    A prediction is evaluated only when its normalized name matches at least one gold
+    entity and it supplies an ``entity_id`` claiming a canonical gold identity.
+    ``correct`` means that supplied ID belongs to a same-name gold entity;
+    ``incorrect`` means it does not. Predictions without an ID are ``unprovided``
+    (unique gold name) or ``ambiguous`` (duplicate same-name gold entities);
+    predictions whose normalized name matches no gold entity are ``unmatched``.
+    ``accuracy`` is ``correct / evaluated_items`` and is ``None`` when no prediction
+    supplied a canonical identity. These counts do not measure semantic extraction
+    accuracy beyond the caller-supplied identity claims.
+    """
+
+    correct: int
+    incorrect: int
+    unprovided: int
+    ambiguous: int
+    unmatched: int
+    evaluated_items: int
+    accuracy: float | None
+
+    @property
+    def normalization_accuracy(self) -> float | None:
+        return self.accuracy
+
+
+@dataclass(frozen=True, slots=True)
+class EvidenceEntailmentMetrics:
+    """Caller-labeled evidence entailment for gold-matched predicted relations.
+
+    A matched prediction contributes only when the caller supplies
+    ``RelationTriple.evidence_entailment``. Predictions without a label are counted
+    as ``unlabeled``; labeled predictions that do not match a gold relation are
+    counted as ``unmatched_labeled`` and excluded from the rate. ``evaluated_items``
+    is ``entailed + not_entailed + ambiguous`` and ``entailed_rate`` is
+    ``entailed / evaluated_items`` (``None`` when nothing was labeled). This reports
+    caller-supplied labels only; it is not an automatic entailment judgment.
+    """
+
+    entailed: int
+    not_entailed: int
+    ambiguous: int
+    unlabeled: int
+    unmatched_labeled: int
+    labeled_without_evidence: int
+    evaluated_items: int
+    entailed_rate: float | None
+
+    @property
+    def evidence_entailment_rate(self) -> float | None:
+        return self.entailed_rate
+
+
+@dataclass(frozen=True, slots=True)
 class EvidenceLocator:
     file_sha256: str
     locator: SourceLocator
@@ -89,6 +145,17 @@ class RelationTriple:
     evidence: tuple[EvidenceLocator, ...] = ()
     subject_entity_id: str | None = None
     object_entity_id: str | None = None
+    evidence_entailment: EvidenceEntailment | None = None
+
+    def __post_init__(self) -> None:
+        if self.evidence_entailment is not None and self.evidence_entailment not in (
+            'entailed',
+            'not_entailed',
+            'ambiguous',
+        ):
+            raise ValueError(
+                'evidence_entailment must be entailed, not_entailed, ambiguous, or None'
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -246,6 +313,8 @@ class GraphEvaluationReport:
     entity_types: EntityTypeMetrics | None = None
     evidence_locator_sources: SourceLocatorMetrics | None = None
     entity_evidence_locator_sources: SourceLocatorMetrics | None = None
+    entity_normalization: EntityNormalizationMetrics | None = None
+    evidence_entailment: EvidenceEntailmentMetrics | None = None
 
     @property
     def evidence_locator_coverage(self) -> LocatorHitMetrics:
@@ -290,6 +359,8 @@ class _ExampleMetrics:
     evidence_locator_sources: SourceLocatorMetrics
     entity_evidence_locator_sources: SourceLocatorMetrics
     entity_types: EntityTypeMetrics | None
+    entity_normalization: EntityNormalizationMetrics | None
+    evidence_entailment: EvidenceEntailmentMetrics
     gold_relation_keys: tuple[_RelationKey, ...]
     predicted_relation_keys: tuple[_RelationKey, ...]
 
@@ -354,6 +425,108 @@ class GraphGoldExample(BaseModel):
     retrieval_queries: tuple[GoldRetrievalQuery, ...] = ()
 
 
+StratumLabel = Annotated[str, Field(pattern=r'^[a-z][a-z0-9_-]{0,31}$')]
+
+
+class GoldSplitRole(BaseModel):
+    """Declare whether a split is used for tuning or held-out evaluation."""
+
+    model_config = ConfigDict(frozen=True, extra='forbid')
+
+    split: str = Field(pattern=r'^[a-z][a-z0-9_-]{0,31}$')
+    role: Literal['tuning', 'held_out']
+
+
+class GoldStratification(BaseModel):
+    """Optional stratification plan for modalities, scopes, and split isolation.
+
+    ``split_roles`` declares the role of every example split when provided.
+    ``required_modalities`` and ``required_scopes`` declare coverage labels (for
+    example ``pdf_text``/``ocr`` or ``single_chunk``/``cross_chunk``/
+    ``cross_document``). Declared requirements are metadata; evaluation reports
+    missing labels instead of fabricating coverage or accuracy.
+    """
+
+    model_config = ConfigDict(frozen=True, extra='forbid')
+
+    split_roles: tuple[GoldSplitRole, ...] = ()
+    required_modalities: tuple[StratumLabel, ...] = ()
+    required_scopes: tuple[StratumLabel, ...] = ()
+
+    @model_validator(mode='after')
+    def validate_unique_strata(self) -> GoldStratification:
+        split_names = [entry.split for entry in self.split_roles]
+        if len(set(split_names)) != len(split_names):
+            raise ValueError('stratification split roles must be unique per split')
+        if len(set(self.required_modalities)) != len(self.required_modalities):
+            raise ValueError('required modalities must be unique')
+        if len(set(self.required_scopes)) != len(self.required_scopes):
+            raise ValueError('required scopes must be unique')
+        return self
+
+
+class GoldAnnotationProtocol(BaseModel):
+    """Structured annotation protocol for entity, relation, and evidence labels."""
+
+    model_config = ConfigDict(frozen=True, extra='forbid')
+
+    version: str = Field(min_length=1, max_length=100)
+    entity_type_rules: str = Field(min_length=1, max_length=4_000)
+    relation_triple_rules: str = Field(min_length=1, max_length=4_000)
+    evidence_span_rules: str = Field(min_length=1, max_length=4_000)
+    normalization_rules: str = Field(min_length=1, max_length=4_000)
+    entailment_rules: str = Field(min_length=1, max_length=4_000)
+    adjudication_rules: str = Field(min_length=1, max_length=4_000)
+
+    @model_validator(mode='after')
+    def validate_protocol_text(self) -> GoldAnnotationProtocol:
+        for field_name in (
+            'version',
+            'entity_type_rules',
+            'relation_triple_rules',
+            'evidence_span_rules',
+            'normalization_rules',
+            'entailment_rules',
+            'adjudication_rules',
+        ):
+            if not getattr(self, field_name).strip():
+                raise ValueError(f'annotation protocol {field_name} must not be blank')
+        return self
+
+
+class GoldReviewCalibrationRecord(BaseModel):
+    """Caller-supplied human review calibration metadata, not an accuracy claim."""
+
+    model_config = ConfigDict(frozen=True, extra='forbid')
+
+    calibration_id: str = Field(min_length=1, max_length=200)
+    reviewer: str = Field(min_length=1, max_length=200)
+    protocol_version: str = Field(min_length=1, max_length=100)
+    reviewed_at: datetime
+    example_ids: tuple[str, ...] = Field(min_length=1)
+    reviewed_annotation_count: int = Field(ge=1)
+    corrected_annotation_count: int = Field(ge=0)
+    notes: str = Field(min_length=1, max_length=2_000)
+
+    @model_validator(mode='after')
+    def validate_calibration_record(self) -> GoldReviewCalibrationRecord:
+        if self.reviewed_at.tzinfo is None:
+            raise ValueError('calibration reviewed_at must include a timezone')
+        if len(set(self.example_ids)) != len(self.example_ids):
+            raise ValueError('calibration example_ids must be unique')
+        if any(not example_id for example_id in self.example_ids):
+            raise ValueError('calibration example_ids must not be empty strings')
+        if self.corrected_annotation_count > self.reviewed_annotation_count:
+            raise ValueError('corrected_annotation_count cannot exceed reviewed_annotation_count')
+        if not self.calibration_id.strip():
+            raise ValueError('calibration_id must not be blank')
+        if not self.reviewer.strip():
+            raise ValueError('calibration reviewer must not be blank')
+        if not self.notes.strip():
+            raise ValueError('calibration notes must not be blank')
+        return self
+
+
 class GraphGoldSet(BaseModel):
     """Reviewed labels and evaluation metadata for a pinned graph corpus snapshot."""
 
@@ -374,6 +547,9 @@ class GraphGoldSet(BaseModel):
     source_documents: tuple[GoldSourceDocument, ...] = Field(min_length=1)
     predicate_aliases: tuple[tuple[str, str], ...] = ()
     examples: tuple[GraphGoldExample, ...] = Field(min_length=1)
+    stratification: GoldStratification | None = None
+    annotation_protocol: GoldAnnotationProtocol | None = None
+    review_calibration_records: tuple[GoldReviewCalibrationRecord, ...] = ()
 
     @model_validator(mode='after')
     def validate_annotations(self) -> GraphGoldSet:
@@ -470,6 +646,45 @@ class GraphGoldSet(BaseModel):
         predicate_alias_keys = [normalize_label(alias) for alias, _ in self.predicate_aliases]
         if len(set(predicate_alias_keys)) != len(predicate_alias_keys):
             raise ValueError('predicate aliases must be unique')
+
+        if (
+            self.annotation_protocol is not None
+            and self.annotation_protocol.version != self.annotation_protocol_version
+        ):
+            raise ValueError(
+                'structured annotation protocol version must match annotation_protocol_version'
+            )
+        if self.stratification is not None and self.stratification.split_roles:
+            declared_roles = {entry.split: entry.role for entry in self.stratification.split_roles}
+            example_splits = {example.split for example in self.examples}
+            undeclared = sorted(example_splits - declared_roles.keys())
+            if undeclared:
+                raise ValueError(
+                    f'stratification split roles must declare every example split: {undeclared}'
+                )
+            unused = sorted(declared_roles.keys() - example_splits)
+            if unused:
+                raise ValueError(
+                    f'stratification split roles reference splits with no examples: {unused}'
+                )
+
+        calibration_ids: set[str] = set()
+        for record in self.review_calibration_records:
+            if record.calibration_id in calibration_ids:
+                raise ValueError(f'review calibration ids must be unique: {record.calibration_id}')
+            calibration_ids.add(record.calibration_id)
+            unknown_calibration_examples = sorted(set(record.example_ids) - examples.keys())
+            if unknown_calibration_examples:
+                raise ValueError(
+                    'review calibration record references unknown examples: '
+                    f'{unknown_calibration_examples}'
+                )
+            if record.protocol_version != self.annotation_protocol_version:
+                raise ValueError(
+                    'review calibration protocol_version must match annotation_protocol_version'
+                )
+            if record.reviewed_at < self.created_at:
+                raise ValueError('calibration reviewed_at cannot precede created_at')
         return self
 
     @staticmethod
@@ -486,6 +701,66 @@ class GraphGoldSet(BaseModel):
 
 
 @dataclass(frozen=True, slots=True)
+class GoldStratumSummary:
+    split: str
+    split_role: str | None
+    modality: str
+    scope: str
+    example_count: int
+    entity_count: int
+    relation_count: int
+    query_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class GoldStratificationReport:
+    """Deterministic counts and declared-requirement coverage for the gold set.
+
+    Strata counts describe every example in the gold set, independent of the
+    evaluation selection. Missing requirement lists and ``required_strata_complete``
+    report metadata coverage only; they do not assert semantic quality or accuracy.
+    """
+
+    declared: bool
+    split_roles: tuple[tuple[str, str], ...]
+    required_modalities: tuple[str, ...]
+    required_scopes: tuple[str, ...]
+    missing_required_modalities: tuple[str, ...]
+    missing_required_scopes: tuple[str, ...]
+    strata: tuple[GoldStratumSummary, ...]
+    tuning_example_count: int
+    held_out_example_count: int
+    unassigned_example_count: int
+    required_strata_complete: bool | None
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewCalibrationRecordSummary:
+    calibration_id: str
+    reviewer: str
+    protocol_version: str
+    reviewed_at: str
+    example_ids: tuple[str, ...]
+    reviewed_annotation_count: int
+    corrected_annotation_count: int
+    notes: str
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewCalibrationSummary:
+    """Caller-supplied review calibration counts; not an approval or accuracy measure."""
+
+    record_count: int
+    reviewed_example_count: int
+    uncalibrated_example_count: int
+    selected_reviewed_example_count: int
+    selected_uncalibrated_example_count: int
+    reviewed_annotation_count: int
+    corrected_annotation_count: int
+    records: tuple[ReviewCalibrationRecordSummary, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class VersionedGraphEvaluationReport:
     dataset_id: str
     revision: int
@@ -499,6 +774,11 @@ class VersionedGraphEvaluationReport:
     retrieval_relevance_is_complete: bool
     structure: GraphStructureMetrics
     metrics: GraphEvaluationReport
+    split_role: str | None = None
+    annotation_protocol_version: str = ''
+    annotation_protocol_declared: bool = False
+    stratification: GoldStratificationReport | None = None
+    review_calibration: ReviewCalibrationSummary | None = None
 
 
 def graph_gold_set_sha256(gold_set: GraphGoldSet) -> str:
@@ -583,6 +863,110 @@ def _validate_ranked_retrieval_ids(values: object) -> tuple[str, ...]:
     return tuple(values)
 
 
+def _build_stratification_report(gold_set: GraphGoldSet) -> GoldStratificationReport:
+    stratification = gold_set.stratification
+    split_roles = (
+        {entry.split: entry.role for entry in stratification.split_roles}
+        if stratification is not None
+        else {}
+    )
+    required_modalities = stratification.required_modalities if stratification is not None else ()
+    required_scopes = stratification.required_scopes if stratification is not None else ()
+    counts: dict[tuple[str, str, str], list[int]] = {}
+    for example in gold_set.examples:
+        key = (example.split, example.modality, example.scope)
+        bucket = counts.setdefault(key, [0, 0, 0, 0])
+        bucket[0] += 1
+        bucket[1] += len(example.entities)
+        bucket[2] += len(example.relations)
+        bucket[3] += len(example.retrieval_queries)
+    strata = tuple(
+        GoldStratumSummary(
+            split=split,
+            split_role=split_roles.get(split),
+            modality=modality,
+            scope=scope,
+            example_count=bucket[0],
+            entity_count=bucket[1],
+            relation_count=bucket[2],
+            query_count=bucket[3],
+        )
+        for (split, modality, scope), bucket in sorted(counts.items())
+    )
+    observed_modalities = {example.modality for example in gold_set.examples}
+    observed_scopes = {example.scope for example in gold_set.examples}
+    missing_required_modalities = tuple(
+        label for label in required_modalities if label not in observed_modalities
+    )
+    missing_required_scopes = tuple(
+        label for label in required_scopes if label not in observed_scopes
+    )
+    tuning_example_count = sum(
+        1 for example in gold_set.examples if split_roles.get(example.split) == 'tuning'
+    )
+    held_out_example_count = sum(
+        1 for example in gold_set.examples if split_roles.get(example.split) == 'held_out'
+    )
+    unassigned_example_count = sum(
+        1 for example in gold_set.examples if example.split not in split_roles
+    )
+    has_requirements = bool(required_modalities or required_scopes)
+    return GoldStratificationReport(
+        declared=stratification is not None,
+        split_roles=tuple(
+            (entry.split, entry.role)
+            for entry in (stratification.split_roles if stratification is not None else ())
+        ),
+        required_modalities=tuple(required_modalities),
+        required_scopes=tuple(required_scopes),
+        missing_required_modalities=missing_required_modalities,
+        missing_required_scopes=missing_required_scopes,
+        strata=strata,
+        tuning_example_count=tuning_example_count,
+        held_out_example_count=held_out_example_count,
+        unassigned_example_count=unassigned_example_count,
+        required_strata_complete=(
+            not missing_required_modalities and not missing_required_scopes
+            if has_requirements
+            else None
+        ),
+    )
+
+
+def _build_review_calibration_summary(
+    gold_set: GraphGoldSet,
+    selected_example_ids: set[str],
+) -> ReviewCalibrationSummary:
+    records = gold_set.review_calibration_records
+    all_example_ids = {example.example_id for example in gold_set.examples}
+    reviewed_example_ids: set[str] = set()
+    for record in records:
+        reviewed_example_ids.update(record.example_ids)
+    records_summary = tuple(
+        ReviewCalibrationRecordSummary(
+            calibration_id=record.calibration_id,
+            reviewer=record.reviewer,
+            protocol_version=record.protocol_version,
+            reviewed_at=record.reviewed_at.isoformat(),
+            example_ids=record.example_ids,
+            reviewed_annotation_count=record.reviewed_annotation_count,
+            corrected_annotation_count=record.corrected_annotation_count,
+            notes=record.notes,
+        )
+        for record in records
+    )
+    return ReviewCalibrationSummary(
+        record_count=len(records),
+        reviewed_example_count=len(reviewed_example_ids),
+        uncalibrated_example_count=len(all_example_ids - reviewed_example_ids),
+        selected_reviewed_example_count=len(selected_example_ids & reviewed_example_ids),
+        selected_uncalibrated_example_count=len(selected_example_ids - reviewed_example_ids),
+        reviewed_annotation_count=sum(record.reviewed_annotation_count for record in records),
+        corrected_annotation_count=sum(record.corrected_annotation_count for record in records),
+        records=records_summary,
+    )
+
+
 def evaluate_graph_gold_set(
     gold_set: GraphGoldSet,
     *,
@@ -590,6 +974,7 @@ def evaluate_graph_gold_set(
     ranked_retrieval_ids: Mapping[str, Sequence[str]] | None = None,
     recall_at: Sequence[int] = (1, 3, 5),
     split: str | None = None,
+    split_role: Literal['tuning', 'held_out'] | None = None,
     modality: str | None = None,
     scope: str | None = None,
 ) -> VersionedGraphEvaluationReport:
@@ -640,15 +1025,35 @@ def evaluate_graph_gold_set(
     True. Recall@k and MRR average only over queries with at least one relevant
     relation; complete no-answer queries are reported separately with an explicit
     correct-empty-return count/rate rather than dividing by an empty denominator.
+
+    Callers may select examples by ``split_role`` when the gold set declares
+    stratification split roles. Structured annotation protocol and review calibration
+    records are reported as metadata; they do not independently verify reviewers or
+    labels. ``entity_normalization`` scores caller-supplied canonical ``entity_id``
+    claims on name-matched predicted entities, and ``evidence_entailment`` scores
+    caller-supplied entailment labels on gold-matched predicted relations. Undefined
+    rates are ``None`` (serialized as null), and both statuses explicitly state when
+    no caller labels were evaluated; neither metric performs automatic NLI or claims
+    semantic accuracy.
     """
     if gold_set.status != 'reviewed':
         raise ValueError('evaluation requires a manually reviewed gold set')
+    if split_role not in (None, 'tuning', 'held_out'):
+        raise ValueError('split_role must be tuning, held_out, or None')
     cutoffs = _validate_recall_at(recall_at)
+    split_roles = (
+        {entry.split: entry.role for entry in gold_set.stratification.split_roles}
+        if gold_set.stratification is not None
+        else {}
+    )
+    if split_role is not None and not split_roles:
+        raise ValueError('split_role selection requires declared stratification split roles')
 
     selected_examples = tuple(
         example
         for example in gold_set.examples
         if (split is None or example.split == split)
+        and (split_role is None or split_roles.get(example.split) == split_role)
         and (modality is None or example.modality == modality)
         and (scope is None or example.scope == scope)
     )
@@ -670,6 +1075,8 @@ def evaluate_graph_gold_set(
 
     entity_metrics: list[ClassificationMetrics] = []
     entity_type_metrics: list[EntityTypeMetrics] = []
+    entity_normalization_metrics: list[EntityNormalizationMetrics] = []
+    evidence_entailment_metrics: list[EvidenceEntailmentMetrics] = []
     relation_metrics: list[ClassificationMetrics] = []
     relation_locator_metrics: list[LocatorHitMetrics] = []
     entity_locator_metrics: list[LocatorHitMetrics] = []
@@ -720,11 +1127,16 @@ def evaluate_graph_gold_set(
             normalize_entity=entity_normalizer,
             normalize_predicate=predicate_normalizer,
             include_entity_types=True,
+            include_entity_normalization=True,
         )
         entity_metrics.append(example_metrics.entities)
         if example_metrics.entity_types is None:
             raise ValueError('entity type metrics require gold entity annotations')
+        if example_metrics.entity_normalization is None:
+            raise ValueError('entity normalization metrics require gold entity identities')
         entity_type_metrics.append(example_metrics.entity_types)
+        entity_normalization_metrics.append(example_metrics.entity_normalization)
+        evidence_entailment_metrics.append(example_metrics.evidence_entailment)
         relation_metrics.append(example_metrics.relations)
         relation_locator_metrics.append(example_metrics.evidence_locators)
         entity_locator_metrics.append(example_metrics.entity_evidence_locators)
@@ -806,6 +1218,8 @@ def evaluate_graph_gold_set(
         entity_evidence_locator_sources=_aggregate_source_locator_metrics(
             entity_source_locator_metrics
         ),
+        entity_normalization=_aggregate_entity_normalization_metrics(entity_normalization_metrics),
+        evidence_entailment=_aggregate_evidence_entailment_metrics(evidence_entailment_metrics),
     )
     classification_metrics_are_valid = _has_classification_items(report) and all(
         example.annotation_completeness == 'exhaustive' for example in selected_examples
@@ -826,21 +1240,104 @@ def evaluate_graph_gold_set(
         retrieval_relevance_is_complete=retrieval_relevance_is_complete,
         structure=structure,
         metrics=report,
+        split_role=split_role,
+        annotation_protocol_version=gold_set.annotation_protocol_version,
+        annotation_protocol_declared=gold_set.annotation_protocol is not None,
+        stratification=_build_stratification_report(gold_set),
+        review_calibration=_build_review_calibration_summary(
+            gold_set,
+            selected_example_ids,
+        ),
     )
+
+
+def _stratification_report_to_dict(
+    stratification: GoldStratificationReport | None,
+) -> dict[str, object] | None:
+    if stratification is None:
+        return None
+    return {
+        'declared': stratification.declared,
+        'split_roles': [
+            {'split': split, 'role': role} for split, role in stratification.split_roles
+        ],
+        'required_modalities': list(stratification.required_modalities),
+        'required_scopes': list(stratification.required_scopes),
+        'missing_required_modalities': list(stratification.missing_required_modalities),
+        'missing_required_scopes': list(stratification.missing_required_scopes),
+        'tuning_example_count': stratification.tuning_example_count,
+        'held_out_example_count': stratification.held_out_example_count,
+        'unassigned_example_count': stratification.unassigned_example_count,
+        'required_strata_complete': stratification.required_strata_complete,
+        'strata': [
+            {
+                'split': stratum.split,
+                'split_role': stratum.split_role,
+                'modality': stratum.modality,
+                'scope': stratum.scope,
+                'example_count': stratum.example_count,
+                'entity_count': stratum.entity_count,
+                'relation_count': stratum.relation_count,
+                'query_count': stratum.query_count,
+            }
+            for stratum in stratification.strata
+        ],
+    }
+
+
+def _review_calibration_summary_to_dict(
+    summary: ReviewCalibrationSummary | None,
+) -> dict[str, object] | None:
+    if summary is None:
+        return None
+    return {
+        'record_count': summary.record_count,
+        'reviewed_example_count': summary.reviewed_example_count,
+        'uncalibrated_example_count': summary.uncalibrated_example_count,
+        'selected_reviewed_example_count': summary.selected_reviewed_example_count,
+        'selected_uncalibrated_example_count': summary.selected_uncalibrated_example_count,
+        'reviewed_annotation_count': summary.reviewed_annotation_count,
+        'corrected_annotation_count': summary.corrected_annotation_count,
+        'records': [
+            {
+                'calibration_id': record.calibration_id,
+                'reviewer': record.reviewer,
+                'protocol_version': record.protocol_version,
+                'reviewed_at': record.reviewed_at,
+                'example_ids': list(record.example_ids),
+                'reviewed_annotation_count': record.reviewed_annotation_count,
+                'corrected_annotation_count': record.corrected_annotation_count,
+                'notes': record.notes,
+            }
+            for record in summary.records
+        ],
+    }
 
 
 def graph_evaluation_report_to_dict(
     report: VersionedGraphEvaluationReport,
 ) -> dict[str, object]:
     metrics = report.metrics
+    entity_normalization = metrics.entity_normalization
+    evidence_entailment = metrics.evidence_entailment
     return {
         'dataset_id': report.dataset_id,
         'revision': report.revision,
         'gold_set_sha256': report.gold_set_sha256,
         'selection': {
             'split': report.split,
+            'split_role': report.split_role,
             'modality': report.modality,
             'scope': report.scope,
+        },
+        'annotation_protocol': {
+            'version': report.annotation_protocol_version,
+            'declared': report.annotation_protocol_declared,
+            'status': (
+                'structured'
+                if report.annotation_protocol_declared
+                else 'version_only_not_a_review_verification'
+            ),
         },
         'example_count': report.example_count,
         'query_count': report.query_count,
@@ -862,13 +1359,31 @@ def graph_evaluation_report_to_dict(
                 else 'known_relevant_items_only'
             )
         ),
+        'entity_normalization_metric_status': (
+            'not_evaluated_no_canonical_ids'
+            if entity_normalization is None or entity_normalization.evaluated_items == 0
+            else 'caller_supplied_identity_labels_only'
+        ),
+        'evidence_entailment_metric_status': (
+            'not_evaluated_no_caller_labels'
+            if evidence_entailment is None or evidence_entailment.evaluated_items == 0
+            else 'caller_supplied_entailment_labels_only'
+        ),
+        'stratification': _stratification_report_to_dict(report.stratification),
+        'review_calibration': _review_calibration_summary_to_dict(report.review_calibration),
         'structure': asdict(report.structure),
         'metrics': {
             'entities': asdict(metrics.entities),
             'entity_types': (
                 asdict(metrics.entity_types) if metrics.entity_types is not None else None
             ),
+            'entity_normalization': (
+                asdict(entity_normalization) if entity_normalization is not None else None
+            ),
             'relations': asdict(metrics.relations),
+            'evidence_entailment': (
+                asdict(evidence_entailment) if evidence_entailment is not None else None
+            ),
             'evidence_locators': asdict(metrics.evidence_locators),
             'entity_evidence_locators': asdict(metrics.entity_evidence_locators),
             'evidence_locator_sources': (
@@ -907,7 +1422,7 @@ def normalize_label(value: str) -> str:
 def evaluate_graph(
     *,
     gold_entities: Iterable[str],
-    predicted_entities: Iterable[str],
+    predicted_entities: Iterable[str | EntityPrediction],
     gold_relations: Iterable[RelationTriple],
     predicted_relations: Iterable[RelationTriple],
     retrieval_cases: Sequence[RetrievalCase] = (),
@@ -968,6 +1483,8 @@ def evaluate_graph(
         entity_types=None,
         evidence_locator_sources=metrics.evidence_locator_sources,
         entity_evidence_locator_sources=metrics.entity_evidence_locator_sources,
+        entity_normalization=None,
+        evidence_entailment=metrics.evidence_entailment,
     )
 
 
@@ -1290,6 +1807,7 @@ def _evaluate_example_metrics(
     normalize_entity: Callable[[str], str],
     normalize_predicate: Callable[[str], str],
     include_entity_types: bool,
+    include_entity_normalization: bool = False,
 ) -> _ExampleMetrics:
     gold_entity_name_counts, gold_entity_ids_by_name = _gold_identity_index(gold_entities)
     gold_relation_keys = tuple(
@@ -1316,6 +1834,16 @@ def _evaluate_example_metrics(
         _entity_type_metrics_records(gold_entities, predicted_entities)
         if include_entity_types
         else None
+    )
+    entity_normalization = (
+        _entity_normalization_metrics(gold_entities, predicted_entities)
+        if include_entity_normalization
+        else None
+    )
+    evidence_entailment = _evidence_entailment_metrics(
+        gold_relation_keys,
+        predicted_relations,
+        predicted_relation_keys,
     )
     return _ExampleMetrics(
         entities=_entity_classification_metrics(
@@ -1346,8 +1874,135 @@ def _evaluate_example_metrics(
             gold_entities,
         ),
         entity_types=entity_types,
+        entity_normalization=entity_normalization,
+        evidence_entailment=evidence_entailment,
         gold_relation_keys=gold_relation_keys,
         predicted_relation_keys=predicted_relation_keys,
+    )
+
+
+def _entity_normalization_metrics(
+    gold_entities: Sequence[_EntityRecord],
+    predicted_entities: Sequence[_EntityRecord],
+) -> EntityNormalizationMetrics:
+    gold_ids_by_name: dict[str, set[str]] = {}
+    for gold in gold_entities:
+        if gold.entity_id is not None:
+            gold_ids_by_name.setdefault(gold.key, set()).add(gold.entity_id)
+    correct = 0
+    incorrect = 0
+    unprovided = 0
+    ambiguous = 0
+    unmatched = 0
+    for predicted in predicted_entities:
+        gold_ids = gold_ids_by_name.get(predicted.key)
+        if not gold_ids:
+            unmatched += 1
+        elif predicted.entity_id is None:
+            if len(gold_ids) > 1:
+                ambiguous += 1
+            else:
+                unprovided += 1
+        elif predicted.entity_id in gold_ids:
+            correct += 1
+        else:
+            incorrect += 1
+    evaluated_items = correct + incorrect
+    return EntityNormalizationMetrics(
+        correct=correct,
+        incorrect=incorrect,
+        unprovided=unprovided,
+        ambiguous=ambiguous,
+        unmatched=unmatched,
+        evaluated_items=evaluated_items,
+        accuracy=correct / evaluated_items if evaluated_items else None,
+    )
+
+
+def _evidence_entailment_metrics(
+    gold_relation_keys: Sequence[_RelationKey],
+    predicted_relations: Sequence[RelationTriple],
+    predicted_relation_keys: Sequence[_RelationKey],
+) -> EvidenceEntailmentMetrics:
+    gold_counts = Counter(gold_relation_keys)
+    indices_by_key: dict[_RelationKey, list[int]] = {}
+    for index, key in enumerate(predicted_relation_keys):
+        indices_by_key.setdefault(key, []).append(index)
+    entailed = 0
+    not_entailed = 0
+    ambiguous = 0
+    unlabeled = 0
+    unmatched_labeled = 0
+    labeled_without_evidence = 0
+    for key, indices in indices_by_key.items():
+        gold_count = gold_counts.get(key, 0)
+        labeled_indices = [
+            index for index in indices if predicted_relations[index].evidence_entailment is not None
+        ]
+        unlabeled_count = len(indices) - len(labeled_indices)
+        matched_labeled_indices = labeled_indices[:gold_count]
+        unmatched_labeled += len(labeled_indices) - len(matched_labeled_indices)
+        matched_unlabeled = min(
+            max(0, gold_count - len(matched_labeled_indices)),
+            unlabeled_count,
+        )
+        unlabeled += matched_unlabeled
+        for index in matched_labeled_indices:
+            relation = predicted_relations[index]
+            if relation.evidence_entailment == 'entailed':
+                entailed += 1
+            elif relation.evidence_entailment == 'not_entailed':
+                not_entailed += 1
+            else:
+                ambiguous += 1
+            if not relation.evidence:
+                labeled_without_evidence += 1
+    evaluated_items = entailed + not_entailed + ambiguous
+    return EvidenceEntailmentMetrics(
+        entailed=entailed,
+        not_entailed=not_entailed,
+        ambiguous=ambiguous,
+        unlabeled=unlabeled,
+        unmatched_labeled=unmatched_labeled,
+        labeled_without_evidence=labeled_without_evidence,
+        evaluated_items=evaluated_items,
+        entailed_rate=entailed / evaluated_items if evaluated_items else None,
+    )
+
+
+def _aggregate_entity_normalization_metrics(
+    metrics: Sequence[EntityNormalizationMetrics],
+) -> EntityNormalizationMetrics:
+    correct = sum(item.correct for item in metrics)
+    incorrect = sum(item.incorrect for item in metrics)
+    evaluated_items = correct + incorrect
+    return EntityNormalizationMetrics(
+        correct=correct,
+        incorrect=incorrect,
+        unprovided=sum(item.unprovided for item in metrics),
+        ambiguous=sum(item.ambiguous for item in metrics),
+        unmatched=sum(item.unmatched for item in metrics),
+        evaluated_items=evaluated_items,
+        accuracy=correct / evaluated_items if evaluated_items else None,
+    )
+
+
+def _aggregate_evidence_entailment_metrics(
+    metrics: Sequence[EvidenceEntailmentMetrics],
+) -> EvidenceEntailmentMetrics:
+    entailed = sum(item.entailed for item in metrics)
+    not_entailed = sum(item.not_entailed for item in metrics)
+    ambiguous = sum(item.ambiguous for item in metrics)
+    evaluated_items = entailed + not_entailed + ambiguous
+    return EvidenceEntailmentMetrics(
+        entailed=entailed,
+        not_entailed=not_entailed,
+        ambiguous=ambiguous,
+        unlabeled=sum(item.unlabeled for item in metrics),
+        unmatched_labeled=sum(item.unmatched_labeled for item in metrics),
+        labeled_without_evidence=sum(item.labeled_without_evidence for item in metrics),
+        evaluated_items=evaluated_items,
+        entailed_rate=entailed / evaluated_items if evaluated_items else None,
     )
 
 

@@ -238,7 +238,7 @@ test('overview counts failed documents separately, scopes documents, and reuses 
   assert.match(overview, /<OverviewRecentDocuments/)
 
   const ingestStart = mainSource.indexOf('  async function ingestDocument(document) {')
-  const ingestEnd = mainSource.indexOf('  async function refreshGenerationTasks()', ingestStart)
+  const ingestEnd = mainSource.indexOf('  async function refreshGenerationTasks(', ingestStart)
   assert.ok(ingestStart >= 0 && ingestEnd > ingestStart)
   const ingestBody = mainSource.slice(ingestStart, ingestEnd)
   assert.match(ingestBody, /window\.confirm\(/)

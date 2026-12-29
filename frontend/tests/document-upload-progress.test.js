@@ -143,7 +143,7 @@ test('the registration form wires the size hint, progress, cancel, and stale-res
   )
   assert.match(uploadBody, /documentsApi\.upload\(file, metadata, \{[\s\S]*?signal: controller\.signal,[\s\S]*?onProgress: \(progress\) => \{[\s\S]*?if \(isCurrentUpload\(\)\) setDocumentUploadProgress\(progress\)/)
   assert.match(uploadBody, /if \(!isCurrentUpload\(\)\) return[\s\S]*?setDocumentDialogOpen\(false\)/)
-  assert.match(uploadBody, /if \(!isAbortError\(error\)\) setDocumentError\(error\.message\)/)
+  assert.match(uploadBody, /if \(!isAbortError\(error\)\) setDocumentError\(formatUserFacingError\(error, \{ prefix: '文档登记失败' \}\)\)/)
 
   const cancelBody = sourceBetween('function cancelDocumentUpload()', 'async function uploadDocument(event)')
   assert.match(cancelBody, /documentUploadRequest\.current \+= 1/)

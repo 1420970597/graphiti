@@ -1,4 +1,5 @@
 import { isRecord } from './api-data.js'
+import { formatUserFacingError } from './user-facing-errors.js'
 
 function normalizeScope(value) {
   return String(value ?? '').trim()
@@ -399,7 +400,10 @@ export function formatGraphSearchError(error) {
     return '当前账号无权访问该图谱范围。'
   }
   if (message.includes('图谱')) return message
-  return `图谱检索失败：${message}`
+  return formatUserFacingError(error, {
+    prefix: '图谱检索失败',
+    fallback: '请稍后重试；如持续失败，请联系管理员。',
+  })
 }
 
 function stringField(value) {

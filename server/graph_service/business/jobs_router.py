@@ -6,9 +6,11 @@ from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
 from graph_service.business.auth import (
+    BusinessPrincipal,
     BusinessPrincipalDep,
     get_business_principal,
     require_graph_scope,
@@ -16,12 +18,14 @@ from graph_service.business.auth import (
 )
 from graph_service.business.document_store import INGESTION_CANCELLED_ERROR
 from graph_service.business.jobs import (
-    MAX_IDEMPOTENCY_KEY_LENGTH,
     _FINAL_STAGES,
+    MAX_IDEMPOTENCY_KEY_LENGTH,
     Job,
     JobEvent,
+    JobEventPage,
     JobNotFoundError,
     JobStatus,
+    QueueDepth,
     SQLiteJobQueue,
     generation_task_id,
 )
@@ -180,7 +184,8 @@ async def list_jobs(
     limit: int = Query(default=100, ge=1, le=1000),
     offset: int = Query(default=0, ge=0),
 ) -> list[JobResponse]:
-    page = queue.list_jobs_page(
+    page = await run_in_threadpool(
+        queue.list_jobs_page,
         statuses=set(status_filter) if status_filter else None,
         job_type=job_type,
         limit=limit,
@@ -217,7 +222,13 @@ async def list_jobs(
 async def get_queue_depth(
     queue: JobQueueDep, principal: BusinessPrincipalDep
 ) -> QueueDepthResponse:
-    depth = queue.queue_depth()
+    def snapshot() -> tuple[QueueDepth, int]:
+        return (
+            queue.queue_depth(),
+            queue.active_job_count(actor_subject=principal.subject),
+        )
+
+    depth, actor_active = await run_in_threadpool(snapshot)
     return QueueDepthResponse(
         active=depth.active,
         queued=depth.queued,
@@ -226,7 +237,7 @@ async def get_queue_depth(
         oldest_claimable_waiting_age_seconds=depth.oldest_claimable_waiting_age_seconds,
         expired_running_leases=depth.expired_running_leases,
         unreconciled_terminal=depth.unreconciled_terminal,
-        actor_active=queue.active_job_count(actor_subject=principal.subject),
+        actor_active=actor_active,
         active_limit=queue.active_limit,
         actor_active_limit=queue.actor_active_limit,
     )
@@ -234,9 +245,21 @@ async def get_queue_depth(
 
 @router.get('/jobs/{job_id}', response_model=JobResponse, responses={404: NOT_FOUND_RESPONSE})
 async def get_job(job_id: UUID, queue: JobQueueDep, principal: BusinessPrincipalDep) -> JobResponse:
-    job = _get_job(queue, job_id)
+    job = await run_in_threadpool(_get_job, queue, job_id)
     _require_access(job, principal)
     return job_response(job)
+
+
+def _load_job_events(
+    queue: SQLiteJobQueue,
+    job_id: UUID,
+    principal: BusinessPrincipal,
+    limit: int,
+    before_event_id: int | None,
+) -> JobEventPage:
+    job = _get_job(queue, job_id)
+    _require_access(job, principal)
+    return queue.list_events_page(job_id, limit=limit, before_event_id=before_event_id)
 
 
 @router.get(
@@ -252,12 +275,8 @@ async def list_job_events(
     limit: int = Query(default=100, ge=1, le=1000),
     before_event_id: int | None = Query(default=None, ge=1),
 ) -> list[JobEvent]:
-    job = _get_job(queue, job_id)
-    _require_access(job, principal)
-    page = queue.list_events_page(
-        job_id,
-        limit=limit,
-        before_event_id=before_event_id,
+    page = await run_in_threadpool(
+        _load_job_events, queue, job_id, principal, limit, before_event_id
     )
     response.headers['X-Total-Count'] = str(page.total)
     response.headers['X-Limit'] = str(limit)
@@ -267,18 +286,12 @@ async def list_job_events(
     return page.events
 
 
-@router.post(
-    '/jobs/{job_id}/cancel',
-    response_model=JobResponse,
-    dependencies=[Depends(require_roles('data_admin', 'data_preparer', 'system_admin'))],
-    responses={403: FORBIDDEN_RESPONSE, 404: NOT_FOUND_RESPONSE},
-)
-async def cancel_job(
+def _cancel_job_request(
+    queue: SQLiteJobQueue,
+    repository: BusinessRepository,
+    document_store: Any,
     job_id: UUID,
-    queue: JobQueueDep,
-    principal: BusinessPrincipalDep,
-    repository: Annotated[BusinessRepository, Depends(get_business_repository)],
-    document_store: Annotated[Any, Depends(_get_document_store)],
+    principal: BusinessPrincipal,
 ) -> JobResponse:
     job = _get_job(queue, job_id)
     _require_access(job, principal)
@@ -320,6 +333,29 @@ async def cancel_job(
         )
     except JobNotFoundError as error:
         raise HTTPException(status_code=404, detail='job not found') from error
+
+
+@router.post(
+    '/jobs/{job_id}/cancel',
+    response_model=JobResponse,
+    dependencies=[Depends(require_roles('data_admin', 'data_preparer', 'system_admin'))],
+    responses={403: FORBIDDEN_RESPONSE, 404: NOT_FOUND_RESPONSE},
+)
+async def cancel_job(
+    job_id: UUID,
+    queue: JobQueueDep,
+    principal: BusinessPrincipalDep,
+    repository: Annotated[BusinessRepository, Depends(get_business_repository)],
+    document_store: Annotated[Any, Depends(_get_document_store)],
+) -> JobResponse:
+    return await run_in_threadpool(
+        _cancel_job_request,
+        queue,
+        repository,
+        document_store,
+        job_id,
+        principal,
+    )
 
 
 def _get_job(queue: SQLiteJobQueue, job_id: UUID) -> Job:

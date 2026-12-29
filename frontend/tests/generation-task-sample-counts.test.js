@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 import test from 'node:test'
 
 import { DEFAULT_PAGE_SIZE, pageRequestKey } from '../src/pagination.js'
+import { formatUserFacingError } from '../src/user-facing-errors.js'
 import {
   beginRequest,
   createRequestState,
@@ -26,11 +27,13 @@ test('task and overview views use grouped counts instead of per-task sample list
   assert.doesNotMatch(mainSource, /samplesApi\.list\(\{ taskId/)
 
   const refresh = flowBody(
-    'async function refreshGenerationTasks()',
+    'async function refreshGenerationTasks(',
     'async function openGenerationTaskDetails(',
   )
   assert.match(refresh, /samplesApi\.counts\(/)
   assert.match(refresh, /mergeTaskSampleCounts\(tasks, counts\?\.by_task\)/)
+  assert.match(refresh, /generationApi\.listTasks\(\{ limit: DEFAULT_PAGE_SIZE, offset/)
+  assert.match(refresh, /readListMetadata\(tasks\)/)
   assert.doesNotMatch(refresh, /samplesApi\.list/)
 
   const overview = flowBody(
@@ -97,6 +100,7 @@ test('reopening the same task ignores a page from the previous dialog', async ()
     samplesApi: { page: () => new Promise((resolve) => pages.push(resolve)) },
     normalizeSampleList: (items) => items,
     isAbortError: (error) => error?.name === 'AbortError',
+    formatUserFacingError,
   }
   const handlers = makeHandlers(context)
   const page = (sampleId, nextOffset) => ({ items: [{ sample_id: sampleId }], total: 2, next_offset: nextOffset })
@@ -167,6 +171,7 @@ test('opening another task or closing details aborts prior task detail and pagin
     },
     normalizeSampleList: (items) => items,
     isAbortError: (error) => error?.name === 'AbortError',
+    formatUserFacingError,
     generationApi: {
       getTask: (taskId, options) => {
         const req = deferred()
@@ -229,18 +234,25 @@ test('opening another task or closing details aborts prior task detail and pagin
 
 test('generation task refresh supersedes and aborts the previous refresh', async () => {
   const body = flowBody(
-    'async function refreshGenerationTasks()',
+    'async function refreshGenerationTasks(',
     'async function openGenerationTaskDetails(',
   )
   const generationTasksRequest = { current: createRequestState() }
   const calls = []
   let state = { loading: false, error: '' }
   let tasks = []
+  let taskPage = { offset: 0, total: null, nextOffset: null, hasMore: false }
   const context = {
     sessionEpoch: { current: 1 },
     beginRequest,
     isCurrentRequest,
     isAbortError: (error) => error?.name === 'AbortError',
+    pageRequestKey,
+    readListMetadata: () => null,
+    DEFAULT_PAGE_SIZE,
+    get generationTaskPage() { return taskPage },
+    setGenerationTaskPage(value) { taskPage = value },
+    formatUserFacingError,
     generationTasksRequest,
     mergeTaskSampleCounts: (items) => items.map((item) => ({ ...item, sampleCount: 0 })),
     setGenerationTaskState(value) { state = value },

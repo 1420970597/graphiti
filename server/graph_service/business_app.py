@@ -6,6 +6,7 @@ import random
 from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.encoders import jsonable_encoder
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
@@ -21,6 +22,7 @@ from graph_service.business.auth_router import (
 from graph_service.business.auth_router import (
     router as auth_router,
 )
+from graph_service.business.chain_rubric_router import router as chain_rubric_router
 from graph_service.business.credential_validation import (
     provider_placeholder_setting_names,
     raise_for_fatal_placeholder_settings,
@@ -29,6 +31,7 @@ from graph_service.business.documents_router import get_document_store
 from graph_service.business.documents_router import router as documents_router
 from graph_service.business.exports import DatasetExportRepository
 from graph_service.business.generation_router import router as generation_router
+from graph_service.business.governance_router import router as governance_router
 from graph_service.business.graph_router import router as graph_router
 from graph_service.business.health import (
     CHECK_UNAVAILABLE,
@@ -171,7 +174,8 @@ async def _export_expiry_cleanup_loop(
     interval = _maintenance_sweep_interval(settings, interval_seconds)
     while True:
         await asyncio.sleep(interval)
-        _run_scheduled_maintenance_once(
+        await run_in_threadpool(
+            _run_scheduled_maintenance_once,
             repository,
             settings=settings,
             policy=policy,
@@ -221,11 +225,13 @@ app.include_router(auth_router)
 app.include_router(system_settings_router)
 app.include_router(business_router)
 app.include_router(documents_router)
+app.include_router(chain_rubric_router)
 app.include_router(generation_router)
 app.include_router(jobs_router)
 app.include_router(graph_router)
 app.include_router(source_policy_router)
 app.include_router(source_deletion_router)
+app.include_router(governance_router)
 
 # Starlette wraps middleware in reverse registration order: the body limit is
 # registered after auth/admission so it stays outside both. Declared oversized
@@ -332,7 +338,9 @@ async def audit_business_request(request: Request, call_next):
         if _skip_sampled_read_audit(request, response):
             return response
         try:
-            get_business_repository().record_audit(
+            repository = get_business_repository()
+            await run_in_threadpool(
+                repository.record_audit,
                 actor=principal.subject,
                 action=request.method,
                 object_ref=request.url.path,

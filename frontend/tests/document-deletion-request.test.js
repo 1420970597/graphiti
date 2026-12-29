@@ -536,7 +536,8 @@ test('a 409 keeps its failed feedback when the reload finds another pending requ
     (element) => element.props?.title === '删除请求未登记',
   )
   assert.ok(failure)
-  assert.match(failure.props.description, /already pending/)
+  assert.match(failure.props.description, /已有待处理的删除请求/)
+  assert.doesNotMatch(failure.props.description, /already pending/)
   assert.ok(findElement(harness.tree, (element) => element.props?.text === '待审核意向'))
   assert.match(textOf(harness.tree), /other-request/)
   // The form is gone because a request now exists, but the failure stays visible.
@@ -628,7 +629,8 @@ test('only a successful empty read reports that no request exists', async () => 
     (element) => element.props?.title === '删除请求不可用',
   )
   assert.ok(failure)
-  assert.match(failure.props.description, /read failed/)
+  assert.match(failure.props.description, /读取删除请求失败，请稍后重试/)
+  assert.doesNotMatch(failure.props.description, /read failed/)
   harness.unmount()
 })
 

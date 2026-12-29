@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  SCENARIO_EDITOR_RENDER_NODE_LIMIT,
   SCENARIO_NAME_MAX_LENGTH,
   SCENARIO_NAME_REQUIRED_ERROR,
   SCENARIO_NAME_TOO_LONG_ERROR,
@@ -12,8 +13,14 @@ import {
   renameObjectField,
   replaceArrayItem,
   replaceObjectField,
+  scenarioEditorStructuredView,
   validateScenarioName,
 } from '../src/scenario-editor-state.js'
+import {
+  SCENARIO_JSON_MAX_BYTES,
+  SCENARIO_JSON_MAX_DEPTH,
+  SCENARIO_JSON_MAX_NODES,
+} from '../src/input-limits.js'
 
 test('structured editor accepts existing nested scenario values without flattening them', () => {
   const situation = {
@@ -37,6 +44,50 @@ test('structured editor rejects invalid JSON and incompatible top-level shapes',
   assert.equal(parseScenarioEditorJson('[]', 'object').valid, false)
   assert.equal(parseScenarioEditorJson('[1]', 'forces').valid, false)
   assert.equal(parseScenarioEditorJson('[1]', 'strings').valid, false)
+})
+
+test('structured editor rejects deeply nested, oversized, and non-JSON values before recursive rendering', () => {
+  let deep = { keep: 'leaf' }
+  for (let index = 0; index < SCENARIO_JSON_MAX_DEPTH + 5; index += 1) {
+    deep = { nested: deep }
+  }
+  const deepResult = parseScenarioEditorJson(JSON.stringify(deep), 'object')
+  assert.equal(deepResult.valid, false)
+  assert.equal(deepResult.value, null)
+  assert.match(deepResult.error, new RegExp(`${SCENARIO_JSON_MAX_DEPTH} 层`))
+
+  const manyNodes = parseScenarioEditorJson(JSON.stringify(Array(SCENARIO_JSON_MAX_NODES).fill(0)), 'strings')
+  assert.equal(manyNodes.valid, false)
+  assert.equal(manyNodes.value, null)
+  assert.match(manyNodes.error, /个值/)
+
+  const hugeText = parseScenarioEditorJson(
+    JSON.stringify({ text: 'x'.repeat(SCENARIO_JSON_MAX_BYTES) }),
+    'object',
+  )
+  assert.equal(hugeText.valid, false)
+  assert.equal(hugeText.value, null)
+  assert.match(hugeText.error, /字节/)
+
+  const atNodeBoundary = parseScenarioEditorJson(
+    JSON.stringify(Array(SCENARIO_JSON_MAX_NODES - 1).fill('x')),
+    'strings',
+  )
+  assert.equal(atNodeBoundary.valid, true)
+  assert.equal(atNodeBoundary.value.length, SCENARIO_JSON_MAX_NODES - 1)
+  assert.equal(parseScenarioEditorJson('{"bad": NaN}', 'object').valid, false)
+})
+
+test('structured editor view budget degrades large values without recursing unboundedly', () => {
+  assert.deepEqual(scenarioEditorStructuredView({ a: [1, 2, 3] }), {
+    available: true,
+    nodes: 5,
+    limit: SCENARIO_EDITOR_RENDER_NODE_LIMIT,
+  })
+  const large = scenarioEditorStructuredView({ values: Array(SCENARIO_EDITOR_RENDER_NODE_LIMIT).fill('x') })
+  assert.equal(large.available, false)
+  assert.equal(large.limit, SCENARIO_EDITOR_RENDER_NODE_LIMIT)
+  assert.ok(large.nodes > SCENARIO_EDITOR_RENDER_NODE_LIMIT)
 })
 
 test('key, nested value, and list operations preserve the remaining data', () => {
