@@ -253,6 +253,8 @@ embedder:
       api_key: "ollama"  # dummy key required
 ```
 
+To apply this to the checked-in Compose files, all three load `../.env` from `mcp_server/docker/` (that is, `mcp_server/.env`), and `OPENAI_API_URL` overrides the `${OPENAI_API_URL:https://api.openai.com/v1}` default in their configs. The combined `docker/docker-compose.yml` uses the config baked into the image (built from `mcp_server/config/config-docker-falkordb-combined.yaml` to `/app/mcp/config/config.yaml`), so set `OPENAI_API_URL=http://host.docker.internal:11434/v1` in `mcp_server/.env` and recreate the container (for example, `docker compose -f docker/docker-compose.yml up -d --force-recreate`). The separate `docker/docker-compose-neo4j.yml` and `docker/docker-compose-falkordb.yml` files also load `../.env` and mount `../config/config-docker-neo4j.yaml` or `../config/config-docker-falkordb.yaml` at `/app/mcp/config/config.yaml`; either set `OPENAI_API_URL` in `mcp_server/.env` and recreate the container, or edit the mounted config file and restart the container.
+
 Docker Desktop on macOS and Windows resolves `host.docker.internal` automatically. On Linux, add an `extra_hosts` mapping to the MCP service in the Compose file you use:
 
 ```yaml
