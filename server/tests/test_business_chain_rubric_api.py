@@ -740,9 +740,7 @@ async def test_unverifiable_evidence_denies_restricted_rubric_access(
 
     graph_edge_ref = EvidenceRef(kind='graph_edge', source_id='edge-without-document')
     episode_ref = EvidenceRef(kind='episode', source_id='episode-without-document')
-    document_chunk_ref = EvidenceRef(
-        kind='document_chunk', source_id='chunk-without-document'
-    )
+    document_chunk_ref = EvidenceRef(kind='document_chunk', source_id='chunk-without-document')
     mixed_payload = _chain_payload(title='Mixed document provenance')
     mixed_payload['steps'][1]['evidence'] = [
         graph_edge_ref,
@@ -896,7 +894,60 @@ async def test_hidden_snapshot_and_generation_template_sources_return_404(
         params={'graph_scope': GRAPH_SCOPE},
     )
     assert admin_derived.status_code == 200, admin_derived.text
-    assert (
-        admin_derived.json()['provenance']['source_inputs']['answer_template']['template_id']
-        == str(draft_template.template_id)
+    assert admin_derived.json()['provenance']['source_inputs']['answer_template'][
+        'template_id'
+    ] == str(draft_template.template_id)
+    admin_rubric_id = admin_derived.json()['rubric_id']
+    _set_principal(
+        {BusinessRole.DATA_PREPARER},
+        subject='restricted-preparer',
+        graph_scopes={GRAPH_SCOPE},
+        corpus_ids={CORPUS_ID},
     )
+    assert (
+        await client.get(
+            f'/api/v1/chain-rubrics/{admin_rubric_id}', params={'graph_scope': GRAPH_SCOPE}
+        )
+    ).status_code == 404
+
+    _set_principal(
+        {BusinessRole.DATA_ADMIN},
+        subject='admin-1',
+        graph_scopes={GRAPH_SCOPE},
+        corpus_ids=None,
+    )
+    assert (
+        await client.get(
+            f'/api/v1/chain-rubrics/{admin_rubric_id}', params={'graph_scope': GRAPH_SCOPE}
+        )
+    ).status_code == 200
+    admin_legacy_derived = await client.post(
+        f'/api/v1/decision-chains/{chain.chain_id}/rubrics',
+        json={
+            'corpus_scope': [],
+            'scenario_snapshot': {
+                'scenario_id': str(legacy_scenario_id),
+                'snapshot_version': 1,
+            },
+        },
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert admin_legacy_derived.status_code == 200, admin_legacy_derived.text
+    legacy_rubric_id = admin_legacy_derived.json()['rubric_id']
+    assert (
+        await client.get(
+            f'/api/v1/chain-rubrics/{legacy_rubric_id}', params={'graph_scope': GRAPH_SCOPE}
+        )
+    ).status_code == 200
+
+    _set_principal(
+        {BusinessRole.DATA_PREPARER},
+        subject='restricted-preparer',
+        graph_scopes={GRAPH_SCOPE},
+        corpus_ids={CORPUS_ID},
+    )
+    assert (
+        await client.get(
+            f'/api/v1/chain-rubrics/{legacy_rubric_id}', params={'graph_scope': GRAPH_SCOPE}
+        )
+    ).status_code == 404

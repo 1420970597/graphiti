@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from graph_service.business.auth import (
     BusinessPrincipal,
     BusinessPrincipalDep,
+    BusinessRole,
     get_business_principal,
     require_graph_scope,
     require_roles,
@@ -41,7 +42,7 @@ from graph_service.business.decision_chains import (
     get_decision_chain,
 )
 from graph_service.business.documents_router import DocumentStoreDep
-from graph_service.business.models import GenerationTemplateKind
+from graph_service.business.models import GenerationTemplateKind, TemplateStatus
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.router import (
     BusinessRepositoryDep,
@@ -204,6 +205,41 @@ def _require_visible_chain(
     return chain
 
 
+def _rubric_source_inputs_visible(
+    rubric: ChainRubric,
+    repository: BusinessRepository,
+    principal: BusinessPrincipal,
+) -> bool:
+    if principal.can_access_all_scopes:
+        return True
+    source_inputs = rubric.provenance.source_inputs
+    scenario_source = source_inputs.scenario_snapshot
+    if scenario_source is not None and (
+        scenario_source.graph_scope is None
+        or scenario_source.graph_scope not in (principal.graph_scopes or set())
+    ):
+        return False
+    for template_source in (source_inputs.answer_template, source_inputs.think_template):
+        if template_source is None:
+            continue
+        template = repository.get_generation_template(
+            template_source.template_id, template_source.version
+        )
+        if template is None or template.template_kind is not template_source.template_kind:
+            return False
+        if template_source.content_sha256 is not None and (
+            hashlib.sha256(template.content.encode('utf-8')).hexdigest()
+            != template_source.content_sha256
+        ):
+            return False
+        if template.status is TemplateStatus.PUBLISHED:
+            continue
+        if template.status is TemplateStatus.IN_REVIEW and BusinessRole.REVIEWER in principal.roles:
+            continue
+        return False
+    return True
+
+
 def _rubric_visible(
     rubric: ChainRubric,
     repository: BusinessRepository,
@@ -217,6 +253,8 @@ def _rubric_visible(
         allowed = set(principal.corpus_ids or set())
         if not set(rubric.corpus_scope).issubset(allowed):
             return False
+    if not _rubric_source_inputs_visible(rubric, repository, principal):
+        return False
     chain = get_decision_chain(
         repository,
         rubric.decision_chain_id,
