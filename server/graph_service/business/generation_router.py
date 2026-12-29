@@ -1857,6 +1857,7 @@ async def get_dataset_export_options(
             'graph_scopes': [],
             'graph_scopes_total': 0,
         }
+        sample_graph_scopes: list[str] = []
     else:
         option_filters = {key: value for key, value in filters.items() if key != 'search'}
         sample_options = repository.export_options(
@@ -1864,9 +1865,17 @@ async def get_dataset_export_options(
             require_authorized_corrections=True,
             limit=limit,
         )
+        # Fetch all distinct sample graph scopes from SQL (no payload hydration)
+        # so the union total across samples and documents is exact rather than a
+        # maximum of individually capped lists.
+        sample_graph_scopes = repository.export_graph_scopes(
+            **option_filters,
+            require_authorized_corrections=True,
+        )
 
     if principal.can_access_all_scopes:
         document_options = document_store.filter_options(limit=limit)
+        document_graph_scopes = document_store.graph_scope_options()
     else:
         allowed_corpora = set(principal.corpus_ids or set())
         allowed_graph_scopes = set(principal.graph_scopes or set())
@@ -1877,11 +1886,16 @@ async def get_dataset_export_options(
                 'graph_scopes': [],
                 'graph_scopes_total': 0,
             }
+            document_graph_scopes = []
         else:
             document_options = document_store.filter_options(
                 corpus_ids=allowed_corpora,
                 group_ids=allowed_graph_scopes,
                 limit=limit,
+            )
+            document_graph_scopes = document_store.graph_scope_options(
+                corpus_ids=allowed_corpora,
+                group_ids=allowed_graph_scopes,
             )
 
     combined_graph_scopes: list[str] = []
@@ -1889,8 +1903,8 @@ async def get_dataset_export_options(
     authorized_scopes = sorted(principal.graph_scopes) if principal.graph_scopes is not None else []
     for scope in [
         *authorized_scopes,
-        *sample_options['graph_scopes'],
-        *document_options['graph_scopes'],
+        *sample_graph_scopes,
+        *document_graph_scopes,
     ]:
         if not isinstance(scope, str) or not scope.strip() or scope in seen_graph_scopes:
             continue
@@ -1898,14 +1912,8 @@ async def get_dataset_export_options(
         combined_graph_scopes.append(scope)
     combined_graph_scopes.sort()
     graph_scopes_returned = combined_graph_scopes[:limit]
-    graph_scopes_total = max(
-        len(combined_graph_scopes),
-        int(sample_options.get('graph_scopes_total', 0)),
-        int(document_options.get('graph_scopes_total', 0)),
-    )
-    graph_scopes_truncated = graph_scopes_total > len(graph_scopes_returned) or len(
-        combined_graph_scopes
-    ) > len(graph_scopes_returned)
+    graph_scopes_total = len(combined_graph_scopes)
+    graph_scopes_truncated = graph_scopes_total > len(graph_scopes_returned)
 
     tasks = list(sample_options['tasks'])[:limit]
     sample_ids = list(sample_options['sample_ids'])[:limit]

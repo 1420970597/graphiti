@@ -2741,3 +2741,53 @@ async def test_task_list_supports_offset_pagination_and_total_headers(
     assert [item['task_id'] for item in first.json()] == ['aaaaaaaa-1111-4111-8111-111111111111']
     assert [item['task_id'] for item in second.json()] == ['bbbbbbbb-2222-4222-8222-222222222222']
     assert 'X-Next-Offset' not in second.headers
+
+
+@pytest.mark.asyncio
+async def test_export_options_graph_scope_union_total_is_exact_beyond_source_limits(
+    synthetic_api: SyntheticApi,
+) -> None:
+    documents = {}
+    for scope in ('scope-a', 'scope-b', 'scope-z'):
+        documents[scope] = _save_document(
+            synthetic_api.documents,
+            document_id=f'union-document-{scope}',
+            group_id=scope,
+            title=f'Union document {scope}',
+        )
+    samples = DatasetSampleRepository(synthetic_api.repository)
+    samples.create_many(
+        [
+            _sample(
+                sample_id='union-sample-a',
+                documents=[documents['scope-a']],
+                graph_scope='scope-a',
+            ),
+            _sample(
+                sample_id='union-sample-z',
+                documents=[documents['scope-z']],
+                graph_scope='scope-z',
+            ),
+        ]
+    )
+    synthetic_api.as_principal(
+        BusinessPrincipal(subject='synthetic-admin', roles={BusinessRole.SYSTEM_ADMIN})
+    )
+
+    limited = await synthetic_api.client.get('/api/v1/datasets/export/options', params={'limit': 1})
+    assert limited.status_code == 200, limited.text
+    limited_payload = limited.json()
+    # Sample scopes are {scope-a, scope-z}; document scopes are {scope-b, scope-z}.
+    # The capped source lists each contain one value, while the true distinct
+    # union is {scope-a, scope-b, scope-z} (overlap scope-z, disjoint scope-a/b).
+    assert limited_payload['graph_scopes'] == ['scope-a']
+    assert limited_payload['graph_scopes_total'] == 3
+    assert limited_payload['graph_scopes_truncated'] is True
+    assert limited_payload['any_truncated'] is True
+
+    full = await synthetic_api.client.get('/api/v1/datasets/export/options', params={'limit': 10})
+    assert full.status_code == 200, full.text
+    full_payload = full.json()
+    assert full_payload['graph_scopes'] == ['scope-a', 'scope-b', 'scope-z']
+    assert full_payload['graph_scopes_total'] == 3
+    assert full_payload['graph_scopes_truncated'] is False

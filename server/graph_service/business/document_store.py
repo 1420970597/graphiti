@@ -1360,6 +1360,31 @@ class DocumentStore:
             'graph_scopes_total': graph_total,
         }
 
+    def graph_scope_options(
+        self,
+        corpus_id: str | None = None,
+        *,
+        corpus_ids: set[str] | None = None,
+        group_ids: set[str] | None = None,
+    ) -> list[str]:
+        """Return every distinct authorized document graph scope using SQL only."""
+
+        filter_sql = self._document_scope_filter(
+            corpus_id, corpus_ids=corpus_ids, group_ids=group_ids
+        )
+        if filter_sql is None:
+            return []
+        where, parameters = filter_sql
+        graph_expr = _document_payload_text_sql('group_id')
+        base = f'SELECT {graph_expr} AS value FROM business_documents{where}'
+        query = (
+            f'SELECT DISTINCT value FROM ({base}) '
+            "WHERE value IS NOT NULL AND TRIM(value) != '' ORDER BY value"
+        )
+        with self._lock:
+            rows = self._connection.execute(query, parameters).fetchall()
+        return [str(row['value']) for row in rows]
+
     def count_summaries(
         self,
         corpus_id: str | None = None,

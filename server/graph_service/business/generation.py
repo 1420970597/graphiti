@@ -2372,6 +2372,54 @@ class DatasetSampleRepository:
             'graph_scopes_total': graph_total,
         }
 
+    def export_graph_scopes(
+        self,
+        *,
+        task_id: str | None = None,
+        status: DatasetStatus | None = None,
+        allowed_graph_scopes: set[str] | None = None,
+        allowed_corpus_ids: set[str] | None = None,
+        filter_document_sources: bool = False,
+        require_document_authorization: bool = False,
+        require_graph_scope: bool = True,
+        require_evidence: bool = True,
+        require_document_group_match: bool = True,
+        require_authorized_corrections: bool = True,
+    ) -> list[str]:
+        """Return every distinct authorized sample graph scope using SQL only.
+
+        This intentionally has no LIMIT because callers need the exact distinct
+        union across samples, documents and assigned scopes before applying the
+        response limit. Only scope strings leave SQLite; sample payloads are
+        never hydrated.
+        """
+
+        where, values = self._filter_sql(
+            task_id=task_id,
+            status=status,
+            allowed_graph_scopes=allowed_graph_scopes,
+            allowed_corpus_ids=allowed_corpus_ids,
+            filter_document_sources=filter_document_sources,
+            require_document_authorization=require_document_authorization,
+            require_graph_scope=require_graph_scope,
+            require_evidence=require_evidence,
+            require_document_group_match=require_document_group_match,
+            require_authorized_corrections=require_authorized_corrections,
+        )
+        filtered = f'SELECT payload FROM dataset_samples AS sample_record{where}'
+        query = (
+            'SELECT DISTINCT filtered_scope.value AS value FROM ('
+            'SELECT CASE WHEN json_valid(filtered.payload) THEN '
+            "CASE WHEN json_type(filtered.payload, '$.metadata.graph_scope') = 'text' "
+            "THEN json_extract(filtered.payload, '$.metadata.graph_scope') END END AS value "
+            f'FROM ({filtered}) AS filtered'
+            ') AS filtered_scope '
+            "WHERE filtered_scope.value IS NOT NULL AND TRIM(filtered_scope.value) != '' "
+            'ORDER BY filtered_scope.value'
+        )
+        rows = self.connection.execute(query, values).fetchall()
+        return [str(row['value']) for row in rows]
+
     def iter_list(
         self,
         *,
