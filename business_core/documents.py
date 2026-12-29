@@ -30,7 +30,7 @@ from pydantic import (
     model_validator,
 )
 
-DOCUMENT_INTEGRITY_REPORT_VERSION = '2'
+DOCUMENT_INTEGRITY_REPORT_VERSION = '3'
 MIN_DUPLICATE_PAGE_TEXT_CHARACTERS = 8
 LEGACY_CHUNKING_STRATEGY_VERSION = 'unversioned-legacy'
 ChunkingStrategyVersion = Literal[
@@ -211,6 +211,7 @@ class DocumentIntegrityReport(BaseModel):
     missing_pages: list[int] = Field(default_factory=list)
     duplicate_text_pages: list[int] = Field(default_factory=list)
     empty_text_pages: list[int] = Field(default_factory=list)
+    failed_pages: list[int] = Field(default_factory=list)
     visual_pages: list[int] = Field(default_factory=list)
     unresolved_visual_pages: list[int] = Field(default_factory=list)
     structure_complete: bool
@@ -231,6 +232,7 @@ def build_document_integrity_report(
     missing = sorted(set(range(1, declared_page_count + 1)) - present)
     page_texts: dict[str, list[int]] = {}
     empty_text_pages: list[int] = []
+    failed_pages: list[int] = []
     visual_pages: list[int] = []
     unresolved_visual_pages: list[int] = []
     for page in pages:
@@ -239,6 +241,8 @@ def build_document_integrity_report(
             empty_text_pages.append(page.page_number)
         elif len(normalized_text) >= MIN_DUPLICATE_PAGE_TEXT_CHARACTERS:
             page_texts.setdefault(normalized_text, []).append(page.page_number)
+        if page.ocr_status == 'failed':
+            failed_pages.append(page.page_number)
         if page.image_status != 'not_applicable':
             visual_pages.append(page.page_number)
             if page.image_status in {'unresolved', 'failed'}:
@@ -264,6 +268,7 @@ def build_document_integrity_report(
         missing_pages=missing,
         duplicate_text_pages=duplicate_text_pages,
         empty_text_pages=sorted(empty_text_pages),
+        failed_pages=sorted(failed_pages),
         visual_pages=sorted(visual_pages),
         unresolved_visual_pages=sorted(unresolved_visual_pages),
         structure_complete=structure_complete,

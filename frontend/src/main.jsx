@@ -6889,8 +6889,10 @@ export function DocumentDetailView({
   const missingPages = integrity?.missing_pages ?? []
   const duplicateTextPages = integrity?.duplicate_text_pages ?? []
   const emptyTextPages = integrity?.empty_text_pages ?? []
+  const failedPages = integrity?.failed_pages ?? []
   const unresolvedVisualPages = integrity?.unresolved_visual_pages ?? []
   const structureComplete = integrity?.structure_complete === true
+  const integrityNeedsReview = !structureComplete || failedPages.length > 0
   const declaredPagesLabel = integrity?.declared_page_count_verified ? 'PDF 声明' : '文档记录'
   const pagesPerView = 20
   const pageCount = pages.length
@@ -7236,12 +7238,13 @@ export function DocumentDetailView({
     {isPdf && integrity && <section className="document-integrity-report" aria-label="PDF 解析完整性">
       <div className="document-integrity-heading">
         <div><h3>解析完整性</h3><span>{declaredPagesLabel} {integrity.declared_page_count} 页 · 实际解析 {integrity.parsed_page_count} 页</span></div>
-        <Tag size="sm" variant={structureComplete ? 'success' : 'warning'} text={structureComplete ? '页码结构完整' : '需要检查'} />
+        <Tag size="sm" variant={integrityNeedsReview ? 'warning' : 'success'} text={integrityNeedsReview ? '需要检查' : '页码结构完整'} />
       </div>
       <div className="document-integrity-findings">
         <div><strong>缺失页码</strong><span>{missingPages.length ? missingPages.join('、') : '无'}</span></div>
         <div><strong>重复文本页</strong><span>{duplicateTextPages.length ? duplicateTextPages.join('、') : '无'}</span></div>
         <div><strong>文本为空</strong><span>{emptyTextPages.length ? emptyTextPages.join('、') : '无'}</span></div>
+        <div><strong>解析失败页</strong><span>{failedPages.length ? failedPages.join('、') : '无'}</span></div>
         <div><strong>未完成视觉识别</strong><span>{unresolvedVisualPages.length ? unresolvedVisualPages.join('、') : '无'}</span></div>
         <div><strong>含视觉内容</strong><span>{integrity.visual_pages?.length ?? 0} 页</span></div>
       </div>

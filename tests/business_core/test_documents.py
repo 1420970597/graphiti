@@ -1696,7 +1696,7 @@ def test_document_integrity_ignores_short_repeated_ocr_watermarks() -> None:
 
     assert report.duplicate_text_pages == []
     assert report.empty_text_pages == []
-    assert report.algorithm_version == '2'
+    assert report.algorithm_version == '3'
 
 
 def test_blank_pages_do_not_make_complete_page_structure_incomplete() -> None:
@@ -1708,8 +1708,27 @@ def test_blank_pages_do_not_make_complete_page_structure_incomplete() -> None:
     report = build_document_integrity_report(2, pages)
 
     assert report.empty_text_pages == [1, 2]
+    assert report.failed_pages == []
     assert report.visual_pages == []
     assert report.unresolved_visual_pages == []
+    assert report.structure_complete is True
+
+
+def test_document_integrity_reports_failed_pages_separately_from_blank_pages() -> None:
+    pages = [
+        PageContent(document_id='damaged-book', page_number=1, text='Recovered page text.'),
+        PageContent(
+            document_id='damaged-book',
+            page_number=2,
+            text='',
+            ocr_status='failed',
+        ),
+    ]
+
+    report = build_document_integrity_report(2, pages)
+
+    assert report.empty_text_pages == [2]
+    assert report.failed_pages == [2]
     assert report.structure_complete is True
 
 
