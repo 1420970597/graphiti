@@ -7,13 +7,13 @@ import pytest
 
 from graph_service.business import jobs as jobs_module
 from graph_service.business.jobs import (
+    MALFORMED_JOB_QUARANTINE_ERROR,
     ActiveResourceConflictError,
     IdempotencyConflictError,
     Job,
     JobCancelledError,
     JobStatus,
     LeaseLostError,
-    MALFORMED_JOB_QUARANTINE_ERROR,
     SQLiteJobQueue,
 )
 
@@ -1289,11 +1289,10 @@ def test_cancel_before_complete_preserves_cancellation_and_complete_after_final_
 
 def test_concurrent_cancel_and_complete_preserve_terminal_invariants(tmp_path):
     database_path = str(tmp_path / 'jobs.db')
-    results: list[tuple[str, str]] = []
     errors: list[BaseException] = []
     barrier = Barrier(2)
 
-    def run_cancel(queue: SQLiteJobQueue, job_id, observed: list[str]) -> None:
+    def run_cancel(queue: SQLiteJobQueue, job_id, observed: list[tuple[str, ...]]) -> None:
         barrier.wait(timeout=10)
         try:
             outcome = queue.request_cancel_with_outcome(job_id)
@@ -1301,7 +1300,9 @@ def test_concurrent_cancel_and_complete_preserve_terminal_invariants(tmp_path):
         except BaseException as error:  # noqa: BLE001 - collected for assertion
             errors.append(error)
 
-    def run_complete(queue: SQLiteJobQueue, job_id, token: str, observed: list[str]) -> None:
+    def run_complete(
+        queue: SQLiteJobQueue, job_id, token: str, observed: list[tuple[str, ...]]
+    ) -> None:
         barrier.wait(timeout=10)
         try:
             completed = queue.complete(job_id, token, result={'document_id': 'doc-race'})
@@ -1319,25 +1320,38 @@ def test_concurrent_cancel_and_complete_preserve_terminal_invariants(tmp_path):
 
         queue_cancel = SQLiteJobQueue(database_path)
         queue_complete = SQLiteJobQueue(database_path)
-        observed: list[tuple[str, str]] = []
+        observed: list[tuple[str, ...]] = []
         try:
             thread_barrier = Barrier(2)
 
-            def cancel_worker() -> None:
-                thread_barrier.wait(timeout=10)
+            def cancel_worker(
+                cancel_queue: SQLiteJobQueue = queue_cancel,
+                target_job: Job = job,
+                observed_results: list[tuple[str, ...]] = observed,
+                cancel_barrier: Barrier = thread_barrier,
+            ) -> None:
+                cancel_barrier.wait(timeout=10)
                 try:
-                    outcome = queue_cancel.request_cancel_with_outcome(job.job_id)
-                    observed.append(('cancel', outcome.reason, outcome.job.status.value))
+                    outcome = cancel_queue.request_cancel_with_outcome(target_job.job_id)
+                    observed_results.append(('cancel', outcome.reason, outcome.job.status.value))
                 except BaseException as error:  # noqa: BLE001 - collected for assertion
                     errors.append(error)
 
-            def complete_worker() -> None:
-                thread_barrier.wait(timeout=10)
+            def complete_worker(
+                complete_queue: SQLiteJobQueue = queue_complete,
+                target_job: Job = job,
+                lease_token: str = token,
+                observed_results: list[tuple[str, ...]] = observed,
+                cancel_barrier: Barrier = thread_barrier,
+            ) -> None:
+                cancel_barrier.wait(timeout=10)
                 try:
-                    completed = queue_complete.complete(job.job_id, token, result={'document_id': 'doc-race'})
-                    observed.append(('complete', completed.status.value))
+                    completed = complete_queue.complete(
+                        target_job.job_id, lease_token, result={'document_id': 'doc-race'}
+                    )
+                    observed_results.append(('complete', completed.status.value))
                 except LeaseLostError:
-                    observed.append(('complete', 'cancelled'))
+                    observed_results.append(('complete', 'cancelled'))
                 except BaseException as error:  # noqa: BLE001 - collected for assertion
                     errors.append(error)
 

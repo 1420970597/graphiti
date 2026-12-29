@@ -1608,12 +1608,12 @@ class SQLiteJobQueue:
                         continue
                     return candidate_row
 
-            row: sqlite3.Row | None = None
+            selected_row: sqlite3.Row | None = None
             chosen_actor_key: str | None = None
             for actor_key in ordered_actor_keys:
                 candidate_row = next_valid_row(actor_key)
                 if candidate_row is not None:
-                    row = candidate_row
+                    selected_row = candidate_row
                     chosen_actor_key = actor_key
                     break
 
@@ -1631,7 +1631,7 @@ class SQLiteJobQueue:
                     last_quarantined_rowid,
                 )
 
-            if row is None or chosen_actor_key is None:
+            if selected_row is None or chosen_actor_key is None:
                 return None
 
             connection.execute(
@@ -1641,13 +1641,17 @@ class SQLiteJobQueue:
                 (chosen_actor_key,),
             )
 
-            previous_status = JobStatus(row['status'])
+            previous_status = JobStatus(selected_row['status'])
             final_recovery = (
                 previous_status is JobStatus.RUNNING
-                and row['attempt'] >= row['max_attempts']
+                and selected_row['attempt'] >= selected_row['max_attempts']
             )
             lease_token = str(uuid4())
-            next_attempt = row['attempt'] if final_recovery else row['attempt'] + 1
+            next_attempt = (
+                selected_row['attempt']
+                if final_recovery
+                else selected_row['attempt'] + 1
+            )
             connection.execute(
                 'UPDATE business_jobs SET status = ?, attempt = ?, lease_owner = ?, '
                 'lease_token = ?, lease_expires_at = ?, updated_at = ? WHERE job_id = ?',
@@ -1658,11 +1662,11 @@ class SQLiteJobQueue:
                     lease_token,
                     expiry,
                     current,
-                    row['job_id'],
+                    selected_row['job_id'],
                 ),
             )
             claimed = connection.execute(
-                'SELECT * FROM business_jobs WHERE job_id = ?', (row['job_id'],)
+                'SELECT * FROM business_jobs WHERE job_id = ?', (selected_row['job_id'],)
             ).fetchone()
             event_type = 'lease_reclaimed' if previous_status is JobStatus.RUNNING else 'claimed'
             self._append_event(connection, claimed, event_type, now=current)
