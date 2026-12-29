@@ -446,10 +446,29 @@ def _business_response(prompt: str, catalog: FixtureCatalog) -> tuple[str, str] 
                 'think',
                 '思考：先核对图谱证据与场景字段，再归纳可追溯的结论。',
             )
-        return (
-            'answer',
-            '结论：依据所提供的图谱证据与场景信息，Catalog fixture 整理出可追溯要点。',
+        citation = ''
+        evidence_marker = '图谱证据：\n'
+        evidence_start = prompt.find(evidence_marker)
+        if evidence_start != -1:
+            try:
+                references, _ = json.JSONDecoder().raw_decode(
+                    prompt[evidence_start + len(evidence_marker) :]
+                )
+            except ValueError:
+                references = []
+            if isinstance(references, list) and references:
+                first = references[0]
+                if isinstance(first, dict):
+                    kind = first.get('kind')
+                    source_id = first.get('source_id')
+                    if isinstance(kind, str) and isinstance(source_id, str):
+                        citation = f'[{kind}:{source_id}]'
+        answer = (
+            'Conclusion: 依据所提供的图谱证据与场景信息，Catalog fixture 整理出可追溯要点。\n'
+            'Evidence: 图谱证据与场景信息支持该结论。\n'
+            f'Sources: {citation or "图谱证据"}'
         )
+        return 'answer', answer
 
     return None
 

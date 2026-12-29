@@ -1,0 +1,1154 @@
+"""Deterministic validation for generated think and answer content.
+
+The validator runs at generation time before a sample is persisted and again
+when stored answers are checked before export. It never calls a model and
+never claims semantic entailment: it verifies that the output is non-empty,
+follows deterministic template requirements, resolves every explicit citation
+to supplied evidence (source key, document/page or scenario field), covers
+each substantive claim when citations are required, and binds the answer to
+the immutable scenario snapshot version.
+
+Free-form legacy templates without structure or citation requirements remain
+valid so historical samples keep their existing export behavior.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from business_core.datasets import THINK_CLOSE_MARKER, THINK_OPEN_MARKER
+from business_core.documents import EvidenceRef
+
+ANSWER_VALIDATION_VERSION = 'answer-validation.v1'
+ANSWER_VALIDATION_MAX_ATTEMPTS = 2
+SCENARIO_EVIDENCE_VERSION_V1 = 'snapshot-fields.v1'
+SCENARIO_EVIDENCE_VERSION_V2 = 'snapshot-fields.v2'
+SCENARIO_EVIDENCE_VERSIONS = frozenset({SCENARIO_EVIDENCE_VERSION_V1, SCENARIO_EVIDENCE_VERSION_V2})
+CITATION_KINDS = (
+    'graph_edge',
+    'graph_node',
+    'episode',
+    'document_chunk',
+    'scenario_field',
+)
+_MAX_RECORDED_CITATIONS = 200
+_MAX_VALIDATION_ISSUES = 200
+_MAX_CITATION_MESSAGE_TOKEN = 160
+_MAX_TEMPLATE_SECTION_LENGTH = 80
+
+_DIRECTIVE_PATTERN = re.compile(
+    r'\[\[\s*(?P<key>[a-z_]+)\s*(?:(?::|=)\s*(?P<value>[^\]]*))?\]\]',
+    re.IGNORECASE,
+)
+_MARKDOWN_HEADING_PATTERN = re.compile(r'^\s{0,3}#{1,6}\s+(?P<label>[^#\n]{1,80}?)\s*#*\s*$')
+_LABEL_LINE_PATTERN = re.compile(r'^\s*(?P<label>[^\n:：\[\]{}]{1,60}?)\s*[:：]\s*$')
+_NUMBERED_HEADING_PATTERN = re.compile(
+    r'^\s*(?:[一二三四五六七八九十]+|\d+)[、.]\s*(?P<label>[^\n:：]{1,60})\s*[:：]?\s*$'
+)
+_CITATION_REQUIRED_PATTERN = re.compile(
+    r'(?:必须|需要|须|应)[^。\n]{0,16}(?:引用|标注来源|注明来源|引用证据)'
+    r'|(?:引用|标注|注明)[^。\n]{0,12}(?:证据|来源|引用|文档|页码|字段|定位)'
+    r'|逐条引用|逐结论引用|附(?:上)?引用|包含引用|引用证据'
+    r'|\bmust\s+cite\b'
+    r'|\b(?:requires?|include|with|add)\s+(?:at\s+least\s+one\s+)?citations?\b'
+    r'|\bcitations?\s+required\b'
+    r'|\bcite\s+(?:the\s+)?(?:evidence|sources?|documents?|pages?|fields?)\b'
+    r'|\breferences?\s+required\b'
+    r'|\bsources?\s*:',
+    re.IGNORECASE,
+)
+_JSON_REQUIRED_PATTERN = re.compile(
+    r'仅返回\s*json|只返回\s*json|必须返回\s*json|输出(?:为|成)?\s*json|'
+    r'\b(?:return|output)\s+(?:only\s+)?json\b|\bjson\s+only\b',
+    re.IGNORECASE,
+)
+_CITATION_SECTION_LABELS = frozenset(
+    {
+        '引用',
+        '引用证据',
+        '证据引用',
+        '引用来源',
+        '来源',
+        '参考来源',
+        'sources',
+        'source',
+        'citations',
+        'citation',
+        'references',
+    }
+)
+_CITATION_SECTION_LINE_PATTERN = re.compile(
+    r'^\s*(?:引用|引用证据|证据引用|引用来源|来源|参考来源|'
+    r'sources?|citations?|references?)\s*[:：]',
+    re.IGNORECASE,
+)
+_PLACEHOLDER_PATTERN = re.compile(
+    r'\{\{\s*(?P<double>question|scenario|evidence|think)\s*\}\}'
+    r'|(?<!\{)\{(?P<single>question|scenario|evidence|think)\}(?!\})',
+    re.IGNORECASE,
+)
+_UNRESOLVED_PLACEHOLDER_PATTERN = re.compile(
+    r'\{\{\s*(?:question|scenario|evidence|think)\s*\}\}'
+    r'|(?<!\{)\{(?:question|scenario|evidence|think)\}(?!\})',
+    re.IGNORECASE,
+)
+_EVIDENCE_KEY_PATTERN = re.compile(
+    r'(?<![A-Za-z0-9_])(?P<kind>'
+    + '|'.join(CITATION_KINDS)
+    + r'):(?P<source_id>[^\s\[\]{}()（）【】「」『』,，;；。!！?？"\'“”‘’<>]+)'
+)
+_FIELD_PATH_PATTERN = re.compile(
+    r'(?:field_path|场景字段|字段路径)\s*[:=：]\s*'
+    r'(?P<path>#[^\s,，;；。!！?？)）\]】"\'“”‘’]*|'
+    r'/[^\s,，;；。!！?？)）\]】"\'“”‘’]*)',
+    re.IGNORECASE,
+)
+_EXPLICIT_DOC_PATTERN = re.compile(
+    r'(?:document_id|document|doc|文档)\s*[:=：]\s*'
+    r'(?P<doc>[A-Za-z0-9][A-Za-z0-9_.:-]{0,199})'
+    r'(?:\s*[,，;；]?\s*(?:#\s*)?(?:第\s*(?P<cn_page>\d+)\s*页|'
+    r'(?:page|p\.?)\s*[=:]?\s*(?P<page>\d+)(?:\s*[-–~]\s*(?P<page_end>\d+))?))?',
+    re.IGNORECASE,
+)
+_DOC_HASH_PAGE_PATTERN = re.compile(
+    r'(?<![A-Za-z0-9_.:-])(?P<doc>[A-Za-z0-9][A-Za-z0-9_.:-]{0,199})'
+    r'#(?:page|p\.?)\s*[=:]?\s*(?P<page>\d+)(?:\s*[-–~]\s*(?P<page_end>\d+))?',
+    re.IGNORECASE,
+)
+_DOC_PAGE_WORD_PATTERN = re.compile(
+    r'(?<![A-Za-z0-9_.:-])(?P<doc>[A-Za-z0-9][A-Za-z0-9_.:-]{0,199})'
+    r'(?:\s*[,，]\s*|\s+)(?:page|p\.?)\s*[=:]?\s*(?P<page>\d+)'
+    r'(?:\s*[-–~]\s*(?P<page_end>\d+))?',
+    re.IGNORECASE,
+)
+_DOC_CN_PAGE_PATTERN = re.compile(
+    r'(?<![A-Za-z0-9_.:-])(?P<doc>[A-Za-z0-9][A-Za-z0-9_.:-]{0,199})'
+    r'\s*[,，]?\s*第\s*(?P<page>\d+)(?:\s*[-–~至]\s*(?P<page_end>\d+))?\s*页'
+)
+
+
+@dataclass(frozen=True)
+class TemplateContract:
+    """Deterministic requirements declared by one answer/think template."""
+
+    required_sections: tuple[str, ...]
+    citations_required: bool
+    requires_json: bool
+    forbidden_terms: tuple[str, ...]
+    directives_used: bool
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            'required_sections': list(self.required_sections),
+            'citations_required': self.citations_required,
+            'requires_json': self.requires_json,
+            'forbidden_terms': list(self.forbidden_terms),
+            'directives_used': self.directives_used,
+        }
+
+
+def _split_directive_values(value: str) -> tuple[str, ...]:
+    values = [item.strip() for item in re.split(r'[|,，;；、\n]+', value) if item.strip()]
+    return tuple(dict.fromkeys(values))
+
+
+def _directive_flag(value: str | None, *, default: bool = True) -> bool:
+    if value is None or not value.strip():
+        return default
+    lowered = value.strip().casefold()
+    return lowered not in {'false', '0', 'no', 'off', 'none', '不需要', '否'}
+
+
+def _normalize_section_label(label: str) -> str:
+    normalized = re.sub(r'\s+', '', label.strip().casefold())
+    return normalized.strip(':：。.;；,，、-—*#[]【】()（）')
+
+
+def parse_template_contract(template: str | None) -> TemplateContract:
+    """Parse explicit directives and conservative natural-language rules."""
+
+    text = template or ''
+    required_sections: list[str] = []
+    citations_required = False
+    requires_json = bool(_JSON_REQUIRED_PATTERN.search(text))
+    forbidden_terms: list[str] = []
+    directives_used = False
+
+    for match in _DIRECTIVE_PATTERN.finditer(text):
+        directives_used = True
+        key = match.group('key').casefold()
+        value = match.group('value') or ''
+        if key in {'required_sections', 'sections'}:
+            required_sections.extend(_split_directive_values(value))
+        elif key in {'citation_required', 'citations_required', 'requires_citations'}:
+            citations_required = _directive_flag(value)
+        elif key in {'json', 'require_json', 'requires_json'}:
+            requires_json = _directive_flag(value)
+        elif key in {'forbidden_terms', 'forbid', 'forbidden'}:
+            forbidden_terms.extend(_split_directive_values(value))
+
+    for line in text.splitlines():
+        label = ''
+        heading_match = _MARKDOWN_HEADING_PATTERN.match(line)
+        if heading_match is not None:
+            label = heading_match.group('label').strip()
+        else:
+            label_match = _LABEL_LINE_PATTERN.match(line)
+            if label_match is not None:
+                label = label_match.group('label').strip()
+            else:
+                numbered_match = _NUMBERED_HEADING_PATTERN.match(line)
+                if numbered_match is not None:
+                    label = numbered_match.group('label').strip()
+        if not label or len(label) > _MAX_TEMPLATE_SECTION_LENGTH:
+            continue
+        if label.startswith(('http://', 'https://')):
+            continue
+        required_sections.append(label)
+        if label.casefold() in _CITATION_SECTION_LABELS:
+            citations_required = True
+
+    if _CITATION_REQUIRED_PATTERN.search(text):
+        citations_required = True
+
+    normalized_sections = tuple(
+        dict.fromkeys(label for label in required_sections if _normalize_section_label(label))
+    )
+    normalized_forbidden = tuple(dict.fromkeys(term for term in forbidden_terms if term))
+    return TemplateContract(
+        required_sections=normalized_sections,
+        citations_required=citations_required,
+        requires_json=requires_json,
+        forbidden_terms=normalized_forbidden,
+        directives_used=directives_used,
+    )
+
+
+def render_generation_template(
+    template: str,
+    *,
+    question: str,
+    scenario: str,
+    evidence: str,
+    think: str | None = None,
+) -> str:
+    """Render explicit context placeholders without touching unknown braces.
+
+    Supported placeholders are ``{{question}}``, ``{{scenario}}``,
+    ``{{evidence}}`` and ``{{think}}`` (and their single-brace forms). When
+    ``think`` is not supplied, its placeholder renders to an empty string so a
+    think-disabled request never receives think content.
+    """
+
+    values = {
+        'question': question,
+        'scenario': scenario,
+        'evidence': evidence,
+        'think': '' if think is None else think,
+    }
+
+    def replace(match: re.Match[str]) -> str:
+        key = (match.group('double') or match.group('single') or '').casefold()
+        return values.get(key, match.group(0))
+
+    return _PLACEHOLDER_PATTERN.sub(replace, template)
+
+
+def _content_digest(value: str) -> str:
+    return hashlib.sha256(value.encode('utf-8')).hexdigest()
+
+
+def _bounded_marker(value: str) -> str:
+    return value[:_MAX_CITATION_MESSAGE_TOKEN]
+
+
+def _reference_pages(reference: EvidenceRef) -> set[int]:
+    pages: set[int] = set()
+    if reference.page_start is not None and reference.page_end is not None:
+        start = max(1, reference.page_start)
+        end = min(reference.page_end, start + 10_000)
+        pages.update(range(start, end + 1))
+    for locator in reference.source_locators:
+        if locator.page_start is not None and locator.page_end is not None:
+            start = max(1, locator.page_start)
+            end = min(locator.page_end, start + 10_000)
+            pages.update(range(start, end + 1))
+    return pages
+
+
+@dataclass(frozen=True)
+class _CitationIndex:
+    by_key: dict[str, EvidenceRef]
+    documents: dict[str, tuple[EvidenceRef, ...]]
+    field_paths: dict[str, EvidenceRef]
+
+    @classmethod
+    def build(cls, evidence: Sequence[EvidenceRef]) -> _CitationIndex:
+        by_key: dict[str, EvidenceRef] = {}
+        documents: dict[str, list[EvidenceRef]] = {}
+        field_paths: dict[str, EvidenceRef] = {}
+        for reference in evidence:
+            key = f'{reference.kind}:{reference.source_id}'
+            by_key.setdefault(key, reference)
+            if reference.document_id is not None:
+                documents.setdefault(reference.document_id, []).append(reference)
+            if reference.kind == 'scenario_field' and reference.field_path:
+                field_paths.setdefault(reference.field_path, reference)
+        return cls(
+            by_key=by_key,
+            documents={key: tuple(items) for key, items in documents.items()},
+            field_paths=field_paths,
+        )
+
+
+@dataclass(frozen=True)
+class _CitationCandidate:
+    start: int
+    end: int
+    marker: str
+    kind: str
+    token: str
+
+
+def _citation_candidates(text: str, index: _CitationIndex) -> list[_CitationCandidate]:
+    candidates: list[_CitationCandidate] = []
+    seen_spans: set[tuple[int, int]] = set()
+
+    def add(start: int, end: int, marker: str, kind: str, token: str) -> None:
+        span = (start, end)
+        if span in seen_spans:
+            return
+        if any(
+            start < existing_end and existing_start < end
+            for existing_start, existing_end in seen_spans
+        ):
+            return
+        seen_spans.add(span)
+        candidates.append(
+            _CitationCandidate(
+                start=start,
+                end=end,
+                marker=_bounded_marker(marker.strip()),
+                kind=kind,
+                token=token,
+            )
+        )
+
+    for match in _EVIDENCE_KEY_PATTERN.finditer(text):
+        raw = match.group('source_id')
+        key = f'{match.group("kind")}:{raw}'
+        stripped_key = key.rstrip('.,;:!?')
+        if key not in index.by_key and stripped_key in index.by_key:
+            key = stripped_key
+            end = match.start() + len(key)
+            marker = key
+        else:
+            end = match.end()
+            marker = match.group(0)
+        add(match.start(), end, marker, 'evidence_key', key)
+
+    for match in _FIELD_PATH_PATTERN.finditer(text):
+        add(
+            match.start(),
+            match.end(),
+            match.group(0),
+            'scenario_field',
+            match.group('path'),
+        )
+
+    def add_document_match(match: re.Match[str], *, require_explicit_prefix: bool) -> None:
+        doc = match.group('doc')
+        page_group = match.groupdict().get('page')
+        if page_group is None:
+            page_group = match.groupdict().get('cn_page')
+        page = int(page_group) if page_group is not None else None
+        page_end_group = match.groupdict().get('page_end')
+        page_end = int(page_end_group) if page_end_group is not None else page
+        if page is not None and page_end is not None and page_end < page:
+            page, page_end = page_end, page
+        marker_text = match.group(0)
+        explicit_prefix = bool(
+            re.match(r'(?:document_id|document|doc|文档)', marker_text, re.IGNORECASE)
+        )
+        if require_explicit_prefix and not explicit_prefix:
+            return
+        if not explicit_prefix and page is None:
+            return
+        bracketed = bool(
+            re.search(r'[\[【（(]\s*$', text[max(0, match.start() - 4) : match.start()])
+            and re.match(r'^\s*[\]】）)]', text[match.end() : match.end() + 4])
+        )
+        if (
+            not explicit_prefix
+            and not bracketed
+            and '#' not in marker_text
+            and doc not in index.documents
+        ):
+            return
+        token = f'{doc}#page={page}' if page is not None else doc
+        add(match.start(), match.end(), marker_text, 'document_page', token)
+
+    for match in _EXPLICIT_DOC_PATTERN.finditer(text):
+        add_document_match(match, require_explicit_prefix=True)
+    for match in _DOC_HASH_PAGE_PATTERN.finditer(text):
+        add_document_match(match, require_explicit_prefix=False)
+    for match in _DOC_PAGE_WORD_PATTERN.finditer(text):
+        add_document_match(match, require_explicit_prefix=False)
+    for match in _DOC_CN_PAGE_PATTERN.finditer(text):
+        add_document_match(match, require_explicit_prefix=False)
+
+    candidates.sort(key=lambda item: (item.start, item.end))
+    return candidates
+
+
+def _resolve_citation(
+    candidate: _CitationCandidate,
+    index: _CitationIndex,
+) -> tuple[dict[str, Any], list[str]]:
+    marker = candidate.marker
+    token = candidate.token
+    errors: list[str] = []
+    reference: EvidenceRef | None = None
+
+    if candidate.kind == 'evidence_key':
+        reference = index.by_key.get(token)
+        if reference is None:
+            # A scenario field token may cite the human-readable field path.
+            field_path = token.removeprefix('scenario_field:')
+            reference = index.field_paths.get(field_path)
+        if reference is None:
+            errors.append(f'answer citation references undeclared evidence: {marker}')
+    elif candidate.kind == 'scenario_field':
+        reference = index.field_paths.get(token)
+        if reference is None:
+            errors.append(f'answer citation references unknown scenario field: {token}')
+    else:
+        doc_id, _, page_part = token.partition('#page=')
+        references = index.documents.get(doc_id)
+        if not references:
+            errors.append(f'answer citation references unknown document: {doc_id}')
+        else:
+            if page_part:
+                page = int(page_part)
+                page_references = [item for item in references if page in _reference_pages(item)]
+                if not page_references:
+                    errors.append(
+                        f'answer citation page is outside supplied evidence: {doc_id} p{page}'
+                    )
+                else:
+                    reference = page_references[0]
+            else:
+                reference = references[0]
+
+    record: dict[str, Any] = {
+        'marker': marker,
+        'kind': candidate.kind,
+        'valid': not errors,
+    }
+    if reference is not None:
+        record.update(
+            {
+                'source_key': f'{reference.kind}:{reference.source_id}',
+                'evidence_kind': reference.kind,
+                'source_id': reference.source_id,
+                'document_id': reference.document_id,
+                'source_title': reference.source_title,
+                'page_start': reference.page_start,
+                'page_end': reference.page_end,
+                'field_path': reference.field_path,
+            }
+        )
+    if errors:
+        record['error'] = errors[0]
+    return record, errors
+
+
+def _line_for_position(text: str, position: int) -> tuple[int, str]:
+    line_start = text.rfind('\n', 0, position) + 1
+    next_newline = text.find('\n', position)
+    line_end = len(text) if next_newline == -1 else next_newline
+    line_index = text.count('\n', 0, position)
+    return line_index, text[line_start:line_end]
+
+
+def _is_heading_line(line: str, contract: TemplateContract) -> bool:
+    stripped = line.strip()
+    if not stripped:
+        return True
+    if _MARKDOWN_HEADING_PATTERN.match(stripped) is not None:
+        return True
+    normalized = _normalize_section_label(stripped)
+    if normalized and any(
+        normalized == _normalize_section_label(label) for label in contract.required_sections
+    ):
+        return True
+    return (
+        len(stripped) <= 80
+        and stripped[-1] in {':', '：'}
+        and not _UNRESOLVED_PLACEHOLDER_PATTERN.search(stripped)
+    )
+
+
+def _validate_citations(
+    answer: str,
+    *,
+    index: _CitationIndex,
+    contract: TemplateContract,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    candidates = _citation_candidates(answer, index)
+    items: list[dict[str, Any]] = []
+    errors: list[str] = []
+    source_keys: list[str] = []
+    invalid_count = 0
+    line_citations: dict[int, list[dict[str, Any]]] = {}
+
+    seen_items: set[tuple[str, int, str | None]] = set()
+    for candidate in candidates:
+        line_index, line_text = _line_for_position(answer, candidate.start)
+        record, citation_errors = _resolve_citation(candidate, index)
+        record['line_index'] = line_index
+        if not record['valid']:
+            invalid_count += 1
+            errors.extend(citation_errors)
+        source_key = record.get('source_key')
+        if isinstance(source_key, str):
+            source_keys.append(source_key)
+        claim = line_text.strip()
+        record['claim'] = _bounded_marker(claim)
+        dedupe_key = (record['marker'], line_index, source_key)
+        line_citations.setdefault(line_index, []).append(record)
+        if dedupe_key in seen_items:
+            continue
+        seen_items.add(dedupe_key)
+        if len(items) < _MAX_RECORDED_CITATIONS:
+            items.append(record)
+
+    unique_errors = list(dict.fromkeys(errors))
+    lines = answer.splitlines() or [answer]
+    unsupported_lines: list[int] = []
+    has_citation_block = any(
+        _CITATION_SECTION_LINE_PATTERN.match(line) is not None
+        and any(item['valid'] for item in line_citations.get(line_index, []))
+        for line_index, line in enumerate(lines)
+    )
+    if contract.citations_required and not has_citation_block:
+        for line_index, line in enumerate(lines):
+            if _is_heading_line(line, contract):
+                continue
+            if not line_citations.get(line_index):
+                unsupported_lines.append(line_index)
+    if contract.citations_required and not candidates:
+        unique_errors.append('answer requires at least one evidence citation')
+    for line_index in unsupported_lines[:_MAX_RECORDED_CITATIONS]:
+        unique_errors.append(f'answer claim {line_index + 1} has no supporting evidence citation')
+
+    citation_summary = {
+        'required': contract.citations_required,
+        'count': len(candidates),
+        'valid': not unique_errors,
+        'invalid_count': invalid_count,
+        'errors': unique_errors,
+        'source_keys': list(dict.fromkeys(source_keys)),
+        'items': items,
+    }
+    support_status = (
+        'unsupported'
+        if unique_errors
+        else 'verified'
+        if contract.citations_required
+        else 'cited'
+        if candidates
+        else 'not_required'
+    )
+    evidence_support = {
+        'status': support_status,
+        'claim_count': sum(1 for line in lines if not _is_heading_line(line, contract))
+        if contract.citations_required
+        else 0,
+        'unsupported_claim_count': len(unsupported_lines),
+        'unsupported_claim_lines': [
+            index + 1 for index in unsupported_lines[:_MAX_RECORDED_CITATIONS]
+        ],
+        'cited_source_keys': list(dict.fromkeys(source_keys)),
+        'errors': unique_errors,
+    }
+    return citation_summary, evidence_support
+
+
+def _normalize_answer_for_section_check(answer: str) -> str:
+    return re.sub(r'\s+', '', answer.casefold())
+
+
+def _template_adherence_issues(
+    *,
+    text: str,
+    contract: TemplateContract,
+    answer: bool,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    issues: list[dict[str, Any]] = []
+    normalized_text = _normalize_answer_for_section_check(text)
+    missing_sections: list[str] = []
+    for label in contract.required_sections:
+        normalized_label = _normalize_section_label(label)
+        if normalized_label and normalized_label not in normalized_text:
+            missing_sections.append(label)
+            issues.append(
+                {
+                    'code': 'template_section_missing',
+                    'message': f'{"answer" if answer else "think"} is missing required template '
+                    f'section: {label}',
+                    'retryable': True,
+                }
+            )
+    unresolved = [match.group(0) for match in _UNRESOLVED_PLACEHOLDER_PATTERN.finditer(text)]
+    if unresolved:
+        issues.append(
+            {
+                'code': 'unresolved_template_placeholder',
+                'message': (
+                    f'{"answer" if answer else "think"} contains unresolved template placeholder: '
+                    f'{unresolved[0]}'
+                ),
+                'retryable': True,
+            }
+        )
+    lower_text = text.casefold()
+    for term in contract.forbidden_terms:
+        if term.casefold() in lower_text:
+            issues.append(
+                {
+                    'code': 'forbidden_template_term',
+                    'message': (
+                        f'{"answer" if answer else "think"} contains a forbidden template term: '
+                        f'{term}'
+                    ),
+                    'retryable': True,
+                }
+            )
+    if contract.requires_json:
+        content = text.strip()
+        content = re.sub(r'^```(?:json)?\s*|\s*```$', '', content, flags=re.IGNORECASE)
+        try:
+            parsed = json.loads(content)
+        except (json.JSONDecodeError, TypeError):
+            parsed = None
+        if not isinstance(parsed, dict | list):
+            issues.append(
+                {
+                    'code': 'answer_format_invalid' if answer else 'think_format_invalid',
+                    'message': (
+                        f'{"answer" if answer else "think"} does not match required JSON '
+                        'template format'
+                    ),
+                    'retryable': True,
+                }
+            )
+    if answer and (THINK_OPEN_MARKER in text or THINK_CLOSE_MARKER in text):
+        issues.append(
+            {
+                'code': 'answer_contains_reserved_marker',
+                'message': 'answer contains reserved think boundary markers',
+                'retryable': True,
+            }
+        )
+    if not answer and (THINK_OPEN_MARKER in text or THINK_CLOSE_MARKER in text):
+        issues.append(
+            {
+                'code': 'think_contains_reserved_marker',
+                'message': 'think contains reserved think boundary markers',
+                'retryable': True,
+            }
+        )
+    summary = {
+        'required_sections': list(contract.required_sections),
+        'missing_sections': missing_sections,
+        'citations_required': contract.citations_required,
+        'requires_json': contract.requires_json,
+    }
+    return issues, summary
+
+
+def _scenario_binding(
+    *,
+    scenario_id: str | None,
+    scenario_version: str | None,
+    scenario_snapshot_id: str | None,
+    scenario_context: str | None,
+    scenario_evidence_version: str | None,
+) -> tuple[dict[str, Any], list[str]]:
+    errors: list[str] = []
+    snapshot_id = scenario_snapshot_id
+    if scenario_id is not None and scenario_version is not None:
+        expected_snapshot_id = f'{scenario_id}:{scenario_version}'
+        if snapshot_id is None:
+            snapshot_id = expected_snapshot_id
+        elif snapshot_id != expected_snapshot_id:
+            errors.append('answer validation scenario snapshot id does not match scenario version')
+    if scenario_evidence_version is not None and (
+        scenario_evidence_version not in SCENARIO_EVIDENCE_VERSIONS
+    ):
+        errors.append('sample scenario evidence version is unknown or unsupported')
+    binding = {
+        'scenario_id': scenario_id,
+        'scenario_version': scenario_version,
+        'scenario_snapshot_id': snapshot_id,
+        'scenario_context_sha256': (
+            _content_digest(scenario_context) if scenario_context is not None else None
+        ),
+        'scenario_evidence_version': scenario_evidence_version,
+    }
+    return binding, errors
+
+
+def validate_scenario_binding(
+    *,
+    scenario_id: str,
+    scenario_version: str,
+    scenario_snapshot_id: str,
+    scenario_context: str,
+    snapshot_data: Mapping[str, Any] | None = None,
+    scenario_evidence_version: str | None = None,
+) -> list[str]:
+    """Validate immutable scenario identity, version, context and field version."""
+
+    _, errors = _scenario_binding(
+        scenario_id=scenario_id,
+        scenario_version=scenario_version,
+        scenario_snapshot_id=scenario_snapshot_id,
+        scenario_context=scenario_context,
+        scenario_evidence_version=scenario_evidence_version,
+    )
+    if snapshot_data is not None:
+        expected_context = json.dumps(snapshot_data, ensure_ascii=False, sort_keys=True)
+        if scenario_context != expected_context:
+            errors.append('sample scenario context does not match its snapshot')
+    return list(dict.fromkeys(errors))
+
+
+def validate_generated_think(
+    *,
+    think: str,
+    template: str,
+    template_version: str,
+    evidence: Sequence[EvidenceRef] = (),
+    scenario_id: str | None = None,
+    scenario_version: str | None = None,
+    scenario_snapshot_id: str | None = None,
+    scenario_context: str | None = None,
+    scenario_evidence_version: str | None = None,
+) -> dict[str, Any]:
+    contract = parse_template_contract(template)
+    issues: list[dict[str, Any]] = []
+    if not think.strip():
+        issues.append(
+            {
+                'code': 'think_empty',
+                'message': 'think content must not be empty',
+                'retryable': True,
+            }
+        )
+    adherence_issues, adherence_summary = _template_adherence_issues(
+        text=think, contract=contract, answer=False
+    )
+    issues.extend(adherence_issues)
+    citations, support = _validate_citations(
+        think,
+        index=_CitationIndex.build(evidence),
+        contract=contract,
+    )
+    for error in citations['errors']:
+        if (
+            'requires at least one evidence citation' in error
+            or 'has no supporting evidence citation' in error
+        ):
+            issue_code = 'evidence_support_invalid'
+        else:
+            issue_code = 'citation_invalid'
+        issues.append(
+            {
+                'code': issue_code,
+                'message': error,
+                'retryable': True,
+            }
+        )
+    scenario, scenario_errors = _scenario_binding(
+        scenario_id=scenario_id,
+        scenario_version=scenario_version,
+        scenario_snapshot_id=scenario_snapshot_id,
+        scenario_context=scenario_context,
+        scenario_evidence_version=scenario_evidence_version,
+    )
+    for error in scenario_errors:
+        issues.append(
+            {
+                'code': 'scenario_version_invalid',
+                'message': error,
+                'retryable': False,
+            }
+        )
+    issues = issues[:_MAX_VALIDATION_ISSUES]
+    return {
+        'version': ANSWER_VALIDATION_VERSION,
+        'status': 'passed' if not issues else 'needs_review',
+        'issues': issues,
+        'template': {
+            'version': template_version,
+            'sha256': _content_digest(template),
+            'contract': contract.as_dict(),
+        },
+        'template_adherence': adherence_summary,
+        'citations': citations,
+        'evidence_support': support,
+        'scenario_binding': scenario,
+    }
+
+
+def validate_generated_answer(
+    *,
+    answer: str,
+    template: str,
+    template_version: str,
+    question: str,
+    scenario_context: str,
+    scenario_evidence_version: str | None,
+    evidence: Sequence[EvidenceRef],
+    think_validation: Mapping[str, Any] | None = None,
+    scenario_id: str | None = None,
+    scenario_version: str | None = None,
+    scenario_snapshot_id: str | None = None,
+) -> dict[str, Any]:
+    del question  # Reserved for future deterministic question/answer checks.
+    contract = parse_template_contract(template)
+    index = _CitationIndex.build(evidence)
+    issues: list[dict[str, Any]] = []
+
+    if not answer.strip():
+        issues.append(
+            {
+                'code': 'answer_empty',
+                'message': 'answer content must not be empty',
+                'retryable': True,
+            }
+        )
+    adherence_issues, adherence_summary = _template_adherence_issues(
+        text=answer, contract=contract, answer=True
+    )
+    issues.extend(adherence_issues)
+    citations, support = _validate_citations(answer, index=index, contract=contract)
+    for error in citations['errors']:
+        if (
+            'requires at least one evidence citation' in error
+            or 'has no supporting evidence citation' in error
+        ):
+            issue_code = 'evidence_support_invalid'
+        else:
+            issue_code = 'citation_invalid'
+        issues.append(
+            {
+                'code': issue_code,
+                'message': error,
+                'retryable': True,
+            }
+        )
+    scenario, scenario_errors = _scenario_binding(
+        scenario_id=scenario_id,
+        scenario_version=scenario_version,
+        scenario_snapshot_id=scenario_snapshot_id,
+        scenario_context=scenario_context,
+        scenario_evidence_version=scenario_evidence_version,
+    )
+    for error in scenario_errors:
+        issues.append(
+            {
+                'code': 'scenario_version_invalid',
+                'message': error,
+                'retryable': False,
+            }
+        )
+    think_summary: dict[str, Any] | None = None
+    if think_validation is not None:
+        think_summary = {
+            'status': think_validation.get('status'),
+            'issues': list(think_validation.get('issues') or []),
+            'template': think_validation.get('template'),
+            'template_adherence': think_validation.get('template_adherence'),
+            'citations': think_validation.get('citations'),
+            'evidence_support': think_validation.get('evidence_support'),
+        }
+        if think_validation.get('status') != 'passed':
+            issues.append(
+                {
+                    'code': 'think_validation_failed',
+                    'message': 'think content failed validation before answer generation',
+                    'retryable': False,
+                }
+            )
+
+    result: dict[str, Any] = {
+        'version': ANSWER_VALIDATION_VERSION,
+        'status': 'passed' if not issues else 'needs_review',
+        'issues': issues,
+        'template': {
+            'version': template_version,
+            'sha256': _content_digest(template),
+            'contract': contract.as_dict(),
+        },
+        'template_adherence': adherence_summary,
+        'citations': citations,
+        'evidence_support': support,
+        'scenario_binding': scenario,
+    }
+    if think_summary is not None:
+        result['think'] = think_summary
+    return result
+
+
+def validation_feedback(validation: Mapping[str, Any], *, stage: str) -> str:
+    """Return fixed corrective guidance for one bounded retry attempt."""
+
+    messages = [
+        str(issue.get('message'))
+        for issue in validation.get('issues', [])
+        if isinstance(issue, Mapping) and isinstance(issue.get('message'), str)
+    ][:5]
+    if not messages:
+        messages = ['output failed deterministic validation']
+    joined = '; '.join(messages)
+    return (
+        f'\n上次{stage}输出未通过校验：{joined}。'
+        '请严格依据模板要求和给定图谱/场景证据重写，引用必须使用给定证据来源键、'
+        '文档页码或场景字段路径，不得补造未引用事实。'
+    )
+
+
+def _metadata_validation_shape_errors(validation: Any) -> list[str]:
+    if not isinstance(validation, Mapping):
+        return ['sample answer validation metadata must be an object']
+    if validation.get('version') != ANSWER_VALIDATION_VERSION:
+        return ['sample answer validation version is unknown or unsupported']
+    status = validation.get('status')
+    if status not in {'passed', 'needs_review', 'failed'}:
+        return ['sample answer validation status is invalid']
+    issues = validation.get('issues')
+    if not isinstance(issues, list):
+        return ['sample answer validation issues must be a list']
+    for issue in issues:
+        if (
+            not isinstance(issue, Mapping)
+            or not isinstance(issue.get('code'), str)
+            or not issue['code'].strip()
+            or not isinstance(issue.get('message'), str)
+            or not issue['message'].strip()
+            or not isinstance(issue.get('retryable'), bool)
+        ):
+            return ['sample answer validation issue is invalid']
+    citations = validation.get('citations')
+    if citations is not None:
+        if not isinstance(citations, Mapping):
+            return ['sample answer validation citations must be an object']
+        items = citations.get('items')
+        if not isinstance(items, list):
+            return ['sample answer validation citation items must be a list']
+        if len(items) > _MAX_RECORDED_CITATIONS:
+            return ['sample answer validation citation items exceed the bound']
+        for item in items:
+            if (
+                not isinstance(item, Mapping)
+                or not isinstance(item.get('marker'), str)
+                or not isinstance(item.get('kind'), str)
+                or not isinstance(item.get('valid'), bool)
+            ):
+                return ['sample answer validation citation item is invalid']
+    scenario = validation.get('scenario_binding')
+    if scenario is not None and not isinstance(scenario, Mapping):
+        return ['sample answer validation scenario binding must be an object']
+    return []
+
+
+def answer_validation_errors(sample: Any) -> list[str]:
+    """Validate stored answer/think content and its recorded validation metadata.
+
+    Legacy samples without ``answer_validation`` metadata are accepted unless
+    their current answer objectively violates a template requirement or cites
+    undeclared evidence. Samples carrying validation metadata must still match
+    the recomputed result so metadata cannot be forged to hide invalid content.
+    """
+
+    metadata = getattr(sample, 'metadata', None)
+    if not isinstance(metadata, Mapping):
+        metadata = {}
+    answer = getattr(sample, 'answer', '')
+    think = getattr(sample, 'think', None)
+    evidence = getattr(sample, 'evidence', None)
+    if not isinstance(answer, str):
+        return ['sample answer must be text']
+    if not isinstance(evidence, list | tuple):
+        evidence = []
+    evidence_refs = [item for item in evidence if isinstance(item, EvidenceRef)]
+    include_think = metadata.get('include_think')
+    template = metadata.get('answer_template_snapshot')
+    template_version = metadata.get('answer_template_version')
+    errors: list[str] = []
+    validation = metadata.get('answer_validation')
+    if validation is not None:
+        if (
+            'answer_validation_version' in metadata
+            and metadata.get('answer_validation_version') != ANSWER_VALIDATION_VERSION
+        ):
+            return ['sample answer validation version is unknown or unsupported']
+        shape_errors = _metadata_validation_shape_errors(validation)
+        if shape_errors:
+            return shape_errors
+        if include_think is False and 'think' in validation:
+            return ['think validation must be omitted when include_think is disabled']
+    elif 'answer_validation_version' in metadata:
+        return ['sample answer validation metadata marker is incomplete']
+
+    objective_template = template if isinstance(template, str) and template.strip() else ''
+    objective_version = template_version if isinstance(template_version, str) else ''
+    provenance = getattr(sample, 'provenance', None)
+    scenario_snapshot_id = getattr(provenance, 'scenario_snapshot_id', None)
+    scenario_id = getattr(sample, 'scenario_id', None)
+    scenario_version = getattr(sample, 'scenario_version', None)
+    scenario_context = getattr(sample, 'scenario_context', '')
+    scenario_evidence_version = metadata.get('scenario_evidence_version')
+
+    recomputed = validate_generated_answer(
+        answer=answer,
+        template=objective_template or 'legacy-answer-template',
+        template_version=objective_version or 'legacy-answer-template',
+        question=getattr(sample, 'question', ''),
+        scenario_context=scenario_context if isinstance(scenario_context, str) else '',
+        scenario_evidence_version=(
+            scenario_evidence_version if isinstance(scenario_evidence_version, str) else None
+        ),
+        evidence=evidence_refs,
+        scenario_id=scenario_id if isinstance(scenario_id, str) else None,
+        scenario_version=scenario_version if isinstance(scenario_version, str) else None,
+        scenario_snapshot_id=(
+            scenario_snapshot_id if isinstance(scenario_snapshot_id, str) else None
+        ),
+    )
+    recomputed_issue_messages = [
+        str(issue['message'])
+        for issue in recomputed.get('issues', [])
+        if isinstance(issue, Mapping) and isinstance(issue.get('message'), str)
+    ]
+    errors.extend(message[:500] for message in recomputed_issue_messages[:20])
+
+    if include_think is True and isinstance(think, str):
+        think_template = metadata.get('think_template_snapshot')
+        think_version = metadata.get('think_template_version')
+        if isinstance(think_template, str) and think_template.strip():
+            think_validation = validate_generated_think(
+                think=think,
+                template=think_template,
+                template_version=(
+                    think_version if isinstance(think_version, str) else 'legacy-think-template'
+                ),
+                evidence=evidence_refs,
+                scenario_id=scenario_id if isinstance(scenario_id, str) else None,
+                scenario_version=scenario_version if isinstance(scenario_version, str) else None,
+                scenario_snapshot_id=(
+                    scenario_snapshot_id if isinstance(scenario_snapshot_id, str) else None
+                ),
+                scenario_context=scenario_context if isinstance(scenario_context, str) else '',
+                scenario_evidence_version=(
+                    scenario_evidence_version
+                    if isinstance(scenario_evidence_version, str)
+                    else None
+                ),
+            )
+            for issue in think_validation.get('issues', []):
+                if isinstance(issue, Mapping) and isinstance(issue.get('message'), str):
+                    errors.append(str(issue['message'])[:500])
+            if validation is None and think_validation.get('status') != 'passed':
+                errors.append('sample think content failed validation')
+    if not isinstance(validation, Mapping):
+        return list(dict.fromkeys(errors))[:20]
+
+    stored_status = validation.get('status')
+    if stored_status != 'passed':
+        errors.append('sample answer validation status is not passed')
+    elif validation.get('issues'):
+        errors.append('sample answer validation status conflicts with its recorded issues')
+    stored_scenario = validation.get('scenario_binding')
+    recomputed_scenario = recomputed.get('scenario_binding')
+    if (
+        isinstance(stored_scenario, Mapping)
+        and isinstance(recomputed_scenario, Mapping)
+        and stored_scenario != recomputed_scenario
+    ):
+        errors.append('sample answer validation scenario binding does not match the sample')
+    stored_template = validation.get('template')
+    recomputed_template = recomputed.get('template')
+    if (
+        isinstance(stored_template, Mapping)
+        and isinstance(recomputed_template, Mapping)
+        and (
+            stored_template.get('version') != recomputed_template.get('version')
+            or stored_template.get('sha256') != recomputed_template.get('sha256')
+        )
+    ):
+        errors.append('sample answer validation template binding does not match metadata')
+    stored_citations = validation.get('citations')
+    recomputed_citations = recomputed.get('citations')
+    if isinstance(stored_citations, Mapping) and isinstance(recomputed_citations, Mapping):
+        if (
+            stored_citations.get('required') != recomputed_citations.get('required')
+            or stored_citations.get('valid') != recomputed_citations.get('valid')
+            or stored_citations.get('source_keys') != recomputed_citations.get('source_keys')
+        ):
+            errors.append('sample answer validation citations do not match its answer')
+        stored_items = stored_citations.get('items')
+        recomputed_items = recomputed_citations.get('items')
+        if isinstance(stored_items, list) and isinstance(recomputed_items, list):
+            stored_markers = [
+                (item.get('marker'), item.get('source_key'))
+                for item in stored_items
+                if isinstance(item, Mapping)
+            ]
+            recomputed_markers = [
+                (item.get('marker'), item.get('source_key'))
+                for item in recomputed_items
+                if isinstance(item, Mapping)
+            ]
+            if stored_markers != recomputed_markers:
+                errors.append('sample answer validation citation items do not match its answer')
+    if stored_status == 'passed' and recomputed_issue_messages:
+        errors.append('sample answer validation status does not match its current content')
+    return list(dict.fromkeys(errors))[:20]
+
+
+def answer_validation_summary(validation: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a JSON-safe compact summary for diagnostics or logs."""
+
+    issues = validation.get('issues')
+    return {
+        'version': validation.get('version'),
+        'status': validation.get('status'),
+        'issue_codes': [str(issue.get('code')) for issue in issues if isinstance(issue, Mapping)]
+        if isinstance(issues, list)
+        else [],
+    }
+
+
+__all__ = [
+    'ANSWER_VALIDATION_MAX_ATTEMPTS',
+    'ANSWER_VALIDATION_VERSION',
+    'SCENARIO_EVIDENCE_VERSIONS',
+    'TemplateContract',
+    'answer_validation_errors',
+    'answer_validation_summary',
+    'parse_template_contract',
+    'render_generation_template',
+    'validate_generated_answer',
+    'validate_generated_think',
+    'validate_scenario_binding',
+    'validation_feedback',
+]
