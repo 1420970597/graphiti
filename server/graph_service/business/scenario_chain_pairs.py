@@ -238,17 +238,21 @@ def _combination_plan_visible(
                 return False
             chain_visibility[key] = decision_chain_correction_dependencies_visible(
                 chain,
+                repository=repository,
                 document_store=document_store,
                 graph_scope=entry.graph_scope,
                 allowed_corpus_ids=allowed_corpus_ids,
             )
         if not chain_visibility[key]:
-            # Plans that explicitly record an unavailable chain do not claim
-            # access to hidden evidence and remain readable for their caller.
+            # A plan may record an unavailable chain as an explicit ineligible
+            # outcome, but only its owner may read that hidden-dependency row.
+            # Other principals sharing the graph scope must not learn the
+            # hidden chain/scenario identifiers or eligibility metadata.
             # Any other outcome (including a previously eligible plan after
             # grant revocation) is hidden until current visibility returns.
             if (
-                entry.status == CombinationStatus.INELIGIBLE
+                plan.created_by == principal.subject
+                and entry.status == CombinationStatus.INELIGIBLE
                 and entry.blocked_reason == CORRECTION_DEPENDENCIES_NOT_VISIBLE_REASON
             ):
                 continue
@@ -448,6 +452,7 @@ def create_combination_plan(
         # acceptance/review state to a caller without corpus access.
         if document_store is not None and not decision_chain_correction_dependencies_visible(
             chain,
+            repository=repository,
             document_store=document_store,
             graph_scope=graph_scope,
             allowed_corpus_ids=allowed_corpus_ids,

@@ -96,8 +96,7 @@ async def test_combination_plan_api_create_requires_write_role(
         assert denied.json() == {'detail': 'insufficient business role'}
 
     assert (
-        repository._connection.execute('SELECT COUNT(*) FROM combination_plans').fetchone()[0]
-        == 0
+        repository._connection.execute('SELECT COUNT(*) FROM combination_plans').fetchone()[0] == 0
     )
     assert (
         repository._connection.execute('SELECT COUNT(*) FROM scenario_chain_pairs').fetchone()[0]
@@ -122,8 +121,7 @@ async def test_combination_plan_api_create_requires_write_role(
     assert allowed.status_code == 200, allowed.text
     assert allowed.json()['schedulable_count'] == 1
     assert (
-        repository._connection.execute('SELECT COUNT(*) FROM combination_plans').fetchone()[0]
-        == 1
+        repository._connection.execute('SELECT COUNT(*) FROM combination_plans').fetchone()[0] == 1
     )
     assert (
         repository._connection.execute(
@@ -175,8 +173,7 @@ async def test_combination_plan_api_create_rejects_invalid_graph_scope(
     )
     assert response.status_code == 422, response.text
     assert (
-        repository._connection.execute('SELECT COUNT(*) FROM combination_plans').fetchone()[0]
-        == 0
+        repository._connection.execute('SELECT COUNT(*) FROM combination_plans').fetchone()[0] == 0
     )
     assert (
         repository._connection.execute(
@@ -672,3 +669,72 @@ async def test_combination_plan_api_scenario_snapshot_visibility_rechecked(
     )
     assert fresh.status_code == 200, fresh.text
     assert fresh.json()['plan_id'] != plan_id
+
+
+@pytest.mark.asyncio
+async def test_combination_plan_hidden_dependency_entry_not_visible_to_other_denied_principal(
+    client: AsyncClient, repository: BusinessRepository
+) -> None:
+    document, _ = make_source_fixture('doc-1', f'{CORPUS_ID}:doc-1:0', 'text')
+    configure_api(edges=[], episodes=[], documents=[document], roles={BusinessRole.DATA_ADMIN})
+    chain = _make_accepted_chain(repository, graph_scope=GRAPH_SCOPE)
+    snapshot = _make_snapshot(repository, graph_scope=GRAPH_SCOPE)
+    body = _plan_body(chain, snapshot)
+
+    denied_corpus = 'denied-corpus'
+    set_principal(
+        {BusinessRole.DATA_PREPARER},
+        subject='narrow-owner',
+        graph_scopes={GRAPH_SCOPE},
+        corpus_ids={denied_corpus},
+    )
+    created = await client.post(
+        '/api/v1/combination-plans', json=body, params={'graph_scope': GRAPH_SCOPE}
+    )
+    assert created.status_code == 200, created.text
+    plan_id = created.json()['plan_id']
+    pair_id = created.json()['entries'][0]['pair_id']
+    assert created.json()['entries'][0]['status'] == 'ineligible'
+
+    # The owner still reads their own explicit hidden-dependency outcome.
+    owner_plan = await client.get(
+        f'/api/v1/combination-plans/{plan_id}', params={'graph_scope': GRAPH_SCOPE}
+    )
+    assert owner_plan.status_code == 200, owner_plan.text
+    owner_pair = await client.get(
+        f'/api/v1/scenario-chain-pairs/{pair_id}', params={'graph_scope': GRAPH_SCOPE}
+    )
+    assert owner_pair.status_code == 200, owner_pair.text
+
+    # A different principal with the same graph scope and the same denied
+    # corpus grant must not see the plan or pair identifiers/metadata.
+    set_principal(
+        {BusinessRole.DATA_PREPARER},
+        subject='narrow-other',
+        graph_scopes={GRAPH_SCOPE},
+        corpus_ids={denied_corpus},
+    )
+    leaked_values = (plan_id, pair_id, str(chain.chain_id), str(snapshot.scenario_id))
+    listed = await client.get('/api/v1/combination-plans', params={'graph_scope': GRAPH_SCOPE})
+    assert listed.status_code == 200, listed.text
+    assert listed.json() == []
+    assert all(value not in listed.text for value in leaked_values)
+
+    other_plan = await client.get(
+        f'/api/v1/combination-plans/{plan_id}', params={'graph_scope': GRAPH_SCOPE}
+    )
+    assert other_plan.status_code == 404
+    assert all(value not in other_plan.text for value in leaked_values)
+
+    other_pair = await client.get(
+        f'/api/v1/scenario-chain-pairs/{pair_id}', params={'graph_scope': GRAPH_SCOPE}
+    )
+    assert other_pair.status_code == 404
+    assert all(value not in other_pair.text for value in leaked_values)
+
+    other_pair_explicit = await client.get(
+        f'/api/v1/scenario-chain-pairs/{pair_id}',
+        params={'graph_scope': GRAPH_SCOPE, 'plan_id': plan_id},
+    )
+    assert other_pair_explicit.status_code == 404
+    assert all(value not in other_pair_explicit.text for value in leaked_values)
