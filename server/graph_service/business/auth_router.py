@@ -195,6 +195,8 @@ async def _record_login_audit(
     actor: str,
     outcome: str,
     status_code: int,
+    target: str | None = None,
+    source: str | None = None,
 ) -> None:
     try:
         await run_in_threadpool(
@@ -202,6 +204,8 @@ async def _record_login_audit(
             actor=actor,
             outcome=outcome,
             status_code=status_code,
+            target=target,
+            source=source,
         )
     except BusinessAuditPersistenceError:
         raise _audit_persistence_error() from None
@@ -241,6 +245,8 @@ async def login(
             actor=LOGIN_AUDIT_ANONYMOUS_ACTOR,
             outcome=LOGIN_AUDIT_OUTCOME_RATE_LIMITED,
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            target=request.username,
+            source=source_address,
         )
         raise _login_throttled_error(throttled.retry_after_seconds) from None
     session = None
@@ -278,6 +284,8 @@ async def login(
             actor=LOGIN_AUDIT_ANONYMOUS_ACTOR,
             outcome=LOGIN_AUDIT_OUTCOME_INVALID_CREDENTIALS,
             status_code=status.HTTP_401_UNAUTHORIZED,
+            target=request.username,
+            source=source_address,
         )
         raise _invalid_credentials_error()
     token, expires_at = session

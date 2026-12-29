@@ -543,8 +543,21 @@ class BusinessUserStore:
         actor: str,
         outcome: str,
         status_code: int,
+        target: str | None = None,
+        source: str | None = None,
         commit: bool = True,
     ) -> None:
+        """Record one login outcome in the restricted append-only audit trail.
+
+        Successful logins identify the authenticated account through ``actor``
+        (its user id) and keep the original compact details contract. Failed and
+        rate-limited logins have no authenticated actor, so they additionally
+        require the attempted account ``target`` and the trusted request
+        ``source``. Both values are normalized with the same canonical username
+        and login-source rules used by the throttle buckets; passwords, tokens,
+        cookies and raw request payloads are never accepted here.
+        """
+
         if outcome not in _LOGIN_AUDIT_OUTCOMES:
             raise ValueError('unsupported business login audit outcome')
         if not actor:
@@ -556,16 +569,27 @@ class BusinessUserStore:
         }[outcome]
         if status_code != expected_status:
             raise ValueError('business login audit status does not match outcome')
+        requires_attempt_details = outcome in {
+            LOGIN_AUDIT_OUTCOME_INVALID_CREDENTIALS,
+            LOGIN_AUDIT_OUTCOME_RATE_LIMITED,
+        }
+        if requires_attempt_details and (target is None or source is None):
+            raise ValueError('failed business login audits require target and source')
+        details: dict[str, Any] = {
+            'operation': LOGIN_AUDIT_OPERATION,
+            'outcome': outcome,
+        }
+        if target is not None:
+            details['target'] = normalize_username(target)
+        if source is not None:
+            details['source'] = _normalize_login_source(source)
         event: dict[str, Any] = {
             'actor': actor,
             'action': LOGIN_AUDIT_ACTION,
             'object_ref': LOGIN_AUDIT_OBJECT_REF,
             'method': LOGIN_AUDIT_METHOD,
             'status_code': status_code,
-            'details': {
-                'operation': LOGIN_AUDIT_OPERATION,
-                'outcome': outcome,
-            },
+            'details': details,
         }
         if not commit:
             self.record_audit(**event)
