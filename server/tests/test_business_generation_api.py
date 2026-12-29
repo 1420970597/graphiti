@@ -4429,7 +4429,9 @@ def _direct_review_call(
     )
 
 
-def test_concurrent_reviews_across_two_connections_serialize_and_audit_once(tmp_path):
+def test_concurrent_reviews_across_two_connections_serialize_and_audit_once(
+    tmp_path, monkeypatch
+):
     database_path = str(tmp_path / 'concurrent-review-connections.db')
     first_repository = BusinessRepository(database_path)
     second_repository = BusinessRepository(database_path)
@@ -4441,14 +4443,22 @@ def test_concurrent_reviews_across_two_connections_serialize_and_audit_once(tmp_
         first_samples = DatasetSampleRepository(first_repository)
         second_samples = DatasetSampleRepository(second_repository)
         first_samples.create_many([sample])
-        barrier = threading.Barrier(2)
+        verification_barrier = threading.Barrier(2)
+        original_verify_graph_edges = generation_router._verify_graph_edges
+
+        async def synchronize_verification(*args, **kwargs):
+            await original_verify_graph_edges(*args, **kwargs)
+            verification_barrier.wait(timeout=5)
+
+        monkeypatch.setattr(
+            generation_router, '_verify_graph_edges', synchronize_verification
+        )
 
         def review(
             repository: DatasetSampleRepository,
             business: BusinessRepository,
             reason: str,
         ):
-            barrier.wait(timeout=5)
             try:
                 return _direct_review_call(
                     repository,
