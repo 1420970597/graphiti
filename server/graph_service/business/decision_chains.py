@@ -839,7 +839,9 @@ def _decision_chain_correction_dependency_document_ids(
             return None
         revisions = grouped.setdefault((dependency_scope, edge_uuid), set())
         revision = getattr(dependency, 'revision', 0)
-        revisions.add(revision if isinstance(revision, int) else 0)
+        if isinstance(revision, bool) or not isinstance(revision, int) or revision < 0:
+            return None
+        revisions.add(revision)
     document_ids: set[str] = set()
     for (dependency_scope, edge_uuid), revisions in grouped.items():
         try:
@@ -847,17 +849,20 @@ def _decision_chain_correction_dependency_document_ids(
         except Exception:
             return None
         if not history:
+            if any(revision > 0 for revision in revisions):
+                return None
             continue
+        corrections_by_revision = {
+            correction.revision: correction for correction in history
+        }
         chosen = {history[0].revision: history[0]}
         for revision in revisions:
-            if revision <= 0:
+            if revision == 0:
                 continue
-            match = next(
-                (correction for correction in history if correction.revision == revision),
-                None,
-            )
-            if match is not None:
-                chosen[match.revision] = match
+            match = corrections_by_revision.get(revision)
+            if match is None:
+                return None
+            chosen[match.revision] = match
         for correction in chosen.values():
             document_ids.update(correction_document_ids(correction))
     return document_ids

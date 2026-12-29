@@ -19,6 +19,7 @@ from test_business_graph_correction_api import (
 from graph_service.business.auth import BusinessRole, get_business_principal
 from graph_service.business.decision_chains import (
     DecisionChainCreate,
+    create_decision_chain,
     decision_chain_evidence_fingerprint,
 )
 from graph_service.business.documents_router import get_document_store
@@ -770,6 +771,112 @@ async def test_hidden_correction_dependency_documents_are_not_exposed(
         ]
         == 2
     )
+
+
+@pytest.mark.asyncio
+async def test_missing_or_stale_correction_dependency_revisions_fail_closed(
+    client: AsyncClient, repository: BusinessRepository
+):
+    public_doc, _ = make_source_fixture(
+        'doc-public', f'{CORPUS_ID}:doc-public:0', 'public text'
+    )
+    configure_api(
+        edges=[],
+        episodes=[],
+        documents=[public_doc],
+        roles={BusinessRole.DATA_ADMIN},
+    )
+    save_correction(
+        repository,
+        graph_scope=GRAPH_SCOPE,
+        edge_uuid='edge-public-corrected',
+        expected_revision=0,
+        raw_evidence_sha256='c' * 64,
+        source_node_uuid='node-source',
+        target_node_uuid='node-target',
+        action='merge',
+        endpoint='source',
+        target_uuid='node-merged',
+        merge_document_ids=('doc-public',),
+        actor='admin',
+        reason='public merge',
+    )
+
+    stale_revision_note = 'STALE_REVISION_NOTE'
+    stale_body = _decision_body(document_id='doc-public')
+    stale_body['edge_uuids'] = ['edge-public-corrected']
+    stale_body['correction_dependencies'] = [
+        {
+            'graph_scope': GRAPH_SCOPE,
+            'edge_uuid': 'edge-public-corrected',
+            'revision': 2,
+            'note': stale_revision_note,
+        }
+    ]
+    missing_history_note = 'MISSING_HISTORY_NOTE'
+    missing_body = _decision_body(document_id='doc-public')
+    missing_body['edge_uuids'] = ['edge-no-history']
+    missing_body['steps'] = [
+        {
+            'step_id': 'step-1',
+            'order_index': 0,
+            'title': 'Step',
+            'entity_uuids': ['entity-1'],
+            'edge_uuids': ['edge-no-history'],
+            'evidence': missing_body['evidence'],
+            'correction_dependencies': [
+                {
+                    'graph_scope': GRAPH_SCOPE,
+                    'edge_uuid': 'edge-no-history',
+                    'revision': 1,
+                    'note': missing_history_note,
+                }
+            ],
+        }
+    ]
+    stored_chain_ids = set()
+    for body in (stale_body, missing_body):
+        stored = create_decision_chain(
+            repository,
+            DecisionChainCreate.model_validate(body),
+            actor='admin',
+        )
+        stored_chain_ids.add(str(stored.chain_id))
+        create_response = await client.post('/api/v1/decision-chains', json=body)
+        assert create_response.status_code == 404, create_response.text
+
+    set_principal(
+        {BusinessRole.REVIEWER},
+        subject='limited',
+        graph_scopes={GRAPH_SCOPE},
+        corpus_ids={CORPUS_ID},
+    )
+    responses = []
+    listed = await client.get('/api/v1/decision-chains', params={'graph_scope': GRAPH_SCOPE})
+    assert listed.status_code == 200
+    assert listed.json() == []
+    responses.append(listed)
+    for chain_id in stored_chain_ids:
+        detail = await client.get(
+            f'/api/v1/decision-chains/{chain_id}', params={'graph_scope': GRAPH_SCOPE}
+        )
+        assert detail.status_code == 404
+        responses.append(detail)
+        versions = await client.get(
+            f'/api/v1/decision-chains/{chain_id}/versions', params={'graph_scope': GRAPH_SCOPE}
+        )
+        assert versions.status_code == 200
+        assert versions.json() == []
+        responses.append(versions)
+        history = await client.get(
+            f'/api/v1/decision-chains/{chain_id}/history', params={'graph_scope': GRAPH_SCOPE}
+        )
+        assert history.status_code == 200
+        assert history.json() == []
+        responses.append(history)
+    for response in responses:
+        assert stale_revision_note not in response.text
+        assert missing_history_note not in response.text
 
 
 @pytest.mark.asyncio
