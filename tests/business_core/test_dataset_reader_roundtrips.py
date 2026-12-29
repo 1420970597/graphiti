@@ -127,6 +127,16 @@ def _grpo_sample(**overrides: Any) -> DatasetSample:
                 ),
             ),
         ],
+        'metadata': {
+            'teacher_scoring': {
+                'actor': 'synthetic-reviewer',
+                'model_id': 'teacher-synthetic-v1',
+                'prompt_version': 'teacher-score.v1',
+                'rubric_version': 'rubric-synthetic-v1',
+                'evidence_sha256': 'b' * 64,
+                'scored_at': '2026-12-29T08:00:00+00:00',
+            }
+        },
     }
     base = _sample(**values)
     base_values = base.model_dump(mode='python')

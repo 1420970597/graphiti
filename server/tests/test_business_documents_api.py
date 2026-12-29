@@ -13,7 +13,7 @@ import pymupdf as fitz
 import pytest
 import pytest_asyncio
 from business_core import document_formats
-from business_core.document_formats import ParsedTextDocument
+from business_core.document_formats import EMPTY_DOCUMENT_ERROR, ParsedTextDocument
 from business_core.documents import (
     CHUNKING_STRATEGY_VERSION,
     LEGACY_CHUNKING_STRATEGY_VERSION,
@@ -41,7 +41,11 @@ from graph_service.business.auth import (
     get_business_principal,
     get_business_user_store,
 )
-from graph_service.business.document_store import DocumentStore, StoredDocument
+from graph_service.business.document_store import (
+    DocumentIngestionPreconditionError,
+    DocumentStore,
+    StoredDocument,
+)
 from graph_service.business.documents_router import (
     DocumentIngestionResult,
     get_document_store,
@@ -87,12 +91,32 @@ def job_queue(document_store):
     queue.close()
 
 
+def _client_settings() -> SimpleNamespace:
+    return SimpleNamespace(
+        openai_api_key='test-key',
+        openai_base_url=None,
+        model_name='test-model',
+        embedding_model_id=None,
+        embedding_api_key=None,
+        embedding_base_url=None,
+        graphiti_embedding_model='sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2',
+        business_worker_concurrency=1,
+        business_page_enrichment_concurrency=2,
+        business_model_call_concurrency=4,
+        business_model_call_actor_concurrency=1,
+        business_model_call_actor_window_limit=30,
+        business_model_call_actor_window_seconds=900,
+    )
+
+
 @pytest_asyncio.fixture
-async def client(document_store, repository, job_queue) -> AsyncIterator[AsyncClient]:
+async def client(document_store, repository, job_queue, monkeypatch) -> AsyncIterator[AsyncClient]:
+    monkeypatch.setattr(documents_router_module, 'get_settings', _client_settings)
     app.dependency_overrides[get_document_store] = lambda: document_store
     app.dependency_overrides[get_business_repository] = lambda: repository
     app.dependency_overrides[get_job_queue] = lambda: job_queue
     app.dependency_overrides[_get_document_store] = lambda: document_store
+    app.dependency_overrides[get_settings] = lambda: _client_settings()
     app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
         subject='test-admin', roles={BusinessRole.SYSTEM_ADMIN}
     )
@@ -102,6 +126,7 @@ async def client(document_store, repository, job_queue) -> AsyncIterator[AsyncCl
     app.dependency_overrides.pop(get_business_repository, None)
     app.dependency_overrides.pop(get_job_queue, None)
     app.dependency_overrides.pop(_get_document_store, None)
+    app.dependency_overrides.pop(get_settings, None)
     app.dependency_overrides.pop(get_business_principal, None)
 
 
@@ -193,6 +218,16 @@ def _docx_package(entries: list[tuple[str, bytes]]) -> bytes:
 
 def _synthetic_docx() -> bytes:
     return _docx_package([('word/document.xml', _synthetic_docx_xml())])
+
+
+def _empty_body_docx() -> bytes:
+    document_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        '<w:body><w:p><w:r><w:t> \t\u3000 </w:t></w:r></w:p>'
+        '<w:sectPr/></w:body></w:document>'
+    ).encode()
+    return _docx_package([('word/document.xml', document_xml)])
 
 
 def _text_pdf() -> bytes:
@@ -417,6 +452,150 @@ async def test_pdf_upload_preserves_pages_scope_and_chunks(client):
     assert page_image.content.startswith(b'\x89PNG\r\n\x1a\n')
     missing_page = await client.get(f'/api/v1/documents/{document["document_id"]}/pages/2/image')
     assert missing_page.status_code == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('file_name', 'content', 'content_type'),
+    [
+        ('empty.txt', b'', 'text/plain'),
+        ('spaces.txt', b' \t\r\n', 'text/plain'),
+        ('unicode-whitespace.md', '\u00a0\u2003\u3000\n'.encode(), 'text/markdown'),
+        ('empty-body.html', b'<html><body></body></html>', 'text/html'),
+        ('blank.html', b' \n\t ', 'text/html'),
+        (
+            'empty-body.docx',
+            _empty_body_docx(),
+            'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        ),
+    ],
+    ids=[
+        'zero-bytes',
+        'ascii-whitespace',
+        'unicode-whitespace',
+        'empty-html-body',
+        'ascii-html-whitespace',
+        'empty-docx-body',
+    ],
+)
+async def test_document_registration_rejects_empty_text_documents(
+    client, document_store, job_queue, file_name, content, content_type
+):
+    response = await client.post(
+        '/api/v1/documents',
+        params={'corpus_id': 'public-books', 'group_id': 'public-books-graph'},
+        files={'file': (file_name, content, content_type)},
+    )
+
+    assert response.status_code == 422, response.text
+    assert response.json() == {'detail': EMPTY_DOCUMENT_ERROR}
+    assert document_store.list() == []
+    assert list(document_store.storage_path.iterdir()) == []
+    assert job_queue.list_jobs(job_type='document_ingest') == []
+
+
+@pytest.mark.asyncio
+async def test_minimal_text_html_and_pdf_uploads_preserve_content_metadata_and_scope(
+    client, document_store
+):
+    uploads = (
+        (
+            'minimal.txt',
+            b'A',
+            'text/plain',
+            'txt',
+            0,
+        ),
+        (
+            'minimal.md',
+            b'B',
+            'text/markdown',
+            'md',
+            0,
+        ),
+        (
+            'minimal.html',
+            b'<p>C</p>',
+            'text/html',
+            'html',
+            0,
+        ),
+        (
+            'minimal.pdf',
+            _text_pdf(),
+            'application/pdf',
+            'pdf',
+            1,
+        ),
+    )
+    for index, (file_name, content, content_type, source_format, page_count) in enumerate(uploads):
+        response = await client.post(
+            '/api/v1/documents',
+            params={
+                'corpus_id': 'public-books',
+                'group_id': 'public-books-graph',
+                'title': f'Minimal source {index}',
+                'author': 'Synthetic author',
+                'source_url': f'https://sources.example/{file_name}',
+                'authorization_note': 'Synthetic authorization',
+                'usage_note': 'Synthetic usage',
+            },
+            files={'file': (file_name, content, content_type)},
+        )
+
+        assert response.status_code == 201, response.text
+        summary = response.json()
+        assert summary['source_format'] == source_format
+        assert summary['page_count'] == page_count
+        assert summary['source_block_count'] >= 1
+        assert summary['chunk_count'] >= 1
+        assert summary['title'] == f'Minimal source {index}'
+        assert summary['author'] == 'Synthetic author'
+        assert summary['source_url'] == f'https://sources.example/{file_name}'
+        assert summary['authorization_note'] == 'Synthetic authorization'
+        assert summary['usage_note'] == 'Synthetic usage'
+        assert summary['corpus_id'] == 'public-books'
+        assert summary['group_id'] == 'public-books-graph'
+        stored = document_store.get(summary['document_id'])
+        assert stored is not None
+        assert document_store.read_original(stored.document_id) == content
+        assert stored.chunks
+        assert stored.source_blocks
+
+
+@pytest.mark.asyncio
+async def test_zero_chunk_image_only_pdf_remains_registrable_but_cannot_ingest(
+    client, document_store, job_queue
+):
+    uploaded = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Image-only PDF remains reviewable',
+        },
+        files={'file': ('image-only.pdf', _blank_pdf(), 'application/pdf')},
+    )
+
+    assert uploaded.status_code == 201, uploaded.text
+    summary = uploaded.json()
+    assert summary['source_format'] == 'pdf'
+    assert summary['page_count'] == 1
+    assert summary['source_block_count'] == 0
+    assert summary['chunk_count'] == 0
+    stored = document_store.get(summary['document_id'])
+    assert stored is not None
+    assert stored.chunks == []
+
+    denied = await client.post(f'/api/v1/documents/{summary["document_id"]}/ingest')
+    assert denied.status_code == 422
+    assert denied.json() == {'detail': 'document has no extractable text chunks'}
+    assert job_queue.list_jobs(job_type='document_ingest') == []
+
+    with pytest.raises(DocumentIngestionPreconditionError) as exc_info:
+        document_store.claim_ingestion(summary['document_id'], allow_unresolved_pages=False)
+    assert exc_info.value.status_code == 422
+    assert 'no extractable text chunks' in str(exc_info.value)
 
 
 @pytest.mark.asyncio
@@ -785,9 +964,7 @@ async def test_page_enrichment_rejects_oversized_page_and_records_failure(
             model_name='vision-test-model', openai_api_key='test-key', openai_base_url=None
         ),
     )
-    monkeypatch.setattr(
-        documents_router_module, 'OpenAICompatiblePageEnricher', UncallableEnricher
-    )
+    monkeypatch.setattr(documents_router_module, 'OpenAICompatiblePageEnricher', UncallableEnricher)
     document_id = await _upload_pdf(client, _huge_page_pdf(), 'huge-enrichment.pdf')
 
     response = await client.post(f'/api/v1/documents/{document_id}/pages/1/enrich')
@@ -1404,9 +1581,7 @@ async def test_text_upload_records_actual_codec_and_preserves_original_bytes(
 
 
 @pytest.mark.asyncio
-async def test_text_upload_decodes_declared_cjk_charset_and_records_codec(
-    client, document_store
-):
+async def test_text_upload_decodes_declared_cjk_charset_and_records_codec(client, document_store):
     source_text = '日本語の資料です。'
     source = f'<meta charset="Shift_JIS"><p>{source_text}</p>'.encode('shift_jis')
     uploaded = await client.post(
@@ -1435,11 +1610,7 @@ async def test_text_upload_decodes_declared_cjk_charset_and_records_codec(
 
 @pytest.mark.asyncio
 async def test_text_upload_rejects_unknown_declared_charset(client):
-    source = (
-        b'<meta charset="x-user-defined"><p>'
-        + '公开资料段落。'.encode('gb18030')
-        + b'</p>'
-    )
+    source = b'<meta charset="x-user-defined"><p>' + '公开资料段落。'.encode('gb18030') + b'</p>'
     uploaded = await client.post(
         '/api/v1/documents',
         params={

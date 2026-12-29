@@ -8,7 +8,7 @@ import re
 import sqlite3
 import tempfile
 from collections.abc import Callable
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from functools import lru_cache
 from hashlib import sha256
@@ -18,6 +18,7 @@ from uuid import uuid4
 from weakref import WeakKeyDictionary
 
 from business_core.document_formats import (
+    EMPTY_DOCUMENT_ERROR,
     DocumentParseError,
     parse_text_document_file,
     supported_document_extensions,
@@ -58,6 +59,7 @@ from fastapi import (
     Header,
     HTTPException,
     Query,
+    Request,
     Response,
     UploadFile,
     status,
@@ -82,8 +84,6 @@ from graph_service.business.auth import (
     require_graph_scope,
     require_roles,
 )
-from graph_service.business.identity import validate_scope_identifier
-from graph_service.business.request_limits import request_limit_error
 from graph_service.business.document_integrity import (
     CHUNK_INTEGRITY_ERROR,
     MISSING_SOURCE_SNAPSHOT,
@@ -116,6 +116,7 @@ from graph_service.business.graph_ingestion import (
     ingest_document_chunk,
     validate_graph_embedding_dimension,
 )
+from graph_service.business.identity import validate_scope_identifier
 from graph_service.business.ingestion_diagnostics import (
     INGEST_DOCUMENT_IN_PROGRESS,
     INGEST_DOCUMENT_NOT_FOUND,
@@ -176,6 +177,7 @@ from graph_service.business.public_errors import (
     DOCUMENT_PARSE_FAILED_DETAIL,
     public_document_parse_error,
 )
+from graph_service.business.request_limits import request_limit_error
 from graph_service.business.router import BusinessRepositoryDep
 from graph_service.config import ZepEnvDep, get_settings
 from graph_service.zep_graphiti import ZepGraphiti
@@ -196,7 +198,10 @@ PAGE_ENRICHMENT_OVERLAP_DETAIL = (
     'requested pages overlap an active page enrichment job for this document'
 )
 UPLOAD_STAGING_CHUNK_BYTES = 1024 * 1024
-MAX_CONCURRENT_DOCUMENT_REGISTRATIONS = 2
+# One admitted registration at a time keeps the 513 MiB multipart body cap within
+# the per-process 600 MiB /tmp tmpfs contract.
+MAX_CONCURRENT_DOCUMENT_REGISTRATIONS = 1
+DOCUMENT_REGISTRATION_ROLES = ('data_admin', 'data_preparer', 'system_admin')
 PDF_PARSING_UNAVAILABLE_DETAIL = 'PDF parsing temporarily unavailable'
 PDF_PARSE_FAILED_DETAIL = 'PDF could not be parsed; the PDF may be corrupt or unsupported'
 DOCUMENT_PARSING_UNAVAILABLE_DETAIL = 'document parsing temporarily unavailable'
@@ -213,9 +218,12 @@ _SAFE_ERROR_TYPE_NAME = re.compile(r'^[A-Za-z_][A-Za-z0-9_]{0,80}$')
 
 # FastAPI/Starlette parses multipart requests before this route runs and spools uploads larger
 # than 1 MiB into the process temporary directory (the production API image mounts /tmp as a
-# 600 MiB tmpfs). That upstream multipart spool is per request and outside this route's
-# per-process registration bound. This module bounds its own work with a small per-process
-# semaphore (one event loop per API process) and stages bounded chunks into the persistent
+# 600 MiB tmpfs). The ASGI admission middleware authenticates the request and acquires this
+# module's single process-local permit before FastAPI reads multipart, so at most one admitted
+# registration can spool its 513 MiB request body in this process at a time. That is only a
+# per-process contract for that 600 MiB /tmp mount, not a guarantee across API processes or
+# other temporary files. Direct handler callers (tests) do not carry the middleware marker
+# and acquire the same permit here. This module stages bounded chunks into the persistent
 # document storage directory before atomically publishing the exact staged file.
 _registration_semaphores: WeakKeyDictionary[
     asyncio.AbstractEventLoop, tuple[int, asyncio.Semaphore]
@@ -239,6 +247,27 @@ def _registration_semaphore() -> asyncio.Semaphore:
         _registration_semaphores[loop] = (limit, semaphore)
         return semaphore
     return entry[1]
+
+
+@asynccontextmanager
+async def _document_registration_admission(request: Request | None = None):
+    """Hold the process upload slot unless middleware already admitted it.
+
+    FastAPI/Starlette parses multipart uploads before route dependencies run, so
+    the admission middleware acquires this semaphore before the body is read and
+    marks the request as admitted. Direct handler callers (tests) do not carry
+    that marker and therefore acquire the slot here.
+    """
+
+    admitted_by_middleware = bool(
+        request is not None
+        and getattr(getattr(request, 'state', None), 'document_registration_admitted', False)
+    )
+    if admitted_by_middleware:
+        yield
+        return
+    async with _registration_semaphore():
+        yield
 
 
 def _write_staging_chunk(stream: BinaryIO, chunk: bytes) -> None:
@@ -839,7 +868,7 @@ def _summary(document: StoredDocument) -> DocumentSummary:
     '/documents',
     response_model=DocumentSummary,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_roles('data_admin', 'data_preparer', 'system_admin'))],
+    dependencies=[Depends(require_roles(*DOCUMENT_REGISTRATION_ROLES))],
     description=(
         'Register one document. Metadata fields may be sent as multipart form fields '
         '(preferred) or as legacy query parameters. A field provided in both locations '
@@ -851,6 +880,7 @@ async def register_document(
     query_fields: Annotated[DocumentRegistrationFields, Query()],
     repository: DocumentStoreDep,
     principal: BusinessPrincipalDep,
+    request: Request = None,  # type: ignore[assignment]
 ) -> DocumentSummary:
     file = form.file
     metadata = merge_document_registration_fields(form, query_fields)
@@ -880,7 +910,7 @@ async def register_document(
     ):
         raise HTTPException(status_code=413, detail=DOCUMENT_UPLOAD_LIMIT_DETAIL)
 
-    async with _registration_semaphore():
+    async with _document_registration_admission(request):
         staged: _StagedDocumentUpload | None = None
         published_path: Path | None = None
         try:
@@ -959,8 +989,11 @@ async def register_document(
                     chunking_strategy_version=resolved_strategy_version,
                 )
             )
-            if not chunks and extension != '.pdf':
-                raise HTTPException(status_code=422, detail='document contains no extractable text')
+            # Paginated sources with no text layer (for example an image-only PDF)
+            # stay registrable for page review and OCR. A non-paginated source with
+            # no chunks has no extractable content at all.
+            if not chunks and not pages:
+                raise HTTPException(status_code=422, detail=EMPTY_DOCUMENT_ERROR)
             storage_key = f'{document_id}{extension}'
             storage_path = repository.storage_path / storage_key
             _publish_staged_upload(staged, storage_path)
@@ -999,8 +1032,23 @@ async def register_document(
                     declared_page_count_verified=extension == '.pdf',
                 ),
             )
+            save_result: tuple[StoredDocument, bool] | None = None
+
+            async def _save_document() -> tuple[StoredDocument, bool]:
+                nonlocal save_result
+                result = await run_in_threadpool(repository.save, document)
+                save_result = result
+                return result
+
             try:
-                saved, created = repository.save(document)
+                saved, created = await _await_owned_work(_save_document())
+            except asyncio.CancelledError:
+                # The shielded save may finish and commit after cancellation is
+                # reported. Keep the published file when that happens so the
+                # database record never points at a deleted original.
+                if save_result is not None and save_result[1]:
+                    published_path = None
+                raise
             except DocumentScopeConflictError as error:
                 raise HTTPException(status_code=409, detail=str(error)) from error
             if not created:
@@ -1599,6 +1647,16 @@ async def ingest_document(
     extraction_profile_snapshot = repository.get_graph_extraction_profile_snapshot(
         document.group_id
     )
+    if not settings.model_name:
+        raise HTTPException(
+            status_code=503, detail='LLM_MODEL_ID is required for document ingestion'
+        )
+    validate_idempotency_key_header(idempotency_key)
+    try:
+        provider_config = bind_provider_config(settings)
+    except ProviderConfigInvalidError as error:
+        raise HTTPException(status_code=503, detail=PROVIDER_CONFIG_INVALID_ERROR) from error
+
     payload = {
         'document_id': document.document_id,
         'allow_unresolved_pages': allow_unresolved_pages,
@@ -1615,6 +1673,7 @@ async def ingest_document(
         ).hexdigest(),
         'graph_extraction_profile': extraction_profile_snapshot,
     }
+    payload.update(provider_config.payload_fields())
     if principal.user_id is not None:
         payload['actor_user_id'] = principal.user_id
     # The persisted account id is execution authorization, not request identity:
@@ -1634,7 +1693,6 @@ async def ingest_document(
         except ValueError as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
 
-    validate_idempotency_key_header(idempotency_key)
     try:
         job = queue.enqueue(
             'document_ingest',

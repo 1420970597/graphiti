@@ -55,6 +55,7 @@ def get_business_repository() -> BusinessRepository:
     return BusinessRepository(
         database_path,
         scenario_review_separation=getattr(settings, 'business_scenario_review_separation', False),
+        export_download_validity_days=settings.business_export_download_validity_days,
     )
 
 

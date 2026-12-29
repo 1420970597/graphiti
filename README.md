@@ -55,16 +55,18 @@ batch page enrichment defaults to 2 concurrent pages (1–4 via `BUSINESS_PAGE_E
 single-page enrichment
 (`POST /api/v1/documents/{document_id}/pages/{page_number}/enrich`), document registration/parsing, teacher scoring,
 and dataset export preview/export run synchronously in API requests. Document registration bounds its own per-process
-staging, parsing, chunking, and synchronous metadata persistence to two concurrent requests, stages bounded chunks into
+staging, parsing, chunking, and synchronous metadata persistence to one concurrent request, stages bounded chunks into
 `BUSINESS_STORAGE_PATH` with incremental SHA-256, atomically publishes the exact staged file, and saves the document
 manifest and chunks to SQLite before responding; PDF, DOCX, and DOC use file-backed parsers, while TXT, HTML, Markdown,
 and byte-only custom adapters still materialize document bytes inside the bounded worker (up to the 512 MiB upload
 limit). The web proxy admits the whole multipart registration request, including framing and metadata, with a 513 MiB
 cap on that route and streams it to the API without buffering it in the web container; every other API route keeps the
 512 MiB whole-request cap. FastAPI/Starlette parses multipart uploads before the route runs and spools uploads over
-1 MiB into the process temporary directory (`/tmp`, a 600 MiB tmpfs in production), outside that route-level bound:
-one maximum-size upload fits, but two concurrent maximum-size uploads exceed it because the two-request registration
-bound applies only after multipart parsing. No new operator-facing setting is required. Queued page-enrichment jobs
+1 MiB into the process temporary directory (`/tmp`, a 600 MiB tmpfs in production), outside that route-level bound.
+The registration admission middleware holds one process-local permit before multipart parsing, so each API process
+admits at most one registration request at a time; its 513 MiB whole-request cap is bounded against that process's
+600 MiB `/tmp` contract. This is a per-process limit only, not a guarantee for multiple API processes, aggregate
+capacity, or other temporary files. No new operator-facing setting is required. Queued page-enrichment jobs
 submitted from the UI
 for one or more selected pages, document ingestion, and single-turn generation run asynchronously through the SQLite
 queue and worker.
@@ -235,9 +237,10 @@ Roles are `data_admin`, `data_preparer`, `reviewer`, `read_only`, and `system_ad
 
 All business routes are under `/api/v1` and require a bearer session except `POST /api/v1/auth/login`.
 `GET /healthcheck` is unauthenticated process liveness; `GET /readyz` is unauthenticated bounded readiness for SQLite
-and configured Neo4j (the worker additionally requires fresh worker-loop heartbeats and exposes the same readiness
-check on its loopback health port); `GET /api/v1/health` checks business database readiness and requires a bearer
-session.
+and the configured graph backend (Neo4j, or FalkorDB when `DB_BACKEND=falkordb`) with a very short dependency-result
+cache to coalesce concurrent probes (the worker additionally requires fresh worker-loop heartbeats and exposes the same
+readiness check on its loopback health port); `GET /api/v1/health` checks business database readiness and requires a
+bearer session.
 
 - **Auth/users:** `POST /auth/login`, `POST /auth/logout`, `GET/POST /users`, `PATCH /users/{user_id}`.
 - **Documents/diagnostics:** `POST/GET /documents`, `GET /documents/{document_id}`, `GET /documents/formats`, chunk
@@ -509,10 +512,15 @@ failures.
   citation boundaries, evidence entailment, entity disambiguation, and source/export approvals; locators, OCR text,
   teacher scores, or support flags do not prove correctness.
 - **Storage and scale:** SQLite, local volumes, and the single-node worker are evaluation storage, not high availability
-  or production backup/recovery. Exports are SQLite BLOB archives with seven-day expiry and hourly cleanup; archive
-  downloads recheck manifest visibility, disabled sources, revocation, expiry, and file SHA-256 without re-running
-  sample validation. Coverage diagnostics are not exhaustive; target-framework reader round trips, large-scale
-  queues/storage, and backup/recovery remain incomplete.
+  or production backup/recovery. Exports are SQLite BLOB archives with seven-day expiry; `business-api` is the single
+  scheduled maintenance owner and periodically runs export cleanup plus the bounded verified retention sweep
+  (`BUSINESS_RETENTION_SWEEP_INTERVAL_SECONDS`, session/job-event/terminal-job/export-manifest windows, failed sweeps
+  logged and retried). Active/in-flight/unreconciled jobs and retained idempotency/replay semantics are preserved;
+  terminal jobs are archived before deletion and restore is available through the retention CLI. Audit rows stay
+  append-only and are never deleted or rotated by the automatic sweep; archive files, audit rotation, and disk alerts
+  remain operator responsibilities. Archive downloads recheck manifest visibility, disabled sources, revocation,
+  expiry, and file SHA-256 without re-running sample validation. Coverage diagnostics are not exhaustive;
+  target-framework reader round trips, large-scale queues/storage, and backup/recovery remain incomplete.
 - **Frontend and remaining scope:** the frontend uses pinned OpenUI components in standard React pages, including
   generation; the OpenUI Lang `Renderer` is not mounted or required (the API returns no OpenUI Lang messages). Job
   tracking stays in session memory: after identity confirmation it fetches the latest up to 100 authorized server jobs;

@@ -8,6 +8,7 @@ from business_core.tool_schemas import (
     MAX_TOOL_PATTERN_INPUT_LENGTH,
     MAX_TOOL_PATTERN_LENGTH,
     ToolSchemaError,
+    canonical_json_text,
     validate_tool_payload,
     validate_tool_schema_definition,
 )
@@ -66,6 +67,35 @@ def test_huge_schema_minimum_and_maximum_do_not_overflow() -> None:
     }
     with pytest.raises(ToolSchemaError, match='finite'):
         validate_tool_schema_definition(invalid_schema)
+
+
+def test_deeply_nested_values_and_lone_surrogates_fail_without_recursion_error() -> None:
+    nested: object = 0
+    for _ in range(2000):
+        nested = [nested]
+    deep_schema = {
+        'type': 'object',
+        'properties': {'value': {'type': 'string', 'default': nested}},
+    }
+    with pytest.raises(ToolSchemaError, match='nesting depth'):
+        validate_tool_schema_definition(deep_schema)
+
+    deep_payload: object = 0
+    for _ in range(2000):
+        deep_payload = {'value': deep_payload}
+    with pytest.raises(ToolSchemaError, match='nesting depth'):
+        validate_tool_payload(deep_payload, {'type': 'object'})
+
+    surrogate_schema = {
+        'type': 'object',
+        'description': '\ud800',
+    }
+    with pytest.raises(ToolSchemaError, match='UTF-8'):
+        validate_tool_schema_definition(surrogate_schema)
+    with pytest.raises(ToolSchemaError, match='UTF-8'):
+        validate_tool_payload({'value': '\ud800'}, {'type': 'object'})
+    with pytest.raises(ToolSchemaError, match='UTF-8'):
+        canonical_json_text({'value': '\ud800'})
 
 
 def test_regex_pattern_validation_is_bounded_and_returns_promptly() -> None:

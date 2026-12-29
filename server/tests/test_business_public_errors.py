@@ -5,10 +5,11 @@ from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
-from business_core.document_formats import DocumentParseError
+from business_core.document_formats import EMPTY_DOCUMENT_ERROR, DocumentParseError
 from fastapi import HTTPException
 from httpx import ASGITransport, AsyncClient
 
+from graph_service.business import documents_router as documents_router_module
 from graph_service.business.auth import (
     BusinessPrincipal,
     BusinessRole,
@@ -42,6 +43,7 @@ from graph_service.business.repository import BusinessRepository
 from graph_service.business.router import get_business_repository
 from graph_service.business.worker import _public_error
 from graph_service.business_app import app
+from graph_service.config import get_settings
 
 
 @pytest.fixture
@@ -65,12 +67,26 @@ def job_queue(document_store):
     queue.close()
 
 
+def _client_settings() -> SimpleNamespace:
+    return SimpleNamespace(
+        openai_api_key='test-key',
+        openai_base_url=None,
+        model_name='test-model',
+        embedding_model_id=None,
+        embedding_api_key=None,
+        embedding_base_url=None,
+        graphiti_embedding_model='sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2',
+    )
+
+
 @pytest_asyncio.fixture
-async def client(document_store, repository, job_queue) -> AsyncIterator[AsyncClient]:
+async def client(document_store, repository, job_queue, monkeypatch) -> AsyncIterator[AsyncClient]:
+    monkeypatch.setattr(documents_router_module, 'get_settings', _client_settings)
     app.dependency_overrides[get_document_store] = lambda: document_store
     app.dependency_overrides[get_business_repository] = lambda: repository
     app.dependency_overrides[get_job_queue] = lambda: job_queue
     app.dependency_overrides[_get_document_store] = lambda: document_store
+    app.dependency_overrides[get_settings] = lambda: _client_settings()
     app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
         subject='public-error-admin', roles={BusinessRole.SYSTEM_ADMIN}
     )
@@ -80,6 +96,7 @@ async def client(document_store, repository, job_queue) -> AsyncIterator[AsyncCl
     app.dependency_overrides.pop(get_business_repository, None)
     app.dependency_overrides.pop(get_job_queue, None)
     app.dependency_overrides.pop(_get_document_store, None)
+    app.dependency_overrides.pop(get_settings, None)
     app.dependency_overrides.pop(get_business_principal, None)
 
 
@@ -96,6 +113,7 @@ async def client(document_store, repository, job_queue) -> AsyncIterator[AsyncCl
         'or declare a supported charset',
         'DOC extraction failed with exit code -9',
         'PDF content cannot be parsed as a text document',
+        EMPTY_DOCUMENT_ERROR,
     ],
 )
 def test_document_parse_error_catalog_keeps_known_diagnostics(message):

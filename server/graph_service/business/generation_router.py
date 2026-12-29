@@ -19,6 +19,7 @@ from business_core.clarification import (
 )
 from business_core.datasets import (
     LLAMAFACTORY_TRAINER_PROJECTION_SCHEMA_VERSION,
+    MULTI_TURN_STEP_SCHEMA_VERSION,
     ConversationTurnRole,
     DatasetBudgetExceeded,
     DatasetSample,
@@ -41,6 +42,7 @@ from business_core.datasets import (
     validate_sample,
 )
 from business_core.documents import EvidenceRef
+from business_core.tool_schemas import ToolSchemaError, canonical_json_text
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
@@ -77,6 +79,7 @@ from graph_service.business.generation import (
     SCENARIO_EVIDENCE_VERSION_V2,
     SCENARIO_EVIDENCE_VERSIONS,
     STAGE_SOURCES_VERSION,
+    TOOL_CALL_PROMPT_VERSION,
     BoundedGenerationRequest,
     DatasetSampleConflictError,
     DatasetSamplePayloadTooLarge,
@@ -87,8 +90,10 @@ from graph_service.business.generation import (
     OpenAICompatibleGenerator,
     SampleReview,
     ScoreCandidatesRequest,
+    _content_digest,
     _evidence_digest,
     _source_key,
+    _tool_schema_signature,
     document_sources_share_sqlite,
     generation_request_identity_payload,
     has_unverifiable_generation_stop_reason,
@@ -971,6 +976,13 @@ def _conversation_turn_validation_errors(sample: DatasetSample) -> list[str]:
                 errors.append(
                     f'clarification request turn {turn.turn_id} lacks a matched deterministic trigger'
                 )
+    tools_by_name = {tool.name: tool for tool in conversation.tools}
+    for turn in conversation.turns:
+        step = step_by_id.get(turn.step_id or '')
+        if step is not None and step.evidence_required and not turn.evidence:
+            errors.append(
+                f'turn {turn.turn_id} for configured step {step.step_id} requires evidence'
+            )
     for turn in conversation.turns:
         if turn.role is ConversationTurnRole.ASSISTANT:
             answer_provenance = turn.answer_provenance
@@ -979,11 +991,48 @@ def _conversation_turn_validation_errors(sample: DatasetSample) -> list[str]:
                 continue
             step = step_by_id.get(turn.step_id or '')
             if step is not None and step.kind.value == 'tool_call':
-                if answer_provenance.model_id not in (
-                    sample.provenance.model_id,
-                    CONFIGURED_STEP_PROVENANCE_MODEL_ID,
-                ) or not (answer_provenance.prompt_version.startswith('tool-call')):
-                    errors.append(f'assistant turn {turn.turn_id} has invalid tool-call provenance')
+                if not turn.tool_calls:
+                    errors.append(
+                        f'assistant turn {turn.turn_id} tool-call step requires tool_calls'
+                    )
+                    continue
+                tool = tools_by_name.get(turn.tool_calls[0].tool_name)
+                if tool is None:
+                    errors.append(
+                        f'assistant turn {turn.turn_id} references undeclared tool '
+                        f'{turn.tool_calls[0].tool_name!r}'
+                    )
+                else:
+                    expected_model_id = sample.provenance.model_id
+                    expected_prompt_version: str | None = None
+                    if step.tool_arguments is not None:
+                        try:
+                            arguments_text = canonical_json_text(
+                                step.tool_arguments, context='configured step tool_arguments'
+                            )
+                        except ToolSchemaError:
+                            errors.append(
+                                f'assistant turn {turn.turn_id} configured tool_arguments '
+                                'cannot serialize'
+                            )
+                        else:
+                            expected_model_id = CONFIGURED_STEP_PROVENANCE_MODEL_ID
+                            expected_prompt_version = (
+                                f'tool-call-config.{MULTI_TURN_STEP_SCHEMA_VERSION}.'
+                                f'{_content_digest(arguments_text)}'
+                            )
+                    else:
+                        expected_prompt_version = (
+                            f'{TOOL_CALL_PROMPT_VERSION}.{MULTI_TURN_STEP_SCHEMA_VERSION}.'
+                            f'{_content_digest(_tool_schema_signature(tool))}'
+                        )
+                    if expected_prompt_version is not None and (
+                        answer_provenance.model_id != expected_model_id
+                        or answer_provenance.prompt_version != expected_prompt_version
+                    ):
+                        errors.append(
+                            f'assistant turn {turn.turn_id} has invalid tool-call provenance'
+                        )
             else:
                 if answer_provenance.model_id != sample.provenance.model_id:
                     errors.append(
@@ -1016,7 +1065,8 @@ def _conversation_turn_validation_errors(sample: DatasetSample) -> list[str]:
         elif turn.role is ConversationTurnRole.TOOL:
             if turn.tool_result_source is None:
                 errors.append(f'tool turn {turn.turn_id} is missing result source')
-            if not turn.evidence:
+            step = step_by_id.get(turn.step_id or '')
+            if (step is None or step.evidence_required) and not turn.evidence:
                 errors.append(f'tool turn {turn.turn_id} is missing evidence')
     return errors
 
@@ -2205,6 +2255,22 @@ async def score_sample(
 
     try:
         async with admission.hold_lease(ticket):
+            evidence_payload = json.dumps(
+                [reference.model_dump(mode='json') for reference in sample.evidence],
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(',', ':'),
+            )
+            evidence_sha256 = hashlib.sha256(evidence_payload.encode()).hexdigest()
+            scoring_recorded_at = utc_now().isoformat()
+            teacher_scoring = {
+                'actor': principal.subject,
+                'model_id': settings.model_name,
+                'prompt_version': 'teacher-score.v1',
+                'rubric_version': request.rubric.version,
+                'evidence_sha256': evidence_sha256,
+                'scored_at': scoring_recorded_at,
+            }
             updated = await score_candidates(
                 sample=sample,
                 request=request,
@@ -2214,25 +2280,11 @@ async def score_sample(
                     model_id=settings.model_name,
                 ),
                 reward_model_version=settings.model_name,
+                teacher_scoring=teacher_scoring,
             )
-            evidence_payload = json.dumps(
-                [reference.model_dump(mode='json') for reference in sample.evidence],
-                ensure_ascii=False,
-                sort_keys=True,
-                separators=(',', ':'),
-            )
-            evidence_sha256 = hashlib.sha256(evidence_payload.encode()).hexdigest()
-            scoring_recorded_at = utc_now().isoformat()
             updated.metadata = {
                 **updated.metadata,
-                'teacher_scoring': {
-                    'actor': principal.subject,
-                    'model_id': settings.model_name,
-                    'prompt_version': 'teacher-score.v1',
-                    'rubric_version': request.rubric.version,
-                    'evidence_sha256': evidence_sha256,
-                    'scored_at': scoring_recorded_at,
-                },
+                'teacher_scoring': teacher_scoring,
             }
             database = business_repository._connection
             with business_repository._lock, database:
@@ -3045,6 +3097,7 @@ async def export_dataset(
         file_name=file_name,
         media_type=media_type,
         content=content,
+        export_download_validity_days=business_repository.export_download_validity_days,
     )
 
     def before_persist() -> None:

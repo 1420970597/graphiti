@@ -11,6 +11,7 @@ from business_core.datasets import (
     MAX_TOOL_CALL_ARGUMENTS_BYTES,
     MULTI_TURN_SAMPLE_SCHEMA_VERSION,
     ConversationMode,
+    DatasetConversation,
     DatasetValidationError,
     validate_export_sample_limits,
     validate_sample,
@@ -609,11 +610,25 @@ async def test_configured_multi_turn_system_and_tool_steps_are_traceable(stage_s
         )
     assert '配置步骤' in prompts[1]
     assert '整理证据' in prompts[1]
+    assert '本步骤要求使用提供的证据' in prompts[1]
     assert '工具声明' in prompts[4]
     assert '不会执行任何外部工具' in prompts[4]
     assert graphiti.group_ids == [['books-graph']] * 3
     validate_sample(sample, require_approved=False)
     assert _stage_source_validation_errors(sample) == []
+
+    drifted_conversation = sample.conversation.model_copy(deep=True)
+    call_turn = next(turn for turn in drifted_conversation.turns if turn.tool_calls)
+    assert call_turn.answer_provenance is not None
+    drifted_provenance = call_turn.answer_provenance.model_copy(
+        update={'prompt_version': 'tool-call.v1.tampered'}
+    )
+    call_turn.answer_provenance = drifted_provenance
+    drifted_sample = sample.model_copy(update={'conversation': drifted_conversation})
+    assert any(
+        'invalid tool-call provenance' in error
+        for error in _stage_source_validation_errors(drifted_sample)
+    )
 
 
 @pytest.mark.parametrize(
@@ -623,6 +638,9 @@ async def test_configured_multi_turn_system_and_tool_steps_are_traceable(stage_s
         '{"arguments": {"query": 123}}',
         '{"tool_name": "other", "arguments": {"query": "实体甲"}}',
         '{"arguments": {"query": "实体甲", "unexpected": true}}',
+        '{"arguments": {"query": "实体甲"}, "unexpected": true}',
+        '{"tool_name": "lookup", "name": "other", "arguments": {"query": "实体甲"}}',
+        '{"arguments": {"query": "实体甲"}, "parameters": {"query": "实体乙"}}',
     ],
 )
 @pytest.mark.asyncio
@@ -1081,6 +1099,18 @@ async def test_export_validation_rejects_multi_turn_metadata_drift(stage_state):
     with pytest.raises(DatasetValidationError, match='decision_chain_id'):
         validate_sample(chain_drift, require_approved=False)
 
+    provenance_conversation = sample.conversation.model_copy(deep=True)
+    call_turn = next(turn for turn in provenance_conversation.turns if turn.tool_calls)
+    assert call_turn.answer_provenance is not None
+    call_turn.answer_provenance = call_turn.answer_provenance.model_copy(
+        update={'model_id': 'other-model'}
+    )
+    provenance_drift = sample.model_copy(update={'conversation': provenance_conversation})
+    assert any(
+        'invalid tool-call provenance' in error
+        for error in _stage_source_validation_errors(provenance_drift)
+    )
+
 
 def test_single_turn_request_rejects_decision_chain_fields_and_bounds_config(stage_state):
     _, _, snapshot, _ = stage_state
@@ -1153,6 +1183,134 @@ def test_single_turn_request_rejects_decision_chain_fields_and_bounds_config(sta
             }
         )
     assert MAX_MULTI_TURN_CONFIG_BYTES == 256 * 1024
+
+    contradictory_step = {
+        'step_id': 'final',
+        'kind': 'assistant',
+        'purpose': 'final',
+        'available_context': ['question'],
+        'evidence_required': True,
+    }
+    with pytest.raises(ValidationError, match='available_context'):
+        GenerationRequest.model_validate(
+            {
+                **base,
+                'multi_turn_assistant_turns': 1,
+                'multi_turn_steps': [contradictory_step],
+            }
+        )
+    optional_evidence = GenerationRequest.model_validate(
+        {
+            **base,
+            'multi_turn_assistant_turns': 1,
+            'multi_turn_steps': [{**contradictory_step, 'evidence_required': False}],
+        }
+    )
+    assert optional_evidence.multi_turn_steps[0].evidence_required is False
+
+
+@pytest.mark.asyncio
+async def test_configured_step_evidence_required_blocks_generation_without_evidence(stage_state):
+    repository, samples, snapshot, task = stage_state
+    graphiti = RecordingGraphiti()
+    document_store = FakeDocumentStore()
+    calls: list[str] = []
+
+    async def llm_call(prompt: str) -> str:
+        calls.append(prompt)
+        return '不应调用模型。'
+
+    service = _service(repository, samples, graphiti, document_store, llm_call)
+    payload = _request_payload(
+        snapshot,
+        include_think=False,
+        multi_turn_assistant_turns=1,
+        multi_turn_steps=[{'step_id': 'final', 'kind': 'assistant', 'purpose': '给出最终回答。'}],
+    )
+    payload.pop('think_template', None)
+    payload.pop('think_template_version', None)
+    request = GenerationRequest.model_validate(payload)
+    with pytest.raises(ValueError, match='requires at least one evidence reference'):
+        await service._generate_configured_multi_turn_dialogue(
+            request=request,
+            scope='books-graph',
+            question='实体甲与实体乙有什么关系？',
+            question_evidence=[],
+            answer_evidence=[],
+            scenario_context='{}',
+            scenario_snapshot_id=f'{snapshot.scenario_id}:{snapshot.snapshot_version}',
+            scenario_evidence=[],
+            think_template=None,
+            think_prompt_version=None,
+            answer_prompt_version='answer-v1.digest',
+            stage_parameters={},
+        )
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_configured_step_evidence_required_false_allows_empty_generation_and_persistence(
+    stage_state,
+):
+    repository, samples, snapshot, task = stage_state
+    graphiti = RecordingGraphiti()
+    document_store = FakeDocumentStore()
+    prompts: list[str] = []
+
+    async def llm_call(prompt: str) -> str:
+        prompts.append(prompt)
+        return '最终回答。'
+
+    service = _service(repository, samples, graphiti, document_store, llm_call)
+    payload = _request_payload(
+        snapshot,
+        include_think=False,
+        multi_turn_assistant_turns=1,
+        multi_turn_steps=[
+            {
+                'step_id': 'final',
+                'kind': 'assistant',
+                'purpose': '给出最终回答。',
+                'available_context': ['question'],
+                'evidence_required': False,
+            }
+        ],
+    )
+    payload.pop('think_template', None)
+    payload.pop('think_template_version', None)
+    request = GenerationRequest.model_validate(payload)
+    dialogue = await service._generate_configured_multi_turn_dialogue(
+        request=request,
+        scope='books-graph',
+        question='实体甲与实体乙有什么关系？',
+        question_evidence=[],
+        answer_evidence=[],
+        scenario_context='{}',
+        scenario_snapshot_id=f'{snapshot.scenario_id}:{snapshot.snapshot_version}',
+        scenario_evidence=[],
+        think_template=None,
+        think_prompt_version=None,
+        answer_prompt_version='answer-v1.digest',
+        stage_parameters={},
+    )
+    assert len(prompts) == 1
+    assert '本步骤不要求提供证据' in prompts[0]
+    assert '图谱证据：' not in prompts[0]
+    assert [turn.role.value for turn in dialogue.turns] == ['user', 'assistant']
+    assert all(turn.evidence == [] for turn in dialogue.turns)
+    conversation = DatasetConversation(
+        schema_version=CONVERSATION_SCHEMA_VERSION,
+        conversation_id='conversation-empty-evidence',
+        mode=ConversationMode.MULTI_TURN,
+        scenario_id=str(snapshot.scenario_id),
+        scenario_version=str(snapshot.snapshot_version),
+        scenario_snapshot_id=f'{snapshot.scenario_id}:{snapshot.snapshot_version}',
+        graph_scope='books-graph',
+        include_think=False,
+        steps=request.multi_turn_steps,
+        turns=dialogue.turns,
+    )
+    assert all(turn.evidence == [] for turn in conversation.turns)
 
 
 def _clarification_trigger(

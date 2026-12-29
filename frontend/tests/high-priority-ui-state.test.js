@@ -541,11 +541,11 @@ test('document upload metadata includes optional usage_note and trims provided v
   assert.equal(metadata.chunking_strategy_version, 'recursive-sentence-first-v1')
   const legacyFormMetadata = buildDocumentUploadMetadata({ get: () => null })
   assert.equal(legacyFormMetadata.usage_note, '')
-  assert.equal(legacyFormMetadata.chunking_strategy_version, 'recursive-boundaries-v2')
+  assert.equal(legacyFormMetadata.chunking_strategy_version, 'recursive-boundaries-v3')
   const legacyValueMetadata = buildDocumentUploadMetadata({
     get: (key) => (key === 'chunking_strategy_version' ? 'unversioned-legacy' : null),
   })
-  assert.equal(legacyValueMetadata.chunking_strategy_version, 'recursive-boundaries-v2')
+  assert.equal(legacyValueMetadata.chunking_strategy_version, 'recursive-boundaries-v3')
 })
 
 test('document upload request sends the chunk strategy version as a multipart field', async () => {
@@ -586,7 +586,7 @@ test('document upload request sends the chunk strategy version as a multipart fi
       legacyMetadata,
     )
     const legacyXhr = FakeXMLHttpRequest.instances[1]
-    assert.equal(legacyXhr.body.get('chunking_strategy_version'), 'recursive-boundaries-v2')
+    assert.equal(legacyXhr.body.get('chunking_strategy_version'), 'recursive-boundaries-v3')
     assert.notEqual(legacyXhr.body.get('chunking_strategy_version'), 'unversioned-legacy')
     legacyXhr.respond({ status: 201, body: { document_id: 'doc-2' } })
     await legacyPending

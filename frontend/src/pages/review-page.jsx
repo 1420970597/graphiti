@@ -61,6 +61,8 @@ export default function renderReviewPage(app) {
     samplePage,
     sampleSearch,
     sampleState,
+    cancelSampleScore,
+    scoreCancelled,
     scoreError,
     scoreSaving,
     scoreSelectedSample,
@@ -226,7 +228,9 @@ export default function renderReviewPage(app) {
               {candidateInputs.map((candidate, index) => <div className="candidate-form" key={`${selectedSample.sample_id}-${index}`}><div className="candidate-heading"><strong>候选 {index + 1}</strong>{candidateInputs.length > 2 && <IconButton icon={<X size={15} />} aria-label={`移除候选 ${index + 1}`} title="移除候选" variant="tertiary" type="button" onClick={() => setCandidateInputs((current) => current.filter((_, candidateIndex) => candidateIndex !== index))} />}</div><Field label="候选 ID"><Input value={candidate.completion_id} onChange={(event) => updateCandidate(index, 'completion_id', event.target.value)} required maxLength={nativeMaxLength(CANDIDATE_ID_MAX_LENGTH)} /></Field><Field label="答案"><TextArea value={candidate.answer} rows={4} onChange={(event) => updateCandidate(index, 'answer', event.target.value)} required maxLength={nativeMaxLength(CANDIDATE_ANSWER_MAX_LENGTH)} /></Field><Field label="think，可留空"><TextArea value={candidate.think} rows={2} onChange={(event) => updateCandidate(index, 'think', event.target.value)} maxLength={nativeMaxLength(CANDIDATE_ANSWER_MAX_LENGTH)} /></Field></div>)}
               <Button variant="secondary" type="button" disabled={candidateInputs.length >= 20} onClick={() => setCandidateInputs((current) => [...current, { completion_id: nextCandidateCompletionId(current), answer: '', think: '' }])}><Plus size={14} /> 添加候选</Button>
               {scoreError && <Callout variant="danger" title="评分失败" description={scoreError} />}
+              {scoreCancelled && <Callout variant="info" title="评分已取消" description="已中止等待评分；服务端可能仍会完成评分，请刷新样本确认最终结果。" />}
               <Button variant="primary" type="submit" disabled={scoreSaving || ['approved', 'rejected'].includes(selectedSample.status)}>{scoreSaving ? '正在评分…' : '确认发送至教师模型评分'}</Button>
+              {scoreSaving && <Button variant="secondary" type="button" onClick={cancelSampleScore}>取消评分</Button>}
             </form>
             {scoreList}
           </section>}

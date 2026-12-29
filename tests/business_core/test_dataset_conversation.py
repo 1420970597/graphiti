@@ -1375,6 +1375,83 @@ def test_persisted_multi_turn_metadata_drift_is_rejected() -> None:
     with pytest.raises(ValidationError, match='decision_chain_id'):
         DatasetSample.model_validate(missing_chain_metadata)
 
+    schema_version_drift = _configured_tool_values()
+    schema_version_drift['metadata']['conversation_schema_version'] = 'conversation.multi-turn.v0'
+    with pytest.raises(ValidationError, match='conversation_schema_version'):
+        DatasetSample.model_validate(schema_version_drift)
+
+    assistant_count_drift = _configured_tool_values()
+    assistant_count_drift['metadata']['multi_turn_assistant_turns'] = 9
+    with pytest.raises(ValidationError, match='multi_turn_assistant_turns'):
+        DatasetSample.model_validate(assistant_count_drift)
+
+
+def test_configured_step_evidence_requirement_enforces_true_and_allows_false() -> None:
+    values = _configured_tool_values()
+    values['conversation']['turns'][3]['evidence'] = []
+    with pytest.raises(ValidationError, match='requires at least one evidence reference'):
+        DatasetSample.model_validate(values)
+
+    false_values = _configured_tool_values()
+    false_values['conversation']['steps'][1]['evidence_required'] = False
+    false_values['conversation']['steps'][1]['available_context'] = ['question']
+    _sync_conversation_metadata(false_values)
+    false_values['conversation']['turns'][3]['evidence'] = []
+    sample = DatasetSample.model_validate(false_values)
+    validate_sample(sample, require_approved=False)
+    assert sample.conversation is not None
+    assert sample.conversation.turns[3].evidence == []
+
+    system_values = _configured_tool_values()
+    system_values['conversation']['steps'].insert(
+        0,
+        {
+            'step_id': 'system-boundary',
+            'kind': 'system',
+            'purpose': '声明证据边界。',
+            'system_content': '仅依据给定证据回答。',
+        },
+    )
+    system_values['conversation']['turns'].insert(
+        0,
+        {
+            'role': 'system',
+            'content': '仅依据给定证据回答。',
+            'evidence': [],
+            'step_id': 'system-boundary',
+        },
+    )
+    for index, turn in enumerate(system_values['conversation']['turns']):
+        turn['turn_index'] = index
+        turn['turn_id'] = f'turn-{index}'
+        turn['depends_on'] = list(range(index))
+    _sync_conversation_metadata(system_values)
+    with pytest.raises(ValidationError, match='configured step .system-boundary. requires'):
+        DatasetSample.model_validate(system_values)
+
+
+def test_step_evidence_required_must_not_contradict_available_context() -> None:
+    with pytest.raises(ValidationError, match='available_context'):
+        MultiTurnStep.model_validate(
+            {
+                'step_id': 'final',
+                'kind': 'assistant',
+                'purpose': '给出最终回答。',
+                'available_context': ['question'],
+                'evidence_required': True,
+            }
+        )
+    step = MultiTurnStep.model_validate(
+        {
+            'step_id': 'final',
+            'kind': 'assistant',
+            'purpose': '给出最终回答。',
+            'available_context': ['question'],
+            'evidence_required': False,
+        }
+    )
+    assert step.evidence_required is False
+
 
 def test_multi_turn_model_bounds_match_export_limits() -> None:
     values = _configured_tool_values()
