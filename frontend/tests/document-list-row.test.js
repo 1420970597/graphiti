@@ -170,6 +170,17 @@ test('unknown document status and job stage render Chinese fallback labels witho
   assert.match(unknownStatusText, /状态待确认/)
   assert.doesNotMatch(unknownStatusText, /synthetic_unknown_parse_status/)
 
+  const prototypeStatusMarkup = renderRow({
+    document: documentFixture({
+      parse_status: 'toString',
+      ingest_status: 'not_started',
+    }),
+    jobs: [],
+  })
+  const prototypeStatusText = visibleText(statusCell(prototypeStatusMarkup))
+  assert.match(prototypeStatusText, /状态待确认/)
+  assert.doesNotMatch(prototypeStatusText, /toString/)
+
   const unknownStageMarkup = renderRow({
     document: documentFixture({ ingest_status: 'processing' }),
     jobs: [jobFixture({
@@ -181,6 +192,18 @@ test('unknown document status and job stage render Chinese fallback labels witho
   const unknownStageText = visibleText(statusCell(unknownStageMarkup))
   assert.match(unknownStageText, /阶段待确认/)
   assert.doesNotMatch(unknownStageText, /synthetic_unknown_job_stage/)
+
+  const prototypeStageMarkup = renderRow({
+    document: documentFixture({ ingest_status: 'processing' }),
+    jobs: [jobFixture({
+      status: 'queued',
+      stage: 'constructor',
+    })],
+    canWrite: true,
+  })
+  const prototypeStageText = visibleText(statusCell(prototypeStageMarkup))
+  assert.match(prototypeStageText, /阶段待确认/)
+  assert.doesNotMatch(prototypeStageText, /constructor/)
 })
 
 test('read-only viewers see active progress and history without cancel or submit controls', () => {

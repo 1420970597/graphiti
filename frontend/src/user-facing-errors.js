@@ -516,16 +516,18 @@ export function formatUserFacingError(error, options = {}) {
   return withErrorPrefix(core, prefix)
 }
 
+function ownLabel(labels, key, fallback) {
+  return key && Object.prototype.hasOwnProperty.call(labels, key) ? labels[key] : fallback
+}
+
 export function formatUserFacingStatus(status, fallback = UNKNOWN_STATUS_LABEL) {
   const key = typeof status === 'string' ? status.trim() : ''
-  if (!key) return fallback
-  return USER_FACING_STATUS_LABELS[key] ?? fallback
+  return ownLabel(USER_FACING_STATUS_LABELS, key, fallback)
 }
 
 export function formatUserFacingStage(stage, fallback = UNKNOWN_STAGE_LABEL) {
   const key = typeof stage === 'string' ? stage.trim() : ''
-  if (!key) return fallback
-  return USER_FACING_STAGE_LABELS[key] ?? fallback
+  return ownLabel(USER_FACING_STAGE_LABELS, key, fallback)
 }
 
 export function formatUserFacingStatusLabel(status, fallback = UNKNOWN_STATUS_LABEL) {

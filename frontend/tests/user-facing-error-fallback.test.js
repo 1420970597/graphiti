@@ -162,6 +162,11 @@ test('known status and stage labels stay Chinese and unknown values never leak r
   assert.equal(formatUserFacingStage(unknownStage).includes(unknownStage), false)
   assert.equal(formatUserFacingStage(''), '阶段待确认')
   assert.equal(formatUserFacingStage(undefined), '阶段待确认')
+
+  for (const prototypeName of ['toString', 'constructor', '__proto__', 'hasOwnProperty', 'valueOf']) {
+    assert.equal(formatUserFacingStatus(prototypeName), '状态待确认')
+    assert.equal(formatUserFacingStage(prototypeName), '阶段待确认')
+  }
 })
 
 test('workspace display paths use the centralized fallback and hide unknown status and stage values', () => {

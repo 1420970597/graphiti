@@ -38,7 +38,7 @@ import { beginDialogOperation, createDialogOperationState, invalidateDialogOpera
 import { beginRequest, createRequestState, invalidateRequest, isCurrentRequest, settleRequest } from './request-state.js'
 import { batchReviewTargets, classifyBatchReviewError, createEmptyBatchReviewState, mergeReviewTokens, pruneBatchReviewSelection, summarizeBatchReviewOutcomes, upsertSampleRows } from './batch-review.js'
 import { resolveIngestionDiagnostic } from './ingestion-diagnostics.js'
-import { formatExportFailure, formatExportPreparationFailure, formatExportPreviewWarnings, formatExportSampleIssue, formatIngestionFailureToast, formatIngestionSubmitFailure, formatLoginFailure, formatSessionVerificationFailure, formatUserFacingError, formatUserFacingStage, formatUserFacingStatus, isSessionCredentialRejection, USER_FACING_STATUS_LABELS } from './user-facing-errors.js'
+import { formatExportFailure, formatExportPreparationFailure, formatExportPreviewWarnings, formatExportSampleIssue, formatIngestionFailureToast, formatIngestionSubmitFailure, formatLoginFailure, formatSessionVerificationFailure, formatUserFacingError, formatUserFacingStage, formatUserFacingStatus, isSessionCredentialRejection } from './user-facing-errors.js'
 import { clearLegacyJobStorage, clearSessionBrowserData, createJobSession, isActiveJob, isCurrentSessionEpoch, isCurrentSessionRequest } from './job-session-state.js'
 import { bindExtractionProfileResponse, copyExtractionProfileHash, createEmptyExtractionProfileDraft, extractionProfileCopyContextKey, finishExtractionProfileSave, getExtractionProfileSave, isCurrentExtractionProfileRequest, isExtractionProfileMetaCurrent, parseExtractionProfileDraft, prepareExtractionProfileSubmit, resolveExtractionProfileSaveSettlement, shortenExtractionProfileHash, summarizeExtractionProfile, withExtractionProfileError } from './graph-extraction-profile.js'
 import { CHUNK_STRATEGY_OPTIONS, DEFAULT_CHUNK_STRATEGY_VERSION, buildChunkProfileApplyPayload, chunkProfileRequestKey, createChunkPreviewContext, isCurrentChunkProfileRequest, normalizeChunkStrategyVersion, parseChunkProfileForm, preserveChunkProfileWrite, resolveInitialChunkStrategyVersion } from './chunkProfileState.js'
@@ -761,7 +761,9 @@ function makeIdempotencyKey(prefix) {
 function StatusTag({ status, label }) {
   const key = typeof status === 'string' ? status.trim() : ''
   const text = formatUserFacingStatus(key)
-  const variant = statusVariants[key] ?? 'neutral'
+  const variant = key && Object.prototype.hasOwnProperty.call(statusVariants, key)
+    ? statusVariants[key]
+    : 'neutral'
   return <Tag size="sm" variant={variant} text={label ?? text} />
 }
 
@@ -789,9 +791,7 @@ function describeJobEvent(event) {
     return `${detail.completed_chunks}/${detail.total_chunks ?? '?'} 分块 · ${detail.entity_count ?? 0} 实体 / ${detail.relationship_count ?? 0} 关系（本次尝试）`
   }
   const eventTypeKey = typeof event.event_type === 'string' ? event.event_type.trim() : ''
-  const eventTypeLabel = eventTypeKey && USER_FACING_STATUS_LABELS[eventTypeKey]
-    ? formatUserFacingStatus(eventTypeKey)
-    : ''
+  const eventTypeLabel = eventTypeKey ? formatUserFacingStatus(eventTypeKey, '') : ''
   const stageKey = typeof event.stage === 'string' ? event.stage.trim() : ''
   const eventLabel = eventTypeLabel || (stageKey ? formatUserFacingStage(stageKey) : '') || '处理记录'
   return `${eventLabel}${failureLabel}`
