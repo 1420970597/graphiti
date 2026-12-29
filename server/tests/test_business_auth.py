@@ -838,3 +838,59 @@ async def test_user_mutations_roll_back_when_detailed_audit_fails(tmp_path, monk
         app.dependency_overrides.pop(get_business_repository, None)
         repository.close()
         user_store.close()
+
+
+@pytest.mark.asyncio
+async def test_user_list_supports_offset_pagination_and_total_headers(tmp_path):
+    database_path = str(tmp_path / 'business-auth-list-page.db')
+    repository = BusinessRepository(database_path)
+    user_store = BusinessUserStore(
+        database_path,
+        bootstrap_username='page-admin',
+        bootstrap_password='a-strong-page-admin-password',
+        audit_repository=repository,
+    )
+    for username in ('page-a', 'page-b'):
+        user_store.create_user(
+            username=username,
+            password='a-strong-page-reader-password',
+            roles=['read_only'],
+            corpus_ids={'corpus-a'},
+            graph_scopes={'graph-a'},
+        )
+    app.dependency_overrides[get_business_user_store] = lambda: user_store
+    app.dependency_overrides[get_business_repository] = lambda: repository
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as client:
+            login = await client.post(
+                '/api/v1/auth/login',
+                json={'username': 'page-admin', 'password': 'a-strong-page-admin-password'},
+            )
+            assert login.status_code == 200
+            headers = {'Authorization': f'Bearer {login.json()["access_token"]}'}
+            first = await client.get('/api/v1/users', headers=headers, params={'limit': 2})
+            second = await client.get(
+                '/api/v1/users', headers=headers, params={'limit': 2, 'offset': 2}
+            )
+            invalid = await client.get('/api/v1/users', headers=headers, params={'limit': 0})
+            too_large = await client.get('/api/v1/users', headers=headers, params={'limit': 501})
+            full = await client.get('/api/v1/users', headers=headers)
+    finally:
+        app.dependency_overrides.pop(get_business_user_store, None)
+        app.dependency_overrides.pop(get_business_repository, None)
+        repository.close()
+        user_store.close()
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert first.headers['X-Total-Count'] == '3'
+    assert first.headers['X-Limit'] == '2'
+    assert first.headers['X-Offset'] == '0'
+    assert first.headers['X-Next-Offset'] == '2'
+    assert [user['username'] for user in first.json()] == ['page-a', 'page-admin']
+    assert [user['username'] for user in second.json()] == ['page-b']
+    assert 'X-Next-Offset' not in second.headers
+    assert len(full.json()) == 3
+    assert full.headers['X-Total-Count'] == '3'
+    assert invalid.status_code == 422
+    assert too_large.status_code == 422

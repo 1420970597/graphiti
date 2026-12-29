@@ -12,10 +12,14 @@ from business_core.graph_evaluation import (
     MAX_GRAPH_GOLD_SET_BYTES,
     EntityPrediction,
     EvidenceLocator,
+    GoldAnnotationProtocol,
     GoldEntityAnnotation,
     GoldRelationAnnotation,
     GoldRetrievalQuery,
+    GoldReviewCalibrationRecord,
     GoldSourceDocument,
+    GoldSplitRole,
+    GoldStratification,
     GraphExamplePrediction,
     GraphGoldExample,
     GraphGoldSet,
@@ -2724,3 +2728,506 @@ def test_multi_file_source_metrics_aggregate_per_example_and_serialize_null_deno
         'multi_file_exact_hits': 0,
         'multi_file_exact_hit_rate': None,
     }
+
+
+def _annotation_protocol(version: str = 'protocol-1') -> GoldAnnotationProtocol:
+    return GoldAnnotationProtocol(
+        version=version,
+        entity_type_rules='Annotate canonical entity names and configured domain types.',
+        relation_triple_rules='Annotate directed subject-predicate-object triples.',
+        evidence_span_rules='Cite exact source page and character or block range.',
+        normalization_rules='Use explicit canonical entities and unambiguous aliases.',
+        entailment_rules='Label evidence as entailed, not entailed, or ambiguous.',
+        adjudication_rules='Resolve disagreements before marking the revision reviewed.',
+    )
+
+
+def _stratified_gold_set() -> GraphGoldSet:
+    base = _reviewed_gold_set()
+    first = base.examples[0]
+    second = GraphGoldExample(
+        example_id='example-b',
+        split='holdout',
+        modality='ocr',
+        scope='cross_document',
+        annotation_completeness='exhaustive',
+        document_ids=('doc-b',),
+        entities=(
+            GoldEntityAnnotation(
+                entity_id='entity-c',
+                name='Gamma',
+                entity_type='Location',
+                evidence=(_locator(file_sha256=FILE_B, page_start=8, page_end=8),),
+            ),
+            GoldEntityAnnotation(
+                entity_id='entity-d',
+                name='Delta',
+                entity_type='Event',
+                evidence=(_locator(file_sha256=FILE_B, page_start=8, page_end=8),),
+            ),
+        ),
+        relations=(
+            GoldRelationAnnotation(
+                relation_id='relation-b',
+                subject_entity_id='entity-c',
+                predicate='supports',
+                object_entity_id='entity-d',
+                evidence=(_locator(file_sha256=FILE_B, page_start=8, page_end=8),),
+            ),
+        ),
+        retrieval_queries=(
+            GoldRetrievalQuery(
+                query_id='query-b',
+                query='Which event does Gamma support?',
+                relevant_relation_ids=('relation-b',),
+                relevance_complete=True,
+            ),
+        ),
+    )
+    documents = (
+        *base.source_documents,
+        GoldSourceDocument(
+            document_id='doc-b',
+            title='Synthetic OCR source',
+            file_sha256=FILE_B,
+            source_format='pdf',
+        ),
+    )
+    return base.model_copy(
+        update={
+            'title': 'Synthetic stratified graph-evaluation fixture',
+            'source_documents': documents,
+            'examples': (first, second),
+            'stratification': GoldStratification(
+                split_roles=(
+                    GoldSplitRole(split='test', role='tuning'),
+                    GoldSplitRole(split='holdout', role='held_out'),
+                ),
+                required_modalities=('pdf_text', 'ocr'),
+                required_scopes=('single_chunk', 'cross_document', 'cross_book'),
+            ),
+            'annotation_protocol': _annotation_protocol(),
+            'review_calibration_records': (
+                GoldReviewCalibrationRecord(
+                    calibration_id='calibration-1',
+                    reviewer='calibrator-1',
+                    protocol_version='protocol-1',
+                    reviewed_at=datetime(2026, 1, 2, 12, 0, tzinfo=UTC),
+                    example_ids=('example-a',),
+                    reviewed_annotation_count=3,
+                    corrected_annotation_count=1,
+                    notes='Synthetic calibration metadata record for contract tests.',
+                ),
+            ),
+        }
+    )
+
+
+def test_stratified_gold_set_metadata_protocol_and_calibration_round_trip(
+    tmp_path: Path,
+) -> None:
+    gold_set = _stratified_gold_set()
+    path = tmp_path / 'stratified-gold-set-v1.json'
+    digest = save_graph_gold_set(path, gold_set)
+    loaded = load_graph_gold_set(path, require_reviewed=True)
+    assert loaded == gold_set
+    assert digest == graph_gold_set_sha256(loaded)
+
+    report = evaluate_graph_gold_set(
+        loaded,
+        predictions_by_example={
+            'example-b': GraphExamplePrediction(
+                entities=(
+                    EntityPrediction('Gamma', 'Location', entity_id='entity-c'),
+                    EntityPrediction('Delta', 'Event', entity_id='entity-d'),
+                ),
+                relations=(
+                    RelationTriple(
+                        'Gamma',
+                        'supports',
+                        'Delta',
+                        evidence=(_locator(file_sha256=FILE_B, page_start=8, page_end=8),),
+                        evidence_entailment='entailed',
+                    ),
+                ),
+            )
+        },
+        ranked_retrieval_ids={'query-b': ['relation-b']},
+        split_role='held_out',
+    )
+
+    assert report.example_count == 1
+    assert report.split_role == 'held_out'
+    assert report.annotation_protocol_version == 'protocol-1'
+    assert report.annotation_protocol_declared is True
+    stratification = report.stratification
+    assert stratification is not None
+    assert stratification.declared is True
+    assert stratification.split_roles == (('test', 'tuning'), ('holdout', 'held_out'))
+    assert stratification.required_modalities == ('pdf_text', 'ocr')
+    assert stratification.missing_required_modalities == ()
+    assert stratification.required_scopes == ('single_chunk', 'cross_document', 'cross_book')
+    assert stratification.missing_required_scopes == ('cross_book',)
+    assert stratification.required_strata_complete is False
+    assert stratification.tuning_example_count == 1
+    assert stratification.held_out_example_count == 1
+    assert stratification.unassigned_example_count == 0
+    assert [
+        (stratum.split, stratum.split_role, stratum.modality, stratum.scope)
+        for stratum in stratification.strata
+    ] == [
+        ('holdout', 'held_out', 'ocr', 'cross_document'),
+        ('test', 'tuning', 'pdf_text', 'single_chunk'),
+    ]
+    calibration = report.review_calibration
+    assert calibration is not None
+    assert calibration.record_count == 1
+    assert calibration.reviewed_example_count == 1
+    assert calibration.uncalibrated_example_count == 1
+    assert calibration.selected_reviewed_example_count == 0
+    assert calibration.selected_uncalibrated_example_count == 1
+    assert calibration.reviewed_annotation_count == 3
+    assert calibration.corrected_annotation_count == 1
+    assert calibration.records[0].calibration_id == 'calibration-1'
+    assert calibration.records[0].example_ids == ('example-a',)
+
+    serialized = json.loads(json.dumps(graph_evaluation_report_to_dict(report)))
+    assert serialized['selection'] == {
+        'split': None,
+        'split_role': 'held_out',
+        'modality': None,
+        'scope': None,
+    }
+    assert serialized['annotation_protocol'] == {
+        'version': 'protocol-1',
+        'declared': True,
+        'status': 'structured',
+    }
+    assert serialized['stratification']['missing_required_scopes'] == ['cross_book']
+    assert serialized['stratification']['strata'][0]['split'] == 'holdout'
+    assert serialized['review_calibration']['record_count'] == 1
+    assert serialized['review_calibration']['records'][0]['example_ids'] == ['example-a']
+    assert serialized['metrics']['entity_normalization']['accuracy'] == 1.0
+    assert serialized['metrics']['evidence_entailment']['entailed_rate'] == 1.0
+
+
+def test_stratification_protocol_and_calibration_validation() -> None:
+    values = _stratified_gold_set().model_dump(mode='json')
+    values['stratification']['required_modalities'] = ['ocr', 'ocr']
+    with pytest.raises(ValueError, match='required modalities must be unique'):
+        GraphGoldSet.model_validate(values)
+
+    values = _stratified_gold_set().model_dump(mode='json')
+    values['stratification']['required_scopes'] = ['bad scope']
+    with pytest.raises(ValueError):
+        GraphGoldSet.model_validate(values)
+
+    values = _stratified_gold_set().model_dump(mode='json')
+    values['stratification']['split_roles'] = [{'split': 'test', 'role': 'tuning'}]
+    with pytest.raises(ValueError, match='declare every example split'):
+        GraphGoldSet.model_validate(values)
+
+    values = _stratified_gold_set().model_dump(mode='json')
+    values['stratification']['split_roles'].append({'split': 'unused', 'role': 'held_out'})
+    with pytest.raises(ValueError, match='reference splits with no examples'):
+        GraphGoldSet.model_validate(values)
+
+    values = _stratified_gold_set().model_dump(mode='json')
+    values['annotation_protocol']['version'] = 'protocol-2'
+    with pytest.raises(ValueError, match='structured annotation protocol version'):
+        GraphGoldSet.model_validate(values)
+
+    values = _stratified_gold_set().model_dump(mode='json')
+    values['annotation_protocol']['entailment_rules'] = '   '
+    with pytest.raises(ValueError, match='must not be blank'):
+        GraphGoldSet.model_validate(values)
+
+    values = _stratified_gold_set().model_dump(mode='json')
+    values['review_calibration_records'][0]['example_ids'] = ['example-missing']
+    with pytest.raises(ValueError, match='unknown examples'):
+        GraphGoldSet.model_validate(values)
+
+    values = _stratified_gold_set().model_dump(mode='json')
+    values['review_calibration_records'][0]['protocol_version'] = 'protocol-2'
+    with pytest.raises(ValueError, match='protocol_version must match'):
+        GraphGoldSet.model_validate(values)
+
+    values = _stratified_gold_set().model_dump(mode='json')
+    values['review_calibration_records'][0]['corrected_annotation_count'] = 4
+    with pytest.raises(ValueError, match='cannot exceed'):
+        GraphGoldSet.model_validate(values)
+
+    values = _stratified_gold_set().model_dump(mode='json')
+    values['review_calibration_records'][0]['reviewed_at'] = '2026-01-01T00:00:00'
+    with pytest.raises(ValueError, match='timezone'):
+        GraphGoldSet.model_validate(values)
+
+    values = _stratified_gold_set().model_dump(mode='json')
+    values['review_calibration_records'][0]['reviewed_at'] = '2025-12-31T00:00:00+00:00'
+    with pytest.raises(ValueError, match='cannot precede created_at'):
+        GraphGoldSet.model_validate(values)
+
+    with pytest.raises(ValueError, match='declared stratification split roles'):
+        evaluate_graph_gold_set(
+            _reviewed_gold_set(),
+            predictions_by_example={'example-a': GraphExamplePrediction()},
+            ranked_retrieval_ids={'query-a': []},
+            split_role='held_out',
+        )
+
+
+def test_entity_normalization_metrics_count_canonical_ids_and_ambiguity() -> None:
+    base = _reviewed_gold_set()
+    original = base.examples[0]
+    duplicate_alpha = GoldEntityAnnotation(
+        entity_id='entity-a2',
+        name='Alpha',
+        entity_type='Event',
+        evidence=(_locator(page_start=6, page_end=6),),
+    )
+    gamma = GoldEntityAnnotation(
+        entity_id='entity-g',
+        name='Gamma',
+        entity_type='Location',
+        evidence=(_locator(char_start=50, char_end=55),),
+    )
+    example = original.model_copy(
+        update={
+            'entities': (*original.entities, duplicate_alpha, gamma),
+            'relations': (),
+            'retrieval_queries': (),
+        }
+    )
+    gold_set = base.model_copy(update={'examples': (example,)})
+    report = evaluate_graph_gold_set(
+        gold_set,
+        predictions_by_example={
+            'example-a': GraphExamplePrediction(
+                entities=(
+                    EntityPrediction('Alpha', 'Unit', entity_id='entity-a'),
+                    EntityPrediction('Alpha', 'Unit', entity_id='entity-wrong'),
+                    EntityPrediction('Alpha', 'Unit'),
+                    EntityPrediction('Beta', 'Event'),
+                    EntityPrediction('Gamma', 'Location', entity_id='entity-g'),
+                    EntityPrediction('Unknown', 'Unit', entity_id='entity-x'),
+                )
+            )
+        },
+        ranked_retrieval_ids={},
+    )
+
+    normalization = report.metrics.entity_normalization
+    assert normalization is not None
+    assert normalization.correct == 2
+    assert normalization.incorrect == 1
+    assert normalization.unprovided == 1
+    assert normalization.ambiguous == 1
+    assert normalization.unmatched == 1
+    assert normalization.evaluated_items == 3
+    assert normalization.accuracy == pytest.approx(2 / 3)
+    assert normalization.normalization_accuracy == normalization.accuracy
+
+    serialized = json.loads(json.dumps(graph_evaluation_report_to_dict(report)))
+    assert serialized['metrics']['entity_normalization']['accuracy'] == pytest.approx(2 / 3)
+    assert (
+        serialized['entity_normalization_metric_status'] == 'caller_supplied_identity_labels_only'
+    )
+
+    no_ids_report = evaluate_graph_gold_set(
+        gold_set,
+        predictions_by_example={
+            'example-a': GraphExamplePrediction(entities=(EntityPrediction('Beta', 'Event'),))
+        },
+        ranked_retrieval_ids={},
+    )
+    no_ids = no_ids_report.metrics.entity_normalization
+    assert no_ids is not None
+    assert no_ids.evaluated_items == 0
+    assert no_ids.accuracy is None
+    assert no_ids.unprovided == 1
+    serialized_no_ids = graph_evaluation_report_to_dict(no_ids_report)
+    assert serialized_no_ids['entity_normalization_metric_status'] == (
+        'not_evaluated_no_canonical_ids'
+    )
+
+    legacy_report = evaluate_graph(
+        gold_entities=['Alpha'],
+        predicted_entities=[EntityPrediction('Alpha', entity_id='entity-a')],
+        gold_relations=[],
+        predicted_relations=[],
+    )
+    assert legacy_report.entity_normalization is None
+
+
+def test_evidence_entailment_metrics_use_only_caller_labels_for_matched_relations() -> None:
+    base = _reviewed_gold_set()
+    original = base.examples[0]
+    example = original.model_copy(
+        update={
+            'relations': (
+                *original.relations,
+                GoldRelationAnnotation(
+                    relation_id='relation-b',
+                    subject_entity_id='entity-a',
+                    predicate='opposes',
+                    object_entity_id='entity-b',
+                    evidence=(_locator(page_start=6, page_end=6),),
+                ),
+                GoldRelationAnnotation(
+                    relation_id='relation-c',
+                    subject_entity_id='entity-a',
+                    predicate='causes',
+                    object_entity_id='entity-b',
+                    evidence=(_locator(page_start=7, page_end=7),),
+                ),
+            )
+        }
+    )
+    gold_set = base.model_copy(update={'examples': (example,)})
+    report = evaluate_graph_gold_set(
+        gold_set,
+        predictions_by_example={
+            'example-a': GraphExamplePrediction(
+                relations=(
+                    RelationTriple(
+                        'Alpha',
+                        'supports',
+                        'Beta',
+                        evidence=(_locator(),),
+                        evidence_entailment='entailed',
+                    ),
+                    RelationTriple(
+                        'Alpha',
+                        'opposes',
+                        'Beta',
+                        evidence=(_locator(page_start=6, page_end=6),),
+                        evidence_entailment='ambiguous',
+                    ),
+                    RelationTriple(
+                        'Alpha',
+                        'causes',
+                        'Beta',
+                        evidence=(_locator(page_start=7, page_end=7),),
+                    ),
+                    RelationTriple(
+                        'Alpha',
+                        'unrelated',
+                        'Beta',
+                        evidence=(_locator(),),
+                        evidence_entailment='not_entailed',
+                    ),
+                )
+            )
+        },
+        ranked_retrieval_ids={'query-a': []},
+    )
+
+    entailment = report.metrics.evidence_entailment
+    assert entailment is not None
+    assert entailment.entailed == 1
+    assert entailment.not_entailed == 0
+    assert entailment.ambiguous == 1
+    assert entailment.unlabeled == 1
+    assert entailment.unmatched_labeled == 1
+    assert entailment.labeled_without_evidence == 0
+    assert entailment.evaluated_items == 2
+    assert entailment.entailed_rate == 0.5
+    assert entailment.evidence_entailment_rate == 0.5
+
+    serialized = json.loads(json.dumps(graph_evaluation_report_to_dict(report)))
+    assert serialized['metrics']['evidence_entailment']['entailed_rate'] == 0.5
+    assert serialized['evidence_entailment_metric_status'] == (
+        'caller_supplied_entailment_labels_only'
+    )
+
+    no_labels = evaluate_graph_gold_set(
+        gold_set,
+        predictions_by_example={
+            'example-a': GraphExamplePrediction(
+                relations=(RelationTriple('Alpha', 'supports', 'Beta', evidence=(_locator(),)),)
+            )
+        },
+        ranked_retrieval_ids={'query-a': []},
+    )
+    no_labels_metrics = no_labels.metrics.evidence_entailment
+    assert no_labels_metrics is not None
+    assert no_labels_metrics.evaluated_items == 0
+    assert no_labels_metrics.unlabeled == 1
+    assert no_labels_metrics.entailed_rate is None
+    serialized_no_labels = graph_evaluation_report_to_dict(no_labels)
+    assert serialized_no_labels['evidence_entailment_metric_status'] == (
+        'not_evaluated_no_caller_labels'
+    )
+
+    missing_evidence = evaluate_graph(
+        gold_entities=[],
+        predicted_entities=[],
+        gold_relations=[RelationTriple('Alpha', 'supports', 'Beta')],
+        predicted_relations=[
+            RelationTriple(
+                'Alpha',
+                'supports',
+                'Beta',
+                evidence_entailment='entailed',
+            )
+        ],
+    )
+    assert missing_evidence.evidence_entailment is not None
+    assert missing_evidence.evidence_entailment.entailed == 1
+    assert missing_evidence.evidence_entailment.labeled_without_evidence == 1
+    assert missing_evidence.evidence_entailment.entailed_rate == 1.0
+
+    with pytest.raises(ValueError, match='evidence_entailment must be'):
+        RelationTriple(
+            'Alpha',
+            'supports',
+            'Beta',
+            evidence_entailment='supported',  # type: ignore[arg-type]
+        )
+
+
+def test_default_gold_set_report_declares_missing_optional_metadata_without_claims() -> None:
+    report = evaluate_graph_gold_set(
+        _reviewed_gold_set(),
+        predictions_by_example={
+            'example-a': GraphExamplePrediction(
+                entities=('A', 'Beta'),
+                relations=(RelationTriple('Alpha', 'supports', 'Beta'),),
+            )
+        },
+        ranked_retrieval_ids={'query-a': []},
+    )
+
+    serialized = json.loads(json.dumps(graph_evaluation_report_to_dict(report)))
+    assert serialized['annotation_protocol'] == {
+        'version': 'protocol-1',
+        'declared': False,
+        'status': 'version_only_not_a_review_verification',
+    }
+    assert serialized['stratification']['declared'] is False
+    assert serialized['stratification']['required_strata_complete'] is None
+    assert serialized['stratification']['unassigned_example_count'] == 1
+    assert serialized['stratification']['strata'] == [
+        {
+            'split': 'test',
+            'split_role': None,
+            'modality': 'pdf_text',
+            'scope': 'single_chunk',
+            'example_count': 1,
+            'entity_count': 2,
+            'relation_count': 1,
+            'query_count': 1,
+        }
+    ]
+    assert serialized['review_calibration'] == {
+        'record_count': 0,
+        'reviewed_example_count': 0,
+        'uncalibrated_example_count': 1,
+        'selected_reviewed_example_count': 0,
+        'selected_uncalibrated_example_count': 1,
+        'reviewed_annotation_count': 0,
+        'corrected_annotation_count': 0,
+        'records': [],
+    }
+    assert serialized['evidence_entailment_metric_status'] == ('not_evaluated_no_caller_labels')
+    assert serialized['entity_normalization_metric_status'] == ('not_evaluated_no_canonical_ids')

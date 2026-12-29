@@ -314,7 +314,8 @@ test('document row shows failed ingestion diagnostics and keeps legacy errors vi
     },
     jobs: [],
   })
-  assert.match(visibleText(legacyMarkup), /worker warning/)
+  assert.match(visibleText(legacyMarkup), /图谱入库失败/)
+  assert.doesNotMatch(visibleText(legacyMarkup), /worker warning/)
 })
 
 test('active retry progress shows diagnostics parsed from job error without raw provider text', () => {
@@ -433,7 +434,8 @@ test('stale failed terminal jobs do not override current document diagnostics or
     jobs: [{ ...oldFailedJob, document_id: 'doc-failed' }],
   })
   const legacyFailedText = visibleText(legacyFailedMarkup)
-  assert.match(legacyFailedText, /worker warning/)
+  assert.match(legacyFailedText, /图谱入库失败/)
+  assert.doesNotMatch(legacyFailedText, /worker warning/)
   assert.doesNotMatch(legacyFailedText, /INGEST_MODEL_RESPONSE_INVALID/)
 
   const preflightMarkup = renderDocumentRow({

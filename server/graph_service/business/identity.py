@@ -219,9 +219,7 @@ def validate_scope_identifier(value: object, *, field_name: str) -> str:
     if not value:
         raise ValueError(f'{field_name} must be non-empty')
     if len(value) > MAX_USER_SCOPE_ENTRY_LENGTH:
-        raise ValueError(
-            f'{field_name} must be at most {MAX_USER_SCOPE_ENTRY_LENGTH} characters'
-        )
+        raise ValueError(f'{field_name} must be at most {MAX_USER_SCOPE_ENTRY_LENGTH} characters')
     if _has_disallowed_username_characters(value):
         raise ValueError(f'{field_name} must not contain control or formatting characters')
     if value != value.strip():
@@ -254,9 +252,7 @@ def validate_scope_assignment(values: Collection[object] | None, *, field_name: 
                 f'{field_name} entries must not contain control or formatting characters'
             )
         if value != value.strip():
-            raise ValueError(
-                f'{field_name} entries must not have leading or trailing whitespace'
-            )
+            raise ValueError(f'{field_name} entries must not have leading or trailing whitespace')
         try:
             value.encode('utf-8')
         except UnicodeEncodeError as error:
@@ -800,11 +796,37 @@ class BusinessUserStore:
             raise ValueError('username already exists')
 
     def list_users(self) -> list[dict[str, Any]]:
+        users, _ = self.list_users_page()
+        return users
+
+    def list_users_page(
+        self,
+        *,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Return a stable user page and the visible total in one store call."""
+
+        if limit is not None and limit < 1:
+            raise ValueError('limit must be positive')
+        if offset < 0:
+            raise ValueError('offset must be non-negative')
+        query = 'SELECT * FROM business_users ORDER BY username COLLATE NOCASE, user_id'
+        parameters: list[Any] = []
+        if limit is not None:
+            query += ' LIMIT ? OFFSET ?'
+            parameters.extend((limit, offset))
+        elif offset:
+            query += ' LIMIT -1 OFFSET ?'
+            parameters.append(offset)
         with self._lock:
-            rows = self._connection.execute(
-                'SELECT * FROM business_users ORDER BY username COLLATE NOCASE'
-            ).fetchall()
-        return [self._user_from_row(row) for row in rows]
+            total = int(
+                self._connection.execute(
+                    'SELECT COUNT(*) AS user_count FROM business_users'
+                ).fetchone()['user_count']
+            )
+            rows = self._connection.execute(query, parameters).fetchall()
+        return [self._user_from_row(row) for row in rows], total
 
     def get_user(self, user_id: str) -> dict[str, Any] | None:
         with self._lock:
