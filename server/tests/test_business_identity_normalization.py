@@ -187,6 +187,39 @@ def test_user_scope_assignments_are_bounded(tmp_path) -> None:
         store.close()
 
 
+@pytest.mark.parametrize(
+    'scope',
+    ('bad\x00scope', 'bad\nscope', ' badscope', 'badscope ', 'bad\u200bscope'),
+)
+def test_user_scope_assignments_reject_control_format_and_edge_whitespace(
+    tmp_path, scope: str
+) -> None:
+    store = BusinessUserStore(str(tmp_path / 'scope-invalid.db'))
+    try:
+        with pytest.raises(ValueError, match='control or formatting|leading or trailing'):
+            _create_user(store, 'invalid-scope-user', corpus_ids={scope})
+        with pytest.raises(ValueError, match='control or formatting|leading or trailing'):
+            _create_user(store, 'invalid-scope-user-2', graph_scopes={scope})
+        assert store.list_users() == []
+    finally:
+        store.close()
+
+
+def test_user_scope_assignments_accept_valid_unicode(tmp_path) -> None:
+    store = BusinessUserStore(str(tmp_path / 'scope-unicode.db'))
+    try:
+        user = _create_user(
+            store,
+            'unicode-scope-user',
+            corpus_ids={'corpus-甲', 'scope-é'},
+            graph_scopes={'graph-Ω'},
+        )
+        assert sorted(user['corpus_ids']) == ['corpus-甲', 'scope-é']
+        assert user['graph_scopes'] == ['graph-Ω']
+    finally:
+        store.close()
+
+
 def test_user_request_models_apply_the_same_bounds() -> None:
     too_many = {f'scope-{index}' for index in range(MAX_USER_SCOPE_ENTRIES + 1)}
     too_long = {'s' * (MAX_USER_SCOPE_ENTRY_LENGTH + 1)}
@@ -223,10 +256,32 @@ def test_user_request_models_apply_the_same_bounds() -> None:
     )
     assert accepted.corpus_ids is not None
     assert len(accepted.corpus_ids) == MAX_USER_SCOPE_ENTRIES
-    repeated = UserUpdateRequest.model_validate(
-        {'corpus_ids': [' Corpus-A '] * MAX_USER_SCOPE_ENTRIES}
+    with pytest.raises(ValidationError):
+        UserUpdateRequest.model_validate(
+            {'corpus_ids': [' Corpus-A '] * MAX_USER_SCOPE_ENTRIES}
+        )
+
+
+def test_user_request_models_reject_invalid_scope_identifiers() -> None:
+    for scope in ('bad\x00scope', 'bad\nscope', ' badscope', 'badscope '):
+        with pytest.raises(ValidationError):
+            UserCreateRequest(
+                username='analyst',
+                password='a-strong-user-password',
+                roles={BusinessRole.READ_ONLY},
+                corpus_ids={scope},
+            )
+        with pytest.raises(ValidationError):
+            UserUpdateRequest(graph_scopes={scope})
+    accepted = UserCreateRequest(
+        username='analyst',
+        password='a-strong-user-password',
+        roles={BusinessRole.READ_ONLY},
+        corpus_ids={'corpus-甲'},
+        graph_scopes={'graph-Ω'},
     )
-    assert repeated.corpus_ids == {' Corpus-A '}
+    assert accepted.corpus_ids == {'corpus-甲'}
+    assert accepted.graph_scopes == {'graph-Ω'}
 
 
 def test_new_username_and_login_share_whitespace_normalization(tmp_path) -> None:
