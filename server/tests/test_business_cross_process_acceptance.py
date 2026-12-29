@@ -334,6 +334,7 @@ async def test_business_cross_process_acceptance() -> None:
                     'status': 'supported',
                     'note': 'Catalog relation is supported by the page evidence.',
                     'expected_evidence_sha256': '0' * 64,
+                    'expected_correction_revision': 0,
                 },
             )
             assert wrong_digest.status_code == 409, wrong_digest.text
@@ -345,6 +346,7 @@ async def test_business_cross_process_acceptance() -> None:
                     'status': 'supported',
                     'note': 'Catalog relation is supported by the page evidence.',
                     'expected_evidence_sha256': relation['evidence_sha256'],
+                    'expected_correction_revision': relation['correction_revision'],
                 },
             )
             assert reviewed.status_code == 200, reviewed.text
@@ -363,6 +365,7 @@ async def test_business_cross_process_acceptance() -> None:
                         'status': 'supported',
                         'note': 'Catalog relation is supported by the page evidence.',
                         'expected_evidence_sha256': graph_relation['evidence_sha256'],
+                        'expected_correction_revision': graph_relation['correction_revision'],
                     },
                 )
                 assert other_review.status_code == 200, other_review.text

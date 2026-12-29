@@ -329,7 +329,7 @@ export default function renderDocumentsPage(app) {
                     <div className="graph-review-row">
                       <div className="graph-review-status">
                         <CorrectionStatusTag relation={selectedGraphRelation} showOriginal />
-                        {selectedGraphRelation.evidence_review && <><StatusTag status={selectedGraphRelation.evidence_review.status} />{selectedGraphRelation.evidence_review.stale && <StatusTag status="stale_review" />}<span>{selectedGraphRelation.evidence_review.reviewer} · {formatDisplayDateTime(selectedGraphRelation.evidence_review.updated_at)}</span></>}
+                        {selectedGraphRelation.evidence_review && <><StatusTag status={selectedGraphRelation.evidence_review.status} />{selectedGraphRelation.evidence_review.stale && <StatusTag status="stale_review" />}<span>{selectedGraphRelation.evidence_review.reviewer} · {formatDisplayDateTime(selectedGraphRelation.evidence_review.updated_at)}{Number.isInteger(selectedGraphRelation.evidence_review.correction_revision) ? ` · 修订 v${selectedGraphRelation.evidence_review.correction_revision}` : ''}</span></>}
                         {selectedGraphCorrectionState.revision > 0 && !selectedGraphCorrectionStale && (!selectedGraphRelation.evidence_review || selectedGraphRelation.evidence_review.stale) && <span className="graph-correction-review-hint">实体端点已修订，需重新复核</span>}
                       </div>
                       {canReviewGraph && selectedGraphCorrectionStale && <span className="graph-correction-review-blocked" role="status">修订已过期，暂不可复核</span>}
@@ -343,7 +343,7 @@ export default function renderDocumentsPage(app) {
                         : '当前关系修订已过期，禁止复核。请联系数据管理员或系统管理员还原原始识别。'}
                     />}
                     {selectedGraphRelation.evidence_review?.note && <p className="graph-review-note">复核意见：{selectedGraphRelation.evidence_review.note}</p>}
-                    {selectedGraphRelation.evidence_review?.history?.length > 1 && <details className="graph-review-history"><summary>查看 {selectedGraphRelation.evidence_review.history.length} 条复核记录</summary>{selectedGraphRelation.evidence_review.history.map((item) => <div key={`${item.updated_at}-${item.reviewer}-${item.evidence_sha256}`}><div><StatusTag status={item.status} />{item.stale && <StatusTag status="stale_review" />}<span>{item.reviewer} · {formatDisplayDateTime(item.updated_at)}</span></div>{item.note && <p>{item.note}</p>}</div>)}</details>}
+                    {selectedGraphRelation.evidence_review?.history?.length > 1 && <details className="graph-review-history"><summary>查看 {selectedGraphRelation.evidence_review.history.length} 条复核记录</summary>{selectedGraphRelation.evidence_review.history.map((item) => <div key={`${item.updated_at}-${item.reviewer}-${item.evidence_sha256}-${item.correction_revision}`}><div><StatusTag status={item.status} />{item.stale && <StatusTag status="stale_review" />}<span>{item.reviewer} · {formatDisplayDateTime(item.updated_at)}{Number.isInteger(item.correction_revision) ? ` · 修订 v${item.correction_revision}` : ''}</span></div>{item.note && <p>{item.note}</p>}</div>)}</details>}
                     {canCorrectEndpoints && <GraphEndpointCorrection
                       key={`${identityKey}:${graphResults.graph_scope}:${graphSearchEpoch}:${graphResults.filter_key ?? ''}:${selectedGraphRelation.uuid}:${selectedGraphCorrectionState.revision}:${selectedGraphCorrectionStale ? 'stale' : 'fresh'}`}
                       relation={selectedGraphRelation}
