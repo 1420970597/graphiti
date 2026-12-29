@@ -18,6 +18,7 @@ import {
   describeGenerationUncoveredCoverageUnits,
   describeGenerationUncoveredGoals,
   generationThinkTemplateControlProps,
+  parseMultiTurnJsonField,
   resolveGenerationRestoreAction,
   shouldLoadGenerationInstantiation,
 } from '../src/generation-results-state.js'
@@ -590,4 +591,75 @@ test('iteration result descriptions distinguish measured coverage from acceptanc
   assert.equal(describeGenerationStopReason('coverage_threshold_met'), '覆盖阈值已达到')
   assert.equal(describeGenerationStopReason('retry_budget_exhausted'), '有界重试轮次已用尽')
   assert.equal(describeGenerationStopReason('candidate_attempt_budget_exhausted'), '候选尝试预算已用尽')
+})
+
+test('generation payload keeps single-turn default and adds explicit multi-turn configuration', () => {
+  const base = {
+    questionCount: 2,
+    coverageGoals: ['goal-a'],
+    thinkTemplate: '按步骤整理证据。',
+    thinkTemplateVersion: 'think.v1',
+    answerTemplate: '生成答案。',
+    answerTemplateVersion: 'answer.v1',
+    includeThink: false,
+  }
+  const single = buildGenerationTaskRequest({
+    ...base,
+    outputMode: 'single_turn',
+    multiTurnAssistantTurns: 2,
+    multiTurnSteps: [],
+    multiTurnTools: [],
+  })
+  assert.equal('output_mode' in single, false)
+  assert.equal('clarification_enabled' in single, false)
+  assert.equal('multi_turn_steps' in single, false)
+
+  const steps = [{
+    step_id: 'ask',
+    kind: 'assistant',
+    purpose: '整理证据',
+  }]
+  const tools = [{
+    name: 'lookup',
+    schema_version: 'lookup.v1',
+    parameters_schema: { type: 'object' },
+    response_schema: { type: 'object' },
+    simulated_response: {},
+    response_source: { kind: 'controlled_simulation', source_ref: 'fixture-1' },
+  }]
+  const multi = buildGenerationTaskRequest({
+    ...base,
+    outputMode: 'multi_turn',
+    multiTurnAssistantTurns: 3,
+    multiTurnSteps: steps,
+    multiTurnTools: tools,
+    decisionChainId: 'chain-1',
+    decisionChainVersion: '2',
+    scenarioChainPairId: 'pair-1',
+  })
+  assert.equal(multi.output_mode, 'multi_turn')
+  assert.equal(multi.multi_turn_assistant_turns, 3)
+  assert.deepEqual(multi.multi_turn_steps, steps)
+  assert.deepEqual(multi.multi_turn_tools, tools)
+  assert.equal(multi.decision_chain_id, 'chain-1')
+  assert.equal(multi.decision_chain_version, 2)
+  assert.equal(multi.scenario_chain_pair_id, 'pair-1')
+  // The builder copies nested configuration so later form edits cannot mutate it.
+  steps[0].purpose = 'changed'
+  tools[0].name = 'changed'
+  assert.equal(multi.multi_turn_steps[0].purpose, '整理证据')
+  assert.equal(multi.multi_turn_tools[0].name, 'lookup')
+
+  assert.deepEqual(parseMultiTurnJsonField(''), [])
+  assert.deepEqual(parseMultiTurnJsonField(' [{"step_id":"a"}] '), [{ step_id: 'a' }])
+  assert.throws(() => parseMultiTurnJsonField('{}'), /JSON 数组/)
+  assert.throws(() => parseMultiTurnJsonField('not-json'), /合法 JSON/)
+  assert.throws(
+    () => buildGenerationTaskRequest({ ...base, outputMode: 'multi_turn', multiTurnAssistantTurns: 9 }),
+    /1 至 8/,
+  )
+  assert.throws(
+    () => buildGenerationTaskRequest({ ...base, outputMode: 'multi_turn', decisionChainId: 'chain-1' }),
+    /决策链路/,
+  )
 })

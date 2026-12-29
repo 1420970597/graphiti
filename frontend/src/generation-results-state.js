@@ -237,6 +237,27 @@ export function buildCoverageIterationRequest({
   return policy
 }
 
+export function parseMultiTurnJsonField(value, { label = '多轮配置' } = {}) {
+  const text = String(value ?? '').trim()
+  if (!text) return []
+  let parsed
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    throw new Error(`${label} 必须是合法 JSON。`)
+  }
+  if (!Array.isArray(parsed)) throw new Error(`${label} 必须是 JSON 数组。`)
+  return parsed
+}
+
+function cloneJsonValue(value, label) {
+  try {
+    return JSON.parse(JSON.stringify(value))
+  } catch {
+    throw new Error(`${label} 必须可以序列化为 JSON。`)
+  }
+}
+
 export function buildGenerationTaskRequest({
   questionCount,
   coverageGoals,
@@ -247,9 +268,19 @@ export function buildGenerationTaskRequest({
   instruction = '',
   includeThink = true,
   coverageIteration = null,
+  outputMode = 'single_turn',
+  multiTurnAssistantTurns = 2,
+  multiTurnSteps = null,
+  multiTurnTools = null,
+  decisionChainId = '',
+  decisionChainVersion = null,
+  scenarioChainPairId = '',
 }) {
   const goalsLimitError = coverageGoalsLimitError(coverageGoals)
   if (goalsLimitError) throw new Error(goalsLimitError)
+  if (!['single_turn', 'multi_turn'].includes(outputMode)) {
+    throw new Error('输出模式必须是单轮或多轮。')
+  }
   const request = {
     question_count: questionCount,
     coverage_goals: [...coverageGoals],
@@ -269,6 +300,48 @@ export function buildGenerationTaskRequest({
   }
   if (coverageIteration) {
     request.coverage_iteration = { ...coverageIteration }
+  }
+  const trimmedChainId = String(decisionChainId ?? '').trim()
+  const trimmedPairId = String(scenarioChainPairId ?? '').trim()
+  const normalizedChainVersion = decisionChainVersion === null || decisionChainVersion === undefined
+    || decisionChainVersion === ''
+    ? null
+    : Number(decisionChainVersion)
+  if ((trimmedChainId && normalizedChainVersion === null)
+    || (!trimmedChainId && normalizedChainVersion !== null)) {
+    throw new Error('决策链路 ID 与版本必须同时填写。')
+  }
+  if (normalizedChainVersion !== null
+    && (!Number.isInteger(normalizedChainVersion) || normalizedChainVersion < 1)) {
+    throw new Error('决策链路版本必须是大于等于 1 的整数。')
+  }
+  if (trimmedChainId) {
+    request.decision_chain_id = trimmedChainId
+    request.decision_chain_version = normalizedChainVersion
+  }
+  if (trimmedPairId) request.scenario_chain_pair_id = trimmedPairId
+  if (outputMode === 'multi_turn') {
+    request.output_mode = 'multi_turn'
+    if (
+      !Number.isInteger(multiTurnAssistantTurns)
+      || multiTurnAssistantTurns < 1
+      || multiTurnAssistantTurns > 8
+    ) {
+      throw new Error('多轮 assistant 回合数必须是 1 至 8 的整数。')
+    }
+    if (multiTurnAssistantTurns !== 2) {
+      request.multi_turn_assistant_turns = multiTurnAssistantTurns
+    }
+    if (Array.isArray(multiTurnSteps) && multiTurnSteps.length) {
+      request.multi_turn_steps = cloneJsonValue(multiTurnSteps, '多轮步骤')
+    } else if (multiTurnSteps !== null && multiTurnSteps !== undefined && !Array.isArray(multiTurnSteps)) {
+      throw new Error('多轮步骤必须是数组。')
+    }
+    if (Array.isArray(multiTurnTools) && multiTurnTools.length) {
+      request.multi_turn_tools = cloneJsonValue(multiTurnTools, '模拟工具声明')
+    } else if (multiTurnTools !== null && multiTurnTools !== undefined && !Array.isArray(multiTurnTools)) {
+      throw new Error('模拟工具声明必须是数组。')
+    }
   }
   return request
 }

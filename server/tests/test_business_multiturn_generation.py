@@ -4,15 +4,14 @@ import json
 from typing import Any, cast
 
 import pytest
-from pydantic import ValidationError
-
 from business_core.datasets import (
     CONVERSATION_SCHEMA_VERSION,
     MULTI_TURN_SAMPLE_SCHEMA_VERSION,
     ConversationMode,
-    DatasetSample,
     validate_sample,
 )
+from pydantic import ValidationError
+
 from graph_service.business.document_store import DocumentStore
 from graph_service.business.generation import (
     DatasetSampleRepository,
@@ -248,9 +247,7 @@ async def test_multi_turn_without_think_omits_turn_think_and_stage_provenance(st
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('clarification_enabled', [False, True])
-async def test_clarification_toggle_never_invents_user_turns(
-    stage_state, clarification_enabled
-):
+async def test_clarification_toggle_never_invents_user_turns(stage_state, clarification_enabled):
     repository, samples, snapshot, task = stage_state
     graphiti = RecordingGraphiti()
     document_store = FakeDocumentStore()
@@ -361,9 +358,7 @@ def test_multi_turn_request_options_validate_and_bind_request_identity(stage_sta
     base_payload = base.model_dump(mode='json')
 
     with pytest.raises(ValidationError, match='clarification_enabled'):
-        GenerationRequest.model_validate(
-            {**base_payload, 'clarification_enabled': True}
-        )
+        GenerationRequest.model_validate({**base_payload, 'clarification_enabled': True})
     with pytest.raises(ValidationError, match='multi_turn_assistant_turns'):
         GenerationRequest.model_validate(
             {
@@ -416,3 +411,516 @@ def test_multi_turn_request_options_validate_and_bind_request_identity(stage_sta
     assert identity['output_mode'] == 'multi_turn'
     assert identity['multi_turn_assistant_turns'] == 3
     assert identity['clarification_enabled'] is True
+
+
+def _lookup_tool() -> dict[str, Any]:
+    return {
+        'name': 'lookup',
+        'schema_version': 'lookup.v1',
+        'description': '受控模拟查询。',
+        'parameters_schema': {
+            'type': 'object',
+            'properties': {
+                'query': {'type': 'string', 'minLength': 1},
+                'limit': {'type': 'integer', 'minimum': 1, 'maximum': 5},
+            },
+            'required': ['query'],
+            'additionalProperties': False,
+        },
+        'response_schema': {
+            'type': 'object',
+            'properties': {
+                'matches': {'type': 'array', 'items': {'type': 'string'}},
+                'count': {'type': 'integer', 'minimum': 0},
+            },
+            'required': ['matches', 'count'],
+            'additionalProperties': False,
+        },
+        'simulated_response': {'matches': ['实体甲'], 'count': 1},
+        'response_source': {
+            'kind': 'controlled_simulation',
+            'source_ref': 'fixture:lookup-1',
+            'note': '受控模拟，不访问外部系统',
+        },
+    }
+
+
+def _configured_steps() -> list[dict[str, Any]]:
+    return [
+        {
+            'step_id': 'system-boundary',
+            'kind': 'system',
+            'purpose': '声明训练数据边界。',
+            'system_content': '仅依据给定证据与场景信息回答。',
+            'available_context': ['question', 'scenario', 'evidence'],
+            'decision_chain_step_ids': ['chain-step-a'],
+        },
+        {
+            'step_id': 'plan',
+            'kind': 'assistant',
+            'purpose': '整理证据。',
+            'available_context': ['question', 'scenario', 'evidence', 'history'],
+            'continue_condition': '仍需核对工具结果',
+            'stop_condition': '完成最终回答',
+            'decision_chain_step_ids': ['chain-step-a'],
+        },
+        {
+            'step_id': 'lookup-step',
+            'kind': 'tool_call',
+            'purpose': '调用受控模拟工具核对实体。',
+            'available_context': ['question', 'scenario', 'evidence', 'history'],
+            'tool_name': 'lookup',
+            'decision_chain_step_ids': ['chain-step-b'],
+        },
+        {
+            'step_id': 'final',
+            'kind': 'assistant',
+            'purpose': '给出最终回答。',
+            'available_context': ['question', 'scenario', 'evidence', 'history', 'tool_results'],
+            'stop_condition': '输出最终 assistant 回答后结束',
+            'decision_chain_step_ids': ['chain-step-c'],
+        },
+    ]
+
+
+@pytest.mark.asyncio
+async def test_configured_multi_turn_system_and_tool_steps_are_traceable(stage_state):
+    repository, samples, snapshot, task = stage_state
+    graphiti = RecordingGraphiti()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    outputs = iter(
+        [
+            '["实体甲与实体乙有什么关系？"]',
+            '规划推理。',
+            '计划核对实体甲。',
+            '工具调用思考。',
+            '{"arguments": {"query": "实体甲", "limit": 2}}',
+            '最终推理。',
+            '最终回答。',
+        ]
+    )
+    prompts: list[str] = []
+
+    async def llm_call(prompt: str) -> str:
+        prompts.append(prompt)
+        return next(outputs)
+
+    service = _service(repository, samples, graphiti, document_store, llm_call)
+    payload = _request_payload(
+        snapshot,
+        multi_turn_assistant_turns=2,
+        multi_turn_tools=[_lookup_tool()],
+        multi_turn_steps=_configured_steps(),
+        decision_chain_id='chain-1',
+        decision_chain_version=2,
+        scenario_chain_pair_id='pair-1',
+    )
+    request = GenerationRequest.model_validate(payload)
+
+    result = await service.generate(str(task.task_id), request)
+    sample = samples.get(result.sample_ids[0])
+
+    assert sample is not None
+    assert sample.output_mode is ConversationMode.MULTI_TURN
+    assert sample.question == '实体甲与实体乙有什么关系？'
+    assert sample.answer == '最终回答。'
+    assert sample.think == '最终推理。'
+    assert sample.provenance.generator_version == 'multi-turn.v2'
+    assert sample.metadata['multi_turn_orchestration_version'] == 'multi-turn.v2'
+    assert sample.metadata['multi_turn_step_schema_version'] == 'multi-turn-step.v1'
+    assert sample.metadata['decision_chain_id'] == 'chain-1'
+    assert sample.metadata['decision_chain_version'] == 2
+    assert sample.metadata['scenario_chain_pair_id'] == 'pair-1'
+    assert len(sample.metadata['multi_turn_steps']) == 4
+    assert sample.metadata['multi_turn_tool_schemas'][0]['name'] == 'lookup'
+
+    conversation = sample.conversation
+    assert conversation is not None
+    assert conversation.decision_chain_id == 'chain-1'
+    assert conversation.decision_chain_version == 2
+    assert conversation.scenario_chain_pair_id == 'pair-1'
+    assert conversation.scenario_snapshot_id == sample.provenance.scenario_snapshot_id
+    assert conversation.graph_scope == sample.metadata['graph_scope']
+    assert [step.step_id for step in conversation.steps] == [
+        'system-boundary',
+        'plan',
+        'lookup-step',
+        'final',
+    ]
+    assert [tool.name for tool in conversation.tools] == ['lookup']
+    assert conversation.tools[0].schema_version == 'lookup.v1'
+    assert [turn.role.value for turn in conversation.turns] == [
+        'system',
+        'user',
+        'assistant',
+        'assistant',
+        'tool',
+        'assistant',
+    ]
+    assert [turn.turn_index for turn in conversation.turns] == list(range(6))
+    assert [turn.step_id for turn in conversation.turns] == [
+        'system-boundary',
+        None,
+        'plan',
+        'lookup-step',
+        'lookup-step',
+        'final',
+    ]
+    system_turn, initial_user, plan_turn, call_turn, result_turn, final_turn = conversation.turns
+    assert system_turn.content == '仅依据给定证据与场景信息回答。'
+    assert system_turn.decision_chain_step_ids == ['chain-step-a']
+    assert initial_user.question == sample.question
+    assert plan_turn.answer == '计划核对实体甲。'
+    assert plan_turn.think == '规划推理。'
+    assert call_turn.think == '工具调用思考。'
+    assert call_turn.answer is None
+    assert call_turn.tool_calls[0].tool_name == 'lookup'
+    assert call_turn.tool_calls[0].schema_version == 'lookup.v1'
+    assert call_turn.tool_calls[0].arguments == {'query': '实体甲', 'limit': 2}
+    assert call_turn.tool_calls[0].call_index == 0
+    assert call_turn.tool_calls[0].step_id == 'lookup-step'
+    assert call_turn.tool_calls[0].decision_chain_step_ids == ['chain-step-b']
+    assert result_turn.tool_call_id == 'call-0'
+    assert result_turn.call_index == 0
+    assert json.loads(result_turn.content) == {'matches': ['实体甲'], 'count': 1}
+    assert result_turn.tool_result_source is not None
+    assert result_turn.tool_result_source.kind.value == 'controlled_simulation'
+    assert result_turn.tool_result_source.source_ref == 'fixture:lookup-1'
+    assert result_turn.decision_chain_step_ids == ['chain-step-b']
+    assert final_turn.answer == sample.answer
+    assert final_turn.decision_chain_step_ids == ['chain-step-c']
+    declared_scenario_sources = {
+        reference.source_id for reference in sample.evidence if reference.kind == 'scenario_field'
+    }
+    for turn in conversation.turns:
+        assert turn.evidence
+        assert all(reference in sample.evidence for reference in turn.evidence)
+        assert all(
+            reference.source_id in declared_scenario_sources
+            for reference in turn.evidence
+            if reference.kind == 'scenario_field'
+        )
+    assert '配置步骤' in prompts[1]
+    assert '整理证据' in prompts[1]
+    assert '工具声明' in prompts[4]
+    assert '不会执行任何外部工具' in prompts[4]
+    assert graphiti.group_ids == [['books-graph']] * 3
+    validate_sample(sample, require_approved=False)
+    assert _stage_source_validation_errors(sample) == []
+
+
+@pytest.mark.parametrize(
+    'bad_output',
+    [
+        'not-json',
+        '{"arguments": {"query": 123}}',
+        '{"tool_name": "other", "arguments": {"query": "实体甲"}}',
+        '{"arguments": {"query": "实体甲", "unexpected": true}}',
+    ],
+)
+@pytest.mark.asyncio
+async def test_configured_tool_call_invalid_model_output_fails_closed(stage_state, bad_output):
+    repository, samples, snapshot, task = stage_state
+    graphiti = RecordingGraphiti()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    outputs = iter(
+        [
+            '["实体甲与实体乙有什么关系？"]',
+            '工具调用思考。',
+            bad_output,
+        ]
+    )
+
+    async def llm_call(prompt: str) -> str:
+        return next(outputs)
+
+    service = _service(repository, samples, graphiti, document_store, llm_call)
+    steps = [
+        {
+            'step_id': 'lookup-step',
+            'kind': 'tool_call',
+            'purpose': '调用工具。',
+            'tool_name': 'lookup',
+        },
+        {'step_id': 'final', 'kind': 'assistant', 'purpose': '给出最终回答。'},
+    ]
+    request = GenerationRequest.model_validate(
+        _request_payload(
+            snapshot,
+            multi_turn_assistant_turns=1,
+            multi_turn_tools=[_lookup_tool()],
+            multi_turn_steps=steps,
+        )
+    )
+
+    with pytest.raises(ValueError, match='tool-call|tool call'):
+        await service.generate(str(task.task_id), request)
+    assert repository.get_task(task.task_id).status is TaskStatus.FAILED
+    assert samples.list(task_id=str(task.task_id)) == []
+
+
+@pytest.mark.asyncio
+async def test_configured_tool_arguments_skip_model_call_and_record_configured_provenance(
+    stage_state,
+):
+    repository, samples, snapshot, task = stage_state
+    graphiti = RecordingGraphiti()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    outputs = iter(
+        [
+            '["实体甲与实体乙有什么关系？"]',
+            '最终回答。',
+        ]
+    )
+    prompts: list[str] = []
+
+    async def llm_call(prompt: str) -> str:
+        prompts.append(prompt)
+        return next(outputs)
+
+    service = _service(repository, samples, graphiti, document_store, llm_call)
+    steps = [
+        {
+            'step_id': 'lookup-step',
+            'kind': 'tool_call',
+            'purpose': '使用配置的固定工具参数。',
+            'tool_name': 'lookup',
+            'tool_arguments': {'query': '实体甲'},
+        },
+        {'step_id': 'final', 'kind': 'assistant', 'purpose': '给出最终回答。'},
+    ]
+    payload = _request_payload(
+        snapshot,
+        include_think=False,
+        multi_turn_assistant_turns=1,
+        multi_turn_tools=[_lookup_tool()],
+        multi_turn_steps=steps,
+    )
+    payload.pop('think_template', None)
+    payload.pop('think_template_version', None)
+    request = GenerationRequest.model_validate(payload)
+
+    result = await service.generate(str(task.task_id), request)
+    sample = samples.get(result.sample_ids[0])
+    assert sample is not None
+    assert sample.conversation is not None
+    assert [turn.role.value for turn in sample.conversation.turns] == [
+        'user',
+        'assistant',
+        'tool',
+        'assistant',
+    ]
+    call_turn = sample.conversation.turns[1]
+    assert call_turn.tool_calls[0].arguments == {'query': '实体甲'}
+    assert call_turn.answer_provenance is not None
+    assert call_turn.answer_provenance.model_id == 'configured-step'
+    assert call_turn.answer_provenance.prompt_version.startswith('tool-call-config.')
+    assert len(prompts) == 2
+    validate_sample(sample, require_approved=False)
+    assert _stage_source_validation_errors(sample) == []
+
+
+def test_local_simulated_tool_executor_is_deterministic_bound_and_local() -> None:
+    from business_core.datasets import MultiTurnTool
+
+    from graph_service.business.generation import LocalSimulatedToolExecutor
+
+    tool = MultiTurnTool.model_validate(_lookup_tool())
+    executor = LocalSimulatedToolExecutor(
+        [tool],
+        graph_scope='books-graph',
+        scenario_snapshot_id='scenario-1:1',
+    )
+    first = executor.execute(
+        tool_name='lookup',
+        call_index=0,
+        arguments={'query': '实体甲'},
+        schema_version='lookup.v1',
+    )
+    second = executor.execute(
+        tool_name='lookup',
+        call_index=5,
+        arguments={'query': '实体甲'},
+        schema_version='lookup.v1',
+    )
+    assert first.content == second.content
+    assert first.graph_scope == 'books-graph'
+    assert first.scenario_snapshot_id == 'scenario-1:1'
+    assert first.response_source.kind.value == 'controlled_simulation'
+
+    with pytest.raises(ValueError, match='undeclared local simulated tool'):
+        executor.execute(tool_name='missing', call_index=1, arguments={'query': 'x'})
+    with pytest.raises(ValueError, match='schema_version'):
+        executor.execute(
+            tool_name='lookup',
+            call_index=1,
+            arguments={'query': 'x'},
+            schema_version='lookup.v2',
+        )
+    with pytest.raises(ValueError, match='arguments are invalid'):
+        executor.execute(tool_name='lookup', call_index=1, arguments={'query': 1})
+    bad_response_tool = tool.model_copy(update={'simulated_response': {'matches': [1], 'count': 1}})
+    bad_executor = LocalSimulatedToolExecutor(
+        [bad_response_tool],
+        graph_scope='books-graph',
+        scenario_snapshot_id='scenario-1:1',
+    )
+    with pytest.raises(ValueError, match='simulated response is invalid'):
+        bad_executor.execute(tool_name='lookup', call_index=0, arguments={'query': '实体甲'})
+    with pytest.raises(ValueError, match='graph_scope'):
+        LocalSimulatedToolExecutor(
+            [tool],
+            graph_scope=' ',
+            scenario_snapshot_id='scenario-1:1',
+        )
+    with pytest.raises(ValueError, match='scenario_snapshot_id'):
+        LocalSimulatedToolExecutor(
+            [tool],
+            graph_scope='books-graph',
+            scenario_snapshot_id=' ',
+        )
+
+
+@pytest.mark.asyncio
+async def test_configured_tool_generation_does_not_make_external_calls(stage_state, monkeypatch):
+    import httpx
+
+    repository, samples, snapshot, task = stage_state
+    graphiti = RecordingGraphiti()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    outputs = iter(
+        [
+            '["实体甲与实体乙有什么关系？"]',
+            '工具调用思考。',
+            '{"arguments": {"query": "实体甲"}}',
+            '最终推理。',
+            '最终回答。',
+        ]
+    )
+
+    async def llm_call(prompt: str) -> str:
+        return next(outputs)
+
+    def forbidden_http(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError('external HTTP client must not be used for simulated tools')
+
+    monkeypatch.setattr(httpx, 'AsyncClient', forbidden_http)
+    monkeypatch.setattr(httpx, 'Client', forbidden_http)
+
+    service = _service(repository, samples, graphiti, document_store, llm_call)
+    steps = [
+        {
+            'step_id': 'lookup-step',
+            'kind': 'tool_call',
+            'purpose': '调用受控模拟工具。',
+            'tool_name': 'lookup',
+        },
+        {'step_id': 'final', 'kind': 'assistant', 'purpose': '给出最终回答。'},
+    ]
+    request = GenerationRequest.model_validate(
+        _request_payload(
+            snapshot,
+            multi_turn_assistant_turns=1,
+            multi_turn_tools=[_lookup_tool()],
+            multi_turn_steps=steps,
+        )
+    )
+    result = await service.generate(str(task.task_id), request)
+    sample = samples.get(result.sample_ids[0])
+    assert sample is not None
+    assert sample.conversation is not None
+    assert [turn.role.value for turn in sample.conversation.turns] == [
+        'user',
+        'assistant',
+        'tool',
+        'assistant',
+    ]
+    assert sample.conversation.turns[2].tool_result_source is not None
+
+
+def test_configured_multi_turn_request_validation_and_request_identity(stage_state):
+    _, _, snapshot, _ = stage_state
+    base = _request_payload(snapshot)
+    steps = [
+        {'step_id': 'plan', 'kind': 'assistant', 'purpose': 'plan'},
+        {
+            'step_id': 'lookup-step',
+            'kind': 'tool_call',
+            'purpose': 'lookup',
+            'tool_name': 'lookup',
+        },
+        {'step_id': 'final', 'kind': 'assistant', 'purpose': 'final'},
+    ]
+    valid = GenerationRequest.model_validate(
+        {
+            **base,
+            'multi_turn_assistant_turns': 2,
+            'multi_turn_tools': [_lookup_tool()],
+            'multi_turn_steps': steps,
+        }
+    )
+    identity = generation_request_identity_payload(valid)
+    assert identity['output_mode'] == 'multi_turn'
+    assert identity['multi_turn_steps'][0]['step_id'] == 'plan'
+    assert identity['multi_turn_tools'][0]['name'] == 'lookup'
+    legacy_payload = {
+        key: value
+        for key, value in GenerationRequest.model_validate(base).model_dump(mode='json').items()
+        if key
+        not in {
+            'output_mode',
+            'multi_turn_assistant_turns',
+            'clarification_enabled',
+            'multi_turn_steps',
+            'multi_turn_tools',
+        }
+    }
+    assert _valid_generation_request_field_set(legacy_payload)
+
+    with pytest.raises(ValidationError, match='undeclared tool'):
+        GenerationRequest.model_validate(
+            {
+                **base,
+                'multi_turn_steps': [
+                    {
+                        'step_id': 'tool',
+                        'kind': 'tool_call',
+                        'purpose': 'x',
+                        'tool_name': 'missing',
+                    },
+                    {'step_id': 'final', 'kind': 'assistant', 'purpose': 'final'},
+                ],
+            }
+        )
+    with pytest.raises(ValidationError, match='require configured multi_turn_steps'):
+        GenerationRequest.model_validate({**base, 'multi_turn_tools': [_lookup_tool()]})
+    with pytest.raises(ValidationError, match='unique'):
+        GenerationRequest.model_validate(
+            {**base, 'multi_turn_tools': [_lookup_tool(), _lookup_tool()]}
+        )
+    with pytest.raises(ValidationError, match='paired'):
+        GenerationRequest.model_validate({**base, 'decision_chain_id': 'chain-1'})
+
+    external_tool = _lookup_tool()
+    external_tool['endpoint'] = 'https://external.example.test/tool'
+    with pytest.raises(ValidationError, match='Extra inputs are not permitted'):
+        GenerationRequest.model_validate({**base, 'multi_turn_tools': [external_tool]})
+    malformed_schema = _lookup_tool()
+    malformed_schema['parameters_schema']['unsupportedKeyword'] = True
+    with pytest.raises(ValidationError, match='unsupported tool schema keyword'):
+        GenerationRequest.model_validate({**base, 'multi_turn_tools': [malformed_schema]})
+    malformed_response = _lookup_tool()
+    malformed_response['simulated_response'] = {'matches': [1], 'count': 1}
+    with pytest.raises(ValidationError, match='type must be string'):
+        GenerationRequest.model_validate({**base, 'multi_turn_tools': [malformed_response]})
+    external_source = _lookup_tool()
+    external_source['response_source'] = {
+        'kind': 'external_system',
+        'source_ref': 'https://external.example.test/tool',
+    }
+    with pytest.raises(ValidationError, match='external_system'):
+        GenerationRequest.model_validate({**base, 'multi_turn_tools': [external_source]})

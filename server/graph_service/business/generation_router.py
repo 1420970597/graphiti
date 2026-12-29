@@ -11,6 +11,8 @@ from uuid import UUID
 
 from business_core.datasets import (
     LLAMAFACTORY_TRAINER_PROJECTION_SCHEMA_VERSION,
+    MULTI_TURN_STEP_SCHEMA_VERSION,
+    ConversationTurnRole,
     DatasetBudgetExceeded,
     DatasetSample,
     DatasetStatus,
@@ -59,6 +61,7 @@ from graph_service.business.exports import (
     new_export_manifest,
 )
 from graph_service.business.generation import (
+    CONFIGURED_STEP_PROVENANCE_MODEL_ID,
     GENERATION_REQUEST_UNVERIFIABLE_ERROR,
     QUESTION_PROMPT_VERSION,
     QUESTION_REFILL_PROMPT_VERSION,
@@ -767,7 +770,101 @@ def _stage_source_validation_errors(sample: DatasetSample) -> list[str]:
             ):
                 errors.append('teacher_scoring evidence_sha256 does not match full sample evidence')
 
+    if sample.conversation is not None:
+        errors.extend(_conversation_turn_validation_errors(sample))
     return errors[:20]
+
+
+def _conversation_turn_validation_errors(sample: DatasetSample) -> list[str]:
+    conversation = sample.conversation
+    if conversation is None:
+        return []
+    errors: list[str] = []
+    metadata = sample.metadata
+    include_think = metadata.get('include_think')
+    answer_version = metadata.get('answer_template_version')
+    answer_snapshot = metadata.get('answer_template_snapshot')
+    expected_answer_prompt: str | None = None
+    if _is_nonblank_text(answer_version) and _is_nonblank_text(answer_snapshot):
+        expected_answer_prompt = (
+            f'{answer_version}.{hashlib.sha256(answer_snapshot.encode()).hexdigest()}'
+        )
+    think_version = metadata.get('think_template_version')
+    think_snapshot = metadata.get('think_template_snapshot')
+    expected_think_prompt: str | None = None
+    if _is_nonblank_text(think_version) and _is_nonblank_text(think_snapshot):
+        expected_think_prompt = (
+            f'{think_version}.{hashlib.sha256(think_snapshot.encode()).hexdigest()}'
+        )
+    if conversation.steps:
+        step_by_id = {step.step_id: step for step in conversation.steps}
+        stored_steps = metadata.get('multi_turn_steps')
+        if stored_steps is not None:
+            if not isinstance(stored_steps, list):
+                errors.append('multi_turn_steps metadata must be an ordered list')
+            else:
+                stored_ids = [
+                    item.get('step_id') if isinstance(item, Mapping) else None
+                    for item in stored_steps
+                ]
+                if stored_ids != [step.step_id for step in conversation.steps]:
+                    errors.append(
+                        'multi_turn_steps metadata must match conversation steps in order'
+                    )
+        if 'multi_turn_step_schema_version' in metadata and (
+            metadata.get('multi_turn_step_schema_version') != MULTI_TURN_STEP_SCHEMA_VERSION
+        ):
+            errors.append('multi_turn_step_schema_version metadata is unsupported')
+    else:
+        step_by_id = {}
+    for turn in conversation.turns:
+        if turn.role is ConversationTurnRole.ASSISTANT:
+            answer_provenance = turn.answer_provenance
+            if answer_provenance is None:
+                errors.append('assistant turn is missing answer provenance')
+                continue
+            step = step_by_id.get(turn.step_id or '')
+            if step is not None and step.kind.value == 'tool_call':
+                if answer_provenance.model_id not in (
+                    sample.provenance.model_id,
+                    CONFIGURED_STEP_PROVENANCE_MODEL_ID,
+                ) or not (answer_provenance.prompt_version.startswith('tool-call')):
+                    errors.append(f'assistant turn {turn.turn_id} has invalid tool-call provenance')
+            else:
+                if answer_provenance.model_id != sample.provenance.model_id:
+                    errors.append(
+                        f'assistant turn {turn.turn_id} answer provenance model_id mismatch'
+                    )
+                if (
+                    expected_answer_prompt is not None
+                    and answer_provenance.prompt_version != expected_answer_prompt
+                ):
+                    errors.append(
+                        f'assistant turn {turn.turn_id} answer provenance prompt mismatch'
+                    )
+            if turn.think is not None:
+                if turn.think_provenance is None:
+                    errors.append(f'assistant turn {turn.turn_id} is missing think provenance')
+                else:
+                    if turn.think_provenance.model_id != sample.provenance.model_id:
+                        errors.append(
+                            f'assistant turn {turn.turn_id} think provenance model_id mismatch'
+                        )
+                    if (
+                        expected_think_prompt is not None
+                        and turn.think_provenance.prompt_version != expected_think_prompt
+                    ):
+                        errors.append(
+                            f'assistant turn {turn.turn_id} think provenance prompt mismatch'
+                        )
+            elif include_think is True:
+                errors.append(f'assistant turn {turn.turn_id} think is required')
+        elif turn.role is ConversationTurnRole.TOOL:
+            if turn.tool_result_source is None:
+                errors.append(f'tool turn {turn.turn_id} is missing result source')
+            if not turn.evidence:
+                errors.append(f'tool turn {turn.turn_id} is missing evidence')
+    return errors
 
 
 def _scenario_evidence_version(sample: DatasetSample) -> str | None:

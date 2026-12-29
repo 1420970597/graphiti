@@ -18,10 +18,17 @@ import httpx
 from business_core.datasets import (
     CONVERSATION_SCHEMA_VERSION,
     LLAMAFACTORY_TRAINER_PROJECTION_FORMATS,
+    MAX_CONVERSATION_STEPS,
+    MAX_CONVERSATION_TOOLS,
+    MAX_CONVERSATION_TURNS,
     MAX_STORED_SAMPLE_PAYLOAD_BYTES,
     MULTI_TURN_SAMPLE_SCHEMA_VERSION,
+    MULTI_TURN_STEP_SCHEMA_VERSION,
+    AvailableContext,
     CandidateCompletion,
     ConversationMode,
+    ConversationToolCall,
+    ConversationToolDefinition,
     ConversationTurnRole,
     DatasetConversation,
     DatasetConversationTurn,
@@ -30,10 +37,19 @@ from business_core.datasets import (
     DatasetValidationError,
     GenerationProvenance,
     GenerationStageProvenance,
+    MultiTurnStep,
+    MultiTurnStepKind,
+    MultiTurnTool,
     RewardScore,
     Rubric,
+    ToolResultSource,
 )
 from business_core.documents import EvidenceRef
+from business_core.tool_schemas import (
+    ToolSchemaError,
+    canonical_json_text,
+    validate_tool_payload,
+)
 from graphiti_core.errors import NodeNotFoundError
 from graphiti_core.search.search_config import SearchScope
 from pydantic import (
@@ -117,8 +133,11 @@ COVERAGE_ITERATION_MAX_ROUNDS = 4
 COVERAGE_ITERATION_MAX_CANDIDATE_ATTEMPTS = 200
 COVERAGE_THRESHOLD_SCALE = 10_000
 MULTI_TURN_ORCHESTRATION_VERSION = 'multi-turn.v1'
+MULTI_TURN_STEP_ORCHESTRATION_VERSION = 'multi-turn.v2'
 MULTI_TURN_MAX_ASSISTANT_TURNS = 8
 MULTI_TURN_DEFAULT_ASSISTANT_TURNS = 2
+TOOL_CALL_PROMPT_VERSION = 'tool-call.v1'
+CONFIGURED_STEP_PROVENANCE_MODEL_ID = 'configured-step'
 _EPISODE_SOURCE_LOOKUP_BATCH_SIZE = 25
 _GRAPH_EDGE_SOURCE_FIELDS = (
     'document_id',
@@ -371,6 +390,15 @@ class GenerationRequest(BaseModel):
         le=MULTI_TURN_MAX_ASSISTANT_TURNS,
     )
     clarification_enabled: bool = False
+    multi_turn_steps: list[MultiTurnStep] = Field(
+        default_factory=list, max_length=MAX_CONVERSATION_STEPS
+    )
+    multi_turn_tools: list[MultiTurnTool] = Field(
+        default_factory=list, max_length=MAX_CONVERSATION_TOOLS
+    )
+    decision_chain_id: str | None = Field(default=None, max_length=200)
+    decision_chain_version: int | None = Field(default=None, ge=1)
+    scenario_chain_pair_id: str | None = Field(default=None, max_length=300)
 
     @field_validator('coverage_goals')
     @classmethod
@@ -411,6 +439,81 @@ class GenerationRequest(BaseModel):
                 raise ValueError('think_template_version must not be blank')
         return self
 
+    @model_validator(mode='after')
+    def validate_multi_turn_plan(self) -> GenerationRequest:
+        if (self.decision_chain_id is None) != (self.decision_chain_version is None):
+            raise ValueError('decision_chain_id and decision_chain_version must be paired')
+        if self.decision_chain_id is not None and not self.decision_chain_id.strip():
+            raise ValueError('decision_chain_id must not be blank')
+        if self.scenario_chain_pair_id is not None and not self.scenario_chain_pair_id.strip():
+            raise ValueError('scenario_chain_pair_id must not be blank')
+
+        if self.output_mode == 'single_turn':
+            if self.multi_turn_steps or self.multi_turn_tools:
+                raise ValueError(
+                    'multi_turn_steps and multi_turn_tools require output_mode multi_turn'
+                )
+            return self
+
+        tool_names = [tool.name for tool in self.multi_turn_tools]
+        if len(set(tool_names)) != len(tool_names):
+            raise ValueError('multi_turn_tools names must be unique')
+        tools_by_name = {tool.name: tool for tool in self.multi_turn_tools}
+        if not self.multi_turn_steps:
+            if self.multi_turn_tools:
+                raise ValueError('multi_turn_tools require configured multi_turn_steps')
+            return self
+
+        step_ids = [step.step_id for step in self.multi_turn_steps]
+        if len(set(step_ids)) != len(step_ids):
+            raise ValueError('multi_turn_steps step_id values must be unique')
+        system_steps = [
+            step for step in self.multi_turn_steps if step.kind is MultiTurnStepKind.SYSTEM
+        ]
+        if len(system_steps) > 1 or (
+            system_steps and self.multi_turn_steps[0].kind is not MultiTurnStepKind.SYSTEM
+        ):
+            raise ValueError('configured system step is only allowed once at the start')
+        if self.multi_turn_steps[-1].kind is not MultiTurnStepKind.ASSISTANT:
+            raise ValueError('configured multi_turn_steps must end with an assistant step')
+        assistant_count = 0
+        estimated_turns = 1
+        for step in self.multi_turn_steps:
+            if step.kind is MultiTurnStepKind.ASSISTANT:
+                assistant_count += 1
+                estimated_turns += 1
+            elif step.kind is MultiTurnStepKind.SYSTEM:
+                estimated_turns += 1
+            else:
+                tool = tools_by_name.get(step.tool_name or '')
+                if tool is None:
+                    raise ValueError(
+                        f'tool_call step {step.step_id} references undeclared tool '
+                        f'{step.tool_name!r}'
+                    )
+                if step.tool_arguments is not None:
+                    try:
+                        validate_tool_payload(
+                            step.tool_arguments,
+                            tool.parameters_schema,
+                            context=f'step {step.step_id} tool_arguments',
+                        )
+                    except ToolSchemaError as error:
+                        raise ValueError(str(error)) from error
+                estimated_turns += 2
+        if assistant_count < 1:
+            raise ValueError('configured multi_turn_steps require at least one assistant step')
+        if estimated_turns > MAX_CONVERSATION_TURNS:
+            raise ValueError('configured multi_turn_steps exceed the conversation turn bound')
+        if (
+            self.multi_turn_assistant_turns != MULTI_TURN_DEFAULT_ASSISTANT_TURNS
+            and self.multi_turn_assistant_turns != assistant_count
+        ):
+            raise ValueError(
+                'multi_turn_assistant_turns must match the configured assistant step count'
+            )
+        return self
+
 
 def validate_generation_request_limits(request: GenerationRequest) -> GenerationRequest:
     """Bound the API request without constraining stored-payload hydration."""
@@ -449,6 +552,16 @@ def generation_request_identity_payload(request: GenerationRequest) -> dict[str,
         payload.pop('multi_turn_assistant_turns', None)
     if not request.clarification_enabled:
         payload.pop('clarification_enabled', None)
+    if not request.multi_turn_steps:
+        payload.pop('multi_turn_steps', None)
+    if not request.multi_turn_tools:
+        payload.pop('multi_turn_tools', None)
+    if request.decision_chain_id is None:
+        payload.pop('decision_chain_id', None)
+    if request.decision_chain_version is None:
+        payload.pop('decision_chain_version', None)
+    if request.scenario_chain_pair_id is None:
+        payload.pop('scenario_chain_pair_id', None)
     return payload
 
 
@@ -685,15 +798,23 @@ _OPTIONAL_GENERATION_REQUEST_FIELDS = frozenset(
         'output_mode',
         'multi_turn_assistant_turns',
         'clarification_enabled',
+        'multi_turn_steps',
+        'multi_turn_tools',
+        'decision_chain_id',
+        'decision_chain_version',
+        'scenario_chain_pair_id',
     }
 )
 
 
 def _valid_generation_request_field_set(payload: Mapping[str, Any]) -> bool:
     keys = frozenset(payload)
-    return keys <= _GENERATION_REQUEST_FIELDS and (
-        _GENERATION_REQUEST_FIELDS - keys
-    ) <= _OPTIONAL_GENERATION_REQUEST_FIELDS
+    return (
+        keys <= _GENERATION_REQUEST_FIELDS
+        and (_GENERATION_REQUEST_FIELDS - keys) <= _OPTIONAL_GENERATION_REQUEST_FIELDS
+    )
+
+
 _GENERATION_PARAMETER_FIELDS = frozenset(GenerationModelParameters.model_fields)
 # A return regeneration job is a generation owner too, but it regenerates one
 # frozen child instead of running a GenerationRequest. Its payload is the
@@ -2879,7 +3000,11 @@ class GenerationService:
                 f'{request.answer_template_version}.{_content_digest(request.answer_template)}'
             )
             generator_version = self.generator_version or (
-                MULTI_TURN_ORCHESTRATION_VERSION
+                (
+                    MULTI_TURN_STEP_ORCHESTRATION_VERSION
+                    if request.multi_turn_steps
+                    else MULTI_TURN_ORCHESTRATION_VERSION
+                )
                 if request.output_mode == 'multi_turn'
                 else 'single-turn.v1'
             )
@@ -2906,6 +3031,9 @@ class GenerationService:
                             question_evidence=question_evidence,
                             answer_evidence=answer_evidence,
                             scenario_context=scenario_context,
+                            scenario_snapshot_id=(
+                                f'{snapshot.scenario_id}:{snapshot.snapshot_version}'
+                            ),
                             scenario_evidence=scenario_evidence,
                             think_template=think_template,
                             think_prompt_version=think_prompt_version,
@@ -2929,6 +3057,20 @@ class GenerationService:
                             graph_scope=scope,
                             include_think=request.include_think,
                             clarification_enabled=request.clarification_enabled,
+                            decision_chain_id=request.decision_chain_id,
+                            decision_chain_version=request.decision_chain_version,
+                            scenario_chain_pair_id=request.scenario_chain_pair_id,
+                            tools=[
+                                ConversationToolDefinition(
+                                    name=tool.name,
+                                    schema_version=tool.schema_version,
+                                    description=tool.description,
+                                    parameters_schema=tool.parameters_schema,
+                                    response_schema=tool.response_schema,
+                                )
+                                for tool in request.multi_turn_tools
+                            ],
+                            steps=list(request.multi_turn_steps),
                             turns=dialogue.turns,
                         )
                         sample_evidence = _merge_evidence_sources(graph_evidence, scenario_evidence)
@@ -2972,9 +3114,7 @@ class GenerationService:
                             raise ValueError('answer-generation model returned empty content')
                         self._check_cancelled()
                     stage_answer_evidence = (
-                        graph_evidence
-                        if request.output_mode == 'multi_turn'
-                        else answer_evidence
+                        graph_evidence if request.output_mode == 'multi_turn' else answer_evidence
                     )
                     sample_units = _coverage_units(scope, stage_answer_evidence)
                     sample_unit_ids = [unit.unit_id for unit in sample_units]
@@ -3040,17 +3180,58 @@ class GenerationService:
                         'answer_template_snapshot': request.answer_template,
                     }
                     if request.output_mode == 'multi_turn':
+                        assistant_step_count = sum(
+                            1
+                            for step in request.multi_turn_steps
+                            if step.kind is MultiTurnStepKind.ASSISTANT
+                        )
                         sample_metadata.update(
                             {
                                 'output_mode': request.output_mode,
                                 'clarification_enabled': request.clarification_enabled,
                                 'conversation_schema_version': CONVERSATION_SCHEMA_VERSION,
-                                'multi_turn_assistant_turns': request.multi_turn_assistant_turns,
+                                'multi_turn_assistant_turns': (
+                                    assistant_step_count
+                                    if request.multi_turn_steps
+                                    else request.multi_turn_assistant_turns
+                                ),
                                 'multi_turn_orchestration_version': (
-                                    MULTI_TURN_ORCHESTRATION_VERSION
+                                    MULTI_TURN_STEP_ORCHESTRATION_VERSION
+                                    if request.multi_turn_steps
+                                    else MULTI_TURN_ORCHESTRATION_VERSION
                                 ),
                             }
                         )
+                        if request.multi_turn_steps:
+                            sample_metadata['multi_turn_step_schema_version'] = (
+                                MULTI_TURN_STEP_SCHEMA_VERSION
+                            )
+                            sample_metadata['multi_turn_steps'] = [
+                                step.model_dump(mode='json') for step in request.multi_turn_steps
+                            ]
+                        if request.multi_turn_tools:
+                            sample_metadata['multi_turn_tool_schemas'] = [
+                                tool.model_dump(
+                                    mode='json',
+                                    include={
+                                        'name',
+                                        'schema_version',
+                                        'description',
+                                        'parameters_schema',
+                                        'response_schema',
+                                    },
+                                )
+                                for tool in request.multi_turn_tools
+                            ]
+                        if request.decision_chain_id is not None:
+                            sample_metadata['decision_chain_id'] = request.decision_chain_id
+                            sample_metadata['decision_chain_version'] = (
+                                request.decision_chain_version
+                            )
+                        if request.scenario_chain_pair_id is not None:
+                            sample_metadata['scenario_chain_pair_id'] = (
+                                request.scenario_chain_pair_id
+                            )
                     if dependency_document_ids:
                         sample_metadata[CORRECTION_DOCUMENT_IDS_METADATA_KEY] = list(
                             dependency_document_ids
@@ -3167,21 +3348,38 @@ class GenerationService:
         question_evidence: list[EvidenceRef],
         answer_evidence: list[EvidenceRef],
         scenario_context: str,
+        scenario_snapshot_id: str,
         scenario_evidence: list[EvidenceRef],
         think_template: str | None,
         think_prompt_version: str | None,
         answer_prompt_version: str,
         stage_parameters: dict[str, Any],
     ) -> _MultiTurnDialogue:
-        """Build the ordered default agent-style assistant turns.
+        """Build the ordered multi-turn dialogue for the requested configuration.
 
-        The initial user question is emitted once. Each following assistant
-        turn re-retrieves against the same graph scope using the previous
-        answer as context, carries the ordered prior turns into both the think
-        and answer prompts, and keeps the immutable scenario snapshot fixed.
-        No additional user turn is synthesized, even when clarification is
-        enabled, and no tool is executed.
+        Without configured steps the historical default agent-style mode emits
+        the initial user question followed by ``multi_turn_assistant_turns``
+        assistant turns. With configured steps the ordered plan drives system,
+        assistant, and tool-call/result turns. Tool
+        results always come from declared controlled simulation/user-provided/
+        approved-read-only snapshots; the application never executes a tool.
         """
+
+        if request.multi_turn_steps:
+            return await self._generate_configured_multi_turn_dialogue(
+                request=request,
+                scope=scope,
+                question=question,
+                question_evidence=question_evidence,
+                answer_evidence=answer_evidence,
+                scenario_context=scenario_context,
+                scenario_snapshot_id=scenario_snapshot_id,
+                scenario_evidence=scenario_evidence,
+                think_template=think_template,
+                think_prompt_version=think_prompt_version,
+                answer_prompt_version=answer_prompt_version,
+                stage_parameters=stage_parameters,
+            )
 
         cumulative_graph_evidence = _merge_evidence_sources(question_evidence, answer_evidence)
         turns: list[DatasetConversationTurn] = [
@@ -3277,6 +3475,306 @@ class GenerationService:
             retrieved_evidence_count=retrieved_evidence_count,
             final_think=final_turn.think,
             final_answer=final_turn.answer,
+        )
+
+    async def _generate_configured_multi_turn_dialogue(
+        self,
+        *,
+        request: GenerationRequest,
+        scope: str,
+        question: str,
+        question_evidence: list[EvidenceRef],
+        answer_evidence: list[EvidenceRef],
+        scenario_context: str,
+        scenario_snapshot_id: str,
+        scenario_evidence: list[EvidenceRef],
+        think_template: str | None,
+        think_prompt_version: str | None,
+        answer_prompt_version: str,
+        stage_parameters: dict[str, Any],
+    ) -> _MultiTurnDialogue:
+        cumulative_graph_evidence = _merge_evidence_sources(question_evidence, answer_evidence)
+        retrieved_evidence_count = 0
+        turns: list[DatasetConversationTurn] = []
+        steps = request.multi_turn_steps
+        tools_by_name = {tool.name: tool for tool in request.multi_turn_tools}
+        tool_executor = LocalSimulatedToolExecutor(
+            request.multi_turn_tools,
+            graph_scope=scope,
+            scenario_snapshot_id=scenario_snapshot_id,
+        )
+        assistant_turns_seen = 0
+        call_count = 0
+        step_start = 0
+        if steps and steps[0].kind is MultiTurnStepKind.SYSTEM:
+            system_step = steps[0]
+            turns.append(
+                DatasetConversationTurn(
+                    turn_index=0,
+                    turn_id='turn-0',
+                    role=ConversationTurnRole.SYSTEM,
+                    content=system_step.system_content or '',
+                    evidence=_merge_evidence_sources(question_evidence, scenario_evidence),
+                    depends_on=[],
+                    step_id=system_step.step_id,
+                    decision_chain_step_ids=list(system_step.decision_chain_step_ids),
+                )
+            )
+            step_start = 1
+        initial_turn_index = len(turns)
+        turns.append(
+            DatasetConversationTurn(
+                turn_index=initial_turn_index,
+                turn_id=f'turn-{initial_turn_index}',
+                role=ConversationTurnRole.USER,
+                question=question,
+                evidence=_merge_evidence_sources(question_evidence, scenario_evidence),
+                depends_on=list(range(initial_turn_index)),
+            )
+        )
+        latest_context: str | None = None
+        for step_index in range(step_start, len(steps)):
+            step = steps[step_index]
+            self._check_cancelled()
+            if step.kind is MultiTurnStepKind.SYSTEM:
+                raise ValueError('configured system step must be the first step')
+            evidence_context = _evidence_context(cumulative_graph_evidence)
+            if step.kind is MultiTurnStepKind.ASSISTANT:
+                if (
+                    assistant_turns_seen > 0
+                    and latest_context is not None
+                    and AvailableContext.EVIDENCE in step.available_context
+                ):
+                    retrieval_query = f'{question}\n{latest_context}'
+                    retrieved = await self._retrieve(scope, retrieval_query, limit=12)
+                    self._check_cancelled()
+                    retrieved_evidence_count += len(retrieved)
+                    cumulative_graph_evidence = _merge_evidence_sources(
+                        cumulative_graph_evidence, retrieved
+                    )
+                    evidence_context = _evidence_context(cumulative_graph_evidence)
+                turn_index = len(turns)
+                is_final = step_index == len(steps) - 1
+                phase: Literal['intermediate', 'final'] = 'final' if is_final else 'intermediate'
+                turn_evidence = _merge_evidence_sources(
+                    cumulative_graph_evidence, scenario_evidence
+                )
+                think, think_provenance = await self._configured_multi_turn_think(
+                    request=request,
+                    step=step,
+                    question=question,
+                    scenario_context=scenario_context,
+                    evidence_context=evidence_context,
+                    previous_turns=turns,
+                    turn_index=turn_index,
+                    phase=phase,
+                    think_template=think_template,
+                    think_prompt_version=think_prompt_version,
+                    stage_parameters=stage_parameters,
+                )
+                answer_prompt = _configured_multi_turn_turn_prompt(
+                    request.answer_template,
+                    step=step,
+                    question=question,
+                    scenario=scenario_context,
+                    evidence=evidence_context,
+                    previous_turns=turns,
+                    turn_index=turn_index,
+                    phase=phase,
+                    think=think,
+                )
+                answer = (await self.llm_call(answer_prompt)).strip()
+                if not answer:
+                    raise ValueError('multi-turn answer-generation model returned empty content')
+                self._check_cancelled()
+                turns.append(
+                    DatasetConversationTurn(
+                        turn_index=turn_index,
+                        turn_id=f'turn-{turn_index}',
+                        role=ConversationTurnRole.ASSISTANT,
+                        think=think,
+                        answer=answer,
+                        evidence=turn_evidence,
+                        depends_on=list(range(turn_index)),
+                        think_provenance=think_provenance,
+                        answer_provenance=GenerationStageProvenance(
+                            model_id=self.model_id,
+                            prompt_version=answer_prompt_version,
+                            parameters=dict(stage_parameters),
+                        ),
+                        step_id=step.step_id,
+                        decision_chain_step_ids=list(step.decision_chain_step_ids),
+                    )
+                )
+                assistant_turns_seen += 1
+                latest_context = answer
+                continue
+
+            if step.kind is MultiTurnStepKind.TOOL_CALL:
+                tool = tools_by_name.get(step.tool_name or '')
+                if tool is None:
+                    raise ValueError(
+                        f'multi-turn tool_call step references unknown tool {step.tool_name!r}'
+                    )
+                turn_index = len(turns)
+                turn_evidence = _merge_evidence_sources(
+                    cumulative_graph_evidence, scenario_evidence
+                )
+                think, think_provenance = await self._configured_multi_turn_think(
+                    request=request,
+                    step=step,
+                    question=question,
+                    scenario_context=scenario_context,
+                    evidence_context=evidence_context,
+                    previous_turns=turns,
+                    turn_index=turn_index,
+                    phase='intermediate',
+                    think_template=think_template,
+                    think_prompt_version=think_prompt_version,
+                    stage_parameters=stage_parameters,
+                )
+                if step.tool_arguments is not None:
+                    arguments = dict(step.tool_arguments)
+                    answer_provenance = GenerationStageProvenance(
+                        model_id=CONFIGURED_STEP_PROVENANCE_MODEL_ID,
+                        prompt_version=(
+                            f'tool-call-config.{MULTI_TURN_STEP_SCHEMA_VERSION}.'
+                            f'{_content_digest(canonical_json_text(arguments, context="tool arguments"))}'
+                        ),
+                        parameters={'step_id': step.step_id},
+                    )
+                else:
+                    tool_prompt = _multi_turn_tool_call_prompt(
+                        request.answer_template,
+                        tool=tool,
+                        step=step,
+                        question=question,
+                        scenario=scenario_context,
+                        evidence=evidence_context,
+                        previous_turns=turns,
+                        turn_index=turn_index,
+                    )
+                    raw_tool_call = (await self.llm_call(tool_prompt)).strip()
+                    if not raw_tool_call:
+                        raise ValueError('multi-turn tool-call model returned empty content')
+                    self._check_cancelled()
+                    arguments = _parse_tool_call_response(raw_tool_call, expected_tool=tool.name)
+                    answer_provenance = GenerationStageProvenance(
+                        model_id=self.model_id,
+                        prompt_version=(
+                            f'{TOOL_CALL_PROMPT_VERSION}.{MULTI_TURN_STEP_SCHEMA_VERSION}.'
+                            f'{_content_digest(_tool_schema_signature(tool))}'
+                        ),
+                        parameters=dict(stage_parameters),
+                    )
+                execution = tool_executor.execute(
+                    tool_name=tool.name,
+                    call_index=call_count,
+                    arguments=arguments,
+                    schema_version=tool.schema_version,
+                )
+                call_id = f'call-{call_count}'
+                call = ConversationToolCall(
+                    tool_call_id=call_id,
+                    tool_name=execution.tool_name,
+                    schema_version=execution.schema_version,
+                    arguments=execution.arguments,
+                    call_index=call_count,
+                    step_id=step.step_id,
+                    decision_chain_step_ids=list(step.decision_chain_step_ids),
+                )
+                turns.append(
+                    DatasetConversationTurn(
+                        turn_index=turn_index,
+                        turn_id=f'turn-{turn_index}',
+                        role=ConversationTurnRole.ASSISTANT,
+                        think=think,
+                        answer=None,
+                        tool_calls=[call],
+                        evidence=turn_evidence,
+                        depends_on=list(range(turn_index)),
+                        think_provenance=think_provenance,
+                        answer_provenance=answer_provenance,
+                        step_id=step.step_id,
+                        decision_chain_step_ids=list(step.decision_chain_step_ids),
+                    )
+                )
+                result_turn_index = len(turns)
+                turns.append(
+                    DatasetConversationTurn(
+                        turn_index=result_turn_index,
+                        turn_id=f'turn-{result_turn_index}',
+                        role=ConversationTurnRole.TOOL,
+                        content=execution.content,
+                        evidence=turn_evidence,
+                        depends_on=list(range(result_turn_index)),
+                        tool_call_id=call_id,
+                        tool_name=execution.tool_name,
+                        schema_version=execution.schema_version,
+                        call_index=call_count,
+                        tool_result_source=execution.response_source,
+                        step_id=step.step_id,
+                        decision_chain_step_ids=list(step.decision_chain_step_ids),
+                    )
+                )
+                call_count += 1
+                latest_context = execution.content
+                continue
+
+            raise ValueError(f'unsupported configured step kind {step.kind.value!r}')
+
+        final_turn = turns[-1]
+        if (
+            final_turn.role is not ConversationTurnRole.ASSISTANT
+            or final_turn.tool_calls
+            or final_turn.answer is None
+        ):
+            raise ValueError('multi-turn final answer is missing')
+        return _MultiTurnDialogue(
+            turns=turns,
+            graph_evidence=cumulative_graph_evidence,
+            retrieved_evidence_count=retrieved_evidence_count,
+            final_think=final_turn.think,
+            final_answer=final_turn.answer,
+        )
+
+    async def _configured_multi_turn_think(
+        self,
+        *,
+        request: GenerationRequest,
+        step: MultiTurnStep,
+        question: str,
+        scenario_context: str,
+        evidence_context: str,
+        previous_turns: list[DatasetConversationTurn],
+        turn_index: int,
+        phase: Literal['intermediate', 'final'],
+        think_template: str | None,
+        think_prompt_version: str | None,
+        stage_parameters: dict[str, Any],
+    ) -> tuple[str | None, GenerationStageProvenance | None]:
+        if not request.include_think:
+            return None, None
+        if think_template is None or think_prompt_version is None:
+            raise ValueError('think template and version are required when enabled')
+        think_prompt = _configured_multi_turn_turn_prompt(
+            think_template,
+            step=step,
+            question=question,
+            scenario=scenario_context,
+            evidence=evidence_context,
+            previous_turns=previous_turns,
+            turn_index=turn_index,
+            phase=phase,
+        )
+        think = (await self.llm_call(think_prompt)).strip()
+        if not think:
+            raise ValueError('multi-turn think-generation model returned empty content')
+        self._check_cancelled()
+        return think, GenerationStageProvenance(
+            model_id=self.model_id,
+            prompt_version=think_prompt_version,
+            parameters=dict(stage_parameters),
         )
 
     async def _retrieve(self, group_id: str, query: str, *, limit: int) -> list[EvidenceRef]:
@@ -4208,6 +4706,270 @@ def _multi_turn_turn_prompt(
             '请给出阶段性回应，不要结束任务。'
         )
     return prompt
+
+
+def _is_nonblank(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _configured_previous_message(turn: DatasetConversationTurn) -> dict[str, Any]:
+    message: dict[str, Any] = {
+        'turn_index': turn.turn_index,
+        'role': turn.role.value,
+    }
+    if turn.step_id is not None:
+        message['step_id'] = turn.step_id
+    if turn.question is not None:
+        message['question'] = turn.question
+    if turn.think is not None:
+        message['think'] = turn.think
+    if turn.answer is not None:
+        message['answer'] = turn.answer
+    if turn.content is not None:
+        message['content'] = turn.content
+    if turn.tool_calls:
+        message['tool_calls'] = [call.model_dump(mode='json') for call in turn.tool_calls]
+    if turn.tool_call_id is not None:
+        message['tool_call_id'] = turn.tool_call_id
+        message['tool_name'] = turn.tool_name
+        message['schema_version'] = turn.schema_version
+        message['call_index'] = turn.call_index
+        if turn.tool_result_source is not None:
+            message['tool_result_source'] = turn.tool_result_source.model_dump(mode='json')
+    return message
+
+
+def _configured_previous_messages(
+    turns: list[DatasetConversationTurn], available_context: list[AvailableContext]
+) -> list[dict[str, Any]]:
+    contexts = set(available_context)
+    if AvailableContext.HISTORY in contexts:
+        return [_configured_previous_message(turn) for turn in turns]
+    messages: list[dict[str, Any]] = []
+    for turn in turns:
+        if turn.role is ConversationTurnRole.TOOL and AvailableContext.TOOL_RESULTS in contexts:
+            messages.append(_configured_previous_message(turn))
+    return messages
+
+
+def _configured_step_payload(step: MultiTurnStep) -> dict[str, Any]:
+    return {
+        'step_id': step.step_id,
+        'kind': step.kind.value,
+        'purpose': step.purpose,
+        'available_context': [context.value for context in step.available_context],
+        'evidence_required': step.evidence_required,
+        'allowed_roles': [role.value for role in step.allowed_roles],
+        'continue_condition': step.continue_condition,
+        'stop_condition': step.stop_condition,
+        'tool_name': step.tool_name,
+        'decision_chain_step_ids': list(step.decision_chain_step_ids),
+    }
+
+
+def _configured_multi_turn_turn_prompt(
+    template: str,
+    *,
+    step: MultiTurnStep,
+    question: str,
+    scenario: str,
+    evidence: str,
+    previous_turns: list[DatasetConversationTurn],
+    turn_index: int,
+    phase: Literal['intermediate', 'final'],
+    think: str | None = None,
+) -> str:
+    contexts = set(step.available_context)
+    prompt = '输出内容用于离线训练数据制备。只能使用提供的证据与场景信息，不得补造事实。\n'
+    prompt += f'模板版本内容：\n{template}\n'
+    if AvailableContext.QUESTION in contexts:
+        prompt += f'问题：\n{question}\n'
+    if AvailableContext.SCENARIO in contexts:
+        prompt += f'场景信息：\n{scenario}\n'
+    if AvailableContext.EVIDENCE in contexts:
+        prompt += f'图谱证据：\n{evidence}'
+    prompt += '\n配置步骤：' + json.dumps(_configured_step_payload(step), ensure_ascii=False)
+    previous_messages = _configured_previous_messages(previous_turns, step.available_context)
+    if previous_messages:
+        prompt += '\n先前对话（按顺序）：\n' + json.dumps(previous_messages, ensure_ascii=False)
+    if step.kind is MultiTurnStepKind.TOOL_CALL:
+        prompt += (
+            f'\n多轮任务：当前为第 {turn_index} 轮 assistant 工具调用步骤。'
+            f'步骤目的：{step.purpose}。继续条件：{step.continue_condition}。'
+            f'终止条件：{step.stop_condition}。'
+        )
+    elif phase == 'final':
+        prompt += (
+            f'\n多轮任务：当前为第 {turn_index} 轮最终 assistant 回答。'
+            f'步骤目的：{step.purpose}。'
+            f'终止条件：{step.stop_condition}。请给出最终回答。'
+        )
+    else:
+        prompt += (
+            f'\n多轮任务：当前为第 {turn_index} 轮 assistant 中间回应。'
+            f'步骤目的：{step.purpose}。'
+            f'继续条件：{step.continue_condition}。请给出阶段性回应，不要结束任务。'
+        )
+    if think is not None:
+        prompt += f'\n思维过程字段：\n{think}'
+    return prompt
+
+
+def _multi_turn_tool_call_prompt(
+    template: str,
+    *,
+    tool: MultiTurnTool,
+    step: MultiTurnStep,
+    question: str,
+    scenario: str,
+    evidence: str,
+    previous_turns: list[DatasetConversationTurn],
+    turn_index: int,
+) -> str:
+    prompt = _configured_multi_turn_turn_prompt(
+        template,
+        step=step,
+        question=question,
+        scenario=scenario,
+        evidence=evidence,
+        previous_turns=previous_turns,
+        turn_index=turn_index,
+        phase='intermediate',
+    )
+    schema_payload = {
+        'name': tool.name,
+        'schema_version': tool.schema_version,
+        'description': tool.description,
+        'parameters_schema': tool.parameters_schema,
+        'response_schema': tool.response_schema,
+    }
+    prompt += (
+        '\n工具调用输出要求：仅返回一个 JSON 对象，格式为 {"arguments": <符合参数 schema 的 JSON 对象>}，'
+        '不得输出额外说明文本。该调用仅用于离线训练数据，不会执行任何外部工具。\n'
+        '工具声明：' + json.dumps(schema_payload, ensure_ascii=False, sort_keys=True)
+    )
+    return prompt
+
+
+def _parse_tool_call_response(content: str, *, expected_tool: str) -> dict[str, Any]:
+    cleaned = re.sub(r'^```(?:json)?\s*|\s*```$', '', content.strip(), flags=re.IGNORECASE)
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError as error:
+        raise ValueError('multi-turn tool-call model returned invalid JSON') from error
+    if not isinstance(parsed, dict):
+        raise ValueError('multi-turn tool-call model must return a JSON object')
+    tool_name = parsed.get('tool_name', parsed.get('name'))
+    if tool_name is not None and tool_name != expected_tool:
+        raise ValueError('multi-turn tool-call model returned unexpected tool_name')
+    arguments = parsed.get('arguments', parsed.get('parameters'))
+    if not isinstance(arguments, dict):
+        raise ValueError('multi-turn tool-call model arguments must be a JSON object')
+    return arguments
+
+
+def _tool_schema_signature(tool: MultiTurnTool) -> str:
+    return json.dumps(
+        {
+            'name': tool.name,
+            'schema_version': tool.schema_version,
+            'description': tool.description,
+            'parameters_schema': tool.parameters_schema,
+            'response_schema': tool.response_schema,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(',', ':'),
+    )
+
+
+@dataclass(frozen=True)
+class _SimulatedToolExecution:
+    tool_name: str
+    schema_version: str
+    arguments: dict[str, Any]
+    content: str
+    response_source: ToolResultSource
+    graph_scope: str
+    scenario_snapshot_id: str
+
+
+class LocalSimulatedToolExecutor:
+    """Deterministic local executor for declared training tool snapshots.
+
+    The executor only reads the tool declarations bound to the current request
+    and returns each declaration's controlled ``simulated_response`` and
+    ``response_source``. It performs no network, subprocess, filesystem, or
+    external business-system calls and refuses undeclared tools, mismatched
+    schema versions, malformed arguments, and malformed responses.
+    """
+
+    def __init__(
+        self,
+        tools: list[MultiTurnTool],
+        *,
+        graph_scope: str,
+        scenario_snapshot_id: str,
+    ) -> None:
+        if not _is_nonblank(graph_scope):
+            raise ValueError('local simulated tool executor requires graph_scope')
+        if not _is_nonblank(scenario_snapshot_id):
+            raise ValueError('local simulated tool executor requires scenario_snapshot_id')
+        names = [tool.name for tool in tools]
+        if len(set(names)) != len(names):
+            raise ValueError('local simulated tool executor tool names must be unique')
+        self.graph_scope = graph_scope
+        self.scenario_snapshot_id = scenario_snapshot_id
+        self._tools = {tool.name: tool for tool in tools}
+
+    def declared_tool(self, name: str) -> MultiTurnTool | None:
+        return self._tools.get(name)
+
+    def execute(
+        self,
+        *,
+        tool_name: str,
+        call_index: int,
+        arguments: dict[str, Any],
+        schema_version: str | None = None,
+    ) -> _SimulatedToolExecution:
+        if isinstance(call_index, bool) or not isinstance(call_index, int) or call_index < 0:
+            raise ValueError('local simulated tool call_index must be a non-negative integer')
+        tool = self._tools.get(tool_name)
+        if tool is None:
+            raise ValueError(
+                f'multi-turn tool call references undeclared local simulated tool {tool_name!r}'
+            )
+        if schema_version is not None and schema_version != tool.schema_version:
+            raise ValueError('multi-turn tool call schema_version does not match the declaration')
+        try:
+            validate_tool_payload(
+                arguments,
+                tool.parameters_schema,
+                context=f'tool {tool.name} call arguments',
+            )
+        except ToolSchemaError as error:
+            raise ValueError(f'multi-turn tool call arguments are invalid: {error}') from error
+        try:
+            validate_tool_payload(
+                tool.simulated_response,
+                tool.response_schema,
+                context=f'tool {tool.name} simulated response',
+            )
+        except ToolSchemaError as error:
+            raise ValueError(f'multi-turn tool simulated response is invalid: {error}') from error
+        return _SimulatedToolExecution(
+            tool_name=tool.name,
+            schema_version=tool.schema_version,
+            arguments=dict(arguments),
+            content=canonical_json_text(
+                tool.simulated_response,
+                context=f'tool {tool.name} simulated response',
+            ),
+            response_source=tool.response_source,
+            graph_scope=self.graph_scope,
+            scenario_snapshot_id=self.scenario_snapshot_id,
+        )
 
 
 def _enabled_think_template_values(request: GenerationRequest) -> tuple[str, str]:
