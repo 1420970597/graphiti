@@ -564,6 +564,7 @@ def build_regenerated_child(
     task_id: str,
     think: str | None,
     answer: str,
+    answer_validation: Mapping[str, Any] | None = None,
 ) -> DatasetSample:
     """Create the deterministic child, preserving every frozen input exactly.
 
@@ -588,6 +589,9 @@ def build_regenerated_child(
         'root_sample_id': record.root_sample_id,
         'original_task_id': record.original_task_id,
     }
+    if answer_validation is not None:
+        metadata['answer_validation_version'] = answer_validation.get('version')
+        metadata['answer_validation'] = dict(answer_validation)
     child = parent.model_copy(
         update={
             'sample_id': child_sample_id_for_return(record.return_id),

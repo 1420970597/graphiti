@@ -21,6 +21,12 @@ import httpx
 from fastapi import HTTPException
 
 from graph_service.business import jobs as jobs_module
+from graph_service.business.answer_validation import (
+    ANSWER_VALIDATION_MAX_ATTEMPTS,
+    validate_generated_answer,
+    validate_generated_think,
+    validation_feedback,
+)
 from graph_service.business.auth import get_business_user_store
 from graph_service.business.credential_validation import raise_for_fatal_placeholder_settings
 from graph_service.business.document_integrity import (
@@ -50,7 +56,9 @@ from graph_service.business.generation import (
     GenerationRequest,
     GenerationRequestConflictError,
     GenerationService,
+    GenerationValidationError,
     OpenAICompatibleGenerator,
+    _merge_evidence_sources,
     has_unverifiable_generation_stop_reason,
     is_generation_request_conflict_error,
     manual_stop_termination_for_job_payload,
@@ -1068,8 +1076,15 @@ class BusinessJobWorker:
         def progress(stage: str, value: int, detail: dict[str, Any] | None) -> None:
             self._update_progress(job, stage=stage, progress=value, detail=detail, watch=watch)
 
+        scenario_evidence = [
+            reference
+            for reference in verified.parent.evidence
+            if reference.kind == 'scenario_field'
+        ]
+        validation_evidence = _merge_evidence_sources(plan.answer.evidence, scenario_evidence)
         self.business_repository.update_task(task.task_id, TaskStatus.THINK_GENERATION, 10)
         think: str | None = None
+        think_validation: dict[str, Any] | None = None
         if plan.think is not None:
             progress(THINK_STAGE, 30, {'stage': 'think'})
             think_generator = OpenAICompatibleGenerator(
@@ -1078,10 +1093,43 @@ class BusinessJobWorker:
                 model_id=provider_config.model_id,
                 parameters=plan.think.parameters,
             )
-            think = (await think_generator(plan.think.prompt(verified.parent))).strip()
-            if not think:
-                raise ValueError('think-generation model returned empty content')
-            self._check_job(job, cancelled)
+            think_attempts = 0
+            for attempt in range(1, ANSWER_VALIDATION_MAX_ATTEMPTS + 1):
+                think_attempts = attempt
+                think_prompt = plan.think.prompt(verified.parent)
+                if think_validation is not None and attempt > 1:
+                    think_prompt += validation_feedback(think_validation, stage='think')
+                think = (await think_generator(think_prompt)).strip()
+                if not think:
+                    raise ValueError('think-generation model returned empty content')
+                self._check_job(job, cancelled)
+                think_validation = validate_generated_think(
+                    think=think,
+                    template=plan.think.template,
+                    template_version=plan.think.template_version,
+                    evidence=validation_evidence,
+                    scenario_id=verified.parent.scenario_id,
+                    scenario_version=verified.parent.scenario_version,
+                    scenario_snapshot_id=verified.parent.provenance.scenario_snapshot_id,
+                    scenario_context=verified.parent.scenario_context,
+                    scenario_evidence_version=verified.parent.metadata.get(
+                        'scenario_evidence_version'
+                    ),
+                )
+                if think_validation['status'] == 'passed':
+                    break
+                self._check_job(job, cancelled)
+            if think_validation is None:
+                raise GenerationValidationError(
+                    'think-generation output failed validation',
+                    error_code='GEN_THINK_VALIDATION_FAILED',
+                )
+            think_validation['attempts'] = think_attempts
+            if think_validation['status'] != 'passed':
+                raise GenerationValidationError(
+                    'think-generation output failed validation',
+                    error_code='GEN_THINK_VALIDATION_FAILED',
+                )
         self.business_repository.update_task(task.task_id, TaskStatus.ANSWER_GENERATION, 65)
         progress(ANSWER_STAGE, 65, {'stage': 'answer'})
         answer_generator = OpenAICompatibleGenerator(
@@ -1090,16 +1138,49 @@ class BusinessJobWorker:
             model_id=provider_config.model_id,
             parameters=plan.answer.parameters,
         )
-        answer = (await answer_generator(plan.answer.prompt(verified.parent, think=think))).strip()
-        if not answer:
-            raise ValueError('answer-generation model returned empty content')
-        self._check_job(job, cancelled)
+        answer_validation: dict[str, Any] | None = None
+        answer_attempts = 0
+        answer = ''
+        for attempt in range(1, ANSWER_VALIDATION_MAX_ATTEMPTS + 1):
+            answer_attempts = attempt
+            answer_prompt = plan.answer.prompt(verified.parent, think=think)
+            if answer_validation is not None and attempt > 1:
+                answer_prompt += validation_feedback(answer_validation, stage='answer')
+            answer = (await answer_generator(answer_prompt)).strip()
+            if not answer:
+                raise ValueError('answer-generation model returned empty content')
+            self._check_job(job, cancelled)
+            answer_validation = validate_generated_answer(
+                answer=answer,
+                template=plan.answer.template,
+                template_version=plan.answer.template_version,
+                question=verified.parent.question,
+                scenario_context=verified.parent.scenario_context,
+                scenario_evidence_version=verified.parent.metadata.get('scenario_evidence_version'),
+                evidence=validation_evidence,
+                think_validation=think_validation,
+                scenario_id=verified.parent.scenario_id,
+                scenario_version=verified.parent.scenario_version,
+                scenario_snapshot_id=verified.parent.provenance.scenario_snapshot_id,
+            )
+            if answer_validation['status'] == 'passed':
+                break
+            self._check_job(job, cancelled)
+        if answer_validation is None:
+            raise GenerationValidationError(
+                'answer-generation output failed validation',
+                error_code='GEN_ANSWER_VALIDATION_FAILED',
+            )
+        answer_validation['attempts'] = answer_attempts
+        if think_validation is not None and 'think' in answer_validation:
+            answer_validation['think']['attempts'] = think_validation.get('attempts')
         child = build_regenerated_child(
             verified.parent,
             record=verified.record,
             task_id=task_id,
             think=think,
             answer=answer,
+            answer_validation=answer_validation,
         )
         child_package = build_evidence_package(
             sample=child,

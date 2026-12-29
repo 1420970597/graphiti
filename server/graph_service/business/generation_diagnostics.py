@@ -76,7 +76,10 @@ GEN_NO_COVERAGE_EVIDENCE = 'GEN_NO_COVERAGE_EVIDENCE'
 GEN_QUESTION_GENERATION_FAILED = 'GEN_QUESTION_GENERATION_FAILED'
 GEN_NO_USABLE_QUESTIONS = 'GEN_NO_USABLE_QUESTIONS'
 GEN_THINK_GENERATION_FAILED = 'GEN_THINK_GENERATION_FAILED'
+GEN_THINK_VALIDATION_FAILED = 'GEN_THINK_VALIDATION_FAILED'
 GEN_ANSWER_GENERATION_FAILED = 'GEN_ANSWER_GENERATION_FAILED'
+GEN_ANSWER_VALIDATION_FAILED = 'GEN_ANSWER_VALIDATION_FAILED'
+GEN_SOURCE_INVALIDATED = 'GEN_SOURCE_INVALIDATED'
 GEN_NO_SUPPORTED_SAMPLES = 'GEN_NO_SUPPORTED_SAMPLES'
 GEN_SAMPLE_VALIDATION_FAILED = 'GEN_SAMPLE_VALIDATION_FAILED'
 GEN_SAMPLE_PERSISTENCE_FAILED = 'GEN_SAMPLE_PERSISTENCE_FAILED'
@@ -199,11 +202,32 @@ _GENERATION_CATALOG: dict[str, tuple[bool, frozenset[str], str, str]] = {
         'Generating the think content failed.',
         'Check the think template and model output limits, then create a new generation task.',
     ),
+    GEN_THINK_VALIDATION_FAILED: (
+        True,
+        frozenset({STAGE_THINK_GENERATION}),
+        'Generated think content failed deterministic validation.',
+        'Check the think template structure, citation requirements, and model output, '
+        'then retry within the bounded attempt limit.',
+    ),
     GEN_ANSWER_GENERATION_FAILED: (
         False,
         frozenset({STAGE_ANSWER_GENERATION}),
         'Generating an answer failed.',
         'Check the answer template and model output limits, then create a new generation task.',
+    ),
+    GEN_ANSWER_VALIDATION_FAILED: (
+        True,
+        frozenset({STAGE_ANSWER_GENERATION, STAGE_SAMPLE_VALIDATION}),
+        'Generated answer content failed deterministic validation.',
+        'Check the answer template structure, citation requirements, and supplied evidence, '
+        'then retry within the bounded attempt limit.',
+    ),
+    GEN_SOURCE_INVALIDATED: (
+        False,
+        frozenset({STAGE_ANSWER_GENERATION, STAGE_SAMPLE_VALIDATION}),
+        'A source or relation review became invalid while generating the sample.',
+        'Revalidate the graph relation reviews and corpus source documents, then create a new '
+        'generation task.',
     ),
     GEN_NO_SUPPORTED_SAMPLES: (
         False,
@@ -395,6 +419,9 @@ def _is_persistence_error(error: BaseException) -> bool:
 
 def _code_for_error(error: BaseException, stage: str) -> str:
     status_code = _status_code(error)
+    explicit_code = getattr(error, 'error_code', None)
+    if isinstance(explicit_code, str) and _catalog_values(explicit_code) is not None:
+        return explicit_code
     if isinstance(error, RateLimitError):
         return GEN_MODEL_RATE_LIMITED
     if isinstance(error, EmptyResponseError):
@@ -421,6 +448,20 @@ def _code_for_error(error: BaseException, stage: str) -> str:
     if isinstance(error, ValueError):
         if 'invalid json' in message or 'must return' in message or 'must be text' in message:
             return GEN_MODEL_RESPONSE_INVALID
+        if any(
+            marker in message
+            for marker in (
+                'sample source document is no longer valid',
+                'sample source evidence is no longer valid',
+                'correction dependencies are no longer accessible',
+                'no longer has a current supporting review',
+            )
+        ):
+            return GEN_SOURCE_INVALIDATED
+        if 'answer-generation output failed validation' in message:
+            return GEN_ANSWER_VALIDATION_FAILED
+        if 'think-generation output failed validation' in message:
+            return GEN_THINK_VALIDATION_FAILED
         if stage == STAGE_GRAPH_RETRIEVAL:
             return GEN_GRAPH_RETRIEVAL_FAILED
         if stage == STAGE_QUESTION_GENERATION:

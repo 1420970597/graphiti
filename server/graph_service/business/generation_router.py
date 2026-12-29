@@ -52,6 +52,7 @@ from business_core.tool_schemas import ToolSchemaError, canonical_json_text
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from graph_service.business.answer_validation import answer_validation_errors
 from graph_service.business.auth import (
     BusinessPrincipal,
     BusinessPrincipalDep,
@@ -589,19 +590,22 @@ def _is_generation_stage_name(value: object) -> TypeGuard[GenerationStageName]:
 DEFAULT_COVERAGE_GOAL = 'scenario-relevant graph evidence'
 
 
-def _stage_source_validation_errors(sample: DatasetSample) -> list[str]:
+def _stage_source_validation_errors(
+    sample: DatasetSample, *, include_answer_validation: bool = True
+) -> list[str]:
     metadata = sample.metadata
+    answer_errors = answer_validation_errors(sample) if include_answer_validation else []
     has_version = 'stage_sources_version' in metadata
     has_sources = 'stage_sources' in metadata
     if not has_version and not has_sources:
-        return []
+        return answer_errors
     if has_version != has_sources:
-        return ['stage source provenance marker is incomplete']
+        return ['stage source provenance marker is incomplete', *answer_errors][:20]
     if metadata.get('stage_sources_version') != STAGE_SOURCES_VERSION:
-        return ['stage_sources_version is unknown or unsupported']
+        return ['stage_sources_version is unknown or unsupported', *answer_errors][:20]
     stage_sources_payload = metadata.get('stage_sources')
     if not isinstance(stage_sources_payload, Mapping):
-        return ['stage_sources metadata must be an object']
+        return ['stage_sources metadata must be an object', *answer_errors][:20]
     stage_sources = dict(stage_sources_payload)
 
     errors: list[str] = []
@@ -831,6 +835,7 @@ def _stage_source_validation_errors(sample: DatasetSample) -> list[str]:
 
     if sample.conversation is not None:
         errors.extend(_conversation_turn_validation_errors(sample))
+    errors.extend(answer_errors)
     return errors[:20]
 
 
@@ -2747,6 +2752,9 @@ async def review_sample(
             raise DatasetValidationError('approved preference samples require a review reason')
         if updated.status is DatasetStatus.APPROVED:
             validate_sample(updated)
+            answer_errors = answer_validation_errors(updated)
+            if answer_errors:
+                raise DatasetValidationError('; '.join(answer_errors))
             relation_errors = _relation_review_errors(updated, business_repository)
             if relation_errors:
                 raise DatasetValidationError('; '.join(relation_errors))
@@ -2943,7 +2951,7 @@ async def return_sample_for_regeneration(
                 or 'stage_sources' not in stored_sample.metadata
             ):
                 raise HTTPException(status_code=409, detail=SAMPLE_RETURN_PROVENANCE_DETAIL)
-            if _stage_source_validation_errors(stored_sample):
+            if _stage_source_validation_errors(stored_sample, include_answer_validation=False):
                 raise HTTPException(status_code=409, detail=SAMPLE_RETURN_PROVENANCE_DETAIL)
             try:
                 validate_sample(stored_sample, require_approved=False)

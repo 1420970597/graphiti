@@ -500,6 +500,21 @@ button:disabled { cursor: not-allowed; opacity: .56; }
 .review-stage-heading { display: flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
 .review-stage-heading h4 { margin: 0; color: #435153; font-size: 12px; font-weight: 650; }
 .review-stage-source { min-width: 0; }
+.review-content-compare { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; align-items: start; }
+.review-content-compare.is-single { grid-template-columns: minmax(0, 1fr); }
+.review-content-pane { min-width: 0; }
+.review-content-pane h3 { margin: 0 0 7px; font-size: 12px; font-weight: 650; }
+.review-content-pane pre { max-height: 290px; overflow: auto; margin: 0; padding: 10px; border-radius: 4px; background: #f5f8f6; color: #3c494b; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+.review-answer-validation { min-width: 0; }
+.answer-validation-issues { display: grid; gap: 4px; margin: 8px 0; padding: 0; list-style: none; font-size: 11px; }
+.answer-validation-issues li { display: flex; flex-wrap: wrap; gap: 6px; overflow-wrap: anywhere; }
+.answer-citations { display: grid; gap: 6px; margin-top: 8px; }
+.answer-citation-item { min-width: 0; }
+.answer-citation-heading, .answer-citation-source { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.answer-citation-heading code { overflow-wrap: anywhere; }
+@media (max-width: 760px) {
+  .review-content-compare { grid-template-columns: minmax(0, 1fr); }
+}
 .evidence-item p.review-evidence-field-path { margin-top: 5px; color: #4f5e61; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
 .evidence-item p.review-evidence-excerpt { overflow-wrap: anywhere; }
 .detail-block { padding: 12px 0; border-bottom: 1px solid #e8eeea; }

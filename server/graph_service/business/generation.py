@@ -81,6 +81,15 @@ from pydantic import (
     model_validator,
 )
 
+from graph_service.business.answer_validation import (
+    ANSWER_VALIDATION_MAX_ATTEMPTS,
+    ANSWER_VALIDATION_VERSION,
+    render_generation_template,
+    validate_generated_answer,
+    validate_generated_think,
+    validate_scenario_binding,
+    validation_feedback,
+)
 from graph_service.business.document_store import DocumentStore
 from graph_service.business.evidence_packages import (
     EVIDENCE_PACKAGE_MISSING,
@@ -415,6 +424,14 @@ class GenerationModelParameters(BaseModel):
 
 class DatasetSampleConflictError(ValueError):
     """Raised when a sample changed while a scoring or review action was in flight."""
+
+
+class GenerationValidationError(ValueError):
+    """Raised when generated content fails deterministic validation."""
+
+    def __init__(self, message: str, *, error_code: str) -> None:
+        super().__init__(message)
+        self.error_code = error_code
 
 
 class DatasetSamplePayloadTooLarge(ValueError):
@@ -3415,6 +3432,16 @@ class GenerationService:
             self._check_cancelled()
             self._progress('retrieving_coverage_evidence', 10)
             scenario_context = _scenario_context(snapshot)
+            scenario_binding_errors = validate_scenario_binding(
+                scenario_id=str(snapshot.scenario_id),
+                scenario_version=str(snapshot.snapshot_version),
+                scenario_snapshot_id=f'{snapshot.scenario_id}:{snapshot.snapshot_version}',
+                scenario_context=scenario_context,
+                snapshot_data=snapshot.data,
+                scenario_evidence_version=SCENARIO_EVIDENCE_VERSION,
+            )
+            if scenario_binding_errors:
+                raise ValueError(scenario_binding_errors[0])
             scenario_evidence = scenario_field_evidence(snapshot)
             goal_evidence = {
                 goal: await self._retrieve(
@@ -4025,45 +4052,147 @@ class GenerationService:
                             turns=dialogue.turns,
                         )
                         sample_evidence = _merge_evidence_sources(graph_evidence, scenario_evidence)
+                        final_turn_index = dialogue.turns[-1].turn_index
+                        final_turn_validation = next(
+                            (
+                                record
+                                for record in dialogue.turn_validations
+                                if record.get('turn_index') == final_turn_index
+                            ),
+                            None,
+                        )
+                        if final_turn_validation is None or not isinstance(
+                            final_turn_validation.get('answer'), Mapping
+                        ):
+                            raise ValueError('multi-turn final answer validation is missing')
+                        answer_validation = dict(final_turn_validation['answer'])
+                        if isinstance(answer_validation.get('think'), Mapping):
+                            answer_validation['think'] = dict(answer_validation['think'])
+                        answer_validation['turns'] = [
+                            {
+                                'turn_index': record['turn_index'],
+                                'turn_id': record['turn_id'],
+                                'think': (
+                                    dict(record['think'])
+                                    if isinstance(record.get('think'), Mapping)
+                                    else record.get('think')
+                                ),
+                                'answer': (
+                                    dict(record['answer'])
+                                    if isinstance(record.get('answer'), Mapping)
+                                    else record.get('answer')
+                                ),
+                            }
+                            for record in dialogue.turn_validations
+                        ]
                     else:
                         sample_evidence = _merge_evidence_sources(graph_evidence, scenario_evidence)
                         evidence_context = _evidence_context(answer_evidence)
                         think = None
+                        think_validation: dict[str, Any] | None = None
                         if request.include_think:
-                            if think_template is None:
+                            if think_template is None or think_template_version is None:
                                 raise ValueError(
                                     'think_template is required when include_think is enabled'
                                 )
-                            think = (
-                                await self.llm_call(
-                                    _template_prompt(
-                                        think_template,
-                                        question,
-                                        scenario_context,
-                                        evidence_context,
-                                    )
+                            think_attempts = 0
+                            for attempt in range(1, ANSWER_VALIDATION_MAX_ATTEMPTS + 1):
+                                think_attempts = attempt
+                                think_prompt = _template_prompt(
+                                    think_template,
+                                    question,
+                                    scenario_context,
+                                    evidence_context,
                                 )
-                            ).strip()
-                            if not think:
-                                raise ValueError('think-generation model returned empty content')
+                                if think_validation is not None and attempt > 1:
+                                    think_prompt += validation_feedback(
+                                        think_validation, stage='think'
+                                    )
+                                think = (await self.llm_call(think_prompt)).strip()
+                                if not think:
+                                    raise ValueError(
+                                        'think-generation model returned empty content'
+                                    )
+                                self._check_cancelled()
+                                think_validation = validate_generated_think(
+                                    think=think,
+                                    template=think_template,
+                                    template_version=think_template_version,
+                                    evidence=sample_evidence,
+                                    scenario_id=str(snapshot.scenario_id),
+                                    scenario_version=str(snapshot.snapshot_version),
+                                    scenario_snapshot_id=(
+                                        f'{snapshot.scenario_id}:{snapshot.snapshot_version}'
+                                    ),
+                                    scenario_context=scenario_context,
+                                    scenario_evidence_version=SCENARIO_EVIDENCE_VERSION,
+                                )
+                                if think_validation['status'] == 'passed':
+                                    break
+                                self._check_cancelled()
+                            if think_validation is None:
+                                raise GenerationValidationError(
+                                    'think-generation output failed validation',
+                                    error_code='GEN_THINK_VALIDATION_FAILED',
+                                )
+                            think_validation['attempts'] = think_attempts
+                            if think_validation['status'] != 'passed':
+                                raise GenerationValidationError(
+                                    'think-generation output failed validation',
+                                    error_code='GEN_THINK_VALIDATION_FAILED',
+                                )
                         self._check_cancelled()
                         self.business_repository.update_task(
                             task.task_id, TaskStatus.ANSWER_GENERATION, 65
                         )
-                        answer = (
-                            await self.llm_call(
-                                _template_prompt(
-                                    answer_template,
-                                    question,
-                                    scenario_context,
-                                    evidence_context,
-                                    think=think,
-                                )
+                        answer_validation = None
+                        answer_attempts = 0
+                        answer = ''
+                        for attempt in range(1, ANSWER_VALIDATION_MAX_ATTEMPTS + 1):
+                            answer_attempts = attempt
+                            answer_prompt = _template_prompt(
+                                answer_template,
+                                question,
+                                scenario_context,
+                                evidence_context,
+                                think=think,
                             )
-                        ).strip()
-                        if not answer:
-                            raise ValueError('answer-generation model returned empty content')
-                        self._check_cancelled()
+                            if answer_validation is not None and attempt > 1:
+                                answer_prompt += validation_feedback(
+                                    answer_validation, stage='answer'
+                                )
+                            answer = (await self.llm_call(answer_prompt)).strip()
+                            if not answer:
+                                raise ValueError('answer-generation model returned empty content')
+                            self._check_cancelled()
+                            answer_validation = validate_generated_answer(
+                                answer=answer,
+                                template=answer_template,
+                                template_version=answer_template_version,
+                                question=question,
+                                scenario_context=scenario_context,
+                                scenario_evidence_version=SCENARIO_EVIDENCE_VERSION,
+                                evidence=sample_evidence,
+                                think_validation=think_validation,
+                                scenario_id=str(snapshot.scenario_id),
+                                scenario_version=str(snapshot.snapshot_version),
+                                scenario_snapshot_id=(
+                                    f'{snapshot.scenario_id}:{snapshot.snapshot_version}'
+                                ),
+                            )
+                            if answer_validation['status'] == 'passed':
+                                break
+                            self._check_cancelled()
+                        if answer_validation is None:
+                            raise GenerationValidationError(
+                                'answer-generation output failed validation',
+                                error_code='GEN_ANSWER_VALIDATION_FAILED',
+                            )
+                        answer_validation['attempts'] = answer_attempts
+                        if request.include_think and think_validation is not None:
+                            answer_validation['think']['attempts'] = think_validation.get(
+                                'attempts'
+                            )
                     stage_answer_evidence = (
                         graph_evidence if request.output_mode == 'multi_turn' else answer_evidence
                     )
@@ -4130,6 +4259,8 @@ class GenerationService:
                         'scenario_evidence_version': SCENARIO_EVIDENCE_VERSION,
                         'stage_sources_version': STAGE_SOURCES_VERSION,
                         'stage_sources': stage_sources,
+                        'answer_validation_version': ANSWER_VALIDATION_VERSION,
+                        'answer_validation': answer_validation,
                     }
                     if request.answer_template_ref is not None:
                         sample_metadata['answer_template_id'] = str(
@@ -4383,6 +4514,124 @@ class GenerationService:
                 )
             raise
 
+    def _multi_turn_validation_config(
+        self,
+        *,
+        request: GenerationRequest,
+        scenario_context: str,
+        scenario_snapshot_id: str,
+        think_template: str | None,
+    ) -> _MultiTurnValidationConfig:
+        return _MultiTurnValidationConfig(
+            answer_template=_answer_template_text(request),
+            answer_template_version=request.answer_template_version or 'legacy-answer-template',
+            think_template=think_template if request.include_think else None,
+            think_template_version=(
+                request.think_template_version if request.include_think else None
+            ),
+            include_think=request.include_think,
+            scenario_id=str(request.scenario_id),
+            scenario_version=str(request.scenario_snapshot_version),
+            scenario_snapshot_id=scenario_snapshot_id,
+            scenario_context=scenario_context,
+            scenario_evidence_version=SCENARIO_EVIDENCE_VERSION,
+        )
+
+    async def _validated_multi_turn_think(
+        self,
+        *,
+        prompt: str,
+        evidence: list[EvidenceRef],
+        config: _MultiTurnValidationConfig,
+    ) -> tuple[str, dict[str, Any]]:
+        if config.think_template is None or config.think_template_version is None:
+            raise ValueError('think template and version are required when enabled')
+        think_validation: dict[str, Any] | None = None
+        think = ''
+        think_attempts = 0
+        for attempt in range(1, ANSWER_VALIDATION_MAX_ATTEMPTS + 1):
+            think_attempts = attempt
+            attempt_prompt = prompt
+            if think_validation is not None and attempt > 1:
+                attempt_prompt += validation_feedback(think_validation, stage='think')
+            think = (await self.llm_call(attempt_prompt)).strip()
+            if not think:
+                raise ValueError('multi-turn think-generation model returned empty content')
+            self._check_cancelled()
+            think_validation = validate_generated_think(
+                think=think,
+                template=config.think_template,
+                template_version=config.think_template_version,
+                evidence=evidence,
+                scenario_id=config.scenario_id,
+                scenario_version=config.scenario_version,
+                scenario_snapshot_id=config.scenario_snapshot_id,
+                scenario_context=config.scenario_context,
+                scenario_evidence_version=config.scenario_evidence_version,
+            )
+            if think_validation['status'] == 'passed':
+                break
+            self._check_cancelled()
+        if think_validation is None:
+            raise GenerationValidationError(
+                'think-generation output failed validation',
+                error_code='GEN_THINK_VALIDATION_FAILED',
+            )
+        think_validation['attempts'] = think_attempts
+        if think_validation['status'] != 'passed':
+            raise GenerationValidationError(
+                'think-generation output failed validation',
+                error_code='GEN_THINK_VALIDATION_FAILED',
+            )
+        return think, think_validation
+
+    async def _validated_multi_turn_answer(
+        self,
+        *,
+        prompt: str,
+        question: str,
+        evidence: list[EvidenceRef],
+        think_validation: Mapping[str, Any] | None,
+        config: _MultiTurnValidationConfig,
+    ) -> tuple[str, dict[str, Any]]:
+        answer_validation: dict[str, Any] | None = None
+        answer = ''
+        answer_attempts = 0
+        for attempt in range(1, ANSWER_VALIDATION_MAX_ATTEMPTS + 1):
+            answer_attempts = attempt
+            attempt_prompt = prompt
+            if answer_validation is not None and attempt > 1:
+                attempt_prompt += validation_feedback(answer_validation, stage='answer')
+            answer = (await self.llm_call(attempt_prompt)).strip()
+            if not answer:
+                raise ValueError('multi-turn answer-generation model returned empty content')
+            self._check_cancelled()
+            answer_validation = validate_generated_answer(
+                answer=answer,
+                template=config.answer_template,
+                template_version=config.answer_template_version,
+                question=question,
+                scenario_context=config.scenario_context,
+                scenario_evidence_version=config.scenario_evidence_version,
+                evidence=evidence,
+                think_validation=think_validation,
+                scenario_id=config.scenario_id,
+                scenario_version=config.scenario_version,
+                scenario_snapshot_id=config.scenario_snapshot_id,
+            )
+            if answer_validation['status'] == 'passed':
+                break
+            self._check_cancelled()
+        if answer_validation is None:
+            raise GenerationValidationError(
+                'answer-generation output failed validation',
+                error_code='GEN_ANSWER_VALIDATION_FAILED',
+            )
+        answer_validation['attempts'] = answer_attempts
+        if think_validation is not None and 'think' in answer_validation:
+            answer_validation['think']['attempts'] = think_validation.get('attempts')
+        return answer, answer_validation
+
     async def _append_clarification_prelude(
         self,
         *,
@@ -4392,19 +4641,27 @@ class GenerationService:
         question: str,
         scenario_context: str,
         scenario_data: Mapping[str, Any] | None,
+        scenario_snapshot_id: str,
         scenario_evidence: list[EvidenceRef],
         cumulative_graph_evidence: list[EvidenceRef],
         think_template: str | None,
         think_prompt_version: str | None,
         answer_prompt_version: str,
         stage_parameters: dict[str, Any],
-    ) -> tuple[list[ClarificationEvaluation], list[EvidenceRef], int]:
+    ) -> tuple[list[ClarificationEvaluation], list[EvidenceRef], int, list[dict[str, Any]]]:
         if not request.clarification_enabled or not request.clarification_triggers:
-            return [], cumulative_graph_evidence, 0
+            return [], cumulative_graph_evidence, 0, []
         if scenario_data is None:
             raise ValueError('clarification triggers require a scenario snapshot')
+        validation_config = self._multi_turn_validation_config(
+            request=request,
+            scenario_context=scenario_context,
+            scenario_snapshot_id=scenario_snapshot_id,
+            think_template=think_template,
+        )
         evaluations: list[ClarificationEvaluation] = []
         response_contents: list[str] = []
+        turn_validations: list[dict[str, Any]] = []
         for trigger in request.clarification_triggers:
             evaluation = evaluate_clarification_trigger(
                 trigger, question=question, scenario_data=scenario_data
@@ -4419,6 +4676,7 @@ class GenerationService:
             evidence_context = _evidence_context(cumulative_graph_evidence)
             think: str | None = None
             think_provenance: GenerationStageProvenance | None = None
+            think_validation: dict[str, Any] | None = None
             if request.include_think:
                 if think_template is None or think_prompt_version is None:
                     raise ValueError('think template and version are required when enabled')
@@ -4432,10 +4690,11 @@ class GenerationService:
                     phase='clarification',
                     clarification=trigger,
                 )
-                think = (await self.llm_call(think_prompt)).strip()
-                if not think:
-                    raise ValueError('multi-turn think-generation model returned empty content')
-                self._check_cancelled()
+                think, think_validation = await self._validated_multi_turn_think(
+                    prompt=think_prompt,
+                    evidence=turn_evidence,
+                    config=validation_config,
+                )
                 think_provenance = GenerationStageProvenance(
                     model_id=self.model_id,
                     prompt_version=think_prompt_version,
@@ -4452,10 +4711,13 @@ class GenerationService:
                 clarification=trigger,
                 think=think,
             )
-            clarification_question = (await self.llm_call(answer_prompt)).strip()
-            if not clarification_question:
-                raise ValueError('multi-turn answer-generation model returned empty content')
-            self._check_cancelled()
+            clarification_question, answer_validation = await self._validated_multi_turn_answer(
+                prompt=answer_prompt,
+                question=question,
+                evidence=turn_evidence,
+                think_validation=think_validation,
+                config=validation_config,
+            )
             turns.append(
                 DatasetConversationTurn(
                     turn_index=request_turn_index,
@@ -4473,6 +4735,14 @@ class GenerationService:
                     ),
                     clarification_trigger_id=trigger.trigger_id,
                 )
+            )
+            turn_validations.append(
+                {
+                    'turn_index': request_turn_index,
+                    'turn_id': f'turn-{request_turn_index}',
+                    'think': think_validation,
+                    'answer': answer_validation,
+                }
             )
             response_config = trigger.response
             user_turn_index = len(turns)
@@ -4567,12 +4837,12 @@ class GenerationService:
             )
             response_contents.append(response_content)
         if not response_contents:
-            return evaluations, cumulative_graph_evidence, 0
+            return evaluations, cumulative_graph_evidence, 0, turn_validations
         retrieval_query = f'{question}\n' + '\n'.join(response_contents)
         retrieved = await self._retrieve(scope, retrieval_query, limit=12)
         self._check_cancelled()
         cumulative_graph_evidence = _merge_evidence_sources(cumulative_graph_evidence, retrieved)
-        return evaluations, cumulative_graph_evidence, len(retrieved)
+        return evaluations, cumulative_graph_evidence, len(retrieved), turn_validations
 
     async def _generate_multi_turn_dialogue(
         self,
@@ -4630,10 +4900,17 @@ class GenerationService:
             )
         ]
         retrieved_evidence_count = 0
+        validation_config = self._multi_turn_validation_config(
+            request=request,
+            scenario_context=scenario_context,
+            scenario_snapshot_id=scenario_snapshot_id,
+            think_template=think_template,
+        )
         (
             clarification_evaluations,
             cumulative_graph_evidence,
             clarification_retrieved,
+            turn_validations,
         ) = await self._append_clarification_prelude(
             request=request,
             scope=scope,
@@ -4641,6 +4918,7 @@ class GenerationService:
             question=question,
             scenario_context=scenario_context,
             scenario_data=scenario_data,
+            scenario_snapshot_id=scenario_snapshot_id,
             scenario_evidence=scenario_evidence,
             cumulative_graph_evidence=cumulative_graph_evidence,
             think_template=think_template,
@@ -4670,6 +4948,7 @@ class GenerationService:
             evidence_context = _evidence_context(cumulative_graph_evidence)
             think: str | None = None
             think_provenance: GenerationStageProvenance | None = None
+            think_validation: dict[str, Any] | None = None
             if request.include_think:
                 if think_template is None or think_prompt_version is None:
                     raise ValueError('think template and version are required when enabled')
@@ -4682,10 +4961,11 @@ class GenerationService:
                     turn_index=turn_index,
                     phase=phase,
                 )
-                think = (await self.llm_call(think_prompt)).strip()
-                if not think:
-                    raise ValueError('multi-turn think-generation model returned empty content')
-                self._check_cancelled()
+                think, think_validation = await self._validated_multi_turn_think(
+                    prompt=think_prompt,
+                    evidence=turn_evidence,
+                    config=validation_config,
+                )
                 think_provenance = GenerationStageProvenance(
                     model_id=self.model_id,
                     prompt_version=think_prompt_version,
@@ -4701,10 +4981,13 @@ class GenerationService:
                 phase=phase,
                 think=think,
             )
-            answer = (await self.llm_call(answer_prompt)).strip()
-            if not answer:
-                raise ValueError('multi-turn answer-generation model returned empty content')
-            self._check_cancelled()
+            answer, answer_validation = await self._validated_multi_turn_answer(
+                prompt=answer_prompt,
+                question=question,
+                evidence=turn_evidence,
+                think_validation=think_validation,
+                config=validation_config,
+            )
             turns.append(
                 DatasetConversationTurn(
                     turn_index=turn_index,
@@ -4722,6 +5005,14 @@ class GenerationService:
                     ),
                 )
             )
+            turn_validations.append(
+                {
+                    'turn_index': turn_index,
+                    'turn_id': f'turn-{turn_index}',
+                    'think': think_validation,
+                    'answer': answer_validation,
+                }
+            )
         final_turn = turns[-1]
         if final_turn.answer is None:
             raise ValueError('multi-turn final answer is missing')
@@ -4732,6 +5023,7 @@ class GenerationService:
             final_think=final_turn.think,
             final_answer=final_turn.answer,
             clarification_evaluations=clarification_evaluations,
+            turn_validations=turn_validations,
         )
 
     async def _generate_configured_multi_turn_dialogue(
@@ -4760,6 +5052,12 @@ class GenerationService:
             request.multi_turn_tools,
             graph_scope=scope,
             scenario_snapshot_id=scenario_snapshot_id,
+        )
+        validation_config = self._multi_turn_validation_config(
+            request=request,
+            scenario_context=scenario_context,
+            scenario_snapshot_id=scenario_snapshot_id,
+            think_template=think_template,
         )
         call_count = 0
         step_start = 0
@@ -4795,6 +5093,7 @@ class GenerationService:
             clarification_evaluations,
             cumulative_graph_evidence,
             clarification_retrieved,
+            turn_validations,
         ) = await self._append_clarification_prelude(
             request=request,
             scope=scope,
@@ -4802,6 +5101,7 @@ class GenerationService:
             question=question,
             scenario_context=scenario_context,
             scenario_data=scenario_data,
+            scenario_snapshot_id=scenario_snapshot_id,
             scenario_evidence=scenario_evidence,
             cumulative_graph_evidence=cumulative_graph_evidence,
             think_template=think_template,
@@ -4837,18 +5137,20 @@ class GenerationService:
                     cumulative_graph_evidence, scenario_evidence
                 )
                 _require_configured_step_evidence(step, turn_evidence)
-                think, think_provenance = await self._configured_multi_turn_think(
+                think, think_provenance, think_validation = await self._configured_multi_turn_think(
                     request=request,
                     step=step,
                     question=question,
                     scenario_context=scenario_context,
                     evidence_context=evidence_context,
+                    evidence=turn_evidence,
                     previous_turns=turns,
                     turn_index=turn_index,
                     phase=phase,
                     think_template=think_template,
                     think_prompt_version=think_prompt_version,
                     stage_parameters=stage_parameters,
+                    validation_config=validation_config,
                 )
                 answer_prompt = _configured_multi_turn_turn_prompt(
                     _answer_template_text(request),
@@ -4861,10 +5163,13 @@ class GenerationService:
                     phase=phase,
                     think=think,
                 )
-                answer = (await self.llm_call(answer_prompt)).strip()
-                if not answer:
-                    raise ValueError('multi-turn answer-generation model returned empty content')
-                self._check_cancelled()
+                answer, answer_validation = await self._validated_multi_turn_answer(
+                    prompt=answer_prompt,
+                    question=question,
+                    evidence=turn_evidence,
+                    think_validation=think_validation,
+                    config=validation_config,
+                )
                 turns.append(
                     DatasetConversationTurn(
                         turn_index=turn_index,
@@ -4884,6 +5189,14 @@ class GenerationService:
                         decision_chain_step_ids=list(step.decision_chain_step_ids),
                     )
                 )
+                turn_validations.append(
+                    {
+                        'turn_index': turn_index,
+                        'turn_id': f'turn-{turn_index}',
+                        'think': think_validation,
+                        'answer': answer_validation,
+                    }
+                )
                 latest_context = answer
                 continue
 
@@ -4898,18 +5211,20 @@ class GenerationService:
                     cumulative_graph_evidence, scenario_evidence
                 )
                 _require_configured_step_evidence(step, turn_evidence)
-                think, think_provenance = await self._configured_multi_turn_think(
+                think, think_provenance, think_validation = await self._configured_multi_turn_think(
                     request=request,
                     step=step,
                     question=question,
                     scenario_context=scenario_context,
                     evidence_context=evidence_context,
+                    evidence=turn_evidence,
                     previous_turns=turns,
                     turn_index=turn_index,
                     phase='intermediate',
                     think_template=think_template,
                     think_prompt_version=think_prompt_version,
                     stage_parameters=stage_parameters,
+                    validation_config=validation_config,
                 )
                 if step.tool_arguments is not None:
                     arguments = dict(step.tool_arguments)
@@ -4977,6 +5292,14 @@ class GenerationService:
                         decision_chain_step_ids=list(step.decision_chain_step_ids),
                     )
                 )
+                turn_validations.append(
+                    {
+                        'turn_index': turn_index,
+                        'turn_id': f'turn-{turn_index}',
+                        'think': think_validation,
+                        'answer': None,
+                    }
+                )
                 result_turn_index = len(turns)
                 turns.append(
                     DatasetConversationTurn(
@@ -5019,6 +5342,7 @@ class GenerationService:
             final_think=final_turn.think,
             final_answer=final_turn.answer,
             clarification_evaluations=clarification_evaluations,
+            turn_validations=turn_validations,
         )
 
     async def _configured_multi_turn_think(
@@ -5029,15 +5353,17 @@ class GenerationService:
         question: str,
         scenario_context: str,
         evidence_context: str,
+        evidence: list[EvidenceRef],
         previous_turns: list[DatasetConversationTurn],
         turn_index: int,
         phase: Literal['intermediate', 'final'],
         think_template: str | None,
         think_prompt_version: str | None,
         stage_parameters: dict[str, Any],
-    ) -> tuple[str | None, GenerationStageProvenance | None]:
+        validation_config: _MultiTurnValidationConfig,
+    ) -> tuple[str | None, GenerationStageProvenance | None, dict[str, Any] | None]:
         if not request.include_think:
-            return None, None
+            return None, None, None
         if think_template is None or think_prompt_version is None:
             raise ValueError('think template and version are required when enabled')
         think_prompt = _configured_multi_turn_turn_prompt(
@@ -5050,14 +5376,19 @@ class GenerationService:
             turn_index=turn_index,
             phase=phase,
         )
-        think = (await self.llm_call(think_prompt)).strip()
-        if not think:
-            raise ValueError('multi-turn think-generation model returned empty content')
-        self._check_cancelled()
-        return think, GenerationStageProvenance(
-            model_id=self.model_id,
-            prompt_version=think_prompt_version,
-            parameters=dict(stage_parameters),
+        think, think_validation = await self._validated_multi_turn_think(
+            prompt=think_prompt,
+            evidence=evidence,
+            config=validation_config,
+        )
+        return (
+            think,
+            GenerationStageProvenance(
+                model_id=self.model_id,
+                prompt_version=think_prompt_version,
+                parameters=dict(stage_parameters),
+            ),
+            think_validation,
         )
 
     async def _retrieve(self, group_id: str, query: str, *, limit: int) -> list[EvidenceRef]:
@@ -6182,6 +6513,21 @@ class _MultiTurnDialogue:
     final_think: str | None
     final_answer: str
     clarification_evaluations: list[ClarificationEvaluation]
+    turn_validations: list[dict[str, Any]]
+
+
+@dataclass(frozen=True)
+class _MultiTurnValidationConfig:
+    answer_template: str
+    answer_template_version: str
+    think_template: str | None
+    think_template_version: str | None
+    include_think: bool
+    scenario_id: str
+    scenario_version: str
+    scenario_snapshot_id: str
+    scenario_context: str
+    scenario_evidence_version: str
 
 
 def _clarification_trigger_prompt_payload(trigger: ClarificationTrigger) -> dict[str, Any]:
@@ -6597,10 +6943,17 @@ def _template_prompt(
     *,
     think: str | None = None,
 ) -> str:
+    rendered_template = render_generation_template(
+        template,
+        question=question,
+        scenario=scenario,
+        evidence=evidence,
+        think=think,
+    )
     prompt = (
         '输出内容用于离线训练数据制备。'
         '只能使用提供的证据与场景信息，不得补造事实。\n'
-        f'模板版本内容：\n{template}\n问题：\n{question}\n'
+        f'模板版本内容：\n{rendered_template}\n问题：\n{question}\n'
         f'场景信息：\n{scenario}\n图谱证据：\n{evidence}'
     )
     if think is not None:

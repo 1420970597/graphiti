@@ -11,23 +11,33 @@ from business_core.datasets import (
     MAX_TOOL_CALL_ARGUMENTS_BYTES,
     MULTI_TURN_SAMPLE_SCHEMA_VERSION,
     ConversationMode,
+    ConversationTurnRole,
     DatasetConversation,
     DatasetSample,
+    DatasetStatus,
     DatasetValidationError,
     validate_export_sample_limits,
     validate_sample,
 )
+from fastapi import HTTPException
 from pydantic import ValidationError
 
+from graph_service.business.answer_validation import answer_validation_errors
+from graph_service.business.auth import BusinessPrincipal, BusinessRole
 from graph_service.business.document_store import DocumentStore
 from graph_service.business.generation import (
     DatasetSampleRepository,
     GenerationRequest,
     GenerationService,
+    GenerationValidationError,
+    SampleReview,
     _valid_generation_request_field_set,
     generation_request_identity_payload,
 )
-from graph_service.business.generation_router import _stage_source_validation_errors
+from graph_service.business.generation_router import (
+    _stage_source_validation_errors,
+    review_sample,
+)
 from graph_service.business.models import TaskStatus
 from graph_service.business.repository import BusinessRepository
 from tests.test_business_generation_api import (
@@ -2075,3 +2085,306 @@ def test_clarification_request_validation_rejects_invalid_or_disabled_sources(st
     assert 'clarification_triggers' not in legacy_identity
     triggers_identity = generation_request_identity_payload(GenerationRequest.model_validate(base))
     assert triggers_identity['clarification_triggers'][0]['trigger_id'] == 'clarify-scope'
+
+
+@pytest.mark.asyncio
+async def test_multi_turn_intermediate_turn_validates_with_bounded_retries(stage_state):
+    repository, samples, snapshot, task = stage_state
+    graphiti = RecordingGraphiti()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    outputs = iter(
+        [
+            '["实体甲与实体乙有什么关系？"]',
+            '缺少标题。',
+            '步骤：先核对图谱证据。',
+            '结论：中间回应缺少引用。',
+            '结论：中间回应 [graph_edge:edge-1]。',
+            '步骤：整理论证并引用图谱证据。',
+            '结论：最终回答 [graph_edge:edge-1]。',
+        ]
+    )
+    prompts: list[str] = []
+
+    async def llm_call(prompt: str) -> str:
+        prompts.append(prompt)
+        return next(outputs)
+
+    service = _service(repository, samples, graphiti, document_store, llm_call)
+    payload = _request_payload(
+        snapshot,
+        multi_turn_assistant_turns=2,
+        think_template_version='think-steps-v1',
+        think_template='[[required_sections: 步骤]]\n逐步分析。',
+        answer_template_version='answer-citations-v1',
+        answer_template='[[required_sections: 结论]]\n必须引用证据。',
+    )
+    request = GenerationRequest.model_validate(payload)
+    result = await service.generate(str(task.task_id), request)
+    sample = samples.get(result.sample_ids[0])
+    assert sample is not None
+    assert len(prompts) == 7
+    assert '上次think输出未通过校验' in prompts[2]
+    assert '上次answer输出未通过校验' in prompts[4]
+    validation = sample.metadata['answer_validation']
+    assert validation['status'] == 'passed', validation['issues']
+    assert validation['attempts'] == 1
+    assert len(validation['turns']) == 2
+    first_turn, final_turn = validation['turns']
+    assert first_turn['turn_id'] == 'turn-1'
+    assert first_turn['think']['status'] == 'passed'
+    assert first_turn['think']['attempts'] == 2
+    assert first_turn['answer']['status'] == 'passed'
+    assert first_turn['answer']['attempts'] == 2
+    assert first_turn['answer']['think']['attempts'] == 2
+    assert final_turn['turn_id'] == 'turn-2'
+    assert final_turn['think']['attempts'] == 1
+    assert final_turn['answer']['attempts'] == 1
+    assert _stage_source_validation_errors(sample) == []
+
+
+@pytest.mark.asyncio
+async def test_invalid_intermediate_turn_blocks_review_export_with_valid_final_turn(stage_state):
+    repository, samples, snapshot, task = stage_state
+    graphiti = RecordingGraphiti()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    outputs = iter(
+        [
+            '["实体甲与实体乙有什么关系？"]',
+            '中间推理。',
+            '结论：中间回应缺少引用。',
+            '结论：中间回应仍缺少引用。',
+            '最终推理。',
+            '结论：最终回答 [graph_edge:edge-1]。',
+        ]
+    )
+
+    async def llm_call(_: str) -> str:
+        return next(outputs)
+
+    service = _service(repository, samples, graphiti, document_store, llm_call)
+    payload = _request_payload(
+        snapshot,
+        multi_turn_assistant_turns=2,
+        answer_template_version='answer-citations-v1',
+        answer_template='[[required_sections: 结论]]\n必须引用证据。',
+    )
+    request = GenerationRequest.model_validate(payload)
+    result = await service.generate(str(task.task_id), request)
+    sample = samples.get(result.sample_ids[0])
+    assert sample is not None
+    validation = sample.metadata['answer_validation']
+    assert validation['status'] == 'passed'
+    assert validation['attempts'] == 1
+    assert validation['turns'][0]['answer']['status'] == 'needs_review'
+    assert validation['turns'][0]['answer']['attempts'] == 2
+    assert validation['turns'][1]['answer']['status'] == 'passed'
+
+    errors = _stage_source_validation_errors(sample)
+    assert any('assistant turn turn-1 answer' in error for error in errors), errors
+    assert any('no supporting evidence citation' in error for error in errors), errors
+    assert answer_validation_errors(sample)
+
+    principal = BusinessPrincipal(
+        subject='reviewer-1',
+        roles={BusinessRole.REVIEWER},
+        graph_scopes={'books-graph'},
+        corpus_ids={'books'},
+    )
+    with pytest.raises(HTTPException) as rejected:
+        await review_sample(
+            sample.sample_id,
+            SampleReview(status=DatasetStatus.APPROVED),
+            samples,
+            repository,
+            cast(Any, document_store),
+            principal,
+            cast(Any, graphiti),
+        )
+    assert rejected.value.status_code == 422
+    assert 'assistant turn turn-1 answer' in str(rejected.value.detail)
+
+
+@pytest.mark.asyncio
+async def test_multi_turn_missing_intermediate_turn_think_is_rejected(stage_state):
+    repository, samples, snapshot, task = stage_state
+    graphiti = RecordingGraphiti()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    outputs = iter(
+        [
+            '["实体甲与实体乙有什么关系？"]',
+            '中间推理。',
+            '中间回应。',
+            '最终推理。',
+            '最终回答。',
+        ]
+    )
+
+    async def llm_call(_: str) -> str:
+        return next(outputs)
+
+    service = _service(repository, samples, graphiti, document_store, llm_call)
+    request = GenerationRequest.model_validate(
+        _request_payload(snapshot, multi_turn_assistant_turns=2)
+    )
+    result = await service.generate(str(task.task_id), request)
+    sample = samples.get(result.sample_ids[0])
+    assert sample is not None
+    assert sample.conversation is not None
+    assert _stage_source_validation_errors(sample) == []
+
+    conversation = sample.conversation.model_copy(deep=True)
+    intermediate = next(
+        turn
+        for turn in conversation.turns
+        if turn.role is ConversationTurnRole.ASSISTANT and turn.answer == '中间回应。'
+    )
+    intermediate.think = None
+    intermediate.think_provenance = None
+    tampered = sample.model_copy(update={'conversation': conversation})
+    errors = answer_validation_errors(tampered)
+    assert any('assistant turn turn-1 think is required' in error for error in errors), errors
+    assert any(
+        'assistant turn turn-1 think is required' in error
+        for error in _stage_source_validation_errors(tampered)
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('tamper', ['missing_turns', 'extra_record'])
+async def test_multi_turn_validation_requires_exact_assistant_turn_records(stage_state, tamper):
+    repository, samples, snapshot, task = stage_state
+    graphiti = RecordingGraphiti()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    outputs = iter(
+        [
+            '["实体甲与实体乙有什么关系？"]',
+            '中间推理。',
+            '中间回应。',
+            '最终推理。',
+            '最终回答。',
+        ]
+    )
+
+    async def llm_call(_: str) -> str:
+        return next(outputs)
+
+    service = _service(repository, samples, graphiti, document_store, llm_call)
+    request = GenerationRequest.model_validate(
+        _request_payload(snapshot, multi_turn_assistant_turns=2)
+    )
+    result = await service.generate(str(task.task_id), request)
+    sample = samples.get(result.sample_ids[0])
+    assert sample is not None
+    validation = sample.metadata['answer_validation']
+    assert _stage_source_validation_errors(sample) == []
+    if tamper == 'missing_turns':
+        mutated_validation = {key: value for key, value in validation.items() if key != 'turns'}
+        expected = 'required for multi-turn conversations'
+    else:
+        mutated_validation = {
+            **validation,
+            'turns': [
+                *validation['turns'],
+                {
+                    **validation['turns'][0],
+                    'turn_index': 0,
+                    'turn_id': 'turn-0',
+                },
+            ],
+        }
+        expected = 'do not map exactly to assistant turns'
+    tampered = sample.model_copy(
+        update={
+            'metadata': {
+                **sample.metadata,
+                'answer_validation': mutated_validation,
+            }
+        }
+    )
+    errors = answer_validation_errors(tampered)
+    assert any(expected in error for error in errors), errors
+    assert any(expected in error for error in _stage_source_validation_errors(tampered))
+
+
+@pytest.mark.asyncio
+async def test_configured_multi_turn_intermediate_answer_retries_citations(stage_state):
+    repository, samples, snapshot, task = stage_state
+    graphiti = RecordingGraphiti()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    outputs = iter(
+        [
+            '["实体甲与实体乙有什么关系？"]',
+            '结论：中间缺少引用。',
+            '结论：中间回应 [graph_edge:edge-1]。',
+            '结论：最终回答 [graph_edge:edge-1]。',
+        ]
+    )
+    prompts: list[str] = []
+
+    async def llm_call(prompt: str) -> str:
+        prompts.append(prompt)
+        return next(outputs)
+
+    service = _service(repository, samples, graphiti, document_store, llm_call)
+    payload = _request_payload(
+        snapshot,
+        include_think=False,
+        multi_turn_assistant_turns=2,
+        multi_turn_steps=[
+            {'step_id': 'middle', 'kind': 'assistant', 'purpose': '给出中间回应。'},
+            {'step_id': 'final', 'kind': 'assistant', 'purpose': '给出最终回答。'},
+        ],
+        answer_template_version='answer-citations-v1',
+        answer_template='[[required_sections: 结论]]\n必须引用证据。',
+    )
+    payload.pop('think_template', None)
+    payload.pop('think_template_version', None)
+    request = GenerationRequest.model_validate(payload)
+    result = await service.generate(str(task.task_id), request)
+    sample = samples.get(result.sample_ids[0])
+    assert sample is not None
+    assert len(prompts) == 4
+    assert '上次answer输出未通过校验' in prompts[2]
+    validation = sample.metadata['answer_validation']
+    assert validation['status'] == 'passed', validation['issues']
+    assert len(validation['turns']) == 2
+    assert validation['turns'][0]['turn_id'] == 'turn-1'
+    assert validation['turns'][0]['think'] is None
+    assert validation['turns'][0]['answer']['attempts'] == 2
+    assert validation['turns'][1]['answer']['attempts'] == 1
+    assert _stage_source_validation_errors(sample) == []
+
+
+@pytest.mark.asyncio
+async def test_multi_turn_invalid_think_fails_closed_after_bounded_retries(stage_state):
+    repository, samples, snapshot, task = stage_state
+    graphiti = RecordingGraphiti()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    outputs = iter(['["实体甲与实体乙有什么关系？"]', '缺少标题。', '仍然缺少标题。'])
+    prompts: list[str] = []
+
+    async def llm_call(prompt: str) -> str:
+        prompts.append(prompt)
+        return next(outputs)
+
+    service = _service(repository, samples, graphiti, document_store, llm_call)
+    payload = _request_payload(
+        snapshot,
+        multi_turn_assistant_turns=1,
+        think_template_version='think-steps-v1',
+        think_template='[[required_sections: 步骤]]\n逐步分析。',
+    )
+    request = GenerationRequest.model_validate(payload)
+    with pytest.raises(
+        GenerationValidationError, match='think-generation output failed validation'
+    ):
+        await service.generate(str(task.task_id), request)
+    assert len(prompts) == 3
+    assert '上次think输出未通过校验' in prompts[2]
+    assert samples.list(task_id=str(task.task_id)) == []

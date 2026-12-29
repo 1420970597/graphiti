@@ -104,11 +104,29 @@ export const GENERATION_CODE_CATALOG = {
     summary: '分析内容生成失败。',
     guidance: '检查思维过程模板与模型输出上限后，重新创建生成任务。',
   },
+  GEN_THINK_VALIDATION_FAILED: {
+    stage: 'think_generation',
+    retryable: true,
+    summary: '生成的分析内容未通过确定性校验。',
+    guidance: '检查思维模板结构、引用要求与模型输出，并在有界尝试次数内重试。',
+  },
   GEN_ANSWER_GENERATION_FAILED: {
     stage: 'answer_generation',
     retryable: false,
     summary: '答案生成失败。',
     guidance: '检查答案模板与模型输出上限后，重新创建生成任务。',
+  },
+  GEN_ANSWER_VALIDATION_FAILED: {
+    stage: 'answer_generation',
+    retryable: true,
+    summary: '生成的答案未通过确定性校验。',
+    guidance: '检查答案模板结构、引用要求与提供的证据，并在有界尝试次数内重试。',
+  },
+  GEN_SOURCE_INVALIDATED: {
+    stage: 'answer_generation',
+    retryable: false,
+    summary: '生成样本时来源或关系复核已失效。',
+    guidance: '重新核对图谱关系复核与语料来源文档后，再创建新的生成任务。',
   },
   GEN_NO_SUPPORTED_SAMPLES: {
     stage: 'answer_generation',

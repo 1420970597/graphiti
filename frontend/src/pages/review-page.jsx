@@ -12,9 +12,53 @@ import { GraphEvidenceSourceMeta } from '../GraphEvidenceSource.jsx'
 import { CANDIDATE_ANSWER_MAX_LENGTH, CANDIDATE_ID_MAX_LENGTH, RUBRIC_VERSION_MAX_LENGTH, SAMPLE_SEARCH_MAX_LENGTH, nativeMaxLength, rubricHint } from '../input-limits.js'
 import { pageRangeLabel } from '../pagination.js'
 import { describeConversationHeader, describeConversationTurn } from '../multi-turn-conversation.js'
+import { ANSWER_VALIDATION_UNAVAILABLE, ANSWER_VALIDATION_UNRECORDED, resolveReviewAnswerValidation } from '../review-answer-validation.js'
 import { STAGE_EVIDENCE_UNAVAILABLE, STAGE_EVIDENCE_UNRECORDED, resolveReviewStageEvidence } from '../review-stage-evidence.js'
 import { nextCandidateCompletionId } from '../scoring-candidates.js'
 import { formatUserFacingError } from '../user-facing-errors.js'
+
+function AnswerValidationBlock({ validation }) {
+  if (!validation) return null
+  return <div className="detail-block review-answer-validation">
+    <h3>逐条证据引用与校验</h3>
+    {validation.status === 'unrecorded' && <p className="muted-copy">{ANSWER_VALIDATION_UNRECORDED}</p>}
+    {validation.status === 'unavailable' && (
+      <Callout variant="warning" title="逐条引用校验不可用" description={ANSWER_VALIDATION_UNAVAILABLE} />
+    )}
+    {validation.status === 'recorded' && <>
+      <p className="review-stage-evidence-note">{validation.note}</p>
+      <div className="provenance-line">{validation.statusLabel}{validation.template?.version ? ` · 模板 ${validation.template.version}` : ''}</div>
+      {validation.scenarioBinding?.snapshotId && (
+        <div className="provenance-line">场景快照 {validation.scenarioBinding.snapshotId}{validation.scenarioBinding.evidenceVersion ? ` · ${validation.scenarioBinding.evidenceVersion}` : ''}</div>
+      )}
+      {validation.issues.length > 0 && <ul className="answer-validation-issues" aria-label="逐条引用校验问题">
+        {validation.issues.map((issue, index) => <li key={`${issue.code}-${index}`}>
+          <code>{issue.code}</code>
+          <span>{issue.message}</span>
+        </li>)}
+      </ul>}
+      {validation.citations.length > 0 && <div className="answer-citations" aria-label="逐条证据引用">
+        {validation.citations.map((citation) => <article className="evidence-item answer-citation-item" key={citation.key} data-citation-valid={citation.valid ? 'true' : 'false'}>
+          <div className="answer-citation-heading">
+            <Tag size="sm" variant={citation.valid ? 'success' : 'danger'} text={citation.valid ? '引用有效' : '引用无效'} />
+            <code>{citation.marker}</code>
+          </div>
+          {citation.claim && <p className="review-evidence-excerpt">结论：{citation.claim}</p>}
+          {citation.sourceKey && <p className="provenance-line">来源键：{citation.sourceKey}</p>}
+          {(citation.sourceTitle || citation.documentId || citation.sourceId) && <div className="answer-citation-source">
+            {citation.evidenceKind && <Tag size="sm" variant="neutral" text={citation.evidenceKind} />}
+            <GraphEvidenceSourceMeta title={citation.sourceTitle || citation.documentId || citation.sourceId} pageStart={citation.pageStart} pageEnd={citation.pageEnd} locators={[]} />
+          </div>}
+          {citation.fieldPath && <p className="review-evidence-field-path">场景字段：{citation.fieldPath}</p>}
+          {citation.error && <p className="review-evidence-excerpt">不可用原因：{citation.error}</p>}
+        </article>)}
+      </div>}
+      {validation.citations.length === 0 && !validation.citationsRequired && (
+        <p className="muted-copy">模板未要求引用；当前答案未包含显式来源引用。</p>
+      )}
+    </>}
+  </div>
+}
 
 function ConversationReviewBlock({ conversation }) {
   const header = describeConversationHeader(conversation)
@@ -98,7 +142,9 @@ export default function renderReviewPage(app) {
   const capabilities = getWorkspaceCapabilities(identity?.roles ?? [])
   const selectedDetailReady = isSelectedSampleDetailReady(selectedSample, selectedSampleId, sampleDetailState)
   const stageEvidence = selectedDetailReady ? resolveReviewStageEvidence(selectedSample) : null
+  const answerValidation = selectedDetailReady ? resolveReviewAnswerValidation(selectedSample) : null
   const thinkDisabled = selectedSample?.metadata?.include_think === false
+  const showThinkPane = !thinkDisabled && Boolean(selectedSample?.think)
   // Placeholder completion IDs are display-only: a preference pair must be
   // backed by real, answered candidates or it would submit an ambiguous write.
   const candidateOptions = selectedDetailReady
@@ -187,8 +233,17 @@ export default function renderReviewPage(app) {
         <div className="review-content">
           <div className="detail-block"><h3>问题</h3><p>{selectedSample.question}</p></div>
           <div className="detail-block"><h3>场景上下文</h3><pre>{selectedSample.scenario_context || '样本未返回场景上下文'}</pre></div>
-          {selectedSample.think && !thinkDisabled && <div className="detail-block"><h3>模板生成的 think</h3><pre>{selectedSample.think}</pre></div>}
-          <div className="detail-block"><h3>答案</h3><pre>{selectedSample.answer || '尚无最终答案'}</pre></div>
+          <div className={`detail-block review-content-compare${showThinkPane ? '' : ' is-single'}`} aria-label="think 与答案并排审核">
+            {showThinkPane && <section className="review-content-pane">
+              <h3>模板生成的 think</h3>
+              <pre>{selectedSample.think}</pre>
+            </section>}
+            <section className="review-content-pane">
+              <h3>答案</h3>
+              <pre>{selectedSample.answer || '尚无最终答案'}</pre>
+            </section>
+          </div>
+          <AnswerValidationBlock validation={answerValidation} />
           {selectedSample.conversation && <ConversationReviewBlock conversation={selectedSample.conversation} />}
           <div className="detail-block review-stage-evidence">
             <h3>阶段输入证据</h3>
