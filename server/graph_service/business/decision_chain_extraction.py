@@ -9,11 +9,11 @@ from business_core.documents import EvidenceRef
 from pydantic import BaseModel, Field, model_validator
 
 from graph_service.business.decision_chains import (
+    DecisionChainCorrectionDependency,
     DecisionChainCreate,
     DecisionChainStatus,
     DecisionChainStep,
     DecisionChainStepRelation,
-    DecisionChainCorrectionDependency,
     decision_chain_evidence_fingerprint,
 )
 from graph_service.business.graph_review import relation_evidence_hash
@@ -70,6 +70,11 @@ class VerifiedGraphRelation(BaseModel):
 
     @model_validator(mode='after')
     def validate_relation(self) -> VerifiedGraphRelation:
+        if self.source_node_uuid == self.target_node_uuid:
+            raise ValueError(
+                'self-loop relations are not supported: '
+                'source_node_uuid and target_node_uuid must differ'
+            )
         if len(set(self.prerequisite_edge_uuids)) != len(self.prerequisite_edge_uuids):
             raise ValueError('prerequisite_edge_uuids must be unique')
         if self.edge_uuid in self.prerequisite_edge_uuids:
@@ -96,7 +101,9 @@ class DecisionChainCandidateStep(DecisionChainStep):
 
 
 class DecisionChainExtractionCandidate(DecisionChainCreate):
-    steps: list[DecisionChainCandidateStep] = Field(default_factory=list, max_length=1024)
+    steps: list[DecisionChainCandidateStep] = Field(  # pyright: ignore[reportIncompatibleVariableOverride]
+        default_factory=list, max_length=1024
+    )
     review_state: DecisionChainCandidateReviewState = (
         DecisionChainCandidateReviewState.PENDING
     )
@@ -115,12 +122,14 @@ def _relation_has_verified_evidence(relation: VerifiedGraphRelation) -> bool:
     for ref in relation.evidence:
         if not isinstance(ref, EvidenceRef) or ref.kind not in {'document_chunk', 'episode'}:
             return False
-        if not str(ref.source_id).strip():
+        if not isinstance(ref.source_id, str) or not ref.source_id.strip():
+            return False
+        if ref.document_id is None or not ref.document_id.strip():
+            return False
+        if ref.chunk_id is None or not ref.chunk_id.strip():
             return False
         if (
-            ref.document_id is None
-            or ref.chunk_id is None
-            or ref.file_sha256 is None
+            ref.file_sha256 is None
             or ref.chunk_sha256 is None
             or (ref.page_start is None and not ref.source_locators)
         ):
@@ -156,6 +165,9 @@ def _candidate_step_id(index: int, edge_uuid: str) -> str:
     return f'step-{index + 1}-{digest}'
 
 
+_MAX_STEP_DESCRIPTION_LENGTH = 4000
+
+
 def extract_decision_chain_candidate(
     *,
     graph_scope: str,
@@ -182,6 +194,12 @@ def extract_decision_chain_candidate(
         if relation.graph_scope != resolved_scope:
             raise ValueError('relation graph_scope must match candidate graph_scope')
 
+    for relation in relations:
+        if relation.source_node_uuid == relation.target_node_uuid:
+            raise ValueError(
+                f'relation {relation.edge_uuid} is a self-loop: '
+                'source_node_uuid and target_node_uuid must differ'
+            )
     for relation in relations:
         if not _relation_has_verified_evidence(relation):
             raise ValueError(
@@ -236,7 +254,7 @@ def extract_decision_chain_candidate(
             step_id=_candidate_step_id(index, relation.edge_uuid),
             order_index=index,
             title=relation.name,
-            description=relation.fact,
+            description=relation.fact[:_MAX_STEP_DESCRIPTION_LENGTH],
             step_type='graph_relation',
             entity_uuids=[relation.source_node_uuid, relation.target_node_uuid],
             edge_uuids=[relation.edge_uuid],
@@ -337,15 +355,13 @@ def decision_chain_candidate_eligible_for_generation(candidate: Any) -> bool:
     reviewer = getattr(candidate, 'reviewer', None)
     reviewed_at = getattr(candidate, 'reviewed_at', None)
     reviewed_evidence_sha256 = getattr(candidate, 'reviewed_evidence_sha256', None)
-    if (
-        status != DecisionChainStatus.ACCEPTED.value
-        or not isinstance(reviewer, str)
-        or not reviewer.strip()
-        or reviewed_at is None
-        or reviewed_evidence_sha256 != decision_chain_evidence_fingerprint(candidate)
-    ):
-        return False
-    return True
+    return (
+        status == DecisionChainStatus.ACCEPTED.value
+        and isinstance(reviewer, str)
+        and bool(reviewer.strip())
+        and reviewed_at is not None
+        and reviewed_evidence_sha256 == decision_chain_evidence_fingerprint(candidate)
+    )
 
 
 def relation_evidence_accepted(relation: VerifiedGraphRelation, *, graph_scope: str) -> bool:

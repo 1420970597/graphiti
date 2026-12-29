@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 
 import pytest
 from business_core.documents import EvidenceRef, SourceLocator
+from pydantic import ValidationError
 
 from graph_service.business.decision_chain_extraction import (
     DecisionChainCandidateReviewState,
@@ -72,19 +73,40 @@ def _relation(**overrides) -> VerifiedGraphRelation:
     return VerifiedGraphRelation.model_validate(values)
 
 
-def _accepted_candidate(
+def _reviewed_candidate(
     candidate: DecisionChainExtractionCandidate,
+    *,
+    status: DecisionChainStatus = DecisionChainStatus.ACCEPTED,
+    review_state: DecisionChainCandidateReviewState = (
+        DecisionChainCandidateReviewState.ACCEPTED
+    ),
 ) -> DecisionChainExtractionCandidate:
+    reviewed_at = datetime.now(UTC)
+    pre_review = candidate.model_copy(
+        update={
+            'status': status,
+            'review_state': review_state,
+            'reviewer': 'reviewer-1',
+            'reviewed_at': reviewed_at,
+            'reviewed_evidence_sha256': None,
+        }
+    )
     return DecisionChainExtractionCandidate.model_validate(
         {
             **candidate.model_dump(mode='python'),
-            'status': DecisionChainStatus.ACCEPTED,
-            'review_state': DecisionChainCandidateReviewState.ACCEPTED,
+            'status': status,
+            'review_state': review_state,
             'reviewer': 'reviewer-1',
-            'reviewed_at': datetime.now(UTC),
-            'reviewed_evidence_sha256': decision_chain_evidence_fingerprint(candidate),
+            'reviewed_at': reviewed_at,
+            'reviewed_evidence_sha256': decision_chain_evidence_fingerprint(pre_review),
         }
     )
+
+
+def _accepted_candidate(
+    candidate: DecisionChainExtractionCandidate,
+) -> DecisionChainExtractionCandidate:
+    return _reviewed_candidate(candidate)
 
 
 def test_scope_isolation_rejects_mixed_scopes() -> None:
@@ -205,6 +227,60 @@ def test_rejects_scope_inconsistent_evidence_kind() -> None:
         )
 
 
+@pytest.mark.parametrize('field', ['document_id', 'chunk_id'])
+def test_rejects_blank_evidence_document_or_chunk_id(field: str) -> None:
+    bad = _evidence().model_copy(update={field: '   '})
+    rel = _relation(edge_uuid='edge-1', evidence=[bad])
+    with pytest.raises(ValueError, match='verified evidence'):
+        extract_decision_chain_candidate(
+            graph_scope=SCOPE,
+            title='Chain',
+            relations=[rel],
+            extraction_profile_version=1,
+            extraction_profile_hash='a' * 64,
+        )
+
+
+def test_rejects_self_loop_relation_with_stable_diagnostic() -> None:
+    with pytest.raises(ValueError, match='self-loop relations are not supported'):
+        _relation(
+            edge_uuid='edge-self',
+            source_node_uuid='entity-1',
+            target_node_uuid='entity-1',
+        )
+
+    relation = _relation(edge_uuid='edge-self')
+    bypassed = relation.model_copy(update={'target_node_uuid': relation.source_node_uuid})
+    with pytest.raises(ValueError, match='relation edge-self is a self-loop'):
+        extract_decision_chain_candidate(
+            graph_scope=SCOPE,
+            title='Chain',
+            relations=[bypassed],
+            extraction_profile_version=1,
+            extraction_profile_hash='a' * 64,
+        )
+
+
+def test_long_fact_is_truncated_for_step_description() -> None:
+    boundary_fact = 'a' * 4000
+    max_fact = 'b' * 10000
+    candidate = extract_decision_chain_candidate(
+        graph_scope=SCOPE,
+        title='Chain',
+        relations=[
+            _relation(edge_uuid='edge-boundary', fact=boundary_fact),
+            _relation(edge_uuid='edge-long', fact=max_fact),
+        ],
+        extraction_profile_version=1,
+        extraction_profile_hash='a' * 64,
+    )
+    assert candidate.steps[0].description == boundary_fact
+    assert candidate.steps[1].description == 'b' * 4000
+    assert candidate.steps[0].evidence == [_evidence()]
+    assert candidate.steps[1].evidence == [_evidence()]
+    assert candidate.steps[1].status == DecisionChainCandidateStepStatus.EXPLICIT
+
+
 def test_deterministic_ordering() -> None:
     rels = [
         _relation(edge_uuid=f'edge-{i}', name=f'r{i}') for i in range(5)
@@ -290,10 +366,53 @@ def test_generation_eligibility_gate() -> None:
     assert decision_chain_candidate_eligible_for_generation(candidate_bad) is False
 
     # rejected review state blocks
-    rejected = DecisionChainExtractionCandidate.model_validate(
-        {
-            **_accepted_candidate(candidate_ok).model_dump(mode='python'),
-            'review_state': DecisionChainCandidateReviewState.REJECTED,
-        }
+    rejected = _reviewed_candidate(
+        candidate_ok,
+        status=DecisionChainStatus.REJECTED,
+        review_state=DecisionChainCandidateReviewState.REJECTED,
     )
     assert decision_chain_candidate_eligible_for_generation(rejected) is False
+
+
+def test_candidate_fingerprint_covers_review_and_eligibility_fields() -> None:
+    candidate = extract_decision_chain_candidate(
+        graph_scope=SCOPE,
+        title='Chain',
+        relations=[_relation(edge_uuid='edge-ok')],
+        extraction_profile_version=1,
+        extraction_profile_hash='a' * 64,
+    )
+    accepted = _accepted_candidate(candidate)
+    assert decision_chain_candidate_eligible_for_generation(accepted) is True
+    old_fingerprint = accepted.reviewed_evidence_sha256
+    assert old_fingerprint == decision_chain_evidence_fingerprint(accepted)
+
+    def edited_step(**updates):
+        step = accepted.steps[0].model_copy(update=updates)
+        return accepted.model_copy(update={'steps': [step]})
+
+    mutations = {
+        'step_status': edited_step(
+            status=DecisionChainCandidateStepStatus.INFERRED,
+        ),
+        'step_inferred': edited_step(inferred=True),
+        'step_source_edge_uuids': edited_step(source_edge_uuids=['edge-other']),
+        'step_missing_dependencies': edited_step(missing_dependencies=['edge-missing']),
+        'step_conflict_reasons': edited_step(conflict_reasons=['unsupported_evidence']),
+        'candidate_status': accepted.model_copy(
+            update={'status': DecisionChainStatus.NEEDS_REVIEW}
+        ),
+        'candidate_review_state': accepted.model_copy(
+            update={'review_state': DecisionChainCandidateReviewState.PENDING}
+        ),
+        'candidate_source_relation_edge_uuids': accepted.model_copy(
+            update={'source_relation_edge_uuids': ['edge-other']}
+        ),
+    }
+    for name, mutated in mutations.items():
+        assert decision_chain_evidence_fingerprint(mutated) != old_fingerprint, name
+        assert decision_chain_candidate_eligible_for_generation(mutated) is False, name
+
+    step_edit = edited_step(status=DecisionChainCandidateStepStatus.INFERRED)
+    with pytest.raises(ValidationError, match='reviewed_evidence_sha256 must match'):
+        DecisionChainExtractionCandidate.model_validate(step_edit.model_dump(mode='python'))

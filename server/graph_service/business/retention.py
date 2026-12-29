@@ -371,7 +371,7 @@ def _cursor_cutoff(cursor: dict[str, Any]) -> datetime:
 def _cursor_pair(value: object, name: str) -> tuple[str, str] | None:
     if value is None:
         return None
-    if not isinstance(value, (list, tuple)) or len(value) != 2:
+    if not isinstance(value, list | tuple) or len(value) != 2:
         raise ValueError(f'{name} cursor must be a [timestamp, id] pair')
     timestamp, identifier = value
     if not isinstance(timestamp, str) or not isinstance(identifier, str):
@@ -389,7 +389,7 @@ def _job_event_cursor(value: object) -> tuple[datetime | None, tuple[str, int] |
     if after is None:
         return cutoff, None
     if (
-        not isinstance(after, (list, tuple))
+        not isinstance(after, list | tuple)
         or len(after) != 2
         or not isinstance(after[0], str)
         or not isinstance(after[1], int)
