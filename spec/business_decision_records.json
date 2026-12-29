@@ -1,0 +1,468 @@
+{
+  "schema_version": "1.0",
+  "source": "spec/business_decisions.md",
+  "matrix": "spec/business_requirements_traceability.json",
+  "decision_scope": "TODO 0.2-0.11",
+  "signoff_policy": "These records are implementation baselines only. A record with status decided_pending_signoff has not received business, architecture, security or data-governance sign-off; signed_off requires explicit signer, date and evidence.",
+  "records": [
+    {
+      "id": "DEC-0.2-DEPLOYMENT",
+      "todo_id": "0.2",
+      "category": "deployment",
+      "title": "First-release deployment topology, environment split and browser baseline",
+      "status": "decided_pending_signoff",
+      "owner_roles": [
+        "product_owner",
+        "architecture_owner",
+        "security_owner"
+      ],
+      "decision": "First release runs as a single-host Docker Compose modular monolith with web (nginx static frontend), business-api (FastAPI /api/v1), business-worker (SQLite queue consumer) and neo4j (5.26 Community) on an internal graph network. Development, test and production Compose files remain separate; reference server/ REST and mcp_server/ are outside the business runtime. Only web publishes a host port and API publishes none. Supported browsers are the latest two major versions of Chromium, Firefox and Safari with ES2022 and ReadableStream; acceptance viewports are 1440x900, 390x844, the 760px breakpoint and the 320px read-only layout, with IE and legacy non-standard browsers out of scope.",
+      "acceptance_criteria": [
+        "scripts/check_business_compose_config.sh validates the separate Compose configurations with synthetic values.",
+        "scripts/check_business_production_topology_smoke.sh verifies the four-service topology, non-root read-only web/API/worker, no API host port and disabled telemetry.",
+        "Frontend unit tests and production build pass and documented keyboard/viewport checks cover the declared widths without page-level horizontal scrolling."
+      ],
+      "deferred": [
+        "Enterprise SSO, MFA and production identity-provider integration are not part of first release.",
+        "A formally certified browser compatibility matrix, real-device and assistive-technology acceptance remain open.",
+        "Multi-replica high availability and formal production-environment acceptance remain open."
+      ],
+      "evidence": [
+        "docker-compose.business.yml",
+        "docker-compose.dev.yml",
+        "server/Dockerfile.business",
+        "frontend/nginx.conf",
+        "spec/business_deployment.md"
+      ],
+      "tests": [
+        "frontend/tests/high-priority-ui-state.test.js",
+        "frontend/tests/document-list-mobile-styles.test.js",
+        "server/tests/test_business_concurrent_startup.py"
+      ],
+      "requirement_refs": [
+        "FR-14",
+        "AC-15"
+      ]
+    },
+    {
+      "id": "DEC-0.2-IDENTITY",
+      "todo_id": "0.2",
+      "category": "identity",
+      "title": "First-release identity source, roles, session policy and data isolation",
+      "status": "decided_pending_signoff",
+      "owner_roles": [
+        "security_owner",
+        "architecture_owner"
+      ],
+      "decision": "First release uses local SQLite business_users accounts with scrypt password hashes and server-issued opaque bearer sessions stored only as SHA-256 digests (revocable, default 43200s TTL, configurable 60-604800s, at most 10 active sessions per account). No enterprise SSO, external IdP or MFA is required in first release. Roles are fixed to data_admin, data_preparer, reviewer, read_only and system_admin. Data isolation is by explicit corpus_ids and graph_scopes on each account; data_admin and system_admin may cross scopes while other roles receive only explicitly assigned scopes. Roles and scopes are read per request, and worker jobs re-authorize the persisted stable actor_user_id on every claim and retry before side effects.",
+      "acceptance_criteria": [
+        "Authentication, session revocation, role and scope tests pass, including hidden-resource 404 and role-denied 403 behavior.",
+        "Worker re-authorization cancels revoked, disabled, scope-removed or empty-scope jobs with a redacted fixed reason and event.",
+        "Credentials, session tokens and password material never appear in task payloads, logs, public errors or export manifests."
+      ],
+      "deferred": [
+        "Enterprise SSO, OIDC/LDAP, MFA and external session storage are deferred.",
+        "Per-row or attribute-based authorization beyond corpus and graph scope is explicitly out of scope.",
+        "A complete all-role browser permission matrix remains to be accepted."
+      ],
+      "evidence": [
+        "server/graph_service/business/auth.py",
+        "server/graph_service/business/identity.py",
+        "server/graph_service/business/auth_router.py",
+        "server/graph_service/business/worker.py",
+        "spec/business_deployment.md"
+      ],
+      "tests": [
+        "server/tests/test_business_auth.py",
+        "server/tests/test_business_auth_scope_regression.py",
+        "server/tests/test_business_credential_security.py",
+        "frontend/tests/auth-logout.test.js"
+      ],
+      "requirement_refs": [
+        "FR-14",
+        "AC-15"
+      ]
+    },
+    {
+      "id": "DEC-0.3-STORAGE",
+      "todo_id": "0.3",
+      "category": "storage",
+      "title": "First-release metadata, file, queue, migration and secret management",
+      "status": "decided_pending_signoff",
+      "owner_roles": [
+        "architecture_owner",
+        "operations_owner",
+        "security_owner"
+      ],
+      "decision": "First release uses one SQLite business.db for metadata, users and sessions, audit hash chain, SQLite job queue, model-call admissions and export archives; local persistent volume /data/documents for original files, pages and chunks; Neo4j 5.26 Community on neo4j_data for the graph; and /data/business-retention-archive on persistent storage for retention archives. The queue is the built-in SQLite state machine with worker concurrency 1-16 (default 4), idempotency keys, resource mutual exclusion, leases and fenced transitions; no Redis/Celery, object store or external KMS is introduced in first release. Secrets are injected from an untracked deployment env file via Compose environment and are excluded from settings serialization, task payloads, logs and manifests. Modules keep local idempotent migrations under BEGIN IMMEDIATE; a global migration coordinator is required before any multi-replica deployment.",
+      "acceptance_criteria": [
+        "Queue, lease recovery, concurrent single-node startup, credential redaction and bounded retention tests pass.",
+        "The isolated recovery drill snapshots and restores business SQLite files, documents, retention archives and ingestion state, and recovers terminal job replay without duplicate samples.",
+        "Production Compose mounts persistent data volumes and runs non-root web/API/worker with read-only root filesystems; no credentials are stored in images or exported manifests."
+      ],
+      "deferred": [
+        "Relational database, object storage, distributed queue, multi-replica deployment and high availability are deferred pending scale requirements.",
+        "Formal secret manager/KMS, automated key rotation and off-host encrypted backups are deferred.",
+        "A unified cross-module migration coordinator and paired Neo4j plus business-data restore drill remain open."
+      ],
+      "evidence": [
+        "server/graph_service/business/jobs.py",
+        "server/graph_service/business/repository.py",
+        "server/graph_service/business/retention.py",
+        "server/graph_service/business/document_store.py",
+        "docker-compose.business.yml",
+        "spec/business_deployment.md"
+      ],
+      "tests": [
+        "server/tests/test_business_jobs.py",
+        "server/tests/test_business_concurrent_startup.py",
+        "server/tests/test_business_recovery_drill.py",
+        "server/tests/test_business_credential_security.py",
+        "server/tests/test_business_retention.py"
+      ],
+      "requirement_refs": [
+        "FR-12",
+        "FR-14",
+        "AC-13"
+      ]
+    },
+    {
+      "id": "DEC-0.4-SCOPE",
+      "todo_id": "0.4",
+      "category": "corpus_graph_scope",
+      "title": "Corpus mapping, cross-scope authorization and graph replacement baseline",
+      "status": "decided_pending_signoff",
+      "owner_roles": [
+        "data_owner",
+        "architecture_owner"
+      ],
+      "decision": "Corpus mapping is explicit per registered document: corpus_id and group_id are stored with the document, deduplicated by (corpus_id, group_id, file_sha256), and identical bytes may be registered independently in another graph scope while a duplicate inside the same authorized scope returns 409. Retrieval, generation and export always filter by both corpus and graph scope; no implicit cross-graph joint query is supported and only data_admin/system_admin may access across scopes. First release replaces a graph by creating a new group_id/graph_scope and re-ingesting or re-embedding into it; in-place replacement, retirement or deletion of an existing scope is not automated. Embedding configuration is pinned per graph scope and incompatible historical vector dimensions (for example 384 versus current 4096) require a new scope rather than mixing vectors.",
+      "acceptance_criteria": [
+        "Document scope uniqueness, provenance and graph-scope authorization tests pass.",
+        "Cross-scope access is denied for non-admin roles and unauthorized sources are not returned by retrieval, generation or export.",
+        "Attempts to reuse a scope with an incompatible pinned embedding configuration fail closed rather than mixing vectors."
+      ],
+      "deferred": [
+        "Explicit graph replacement/retirement APIs, old-scope reparse/delete and vector migration/rebuild tooling remain open.",
+        "Cross-graph joint query and named corpus mapping beyond explicit IDs remain out of scope.",
+        "Business confirmation of corpus-to-group naming rules and retention/deletion linkage remains pending."
+      ],
+      "evidence": [
+        "server/graph_service/business/documents_router.py",
+        "server/graph_service/business/document_store.py",
+        "server/graph_service/business/graph_router.py",
+        "business_core/documents.py",
+        "spec/document_graph_validation.md"
+      ],
+      "tests": [
+        "server/tests/test_business_document_scope_uniqueness.py",
+        "server/tests/test_business_provenance.py",
+        "server/tests/test_business_graph_ingestion.py",
+        "server/tests/test_business_graph_api.py"
+      ],
+      "requirement_refs": [
+        "FR-03",
+        "FR-04",
+        "AC-03",
+        "AC-04"
+      ]
+    },
+    {
+      "id": "DEC-0.5-DOCUMENTS",
+      "todo_id": "0.5",
+      "category": "document_scope",
+      "title": "First-release document formats, locator granularity and upload bounds",
+      "status": "decided_pending_signoff",
+      "owner_roles": [
+        "product_owner",
+        "data_owner",
+        "architecture_owner"
+      ],
+      "decision": "First release accepts PDF, DOC, DOCX, TXT, Markdown, HTML and HTM through an extension registry, explicitly rejects unknown formats, and applies no source/rights/type admission gate while preserving declared source, authorization, usage and language metadata. The code-enforced per-file limit of 512 MiB (with a 513 MiB web-proxy request allowance for registration) is the first-release operational cap, not a business-approved corpus scale. PDFs retain page and block locators and page-level OCR/visual enrichment; non-PDF formats retain structural block or document-relative locators without fabricating page numbers. Region-level bounding-box citation, full-book OCR/visual accuracy targets and language/scan-ratio coverage are not guaranteed in first release; unresolved images must be marked rather than described as fact.",
+      "acceptance_criteria": [
+        "Format registration, parsing, locator and source-snapshot tests pass for every supported format.",
+        "Upload proxy and API admission tests enforce the 512/513 MiB boundary without buffering unbounded requests.",
+        "PDF page-level enrichment and original-file hash checks pass, and unsupported formats or unresolved visual content fail explicitly rather than silently inventing evidence."
+      ],
+      "deferred": [
+        "Region-level visual citation and full scanned-PDF OCR accuracy acceptance remain open.",
+        "Actual user original DOC/DOCX/HTML acceptance samples, language mix, scan ratio and corpus-size targets require business/data-owner confirmation.",
+        "EPUB, RTF, ODT, PPTX and other formats are not admitted until an adapter and locator tests exist."
+      ],
+      "evidence": [
+        "business_core/document_formats.py",
+        "business_core/parsers.py",
+        "server/graph_service/business/documents_router.py",
+        "server/graph_service/business/page_enrichment.py",
+        "spec/business_deployment.md"
+      ],
+      "tests": [
+        "tests/business_core/test_document_formats.py",
+        "tests/business_core/test_documents.py",
+        "tests/business_core/test_real_pdf_corpus.py",
+        "server/tests/test_business_documents_api.py",
+        "server/tests/test_business_pdf_visual_detection.py"
+      ],
+      "requirement_refs": [
+        "FR-01",
+        "FR-02",
+        "AC-01",
+        "AC-02"
+      ]
+    },
+    {
+      "id": "DEC-0.6-LLM",
+      "todo_id": "0.6",
+      "category": "llm_routing",
+      "title": "First-release LLM routing, embedding, retry and egress baseline",
+      "status": "decided_pending_signoff",
+      "owner_roles": [
+        "ml_owner",
+        "architecture_owner",
+        "compliance_owner"
+      ],
+      "decision": "First release routes every LLM stage (question, think, answer, teacher scoring, page enrichment and Graphiti extraction) to one OpenAI-compatible endpoint configured by LLM_API_KEY, LLM_BASE_URL and LLM_MODEL_ID; there is no per-stage model routing and no separate reward model. Embeddings use EMBEDDING_MODEL_ID/KEY/BASE_URL with EMBEDDING_DIM=4096, falling back to cached local FastEmbed with zero-padding when no remote embedding is configured. Generation exposes only temperature (default 0.2, range 0-2), 1-50 questions and at most 30 coverage goals. Generation and teacher scoring use a 90s timeout (10s connect) with no in-call retry; page enrichment uses the OpenAI SDK with 90s timeout, max_retries=2 and json_object; workers retry 429/5xx with Retry-After or bounded linear backoff up to 3 attempts. Queued model jobs bind non-secret base URL, model and config fingerprint and fail closed on drift or unverifiable legacy payloads. Outbound network access is permitted for both API and worker through non-internal Compose networks and must be restricted by deployment firewall/proxy policy; no application-level data allowlist or region policy exists in first release.",
+      "acceptance_criteria": [
+        "Provider-config binding tests reject drift/invalid/unverifiable payloads before constructing model or graph clients.",
+        "Worker retry arbitration, model-call admission, generation API and credential-redaction tests pass.",
+        "API and worker outbound egress can be constrained by deployment network policy without exposing Neo4j or credentials."
+      ],
+      "deferred": [
+        "Per-stage model routing, independent reward-model routing, streaming and token/max_tokens budgets are deferred.",
+        "Provider selection, data residency/retention terms, configurable data allowlist and formal compliance review require business/compliance sign-off.",
+        "Structured output beyond page-enrichment json_object is not guaranteed."
+      ],
+      "evidence": [
+        "server/graph_service/config.py",
+        "server/graph_service/zep_graphiti.py",
+        "server/graph_service/business/provider_config.py",
+        "server/graph_service/business/generation.py",
+        "server/graph_service/business/page_enrichment.py",
+        "docker-compose.business.yml",
+        "spec/business_deployment.md"
+      ],
+      "tests": [
+        "server/tests/test_business_provider_config_binding.py",
+        "server/tests/test_business_model_admission.py",
+        "server/tests/test_business_generation_api.py",
+        "server/tests/test_business_worker_retry_arbitration.py",
+        "server/tests/test_business_credential_security.py"
+      ],
+      "requirement_refs": [
+        "FR-06",
+        "FR-07",
+        "FR-08",
+        "FR-09"
+      ]
+    },
+    {
+      "id": "DEC-0.7-OPENUI",
+      "todo_id": "0.7",
+      "category": "openui",
+      "title": "Locked OpenUI component integration, no Lang Renderer and accessibility baseline",
+      "status": "decided_pending_signoff",
+      "owner_roles": [
+        "design_owner",
+        "architecture_owner",
+        "product_owner"
+      ],
+      "decision": "First release keeps the pinned OpenUI React integration: @openuidev/react-ui@0.20.6 with peer @openuidev/react-headless@0.20.6 and @openuidev/react-lang@1.3.0, @radix-ui/react-dialog@1.3.4 and React 19.3.1. Business pages are regular React pages composed from the locked OpenUI React components, shared Field/Table/Tag/Modal wrappers and existing CSS variables in frontend/src/styles.css; custom Cytoscape graph and evidence components remain supplementary views with a text list/detail primary path. OpenUI Lang Renderer is NOT mounted in first release and business APIs do not emit OpenUI Lang responses; adopting it later requires a separate dependency and API decision. Accessibility acceptance uses semantic labels, visible focus, keyboard-operable controls, Radix Dialog focus management, prefers-reduced-motion, the documented 760px/390px/320px narrow layouts and existing component/state tests plus manual keyboard/viewport verification; no new browser-automation dependency or full WCAG certification is claimed in first release.",
+      "acceptance_criteria": [
+        "Frontend npm test and npm run build pass without adding unlocked OpenUI or automation dependencies.",
+        "Representative graph, evidence, review, scenario and document-list keyboard/viewport tests pass for their documented scope.",
+        "Business pages reuse the locked OpenUI component wrappers and theme CSS variables; react-lang Renderer remains unmounted unless a later decision changes it."
+      ],
+      "deferred": [
+        "Full WCAG/screen-reader/contrast/200% zoom/real-device acceptance and an automated a11y test framework remain open.",
+        "Any decision to mount OpenUI Lang Renderer or extend the theme token system beyond existing CSS variables is deferred.",
+        "Complete nine-page login/role visual acceptance remains open."
+      ],
+      "evidence": [
+        "frontend/package.json",
+        "frontend/package-lock.json",
+        "frontend/src/main.jsx",
+        "frontend/src/styles.css",
+        "spec/business_ui.md"
+      ],
+      "tests": [
+        "frontend/tests/high-priority-ui-state.test.js",
+        "frontend/tests/document-detail-tabs.test.js",
+        "frontend/tests/document-list-mobile-styles.test.js",
+        "frontend/tests/graph-neighborhood-component.test.js"
+      ],
+      "requirement_refs": [
+        "FR-13",
+        "AC-08"
+      ]
+    },
+    {
+      "id": "DEC-0.8-TRAINING",
+      "todo_id": "0.8",
+      "category": "training_framework",
+      "title": "Versioned export schemas and LLaMA-Factory 0.9.5 target baseline",
+      "status": "decided_pending_signoff",
+      "owner_roles": [
+        "ml_owner",
+        "data_owner",
+        "architecture_owner"
+      ],
+      "decision": "First release targets LLaMA-Factory 0.9.5 for external SFT/DPO training and ships versioned built-in schemas/readers: alpaca.single-turn.v4, alpaca.multi-turn.v1, sharegpt.single-turn.v4, sharegpt.multi-turn.v1, grpo.parquet.v9 and dpo.preference.v5, plus LLaMA-Factory packages llamafactory.sft.zip.v2 and llamafactory.dpo.zip.v2 (data.jsonl + dataset_info.json; metadata_json is a non-training traceability column; optional derived trainer_only copy removes it without replacing the canonical package). Historical v3/v4/v7/v8 readers remain compatible. Multi-turn export is supported only for Alpaca and ShareGPT; GRPO, DPO and LLaMA-Factory reject multi-turn samples explicitly. The application image does not install LLaMA-Factory/torch/datasets and does not run training; official 0.9.5 read/tokenization compatibility is validated only on synthetic offline fixtures. Formal export accepts only approved samples, requires a non-empty non-unknown code version, validates with the built-in reader before manifest and persists 7-day-default expiry metadata.",
+      "acceptance_criteria": [
+        "Built-in dataset reader/writer round-trip, integrity, boundaries and offline LLaMA-Factory compatibility tests pass.",
+        "Exported archives pass strict schema, approval, provenance, metadata_json and ZIP resource-bound validation before manifest creation.",
+        "GRPO/DPO/LLaMA-Factory multi-turn samples are rejected explicitly; canonical LLaMA-Factory packages retain metadata_json."
+      ],
+      "deferred": [
+        "Real-scale training, real approved-sample framework acceptance and other target training frameworks remain unvalidated.",
+        "ShareGPT role-name final confirmation, optional DPO fields (prompt_id/images) and training job orchestration are out of first-release scope.",
+        "Draft/internal test export remains disallowed."
+      ],
+      "evidence": [
+        "business_core/datasets.py",
+        "server/graph_service/business/exports.py",
+        "scripts/project_llamafactory_trainer.py",
+        "spec/business_deployment.md"
+      ],
+      "tests": [
+        "tests/business_core/test_datasets.py",
+        "tests/business_core/test_llamafactory_int.py",
+        "server/tests/test_business_export_integrity.py",
+        "server/tests/test_business_export_boundaries.py"
+      ],
+      "requirement_refs": [
+        "FR-10",
+        "AC-10",
+        "AC-14"
+      ]
+    },
+    {
+      "id": "DEC-0.9-COVERAGE",
+      "todo_id": "0.9",
+      "category": "coverage",
+      "title": "Configured-goal non-exhaustive coverage, bounded iteration and review gates",
+      "status": "decided_pending_signoff",
+      "owner_roles": [
+        "business_owner",
+        "data_owner",
+        "ml_owner"
+      ],
+      "decision": "First release fixes coverage scope to configured-goal retrieval results (coverage_scope=configured_goal_retrieval_results, coverage_exhaustive=false): default goal scenario-relevant graph evidence, coverage units limited to verified graph edges by relation_name and scenario field evidence, with relation-type and primary-source inventories only for configured-target candidates. Bounded gap iteration is optional policy coverage-iteration.v1 with explicit rounds, integer basis-point thresholds, question_count as the stored-sample cap (1-50), independent candidate-attempt cap defaulting to question_count x per-goal rounds, deduplication across rounds/history and explicit stop reasons; full-graph coverage matrix, topic/subgraph/scenario-category dimensions and question editing/locking are out of first release. Rubrics are task-configured versioned dimensions with normalized weights and 0-1 scores for 2-20 unique candidates; teacher scoring is advisory and never substitutes for human review. Think and answer content use versioned template registries (draft/in_review/approved/rejected/published/inactive) and generated samples require reviewer/data_admin approval or rejection before export; DPO chosen/rejected pairs are manually selected by a reviewer.",
+      "acceptance_criteria": [
+        "Generation API, template registry, coverage-inventory, export-gate and evidence-race tests pass.",
+        "Results expose non-exhaustive coverage status, uncovered goals/units, duplicates, no-evidence diagnostics and stop reason without claiming full graph coverage.",
+        "No sample enters formal export unless approved by a human reviewer; teacher scores and template versions remain provenance-bound."
+      ],
+      "deferred": [
+        "Full-graph coverage matrix, topic/subgraph/scenario-category coverage dimensions, sparsity analysis and question locking remain open.",
+        "Formal coverage thresholds, rubric dimensions/weights, template content approval and human-review sampling ratios require business/review-owner sign-off.",
+        "Teacher scoring calibration and independent reward-model routing are out of first-release scope."
+      ],
+      "evidence": [
+        "server/graph_service/business/generation.py",
+        "server/graph_service/business/generation_router.py",
+        "server/graph_service/business/models.py",
+        "server/graph_service/business/repository.py"
+      ],
+      "tests": [
+        "server/tests/test_business_generation_api.py",
+        "server/tests/test_business_generation_templates.py",
+        "server/tests/test_business_export_integrity.py",
+        "frontend/tests/generation-results-state.test.js"
+      ],
+      "requirement_refs": [
+        "FR-06",
+        "FR-07",
+        "FR-08",
+        "FR-09",
+        "AC-05",
+        "AC-09"
+      ]
+    },
+    {
+      "id": "DEC-0.10-RETENTION",
+      "todo_id": "0.10",
+      "category": "retention",
+      "title": "First-release retention windows, deletion-intent boundary and export authorization",
+      "status": "decided_pending_signoff",
+      "owner_roles": [
+        "business_owner",
+        "compliance_owner",
+        "security_owner",
+        "operations_owner"
+      ],
+      "decision": "First release uses bounded operational retention defaults: export download validity 7 days (system_admin may set 1-3650 days; each manifest freezes expires_at), expired/revoked sessions 30 days, terminal reconciled job events 90 days, terminal reconciled job rows/payloads/results/idempotency aliases 90 days, and archived export manifests 365 days; business-api alone runs the retention sweep at startup and every 3600s (configurable) with bounded batches and cursors to /data/business-retention-archive on persistent storage. Sessions are deleted without archive once unusable, terminal job records are archived before deletion while active/unreconciled jobs and the latest generation job owning samples stay protected, archived exports are tombstoned preserving replay/revocation answers, and audit_events are append-only hash-chained data that are never auto-deleted or rotated (manual archive-audit copies prefixes only). Source export disable revokes and clears referenced archives immediately; re-enable does not restore them. Document deletion requests only record a pending review intent with bounded reason and source snapshot and do not delete files, text, graph or samples. Export authorization is by role (data_preparer, data_admin, system_admin) under scope filtering; first release has no named per-export approver workflow. Raw document/page/text/prompt/sample/graph retention and deletion execution are not automated in first release.",
+      "acceptance_criteria": [
+        "Retention, scheduler, source-policy, deletion-intent and export-lifecycle tests pass, including archive restore and tombstone replay semantics.",
+        "Repeated or concurrent sweep runs are idempotent and never delete active/unreconciled jobs or append-only audit events.",
+        "Disabled sources block export precheck/download and revoke existing archives; deletion-intent requests are idempotent and conflict on source changes."
+      ],
+      "deferred": [
+        "Business/legal/security-approved retention durations for raw originals, pages, text, prompts, samples and audit backups remain pending sign-off.",
+        "Deletion approval/execution, processing-replica deletion, graph retirement and archive rotation/off-site/disk-alert automation remain unimplemented.",
+        "A named export-approver workflow and export compliance semantics require business/data-governance sign-off."
+      ],
+      "evidence": [
+        "server/graph_service/business/retention.py",
+        "server/graph_service/business/source_policy.py",
+        "server/graph_service/business/source_deletion.py",
+        "server/graph_service/business/exports.py",
+        "server/graph_service/business_app.py",
+        ".env.business.example",
+        "spec/business_deployment.md"
+      ],
+      "tests": [
+        "server/tests/test_business_retention.py",
+        "server/tests/test_business_retention_scheduler.py",
+        "server/tests/test_business_source_policy.py",
+        "server/tests/test_business_source_deletion.py",
+        "server/tests/test_business_export_lifecycle.py"
+      ],
+      "requirement_refs": [
+        "FR-10",
+        "AC-12",
+        "AC-13",
+        "AC-14"
+      ]
+    },
+    {
+      "id": "DEC-0.11-MODULES",
+      "todo_id": "0.11",
+      "category": "module_boundary",
+      "title": "Modular monolith deployment unit, dependency direction and API/event contract",
+      "status": "decided_pending_signoff",
+      "owner_roles": [
+        "architecture_owner",
+        "operations_owner"
+      ],
+      "decision": "First release keeps one modular-monolith deployment unit: business_app.py FastAPI API plus one worker process type and web/Neo4j containers; no microservice split is introduced without a demonstrated independent scaling or isolation requirement. Logical module owners are identity/auth, scenarios/jobs, document ingest/store, graph/retrieval, generation/review, exports, and operations/source-policy/retention. business_core stays pure domain/contracts without server, FastAPI, HTTP or Graphiti imports; graphiti_core does not import business modules; pure domain/storage/queue modules do not import HTTP routers or FastAPI/Starlette; HTTP adapters live in routers. BusinessRepository on shared SQLite and DocumentStore on the local volume are explicit shared infrastructure for first release. The public contract is the /api/v1 prefix with the documented /api/v1/jobs v1 response fields, events and cancellation semantics; additive backward-compatible changes are allowed until a version bump; the persistent queue event table is the event stream and there is no message bus.",
+      "acceptance_criteria": [
+        "AST module-contract tests enforce the documented dependency directions and jobs v1 contract tests pass.",
+        "API, worker and module-contract tests pass for the current shared-repository deployment unit.",
+        "Any new module boundary or service split must add an explicit contract and tests before adoption."
+      ],
+      "deferred": [
+        "Private-table prohibition, worker/router decoupling, mixed source_policy/documents_router cleanup and cross-module outbox/saga transactions remain TODO 1.16/1.17.",
+        "Complete API/event schemas, compatibility/deprecation policy and contract tests beyond /api/v1/jobs remain open.",
+        "Microservice split or external message bus is deferred until a concrete scaling or isolation requirement is documented."
+      ],
+      "evidence": [
+        "server/graph_service/business_app.py",
+        "server/graph_service/business/worker.py",
+        "server/graph_service/business/jobs.py",
+        "server/graph_service/business/jobs_router.py",
+        "spec/business_module_contracts.md",
+        "docker-compose.business.yml"
+      ],
+      "tests": [
+        "server/tests/test_business_module_contracts.py",
+        "server/tests/test_business_jobs.py",
+        "server/tests/test_business_api.py"
+      ],
+      "requirement_refs": [
+        "FR-12",
+        "FR-14",
+        "AC-15"
+      ]
+    }
+  ]
+}

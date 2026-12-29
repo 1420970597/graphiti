@@ -1,6 +1,6 @@
 # 业务应用部署基线
 
-该部署基线运行独立 B/S 业务应用，不将 Graphiti 参考 REST API 或 MCP Server 暴露到业务网络。当前实现用于单节点开发和首期验证，SQLite 元数据、Docker 文件卷与单进程 API 不能视为已完成的高可用生产方案。
+该部署基线运行独立 B/S 业务应用，不将 Graphiti 参考 REST API 或 MCP Server 暴露到业务网络。当前实现用于单节点开发和首期验证，SQLite 元数据、Docker 文件卷与单进程 API 不能视为已完成的高可用生产方案。部署/存储/身份/LLM 出口/保留的首期决策基线见 [阶段 0 决策记录](business_decisions.md) 0.2、0.3、0.6、0.10 与机器可校验的 [决策记录](business_decision_records.json)（均为待签收，不表示业务签收）。
 
 ## 开发环境
 

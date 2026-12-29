@@ -2370,6 +2370,27 @@ class BusinessRepository:
         ).fetchone()
         return self._snapshot_from_row(row) if row else None
 
+    def list_snapshots(self, graph_scopes: set[str] | None = None) -> list[ScenarioSnapshot]:
+        """Read scenario snapshots read-only, optionally filtered by graph scope."""
+
+        with self._lock:
+            if graph_scopes is None:
+                rows = self._connection.execute(
+                    'SELECT * FROM scenario_snapshots '
+                    'ORDER BY created_at DESC, scenario_id DESC, snapshot_version DESC'
+                ).fetchall()
+            elif not graph_scopes:
+                rows = []
+            else:
+                placeholders = ', '.join('?' for _ in graph_scopes)
+                rows = self._connection.execute(
+                    'SELECT * FROM scenario_snapshots '
+                    f'WHERE graph_scope IN ({placeholders}) '
+                    'ORDER BY created_at DESC, scenario_id DESC, snapshot_version DESC',
+                    tuple(sorted(graph_scopes)),
+                ).fetchall()
+        return [self._snapshot_from_row(row) for row in rows]
+
     def get_evidence_package(self, package_id: str) -> EvidencePackageSnapshot | None:
         """Reload one immutable evidence package with full hash validation."""
         with self._lock:
