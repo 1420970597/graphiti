@@ -85,6 +85,58 @@ def test_list_events_returns_latest_bounded_window_in_ascending_order(tmp_path):
     assert [event.event_id for event in events] == sorted(event.event_id for event in events)
     with pytest.raises(ValueError, match='limit must be between 1 and 1000'):
         queue.list_events(job.job_id, limit=0)
+
+    first_page = queue.list_events_page(job.job_id, limit=3)
+    assert first_page.total == 14
+    assert first_page.has_more is True
+    assert first_page.next_before_event_id == first_page.events[0].event_id
+    assert [event.detail['completed_chunks'] for event in first_page.events if event.detail] == [
+        10,
+        11,
+        12,
+    ]
+
+    page = first_page
+    collected = []
+    page_sizes = []
+    while True:
+        page_sizes.append(len(page.events))
+        collected = [*page.events, *collected]
+        if not page.has_more:
+            break
+        assert page.next_before_event_id is not None
+        page = queue.list_events_page(
+            job.job_id,
+            limit=3,
+            before_event_id=page.next_before_event_id,
+        )
+        assert page.total == 14
+
+    assert page_sizes == [3, 3, 3, 3, 2]
+    assert [event.event_id for event in collected] == sorted(
+        event.event_id for event in collected
+    )
+    assert len(collected) == 14
+    assert [event.detail['completed_chunks'] for event in collected if event.detail] == list(
+        range(1, 13)
+    )
+
+    oldest = queue.list_events_page(
+        job.job_id,
+        limit=3,
+        before_event_id=collected[0].event_id,
+    )
+    assert oldest.events == []
+    assert oldest.total == 14
+    assert oldest.has_more is False
+    assert oldest.next_before_event_id is None
+
+    with pytest.raises(ValueError, match='before_event_id must be a positive integer'):
+        queue.list_events_page(job.job_id, before_event_id=0)
+    with pytest.raises(ValueError, match='before_event_id must be a positive integer'):
+        queue.list_events_page(job.job_id, before_event_id=-1)
+    with pytest.raises(ValueError, match='before_event_id must be a positive integer'):
+        queue.list_events_page(job.job_id, before_event_id=True)
     queue.close()
 
 
@@ -102,6 +154,52 @@ def test_list_jobs_returns_recent_jobs_with_status_and_type_filters(tmp_path):
     assert queue.list_jobs(statuses={JobStatus.RUNNING}, job_type='page_enrichment') == []
     assert queue.list_jobs(limit=1) == [claimed]
     assert queue.list_jobs(limit=1, offset=1)[0].job_id == queued.job_id
+
+
+def test_list_jobs_page_reports_total_and_stable_offset_pages(tmp_path):
+    queue = SQLiteJobQueue(str(tmp_path / 'jobs-page.db'))
+    start = datetime(2100, 1, 1, tzinfo=UTC)
+    first = queue.enqueue('document_ingest', {'document_id': 'doc-1'}, now=start)
+    # Two records share one timestamp; job_id DESC keeps the order stable.
+    tied_a = queue.enqueue(
+        'document_ingest', {'document_id': 'doc-2'}, now=start + timedelta(seconds=1)
+    )
+    tied_b = queue.enqueue(
+        'document_ingest', {'document_id': 'doc-3'}, now=start + timedelta(seconds=1)
+    )
+    last = queue.enqueue(
+        'document_ingest', {'document_id': 'doc-4'}, now=start + timedelta(seconds=2)
+    )
+    expected = [
+        job.job_id
+        for job in sorted(
+            [first, tied_a, tied_b, last],
+            key=lambda item: (item.updated_at, str(item.job_id)),
+            reverse=True,
+        )
+    ]
+
+    pages = [
+        queue.list_jobs_page(limit=2, offset=0),
+        queue.list_jobs_page(limit=2, offset=2),
+        queue.list_jobs_page(limit=2, offset=4),
+    ]
+    assert [page.total for page in pages] == [4, 4, 4]
+    assert [len(page.jobs) for page in pages] == [2, 2, 0]
+    assert [job.job_id for page in pages for job in page.jobs] == expected
+    assert [job.job_id for job in queue.list_jobs(limit=2, offset=2)] == expected[2:4]
+
+    empty_filtered = queue.list_jobs_page(job_type='page_enrichment', limit=2, offset=0)
+    assert empty_filtered.jobs == []
+    assert empty_filtered.total == 0
+
+    with pytest.raises(ValueError, match='offset must be non-negative'):
+        queue.list_jobs_page(offset=-1)
+    with pytest.raises(ValueError, match='limit must be between 1 and 1000'):
+        queue.list_jobs_page(limit=0)
+    with pytest.raises(ValueError, match='limit must be between 1 and 1000'):
+        queue.list_jobs_page(limit=1001)
+    queue.close()
 
 
 def test_updated_at_is_the_record_version_for_every_write(tmp_path):
@@ -1783,6 +1881,12 @@ def test_list_jobs_skips_malformed_uuid_and_payload_rows(tmp_path, caplog):
 
         jobs = queue.list_jobs()
         assert [job.job_id for job in jobs] == [valid.job_id]
+        page = queue.list_jobs_page(limit=1, offset=0)
+        assert [job.job_id for job in page.jobs] == [valid.job_id]
+        assert page.total == 1
+        empty = queue.list_jobs_page(limit=1, offset=1)
+        assert empty.jobs == []
+        assert empty.total == 1
         assert secret not in caplog.text
         assert 'skipping malformed job rows during list_jobs' in caplog.text
     finally:
