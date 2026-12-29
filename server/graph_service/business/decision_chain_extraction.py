@@ -160,9 +160,16 @@ def _relation_accepted(relation: VerifiedGraphRelation, *, graph_scope: str) -> 
     return review.evidence_sha256 == expected
 
 
+_MAX_CANDIDATE_STEP_ID_LENGTH = 64
+_STEP_ID_HASH_LENGTH = 32
+
+
 def _candidate_step_id(index: int, edge_uuid: str) -> str:
-    digest = hashlib.sha256(edge_uuid.encode('utf-8')).hexdigest()[:16]
-    return f'step-{index + 1}-{digest}'
+    digest = hashlib.sha256(edge_uuid.encode('utf-8')).hexdigest()[:_STEP_ID_HASH_LENGTH]
+    step_id = f'step-{index + 1}-{digest}'
+    if len(step_id) > _MAX_CANDIDATE_STEP_ID_LENGTH:
+        raise ValueError('decision chain candidate step id exceeds 64 characters')
+    return step_id
 
 
 _MAX_STEP_DESCRIPTION_LENGTH = 4000

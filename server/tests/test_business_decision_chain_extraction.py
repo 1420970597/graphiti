@@ -145,31 +145,47 @@ def test_provenance_and_source_order_preserved() -> None:
 
 def test_long_accepted_edge_id_uses_bounded_step_id() -> None:
     long_edge_uuid = 'edge-' + 'x' * 495
+    other_long_edge_uuid = 'edge-' + 'x' * 494 + 'y'
     assert len(long_edge_uuid) == 500
-    relation = _relation(edge_uuid=long_edge_uuid)
+    assert len(other_long_edge_uuid) == 500
+    relations = [
+        _relation(edge_uuid=long_edge_uuid),
+        _relation(edge_uuid=other_long_edge_uuid),
+    ]
     candidate = extract_decision_chain_candidate(
         graph_scope=SCOPE,
         title='Chain',
-        relations=[relation],
+        relations=relations,
         extraction_profile_version=1,
         extraction_profile_hash='a' * 64,
     )
-    step = candidate.steps[0]
-    assert step.status == DecisionChainCandidateStepStatus.EXPLICIT
-    assert len(step.step_id) <= 200
-    assert long_edge_uuid not in step.step_id
-    assert step.edge_uuids == [long_edge_uuid]
-    assert step.source_edge_uuids == [long_edge_uuid]
-    assert candidate.edge_uuids == [long_edge_uuid]
+    step_ids: list[str] = []
+    for step, edge_uuid in zip(
+        candidate.steps, (long_edge_uuid, other_long_edge_uuid), strict=True
+    ):
+        assert step.status == DecisionChainCandidateStepStatus.EXPLICIT
+        assert len(step.step_id) <= 64
+        assert edge_uuid not in step.step_id
+        prefix, digest = step.step_id.rsplit('-', 1)
+        assert prefix.startswith('step-')
+        assert len(digest) == 32
+        int(digest, 16)
+        assert step.edge_uuids == [edge_uuid]
+        assert step.source_edge_uuids == [edge_uuid]
+        assert step.correction_dependencies[0].edge_uuid == edge_uuid
+        step_ids.append(step.step_id)
+    assert len(set(step_ids)) == 2
+    assert candidate.edge_uuids == [long_edge_uuid, other_long_edge_uuid]
+    assert candidate.source_relation_edge_uuids == [long_edge_uuid, other_long_edge_uuid]
 
     repeat = extract_decision_chain_candidate(
         graph_scope=SCOPE,
         title='Chain',
-        relations=[relation],
+        relations=relations,
         extraction_profile_version=1,
         extraction_profile_hash='a' * 64,
     )
-    assert repeat.steps[0].step_id == step.step_id
+    assert [step.step_id for step in repeat.steps] == step_ids
 
 
 def test_explicit_inferred_missing_conflict_statuses() -> None:
