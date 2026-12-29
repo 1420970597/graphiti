@@ -123,7 +123,10 @@ def test_router_builds_repository_with_configured_review_separation(
 
     assert captured == {
         'database_path': ':memory:',
-        'kwargs': {'scenario_review_separation': True},
+        'kwargs': {
+            'scenario_review_separation': True,
+            'export_download_validity_days': 7,
+        },
     }
 
 

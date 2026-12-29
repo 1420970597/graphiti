@@ -4,7 +4,7 @@ import hashlib
 import json
 import sqlite3
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -52,9 +52,24 @@ GENERATION_OWNED_TASK_STATUSES = frozenset(
     }
 )
 SCENARIO_REVIEW_SEPARATION_SETTING = 'scenario_review_separation'
-SYSTEM_SETTING_KEYS = frozenset({SCENARIO_REVIEW_SEPARATION_SETTING})
 SYSTEM_SETTING_ENABLED = 'true'
 SYSTEM_SETTING_DISABLED = 'false'
+EXPORT_DOWNLOAD_VALIDITY_DAYS_SETTING = 'export_download_validity_days'
+DATASET_EXPORT_DOWNLOAD_VALIDITY_DAYS_SETTING = 'dataset_export_download_validity_days'
+DOWNLOAD_VALIDITY_DAYS_SETTING = 'download_validity_days'
+EXPORT_RETENTION_DAYS_SETTING = 'export_retention_days'
+DATASET_EXPORT_RETENTION_DAYS_SETTING = 'dataset_export_retention_days'
+EXPORT_DOWNLOAD_VALIDITY_SETTINGS = frozenset(
+    {
+        EXPORT_DOWNLOAD_VALIDITY_DAYS_SETTING,
+        DATASET_EXPORT_DOWNLOAD_VALIDITY_DAYS_SETTING,
+        DOWNLOAD_VALIDITY_DAYS_SETTING,
+        EXPORT_RETENTION_DAYS_SETTING,
+        DATASET_EXPORT_RETENTION_DAYS_SETTING,
+    }
+)
+
+SYSTEM_SETTING_KEYS = frozenset({SCENARIO_REVIEW_SEPARATION_SETTING}) | EXPORT_DOWNLOAD_VALIDITY_SETTINGS
 
 
 def _has_persisted_instantiation(row: sqlite3.Row) -> bool:
@@ -85,6 +100,20 @@ class TemplateSubmitterUnknownError(TemplateTransitionError):
     """Raised when a review needs a recorded submitter but the submission has none."""
 
 
+class _CallableInt(int):
+    """An int that can also be called like a no-argument method."""
+
+    def __call__(self, *args, **kwargs):
+        return int(self)
+
+
+class _CallableTimedelta(timedelta):
+    """A timedelta that can also be called like a no-argument method."""
+
+    def __call__(self, *args, **kwargs):
+        return timedelta(days=self.days, seconds=self.seconds, microseconds=self.microseconds)
+
+
 class BusinessRepository:
     """SQLite-backed metadata repository for the first business application slice."""
 
@@ -94,10 +123,45 @@ class BusinessRepository:
         *,
         scenario_review_separation: bool = False,
         read_only: bool = False,
+        export_download_validity_days: int | None = None,
+        download_validity_days: int | None = None,
+        dataset_export_download_validity_days: int | None = None,
+        export_download_validity: object | None = None,
+        export_retention_days: int | None = None,
     ) -> None:
         self.database_path = database_path
         self.scenario_review_separation = scenario_review_separation
         self.read_only = read_only
+        resolved = None
+        for candidate in (
+            export_download_validity_days,
+            download_validity_days,
+            dataset_export_download_validity_days,
+            export_retention_days,
+        ):
+            if candidate is not None:
+                resolved = candidate
+                break
+        if resolved is None and export_download_validity is not None:
+            value = export_download_validity
+            if hasattr(value, 'days'):
+                resolved = getattr(value, 'days', None)
+            elif hasattr(value, 'total_seconds'):
+                resolved = int(value.total_seconds() // 86400)
+            else:
+                resolved = value
+        if resolved is None:
+            resolved = 7
+        try:
+            resolved_int = int(resolved)
+        except (TypeError, ValueError):
+            resolved_int = 7
+        if resolved_int < 1:
+            resolved_int = 7
+        if resolved_int > 3650:
+            resolved_int = 3650
+        self._export_download_validity_days_default = resolved_int
+
         self._lock = threading.RLock()
         if read_only:
             if database_path == ':memory:':
@@ -734,9 +798,47 @@ class BusinessRepository:
             return self.scenario_review_separation
         return stored['value'] == SYSTEM_SETTING_ENABLED
 
+    def _resolve_export_download_validity_days(self) -> int:
+        settings = self.get_system_settings()
+        for key in EXPORT_DOWNLOAD_VALIDITY_SETTINGS:
+            stored = settings.get(key)
+            if stored is None:
+                continue
+            try:
+                value = int(stored['value'])
+            except (TypeError, ValueError):
+                continue
+            if 1 <= value <= 3650:
+                return value
+        return self._export_download_validity_days_default
+
+    @property
+    def export_download_validity_days(self) -> _CallableInt:
+        return _CallableInt(self._resolve_export_download_validity_days())
+
+    @property
+    def download_validity_days(self) -> _CallableInt:
+        return self.export_download_validity_days
+
+    @property
+    def dataset_export_download_validity_days(self) -> _CallableInt:
+        return self.export_download_validity_days
+
+    @property
+    def export_retention_days(self) -> _CallableInt:
+        return self.export_download_validity_days
+
+    @property
+    def export_download_validity(self) -> _CallableTimedelta:
+        return _CallableTimedelta(days=self._resolve_export_download_validity_days())
+
+    @property
+    def download_validity(self) -> _CallableTimedelta:
+        return self.export_download_validity
+
     def update_system_settings(
         self,
-        values: dict[str, bool],
+        values: dict[str, object],
         *,
         actor: str,
     ) -> dict[str, dict[str, str | None]]:
@@ -745,15 +847,34 @@ class BusinessRepository:
         unknown = set(values) - SYSTEM_SETTING_KEYS
         if unknown:
             raise ValueError(f'unknown system setting: {sorted(unknown)[0]}')
+        normalized: dict[str, str] = {}
+        for key, value in values.items():
+            if key in EXPORT_DOWNLOAD_VALIDITY_SETTINGS:
+                try:
+                    days = int(value)
+                except (TypeError, ValueError) as error:
+                    raise ValueError(
+                        f'{key} must be an integer number of days'
+                    ) from error
+                if days < 1 or days > 3650:
+                    raise ValueError(
+                        f'{key} must be between 1 and 3650 days'
+                    )
+                normalized[key] = str(days)
+            else:
+                if not isinstance(value, bool):
+                    raise ValueError(f'{key} must be a boolean')
+                normalized[key] = (
+                    SYSTEM_SETTING_ENABLED if value else SYSTEM_SETTING_DISABLED
+                )
         with self._lock:
             self._connection.execute('BEGIN IMMEDIATE')
             try:
                 before = self.get_system_settings()
                 now = utc_now().isoformat()
                 changed: dict[str, dict[str, str | None]] = {}
-                for key, enabled in values.items():
+                for key, value in normalized.items():
                     previous = before.get(key, {}).get('value')
-                    value = SYSTEM_SETTING_ENABLED if enabled else SYSTEM_SETTING_DISABLED
                     self._connection.execute(
                         'INSERT INTO system_settings '
                         '(setting_key, setting_value, updated_at, updated_by) '

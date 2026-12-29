@@ -60,6 +60,7 @@ class Settings(BaseSettings):
     business_session_retention_days: int = Field(default=30, ge=1)
     business_job_event_retention_days: int = Field(default=90, ge=1)
     business_export_manifest_retention_days: int = Field(default=365, ge=1)
+    business_export_download_validity_days: int = Field(default=7, ge=1, le=3650)
     business_retention_batch_size: int = Field(default=200, ge=1, le=5000)
     business_retention_max_batches: int = Field(default=5, ge=1, le=100)
     # 1.0 keeps the default full request audit; lower values may sample only

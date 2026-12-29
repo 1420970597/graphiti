@@ -2754,6 +2754,7 @@ async def export_dataset(
         file_name=file_name,
         media_type=media_type,
         content=content,
+        business_repository=business_repository,
     )
 
     def before_persist() -> None:
