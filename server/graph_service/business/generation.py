@@ -1885,11 +1885,12 @@ class DatasetSampleRepository:
                             )
             if before_persist is not None:
                 before_persist()
-            if evidence_packages is not None:
-                validated_packages = self._validate_packages_for_insert(samples, evidence_packages)
-                package_store = EvidencePackageStore(self.connection)
-                for snapshot in validated_packages:
-                    package_store.insert(snapshot, created_at=now)
+            validated_packages = self._validate_packages_for_insert(
+                samples, evidence_packages or []
+            )
+            package_store = EvidencePackageStore(self.connection)
+            for snapshot in validated_packages:
+                package_store.insert(snapshot, created_at=now)
             serialized_samples: list[tuple[DatasetSample, str]] = []
             for sample in samples:
                 payload = sample.model_dump_json()

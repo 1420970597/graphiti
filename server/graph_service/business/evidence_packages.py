@@ -658,14 +658,10 @@ def sample_evidence_package_errors(
     """Return package/reload errors for one sample using its persisted package.
 
     Legacy rows with neither metadata markers nor a stored package remain
-    compatible (empty list), including rows that predate versioned stage
-    sources and therefore have neither stage-source marker. Any other stored
-    package must be hash-valid and match the sample's markers, current task
-    and immutable scenario snapshot.
+    compatible (empty list). Rows that predate versioned stage sources are
+    legacy only when they also carry neither package marker nor stored package;
+    marked or unmarked samples with package state still fail closed.
     """
-    metadata = sample.metadata
-    if 'stage_sources' not in metadata and 'stage_sources_version' not in metadata:
-        return []
     try:
         reference = read_evidence_package_reference(sample)
         stored = EvidencePackageStore(connection).get_for_sample(sample.sample_id)

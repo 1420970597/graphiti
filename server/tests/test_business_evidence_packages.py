@@ -24,8 +24,10 @@ from graph_service.business.auth import BusinessPrincipal, BusinessRole, get_bus
 from graph_service.business.documents_router import get_document_store
 from graph_service.business.evidence_packages import (
     EVIDENCE_PACKAGE_METADATA_ID_KEY,
+    EVIDENCE_PACKAGE_METADATA_KEYS,
     EVIDENCE_PACKAGE_METADATA_SHA256_KEY,
     EVIDENCE_PACKAGE_METADATA_VERSION_KEY,
+    EVIDENCE_PACKAGE_MISSING,
     EVIDENCE_PACKAGE_SCHEMA_VERSION,
     EvidencePackageError,
     EvidencePackageIntegrityError,
@@ -469,6 +471,106 @@ async def test_package_metadata_is_reproducible_and_flattened_in_export(state, c
         metadata[EVIDENCE_PACKAGE_METADATA_SHA256_KEY]
         == sample.metadata[EVIDENCE_PACKAGE_METADATA_SHA256_KEY]
     )
+
+
+@pytest.mark.asyncio
+async def test_marked_sample_missing_stage_sources_is_rejected(client, state):
+    sample = await generate_sample(state)
+    metadata = {
+        key: value
+        for key, value in sample.metadata.items()
+        if key not in {'stage_sources', 'stage_sources_version'}
+    }
+    tampered = sample.model_copy(update={'metadata': metadata})
+    connection = state.repository._connection
+    connection.execute(
+        'UPDATE dataset_samples SET payload = ? WHERE sample_id = ?',
+        (tampered.model_dump_json(), sample.sample_id),
+    )
+    connection.commit()
+
+    assert sample_evidence_package_errors(
+        connection,
+        sample=tampered,
+        task=state.task,
+        snapshot=state.snapshot,
+    )
+    fetched = await client.get(f'/api/v1/samples/{sample.sample_id}')
+    reviewed = await client.patch(
+        f'/api/v1/samples/{sample.sample_id}/review',
+        json={'status': DatasetStatus.APPROVED.value},
+    )
+    assert fetched.status_code == 403
+    assert reviewed.status_code == 403
+
+    approved = tampered.model_copy(update={'status': DatasetStatus.APPROVED})
+    state.samples.update_review(approved)
+    exported = await client.post('/api/v1/datasets/export', json={'format': 'alpaca'})
+    assert exported.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_unmarked_sample_with_stored_package_is_rejected(client, state):
+    sample = await generate_sample(state)
+    metadata = {
+        key: value
+        for key, value in sample.metadata.items()
+        if key not in EVIDENCE_PACKAGE_METADATA_KEYS
+    }
+    unmarked = sample.model_copy(update={'metadata': metadata})
+    connection = state.repository._connection
+    connection.execute(
+        'UPDATE dataset_samples SET payload = ? WHERE sample_id = ?',
+        (unmarked.model_dump_json(), sample.sample_id),
+    )
+    connection.commit()
+
+    assert sample_evidence_package_errors(
+        connection,
+        sample=unmarked,
+        task=state.task,
+        snapshot=state.snapshot,
+    ) == [EVIDENCE_PACKAGE_MISSING]
+    fetched = await client.get(f'/api/v1/samples/{sample.sample_id}')
+    reviewed = await client.patch(
+        f'/api/v1/samples/{sample.sample_id}/review',
+        json={'status': DatasetStatus.APPROVED.value},
+    )
+    assert fetched.status_code == 403
+    assert reviewed.status_code == 403
+
+    approved = unmarked.model_copy(update={'status': DatasetStatus.APPROVED})
+    state.samples.update_review(approved)
+    exported = await client.post('/api/v1/datasets/export', json={'format': 'alpaca'})
+    assert exported.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_create_many_rejects_marked_sample_without_package_argument(state):
+    original = await generate_sample(state)
+    clone = original.model_copy(
+        update={
+            'sample_id': 'marked-without-package',
+            'metadata': {
+                key: value
+                for key, value in original.metadata.items()
+                if key not in EVIDENCE_PACKAGE_METADATA_KEYS
+            },
+        }
+    )
+    package = build_evidence_package(
+        sample=clone,
+        task=state.task,
+        snapshot=state.snapshot,
+    )
+    clone = attach_evidence_package(clone, package)
+
+    with pytest.raises(EvidencePackageError):
+        state.samples.create_many([clone])
+
+    assert state.samples.get(clone.sample_id) is None
+    assert state.repository.get_evidence_package_for_sample(clone.sample_id) is None
+    assert state.repository._connection.in_transaction is False
 
 
 def test_create_many_rejects_missing_package_for_marked_sample_and_rolls_back(state):
