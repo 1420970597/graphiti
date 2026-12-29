@@ -286,6 +286,7 @@ def render_markdown(matrix: dict[str, Any]) -> str:
             and value.rsplit('/', maxsplit=1)[-1]
             in {
                 'models.py',
+                'scenario_schema.py',
                 'repository.py',
                 'jobs.py',
                 'generation.py',
