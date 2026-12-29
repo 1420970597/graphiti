@@ -13,6 +13,7 @@ from graph_service.business.jobs import (
     JobCancelledError,
     JobStatus,
     LeaseLostError,
+    MALFORMED_JOB_QUARANTINE_ERROR,
     SQLiteJobQueue,
 )
 
@@ -934,5 +935,144 @@ def test_legacy_idempotency_schema_migrates_and_allows_actor_reuse(tmp_path):
             ),
         )
         queue._connection.commit()
+    finally:
+        queue.close()
+
+
+def _insert_stored_queued_job(
+    queue: SQLiteJobQueue,
+    *,
+    job_id: str | None,
+    payload: str,
+    updated_at: str = '2000-01-01T00:00:00.000000+00:00',
+    created_at: str | None = None,
+    status: str = 'queued',
+) -> None:
+    timestamp = created_at or updated_at
+    queue._connection.execute(
+        'INSERT INTO business_jobs '
+        '(job_id, job_type, payload, request_hash, status, attempt, max_attempts, '
+        'progress, stage, error, result, domain_reconciled, idempotency_key, resource_key, '
+        'lease_owner, lease_token, lease_expires_at, cancellation_requested, available_at, '
+        'created_at, updated_at) '
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        (
+            job_id,
+            'document_ingest',
+            payload,
+            'malformed-hash',
+            status,
+            0,
+            1,
+            0,
+            None,
+            None,
+            None,
+            0,
+            None,
+            None,
+            None,
+            None,
+            None,
+            0,
+            timestamp,
+            timestamp,
+            updated_at,
+        ),
+    )
+    queue._connection.commit()
+
+
+def test_claim_next_quarantines_malformed_uuid_queued_row(tmp_path, caplog):
+    caplog.set_level('WARNING')
+    secret = 'malformed-uuid-secret'
+    queue = SQLiteJobQueue(str(tmp_path / 'jobs.db'))
+    try:
+        _insert_stored_queued_job(
+            queue,
+            job_id=f'not-a-uuid-{secret}',
+            payload='{"document_id": "doc-1"}',
+        )
+        valid = queue.enqueue('document_ingest', {'document_id': 'doc-valid'})
+        claimed = queue.claim_next('worker-a')
+        assert claimed is not None
+        assert claimed.job_id == valid.job_id
+
+        malformed_row = queue._connection.execute(
+            "SELECT status, error, domain_reconciled FROM business_jobs WHERE job_id = ?",
+            (f'not-a-uuid-{secret}',),
+        ).fetchone()
+        assert malformed_row['status'] == 'failed'
+        assert malformed_row['error'] == MALFORMED_JOB_QUARANTINE_ERROR
+        assert malformed_row['domain_reconciled'] == 0
+        assert secret not in caplog.text
+        assert 'quarantined malformed queued job rows during claim' in caplog.text
+
+        events = queue._connection.execute(
+            "SELECT event_type, detail FROM business_job_events WHERE job_id = ?",
+            (f'not-a-uuid-{secret}',),
+        ).fetchall()
+        assert len(events) == 1
+        assert events[0]['event_type'] == 'quarantined'
+        assert secret not in (events[0]['detail'] or '')
+    finally:
+        queue.close()
+
+
+def test_claim_next_quarantines_malformed_payload_queued_row(tmp_path, caplog):
+    caplog.set_level('WARNING')
+    secret = 'malformed-payload-secret'
+    queue = SQLiteJobQueue(str(tmp_path / 'jobs.db'))
+    try:
+        job_id = '11111111-1111-1111-1111-111111111111'
+        _insert_stored_queued_job(
+            queue,
+            job_id=job_id,
+            payload=f'{{"secret":"{secret}"',
+        )
+        valid = queue.enqueue('document_ingest', {'document_id': 'doc-valid'})
+        claimed = queue.claim_next('worker-a')
+        assert claimed is not None
+        assert claimed.job_id == valid.job_id
+
+        row = queue._connection.execute(
+            'SELECT status, error FROM business_jobs WHERE job_id = ?', (job_id,)
+        ).fetchone()
+        assert row['status'] == 'failed'
+        assert row['error'] == MALFORMED_JOB_QUARANTINE_ERROR
+        assert secret not in caplog.text
+
+        events = queue._connection.execute(
+            'SELECT event_type, detail FROM business_job_events WHERE job_id = ?', (job_id,)
+        ).fetchall()
+        assert len(events) == 1
+        assert events[0]['event_type'] == 'quarantined'
+        assert secret not in (events[0]['detail'] or '')
+        assert 'JSONDecodeError' in (events[0]['detail'] or '')
+    finally:
+        queue.close()
+
+
+def test_list_jobs_skips_malformed_uuid_and_payload_rows(tmp_path, caplog):
+    caplog.set_level('WARNING')
+    secret = 'list-malformed-secret'
+    queue = SQLiteJobQueue(str(tmp_path / 'jobs.db'))
+    try:
+        _insert_stored_queued_job(
+            queue,
+            job_id=f'not-a-uuid-{secret}',
+            payload='{"document_id": "doc-1"}',
+        )
+        _insert_stored_queued_job(
+            queue,
+            job_id='22222222-2222-2222-2222-222222222222',
+            payload=f'{{"secret":"{secret}"',
+        )
+        valid = queue.enqueue('document_ingest', {'document_id': 'doc-valid'})
+
+        jobs = queue.list_jobs()
+        assert [job.job_id for job in jobs] == [valid.job_id]
+        assert secret not in caplog.text
+        assert 'skipping malformed job rows during list_jobs' in caplog.text
     finally:
         queue.close()

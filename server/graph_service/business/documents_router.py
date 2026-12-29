@@ -70,6 +70,7 @@ from pydantic import (
     Field,
     StrictInt,
     ValidationError,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -81,6 +82,8 @@ from graph_service.business.auth import (
     require_graph_scope,
     require_roles,
 )
+from graph_service.business.identity import validate_scope_identifier
+from graph_service.business.request_limits import request_limit_error
 from graph_service.business.document_integrity import (
     CHUNK_INTEGRITY_ERROR,
     MISSING_SOURCE_SNAPSHOT,
@@ -577,6 +580,20 @@ class DocumentRegistrationFields(BaseModel):
     chunk_max_characters: int | None = Field(default=None, ge=256, le=32_000)
     chunk_overlap_characters: int | None = Field(default=None, ge=0, le=16_000)
     chunking_strategy_version: ChunkingStrategyVersion | None = None
+
+    @field_validator('corpus_id', 'group_id', mode='before')
+    @classmethod
+    def validate_scope_identifiers(cls, value: Any, info: ValidationInfo) -> Any:
+        if value is None:
+            return value
+        if not isinstance(value, str):
+            return value
+        field_name = info.field_name or 'scope'
+        try:
+            validate_scope_identifier(value, field_name=field_name)
+        except ValueError as error:
+            raise request_limit_error(str(error)) from error
+        return value
 
 
 class DocumentRegistrationForm(DocumentRegistrationFields):
