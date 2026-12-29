@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from types import SimpleNamespace
@@ -24,7 +26,7 @@ from business_core.datasets import (
     read_grpo_parquet,
 )
 from business_core.documents import CHUNKING_STRATEGY_VERSION, EvidenceRef, SourceLocator
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from graphiti_core.errors import NodeNotFoundError
 from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
@@ -49,6 +51,7 @@ from graph_service.business.generation import (
     GenerationRequest,
     GenerationResult,
     GenerationService,
+    SampleReview,
     ScoreCandidatesRequest,
     ScoringCandidateInput,
     _candidate_attempt_limit,
@@ -79,6 +82,7 @@ from graph_service.business.generation_router import (
     _scenario_field_errors,
     _stage_source_validation_errors,
     get_dataset_sample_repository,
+    review_sample,
     router,
 )
 from graph_service.business.graph_review import (
@@ -4397,6 +4401,187 @@ async def test_review_and_audit_roll_back_together_when_audit_write_fails(
         ).fetchone()
         is None
     )
+
+
+def _direct_review_call(
+    repository: DatasetSampleRepository,
+    business_repository: BusinessRepository,
+    sample_id: str,
+    *,
+    reason: str,
+) -> DatasetSample:
+    return asyncio.run(
+        review_sample(
+            sample_id,
+            SampleReview(status=DatasetStatus.REJECTED, reason=reason),
+            repository,
+            business_repository,
+            cast(Any, FakeDocumentStore()),
+            BusinessPrincipal(
+                subject='reviewer-1',
+                roles={BusinessRole.REVIEWER, BusinessRole.DATA_PREPARER},
+                graph_scopes={'books-graph'},
+                corpus_ids={'books'},
+            ),
+            cast(Any, FakeGraphiti()),
+            None,
+        )
+    )
+
+
+def test_concurrent_reviews_across_two_connections_serialize_and_audit_once(
+    tmp_path, monkeypatch
+):
+    database_path = str(tmp_path / 'concurrent-review-connections.db')
+    first_repository = BusinessRepository(database_path)
+    second_repository = BusinessRepository(database_path)
+    try:
+        snapshot, task = create_snapshot_and_task(first_repository)
+        sample = approved_sample(str(task.task_id), snapshot=snapshot).model_copy(
+            update={'status': DatasetStatus.NEEDS_REVIEW}
+        )
+        first_samples = DatasetSampleRepository(first_repository)
+        second_samples = DatasetSampleRepository(second_repository)
+        first_samples.create_many([sample])
+        verification_barrier = threading.Barrier(2)
+        original_verify_graph_edges = generation_router._verify_graph_edges
+
+        async def synchronize_verification(*args, **kwargs):
+            await original_verify_graph_edges(*args, **kwargs)
+            verification_barrier.wait(timeout=5)
+
+        monkeypatch.setattr(
+            generation_router, '_verify_graph_edges', synchronize_verification
+        )
+
+        def review(
+            repository: DatasetSampleRepository,
+            business: BusinessRepository,
+            reason: str,
+        ):
+            try:
+                return _direct_review_call(
+                    repository,
+                    business,
+                    sample.sample_id,
+                    reason=reason,
+                )
+            except Exception as error:
+                return error
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futures = [
+                executor.submit(
+                    review, first_samples, first_repository, '第一条驳回理由'
+                ),
+                executor.submit(
+                    review, second_samples, second_repository, '第二条驳回理由'
+                ),
+            ]
+            outcomes = [future.result(timeout=30) for future in futures]
+
+        successes = [outcome for outcome in outcomes if isinstance(outcome, DatasetSample)]
+        conflicts = [outcome for outcome in outcomes if isinstance(outcome, HTTPException)]
+        assert len(successes) == 1, outcomes
+        assert len(conflicts) == 1, outcomes
+        assert conflicts[0].status_code == 409
+        assert all(isinstance(outcome, (DatasetSample, HTTPException)) for outcome in outcomes)
+        stored = first_samples.get(sample.sample_id)
+        assert stored is not None
+        assert stored.status is DatasetStatus.REJECTED
+        assert stored.review_reason == successes[0].review_reason
+        audits = first_repository._connection.execute(
+            'SELECT action, details_json FROM audit_events WHERE object_ref = ?',
+            (sample.sample_id,),
+        ).fetchall()
+        assert len(audits) == 1
+        assert audits[0]['action'] == 'dataset_sample_review_rejected'
+        assert json.loads(audits[0]['details_json']) == {
+            'reason': stored.review_reason,
+            'status': DatasetStatus.REJECTED.value,
+        }
+        assert first_repository._connection.in_transaction is False
+        assert second_repository._connection.in_transaction is False
+    finally:
+        second_repository.close()
+        first_repository.close()
+
+
+def test_review_holds_shared_connection_lock_through_competing_write(app_state, monkeypatch):
+    repository, samples, snapshot, task = app_state
+    sample = approved_sample(str(task.task_id), snapshot=snapshot).model_copy(
+        update={'status': DatasetStatus.NEEDS_REVIEW}
+    )
+    samples.create_many([sample])
+    review_entered_transaction = threading.Event()
+    release_review = threading.Event()
+    original_record_audit = repository.record_audit
+
+    def blocking_record_audit(**kwargs):
+        if str(kwargs.get('action', '')).startswith('dataset_sample_review_'):
+            review_entered_transaction.set()
+            assert release_review.wait(timeout=10)
+        return original_record_audit(**kwargs)
+
+    monkeypatch.setattr(repository, 'record_audit', blocking_record_audit)
+    competing_started = threading.Event()
+    competing_finished = threading.Event()
+
+    def run_review():
+        return _direct_review_call(
+            samples,
+            repository,
+            sample.sample_id,
+            reason='并发审核理由',
+        )
+
+    def run_competing_write():
+        competing_started.set()
+        repository.record_audit(
+            actor='competing-writer',
+            action='synthetic_competing_write',
+            object_ref='synthetic-competing-object',
+            method='POST',
+            status_code=200,
+        )
+        competing_finished.set()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        review_future = executor.submit(run_review)
+        try:
+            assert review_entered_transaction.wait(timeout=5)
+            assert repository._connection.in_transaction is True
+            acquired = repository._lock.acquire(blocking=False)
+            if acquired:
+                repository._lock.release()
+            assert acquired is False
+            competing_future = executor.submit(run_competing_write)
+            assert competing_started.wait(timeout=5)
+            assert competing_finished.wait(timeout=0.5) is False
+        finally:
+            release_review.set()
+
+        persisted = review_future.result(timeout=30)
+        competing_future.result(timeout=30)
+
+    assert persisted.status is DatasetStatus.REJECTED
+    assert persisted.review_reason == '并发审核理由'
+    assert repository._connection.in_transaction is False
+    audits = repository._connection.execute(
+        'SELECT action, details_json FROM audit_events WHERE action IN (?, ?) ORDER BY event_id',
+        ('dataset_sample_review_rejected', 'synthetic_competing_write'),
+    ).fetchall()
+    assert [row['action'] for row in audits] == [
+        'dataset_sample_review_rejected',
+        'synthetic_competing_write',
+    ]
+    assert json.loads(audits[0]['details_json']) == {
+        'reason': '并发审核理由',
+        'status': DatasetStatus.REJECTED.value,
+    }
+    acquired = repository._lock.acquire(blocking=False)
+    assert acquired is True
+    repository._lock.release()
 
 
 @pytest.mark.asyncio

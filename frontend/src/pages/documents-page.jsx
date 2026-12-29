@@ -192,7 +192,7 @@ export default function renderDocumentsPage(app) {
       <PageHeader eyebrow="资料与知识" title="文档与图谱" action={capabilities.documentWrites && <Button variant="primary" iconLeft={<Upload size={16} />} onClick={openDocumentDialog}>登记文档</Button>} />
       <Tabs value={documentTab} onValueChange={setDocumentTab} className="workflow-tabs">
         <TabsList variant="title">
-          <TabsTrigger value="documents" text={<>文档 <span className="tab-count">{documentPageItems.length}</span></>} />
+          <TabsTrigger value="documents" text={<>文档 <span className="tab-count">{documentPage.total ?? documentPageItems.length}</span></>} />
           <TabsTrigger value="entities" text="实体与关系" />
           <TabsTrigger value="profile" text="抽取配置" />
         </TabsList>
@@ -219,7 +219,7 @@ export default function renderDocumentsPage(app) {
               {!documentState.loading && !documentState.error && visibleDocuments.length === 0 && <EmptyRow colSpan={6}>尚无符合条件的文档。</EmptyRow>}
             </DataTable>
             <div className="table-footer">
-              <span>{pageRangeLabel({ offset: documentPage.offset, itemCount: documentPageItems.length })} · 当前页显示 {visibleDocuments.length} 份</span>
+              <span>{pageRangeLabel({ offset: documentPage.offset, itemCount: documentPageItems.length, total: documentPage.total ?? null })} · 当前页显示 {visibleDocuments.length} 份</span>
               <div className="page-navigation">
                 <Button variant="secondary" size="small" disabled={documentPage.offset === 0 || documentState.loading} onClick={() => reloadDocuments(previousPageOffset({ offset: documentPage.offset, pageSize: DEFAULT_PAGE_SIZE }))}>上一页</Button>
                 <Button variant="secondary" size="small" disabled={!documentPage.hasMore || documentState.loading} onClick={() => reloadDocuments(documentPage.offset + DEFAULT_PAGE_SIZE)}>下一页</Button>

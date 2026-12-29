@@ -41,6 +41,15 @@ export const RUBRIC_JSON_MAX_BYTES = 64 * 1024
 export const RUBRIC_JSON_MAX_DEPTH = 6
 export const RUBRIC_JSON_MAX_NODES = 5_000
 
+// Mirrors request_limits.MAX_SCENARIO_JSON_* and the aggregate force/stage
+// byte budgets. The scenario editor uses these to reject unsafe JSON before
+// recursively rendering it, while the server remains authoritative.
+export const SCENARIO_JSON_MAX_BYTES = 256 * 1024
+export const SCENARIO_JSON_MAX_DEPTH = 10
+export const SCENARIO_JSON_MAX_NODES = 20_000
+export const SCENARIO_FORCES_MAX_BYTES = 1024 * 1024
+export const SCENARIO_STAGES_MAX_BYTES = 1024 * 1024
+
 export const CANDIDATE_ID_MAX_LENGTH = 200
 export const CANDIDATE_ANSWER_MAX_LENGTH = 50_000
 
@@ -210,6 +219,83 @@ export function coverageGoalsHint(value = '') {
   return `当前 ${entries.length}/${COVERAGE_GOAL_MAX_ENTRIES} 项 · ${totalBytes}/${COVERAGE_GOALS_MAX_BYTES} 字节（UTF-8）· 每项最多 ${COVERAGE_GOAL_MAX_LENGTH} 字符`
 }
 
+class ScenarioJsonLimitViolation extends Error {}
+
+function compactJsonScalar(value) {
+  if (value === null) return 'null'
+  if (typeof value === 'boolean') return value ? 'true' : 'false'
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) {
+      throw new ScenarioJsonLimitViolation('场景 JSON 只能包含有限数字。')
+    }
+    return JSON.stringify(value)
+  }
+  if (typeof value === 'string') return JSON.stringify(value)
+  throw new ScenarioJsonLimitViolation('场景 JSON 只能包含合法 JSON 值。')
+}
+
+// Bounded, early-exit mirror of request_limits.validate_json_value. Depth is
+// checked before descending, so deeply nested or cyclic values fail without
+// overflowing the call stack; nodes and bytes stop as soon as the limit is hit.
+export function scenarioJsonLimitError(value, {
+  label = '场景 JSON',
+  maxBytes = SCENARIO_JSON_MAX_BYTES,
+  maxDepth = SCENARIO_JSON_MAX_DEPTH,
+  maxNodes = SCENARIO_JSON_MAX_NODES,
+} = {}) {
+  const byteLimit = Number.isSafeInteger(maxBytes) && maxBytes > 0 ? maxBytes : SCENARIO_JSON_MAX_BYTES
+  const depthLimit = Number.isSafeInteger(maxDepth) && maxDepth > 0 ? maxDepth : SCENARIO_JSON_MAX_DEPTH
+  const nodeLimit = Number.isSafeInteger(maxNodes) && maxNodes > 0 ? maxNodes : SCENARIO_JSON_MAX_NODES
+  let nodes = 0
+  let bytes = 0
+
+  function addBytes(count) {
+    bytes += count
+    if (bytes > byteLimit) {
+      throw new ScenarioJsonLimitViolation(`${label} 超过 ${byteLimit} 字节（UTF-8）上限。`)
+    }
+  }
+
+  function visit(item, depth) {
+    nodes += 1
+    if (nodes > nodeLimit) {
+      throw new ScenarioJsonLimitViolation(`${label} 含超过 ${nodeLimit} 个值，超过上限。`)
+    }
+    if (item !== null && typeof item === 'object') {
+      if (depth > depthLimit) {
+        throw new ScenarioJsonLimitViolation(`${label} 嵌套超过 ${depthLimit} 层上限。`)
+      }
+      if (Array.isArray(item)) {
+        addBytes(2)
+        for (let index = 0; index < item.length; index += 1) {
+          if (index > 0) addBytes(1)
+          visit(item[index], depth + 1)
+        }
+        return
+      }
+      addBytes(2)
+      let seen = 0
+      for (const key in item) {
+        if (!Object.hasOwn(item, key)) continue
+        if (seen > 0) addBytes(1)
+        seen += 1
+        addBytes(utf8ByteLength(JSON.stringify(key)) + 1)
+        visit(item[key], depth + 1)
+      }
+      return
+    }
+    addBytes(utf8ByteLength(compactJsonScalar(item)))
+  }
+
+  try {
+    visit(value, 1)
+    return ''
+  } catch (error) {
+    if (error instanceof ScenarioJsonLimitViolation) return error.message
+    throw error
+  }
+}
+
 export function rubricLimitError({
   version = '',
   dimensions = {},
@@ -252,7 +338,9 @@ export function userScopeLimitError(label, values = null) {
   }
   const overlong = entries.find((entry) => unicodeLength(entry) > USER_SCOPE_ENTRY_MAX_LENGTH)
   if (overlong !== undefined) {
-    return `${label}每个最多 ${USER_SCOPE_ENTRY_MAX_LENGTH} 字符，当前最长 ${Math.max(...entries.map(unicodeLength))} 字符。`
+    let longest = 0
+    for (const entry of entries) longest = Math.max(longest, unicodeLength(entry))
+    return `${label}每个最多 ${USER_SCOPE_ENTRY_MAX_LENGTH} 字符，当前最长 ${longest} 字符。`
   }
   return ''
 }

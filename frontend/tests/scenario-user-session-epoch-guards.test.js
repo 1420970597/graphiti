@@ -2,6 +2,7 @@ import { workspaceSource } from './helpers/app-source.js'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
+import { formatUserFacingError } from '../src/user-facing-errors.js'
 
 const mainSource = workspaceSource
 const epochGuard = 'if (sessionEpoch.current !== epoch) return'
@@ -96,7 +97,7 @@ test('scenario publish guards the publish settlement before refreshing the list'
     awaitCall: 'await scenariosApi.publish(templateId, version)',
     followUpCall: "await scenariosApi.list(scenarioSearch.trim(), '', {",
     staleWrites: ['setScenarios('],
-    staleCatchWrites: ["notify('danger', `发布失败"],
+    staleCatchWrites: ["notify('danger', formatUserFacingError(error, { prefix: '发布失败' }))"],
     finallyPattern: new RegExp(`${epochSettlementPattern} setScenarioAction\\(''\\)`),
   })
 })
@@ -108,7 +109,7 @@ test('scenario submit-for-review guards the submit settlement before refreshing 
     awaitCall: 'await scenariosApi.submitForReview(templateId, version)',
     followUpCall: "await scenariosApi.list(scenarioSearch.trim(), '', {",
     staleWrites: ['setScenarios('],
-    staleCatchWrites: ["notify('danger', `提交审核失败"],
+    staleCatchWrites: ["notify('danger', formatUserFacingError(error, { prefix: '提交审核失败' }))"],
     finallyPattern: new RegExp(`${epochSettlementPattern} setScenarioAction\\(''\\)`),
   })
 })
@@ -120,7 +121,7 @@ test('scenario review guards the decision settlement before closing or reloading
     awaitCall: 'await scenariosApi.review(',
     followUpCall: 'await reloadScenarios()',
     staleWrites: ['setScenarioReviewDialog(null)', "setScenarioReviewNote('')"],
-    staleCatchWrites: ['setScenarioReviewError(error.message)'],
+    staleCatchWrites: ["setScenarioReviewError(formatUserFacingError(error, { prefix: '场景审核提交失败' }))"],
     finallyPattern: new RegExp(`${epochSettlementPattern} setScenarioReviewSaving\\(false\\)`),
   })
 })
@@ -138,8 +139,9 @@ for (const oldRequestFails of [false, true]) {
       dialog = typeof update === 'function' ? update(dialog) : update
     }
     const loadScenarioDiff = new Function(
-      'scenariosApi', 'sessionEpoch', 'setScenarioDiff', `${body}\nreturn loadScenarioDiff`,
-    )(scenariosApi, sessionEpoch, setScenarioDiff)
+      'scenariosApi', 'sessionEpoch', 'setScenarioDiff', 'formatUserFacingError',
+      `${body}\nreturn loadScenarioDiff`,
+    )(scenariosApi, sessionEpoch, setScenarioDiff, formatUserFacingError)
 
     const previous = loadScenarioDiff('sample-template', '上一会话', 1, 2)
     sessionEpoch.current += 1
@@ -169,7 +171,7 @@ test('user save guards the create/update settlement before closing or reloading'
     awaitCall: 'await usersApi.update(editingUserId, payload)',
     followUpCall: 'reloadUsers()',
     staleWrites: ['setUserDialog(null)'],
-    staleCatchWrites: ['setUserError(error.message)'],
+    staleCatchWrites: ["setUserError(formatUserFacingError(error, { prefix: '保存用户失败' }))"],
     finallyPattern: new RegExp(`${epochSettlementPattern} setUserSaving\\(false\\)`),
   })
 })
@@ -180,7 +182,7 @@ test('user active toggle guards the update settlement before reloading', () => {
     label: 'toggleUserActive',
     awaitCall: 'await usersApi.update(user.user_id, { is_active: !user.is_active })',
     followUpCall: 'reloadUsers()',
-    staleCatchWrites: ['setUsersState({ loading: false, error: error.message })'],
+    staleCatchWrites: ['setUsersState({ loading: false, error: formatUserFacingError(error) })'],
     finallyPattern: new RegExp(`${epochSettlementPattern} setUserSaving\\(false\\)`),
   })
 })
@@ -192,7 +194,7 @@ test('export revoke guards the revoke settlement before closing or reloading', (
     awaitCall: 'await datasetsApi.revokeExport(',
     followUpCall: 'if (revoked) await reloadExportHistory()',
     staleWrites: ['setExportRevokeTarget(null)', "setExportRevokeReason('')"],
-    staleCatchWrites: ['setExportRevokeError(error.message)'],
+    staleCatchWrites: ["setExportRevokeError(formatUserFacingError(error, { prefix: '撤销导出失败' }))"],
     guardPattern: 'if (!isCurrentRevoke()) return',
     catchGuardPattern: 'if (isCurrentRevoke())',
     finallyPattern: /if \(settleDialogOperation\(exportRevokeOperation\.current, operation, sessionEpoch\.current\)\) \{\s*setExportRevokeSaving\(false\)/,

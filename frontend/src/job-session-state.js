@@ -1,3 +1,5 @@
+import { formatUserFacingError } from './user-facing-errors.js'
+
 export const JOB_STORAGE_KEY = 'graphitiBusinessJobs'
 const SESSION_TOKEN_KEY = 'graphitiBusinessToken'
 const ACTIVE_JOB_STATUSES = new Set(['queued', 'running', 'retry_wait'])
@@ -421,8 +423,9 @@ export function createJobSession({
       // A stale error never overwrites a newer record or a terminal state.
       if (!current || isTerminalJob(current)) return false
       if (versionKey(current) !== request.observedVersion) return false
+      const pollError = formatUserFacingError(message, { prefix: '任务状态刷新失败' })
       commit(jobs.map((job) => (
-        job.job_id === request.jobId ? { ...job, pollError: message } : job
+        job.job_id === request.jobId ? { ...job, pollError } : job
       )))
       return true
     },
@@ -465,7 +468,10 @@ export function createJobSession({
       }
       if (error && ownsCancellation && !isTerminalJob(current)) {
         if (versionKey(current) === request.observedVersion) {
-          next = { ...next, pollError: `取消请求失败：${error.message ?? error}` }
+          next = {
+            ...next,
+            pollError: formatUserFacingError(error, { prefix: '取消请求失败' }),
+          }
         }
       }
       if (next !== current) {

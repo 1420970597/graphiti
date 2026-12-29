@@ -2252,6 +2252,180 @@ class DatasetSampleRepository:
             values,
         ).fetchall()
 
+    def export_options(
+        self,
+        *,
+        task_id: str | None = None,
+        status: DatasetStatus | None = None,
+        allowed_graph_scopes: set[str] | None = None,
+        allowed_corpus_ids: set[str] | None = None,
+        filter_document_sources: bool = False,
+        require_document_authorization: bool = False,
+        require_graph_scope: bool = True,
+        require_evidence: bool = True,
+        require_document_group_match: bool = True,
+        require_authorized_corrections: bool = True,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        """Aggregate bounded export-filter options without hydrating sample payloads.
+
+        Every distinct query shares the same SQL authorization predicates as
+        :meth:`counts` and :meth:`list`, so hidden, malformed or out-of-scope
+        rows can neither appear as options nor inflate the totals.
+        """
+
+        if limit < 1:
+            raise ValueError('limit must be positive')
+        filters = {
+            'task_id': task_id,
+            'status': status,
+            'allowed_graph_scopes': allowed_graph_scopes,
+            'allowed_corpus_ids': allowed_corpus_ids,
+            'filter_document_sources': filter_document_sources,
+            'require_document_authorization': require_document_authorization,
+            'require_graph_scope': require_graph_scope,
+            'require_evidence': require_evidence,
+            'require_document_group_match': require_document_group_match,
+            'require_authorized_corrections': require_authorized_corrections,
+        }
+        where, values = self._filter_sql(**filters)
+        filtered = (
+            f'SELECT sample_id, task_id, payload FROM dataset_samples AS sample_record{where}'
+        )
+
+        def run_distinct(
+            select_sql: str,
+            order_sql: str,
+            where_sql: str = '',
+        ) -> tuple[list[Any], int]:
+            inner = f'SELECT DISTINCT {select_sql} FROM ({filtered}) AS filtered'
+            filtered_inner = f'SELECT * FROM ({inner}) WHERE {where_sql}' if where_sql else inner
+            rows = self.connection.execute(
+                f'{filtered_inner} ORDER BY {order_sql} LIMIT ?', [*values, limit]
+            ).fetchall()
+            total_query = (
+                f'SELECT COUNT(*) FROM ({inner}) WHERE {where_sql}'
+                if where_sql
+                else f'SELECT COUNT(*) FROM ({inner})'
+            )
+            total = int(self.connection.execute(total_query, values).fetchone()[0])
+            return rows, total
+
+        tasks_rows, tasks_total = run_distinct(
+            'task_id AS value',
+            'value',
+            "value IS NOT NULL AND TRIM(value) != ''",
+        )
+        sample_rows, sample_total = run_distinct(
+            'sample_id AS value',
+            'value',
+            "value IS NOT NULL AND TRIM(value) != ''",
+        )
+        graph_rows, graph_total = run_distinct(
+            'CASE WHEN json_valid(filtered.payload) THEN '
+            "CASE WHEN json_type(filtered.payload, '$.metadata.graph_scope') = 'text' "
+            "THEN json_extract(filtered.payload, '$.metadata.graph_scope') END END AS value",
+            'value',
+            "value IS NOT NULL AND TRIM(value) != ''",
+        )
+        snapshot_rows, snapshot_total = run_distinct(
+            'CASE WHEN json_valid(filtered.payload) THEN '
+            "CASE WHEN json_type(filtered.payload, '$.scenario_id') = 'text' "
+            "THEN json_extract(filtered.payload, '$.scenario_id') END END AS scenario_id, "
+            'CASE WHEN json_valid(filtered.payload) THEN '
+            "CASE WHEN json_type(filtered.payload, '$.scenario_version') = 'text' "
+            "THEN json_extract(filtered.payload, '$.scenario_version') END END AS scenario_version",
+            'scenario_id, scenario_version',
+            "scenario_id IS NOT NULL AND TRIM(scenario_id) != '' "
+            "AND scenario_version IS NOT NULL AND TRIM(scenario_version) != ''",
+        )
+        coverage_inner = (
+            f'SELECT DISTINCT coverage_unit.value AS value '
+            f'FROM ({filtered}) AS filtered, json_each('
+            'CASE WHEN json_valid(filtered.payload) THEN '
+            "CASE WHEN json_type(filtered.payload, '$.coverage_units') = 'array' "
+            "THEN json_extract(filtered.payload, '$.coverage_units') ELSE '[]' END "
+            "ELSE '[]' END"
+            ') AS coverage_unit '
+            "WHERE coverage_unit.type = 'text' AND TRIM(coverage_unit.value) != ''"
+        )
+        coverage_rows = self.connection.execute(
+            f'SELECT value FROM ({coverage_inner}) ORDER BY value LIMIT ?',
+            [*values, limit],
+        ).fetchall()
+        coverage_total = int(
+            self.connection.execute(f'SELECT COUNT(*) FROM ({coverage_inner})', values).fetchone()[
+                0
+            ]
+        )
+        return {
+            'approved_total': self.count(**filters),
+            'tasks': [str(row['value']) for row in tasks_rows],
+            'tasks_total': tasks_total,
+            'sample_ids': [str(row['value']) for row in sample_rows],
+            'sample_ids_total': sample_total,
+            'scenario_snapshots': [
+                {
+                    'scenario_id': str(row['scenario_id']),
+                    'scenario_version': str(row['scenario_version']),
+                }
+                for row in snapshot_rows
+            ],
+            'scenario_snapshots_total': snapshot_total,
+            'coverage_units': [str(row['value']) for row in coverage_rows],
+            'coverage_units_total': coverage_total,
+            'graph_scopes': [str(row['value']) for row in graph_rows],
+            'graph_scopes_total': graph_total,
+        }
+
+    def export_graph_scopes(
+        self,
+        *,
+        task_id: str | None = None,
+        status: DatasetStatus | None = None,
+        allowed_graph_scopes: set[str] | None = None,
+        allowed_corpus_ids: set[str] | None = None,
+        filter_document_sources: bool = False,
+        require_document_authorization: bool = False,
+        require_graph_scope: bool = True,
+        require_evidence: bool = True,
+        require_document_group_match: bool = True,
+        require_authorized_corrections: bool = True,
+    ) -> list[str]:
+        """Return every distinct authorized sample graph scope using SQL only.
+
+        This intentionally has no LIMIT because callers need the exact distinct
+        union across samples, documents and assigned scopes before applying the
+        response limit. Only scope strings leave SQLite; sample payloads are
+        never hydrated.
+        """
+
+        where, values = self._filter_sql(
+            task_id=task_id,
+            status=status,
+            allowed_graph_scopes=allowed_graph_scopes,
+            allowed_corpus_ids=allowed_corpus_ids,
+            filter_document_sources=filter_document_sources,
+            require_document_authorization=require_document_authorization,
+            require_graph_scope=require_graph_scope,
+            require_evidence=require_evidence,
+            require_document_group_match=require_document_group_match,
+            require_authorized_corrections=require_authorized_corrections,
+        )
+        filtered = f'SELECT payload FROM dataset_samples AS sample_record{where}'
+        query = (
+            'SELECT DISTINCT filtered_scope.value AS value FROM ('
+            'SELECT CASE WHEN json_valid(filtered.payload) THEN '
+            "CASE WHEN json_type(filtered.payload, '$.metadata.graph_scope') = 'text' "
+            "THEN json_extract(filtered.payload, '$.metadata.graph_scope') END END AS value "
+            f'FROM ({filtered}) AS filtered'
+            ') AS filtered_scope '
+            "WHERE filtered_scope.value IS NOT NULL AND TRIM(filtered_scope.value) != '' "
+            'ORDER BY filtered_scope.value'
+        )
+        rows = self.connection.execute(query, values).fetchall()
+        return [str(row['value']) for row in rows]
+
     def iter_list(
         self,
         *,

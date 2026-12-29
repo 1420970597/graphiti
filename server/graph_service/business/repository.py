@@ -9,6 +9,14 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
+from graph_service.business.audit_integrity import (
+    canonical_audit_event_hash,
+    checkpoint_from_report,
+    ensure_distinct_audit_output_path,
+    export_audit_connection,
+    verify_audit_connection,
+    write_audit_checkpoint_file,
+)
 from graph_service.business.jobs import (
     GENERATION_JOB_TYPE,
     GENERATION_TASK_JOB_FILTER,
@@ -878,6 +886,56 @@ class BusinessRepository:
                     'ON generation_templates(template_kind, status, updated_at DESC)'
                 )
 
+                # Version 15: versioned decision-chain-derived rubric persistence.
+                applied = self._connection.execute(
+                    'SELECT 1 FROM schema_migrations WHERE version = 15'
+                ).fetchone()
+                if applied is None:
+                    self._connection.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS decision_chain_rubrics (
+                            rubric_id TEXT NOT NULL,
+                            version INTEGER NOT NULL CHECK (version >= 1),
+                            graph_scope TEXT NOT NULL,
+                            decision_chain_id TEXT NOT NULL,
+                            decision_chain_version INTEGER NOT NULL
+                                CHECK (decision_chain_version >= 1),
+                            corpus_scope TEXT NOT NULL,
+                            status TEXT NOT NULL,
+                            payload TEXT NOT NULL,
+                            created_at TEXT NOT NULL,
+                            updated_at TEXT NOT NULL,
+                            PRIMARY KEY (rubric_id, version)
+                        )
+                        """
+                    )
+                    self._connection.execute(
+                        """
+                        CREATE INDEX IF NOT EXISTS decision_chain_rubrics_chain
+                            ON decision_chain_rubrics(decision_chain_id, version)
+                        """
+                    )
+                    self._connection.execute(
+                        """
+                        CREATE TRIGGER IF NOT EXISTS immutable_decision_chain_rubrics_update
+                        BEFORE UPDATE ON decision_chain_rubrics BEGIN
+                            SELECT RAISE(ABORT, 'decision chain rubric versions are immutable');
+                        END
+                        """
+                    )
+                    self._connection.execute(
+                        """
+                        CREATE TRIGGER IF NOT EXISTS immutable_decision_chain_rubrics_delete
+                        BEFORE DELETE ON decision_chain_rubrics BEGIN
+                            SELECT RAISE(ABORT, 'decision chain rubric versions are immutable');
+                        END
+                        """
+                    )
+                    self._connection.execute(
+                        'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (15, ?)',
+                        (utc_now().isoformat(),),
+                    )
+
                 # Both the model-call and task actor-scope migrations rebuild
                 # their tables, dropping every index attached to the old table.
                 # Recreate every required index after migration for fresh and
@@ -949,19 +1007,17 @@ class BusinessRepository:
                     'SELECT event_hash FROM audit_events ORDER BY event_id DESC LIMIT 1'
                 ).fetchone()
                 previous_hash = previous['event_hash'] if previous else ''
-                event = {
-                    'actor': actor,
-                    'action': action,
-                    'object_ref': object_ref,
-                    'method': method,
-                    'status_code': status_code,
-                    'created_at': now,
-                    'previous_hash': previous_hash,
-                    'details': details or {},
-                }
-                event_hash = hashlib.sha256(
-                    json.dumps(event, sort_keys=True, separators=(',', ':')).encode()
-                ).hexdigest()
+                details_payload = details or {}
+                event_hash = canonical_audit_event_hash(
+                    actor=actor,
+                    action=action,
+                    object_ref=object_ref,
+                    method=method,
+                    status_code=status_code,
+                    created_at=now,
+                    previous_hash=previous_hash,
+                    details=details_payload,
+                )
                 self._connection.execute(
                     'INSERT INTO audit_events '
                     '(actor, action, object_ref, details_json, method, status_code, created_at, '
@@ -970,7 +1026,7 @@ class BusinessRepository:
                         actor,
                         action,
                         object_ref,
-                        json.dumps(details or {}, sort_keys=True, separators=(',', ':')),
+                        json.dumps(details_payload, sort_keys=True, separators=(',', ':')),
                         method,
                         status_code,
                         now,
@@ -984,6 +1040,35 @@ class BusinessRepository:
                 if owns_transaction and self._connection.in_transaction:
                     self._connection.rollback()
                 raise
+
+    def verify_audit_chain(
+        self, *, checkpoint: object | None = None, check_triggers: bool = True
+    ) -> dict[str, Any]:
+        with self._lock:
+            return verify_audit_connection(
+                self._connection, checkpoint=checkpoint, check_triggers=check_triggers
+            )
+
+    def create_audit_checkpoint(
+        self, output_path: str | Path | None = None
+    ) -> dict[str, Any]:
+        with self._lock:
+            if output_path is not None:
+                ensure_distinct_audit_output_path(self.database_path, output_path)
+            report = verify_audit_connection(self._connection)
+            checkpoint = checkpoint_from_report(report)
+            if output_path is not None:
+                write_audit_checkpoint_file(output_path, checkpoint)
+            return checkpoint
+
+    def export_audit_chain(
+        self, output_path: str | Path, *, checkpoint: object | None = None
+    ) -> dict[str, Any]:
+        with self._lock:
+            ensure_distinct_audit_output_path(self.database_path, output_path)
+            return export_audit_connection(
+                self._connection, output_path, checkpoint=checkpoint
+            )
 
     def get_system_settings(self) -> dict[str, dict[str, str | None]]:
         """Return stored runtime settings keyed by name.
@@ -2499,21 +2584,46 @@ class BusinessRepository:
         return self._task_from_row(row) if row else None
 
     def list_tasks(self, graph_scopes: list[str] | set[str] | None = None) -> list[DatasetTask]:
-        if graph_scopes is None:
-            rows = self._connection.execute(
-                'SELECT * FROM dataset_tasks ORDER BY created_at DESC'
-            ).fetchall()
-        else:
+        tasks, _ = self.list_tasks_page(graph_scopes)
+        return tasks
+
+    def list_tasks_page(
+        self,
+        graph_scopes: list[str] | set[str] | None = None,
+        *,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> tuple[list[DatasetTask], int]:
+        """Return a stable task page and the total under the same scope filter."""
+
+        if limit is not None and limit < 1:
+            raise ValueError('limit must be positive')
+        if offset < 0:
+            raise ValueError('offset must be non-negative')
+        where = ''
+        parameters: list[Any] = []
+        if graph_scopes is not None:
             scopes = sorted(set(graph_scopes))
             if not scopes:
-                return []
+                return [], 0
             placeholders = ', '.join('?' for _ in scopes)
-            rows = self._connection.execute(
-                f'SELECT * FROM dataset_tasks WHERE graph_scope IN ({placeholders}) '
-                'ORDER BY created_at DESC',
-                scopes,
-            ).fetchall()
-        return [self._task_from_row(row) for row in rows]
+            where = f' WHERE graph_scope IN ({placeholders})'
+            parameters.extend(scopes)
+        total = int(
+            self._connection.execute(
+                f'SELECT COUNT(*) AS task_count FROM dataset_tasks{where}', parameters
+            ).fetchone()['task_count']
+        )
+        query = f'SELECT * FROM dataset_tasks{where} ORDER BY created_at DESC, task_id DESC'
+        page_parameters = list(parameters)
+        if limit is not None:
+            query += ' LIMIT ? OFFSET ?'
+            page_parameters.extend((limit, offset))
+        elif offset:
+            query += ' LIMIT -1 OFFSET ?'
+            page_parameters.append(offset)
+        rows = self._connection.execute(query, page_parameters).fetchall()
+        return [self._task_from_row(row) for row in rows], total
 
     def update_task(
         self, task_id: UUID, status: TaskStatus, progress: int, error: str | None = None

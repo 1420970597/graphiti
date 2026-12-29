@@ -1,8 +1,10 @@
 import React, { useEffect, useId, useRef, useState } from 'react'
 import { loadGraphReviewEvidence } from './graph-review-evidence.js'
+import { formatUserFacingError } from './user-facing-errors.js'
 import './GraphEvidenceSource.css'
 
 export const GRAPH_EVIDENCE_EXCERPT_LIMIT = 140
+export const GRAPH_EVIDENCE_LOCATOR_DISPLAY_LIMIT = 500
 
 export const SOURCE_LOCATOR_KIND_LABELS = {
   pdf_page: 'PDF 页',
@@ -137,29 +139,40 @@ export function formatSourceLocatorDetails(locator) {
   }).join(' · ')
 }
 
-export function summarizeEvidenceLocators({ pageStart = null, pageEnd = null, locators = [] } = {}) {
+export function summarizeEvidenceLocators({
+  pageStart = null,
+  pageEnd = null,
+  locators = [],
+  rowLimit = GRAPH_EVIDENCE_LOCATOR_DISPLAY_LIMIT,
+} = {}) {
   const safeLocators = Array.isArray(locators) ? locators : []
+  const maxRows = Number.isSafeInteger(rowLimit) && rowLimit >= 0
+    ? rowLimit
+    : GRAPH_EVIDENCE_LOCATOR_DISPLAY_LIMIT
   let pageRange = validPageRange(pageStart, pageEnd)
-  const locatorPages = safeLocators
-    .map((locator) => validPageRange(locator?.page_start, locator?.page_end))
-    .filter(Boolean)
-  if (!pageRange && locatorPages.length) {
-    const start = Math.min(...locatorPages.map((range) => range.start))
-    const end = Math.max(...locatorPages.map((range) => range.end))
-    pageRange = validPageRange(start, end)
-  }
-  const rows = safeLocators.map((locator, index) => ({
-    index,
-    label: formatSourceLocatorDetails(locator),
-    summaryLabel: formatSourceLocatorSummary(locator, { sourcePageRange: pageRange }),
-  }))
+  let minPage = null
+  let maxPage = null
   const kinds = []
+  const seenKinds = new Set()
+  let hasMoreKinds = false
   let minBlock = null
   let maxBlock = null
   for (const locator of safeLocators) {
+    const locatorPage = validPageRange(locator?.page_start, locator?.page_end)
+    if (locatorPage) {
+      if (minPage === null || locatorPage.start < minPage) minPage = locatorPage.start
+      if (maxPage === null || locatorPage.end > maxPage) maxPage = locatorPage.end
+    }
     if (!locator || typeof locator !== 'object') continue
     const kindLabel = sourceLocatorKindLabel(locator.kind)
-    if (kindLabel && !kinds.includes(kindLabel)) kinds.push(kindLabel)
+    if (kindLabel && !seenKinds.has(kindLabel)) {
+      if (kinds.length < 4) {
+        seenKinds.add(kindLabel)
+        kinds.push(kindLabel)
+      } else {
+        hasMoreKinds = true
+      }
+    }
     if (Number.isInteger(locator.block_start) && locator.block_start >= 0) {
       minBlock = minBlock === null
         ? locator.block_start
@@ -170,10 +183,24 @@ export function summarizeEvidenceLocators({ pageStart = null, pageEnd = null, lo
       maxBlock = maxBlock === null ? blockEnd : Math.max(maxBlock, blockEnd)
     }
   }
+  if (!pageRange && minPage !== null) {
+    pageRange = validPageRange(minPage, maxPage)
+  }
+  const rows = []
+  const rowCount = Math.min(safeLocators.length, maxRows)
+  for (let index = 0; index < rowCount; index += 1) {
+    const locator = safeLocators[index]
+    rows.push({
+      index,
+      label: formatSourceLocatorDetails(locator),
+      summaryLabel: formatSourceLocatorSummary(locator, { sourcePageRange: pageRange }),
+    })
+  }
+  const omittedRowCount = safeLocators.length - rows.length
   let structureBrief = ''
   if (safeLocators.length > 0 && !pageRange) {
     const parts = []
-    const kindBrief = kinds.length > 3
+    const kindBrief = kinds.length > 3 || hasMoreKinds
       ? `${kinds.slice(0, 3).join('、')}等`
       : kinds.join('、')
     if (kindBrief) parts.push(kindBrief)
@@ -190,6 +217,9 @@ export function summarizeEvidenceLocators({ pageStart = null, pageEnd = null, lo
     rows,
     kinds,
     structureBrief,
+    rowLimit: maxRows,
+    truncated: omittedRowCount > 0,
+    omittedRowCount,
   }
 }
 
@@ -283,7 +313,13 @@ export function classifyGraphEvidenceSourceError(error) {
   if (raw.includes('来源记录缺少文档或分块标识')) {
     return { status: 'error', message: raw }
   }
-  return { status: 'error', message: `完整来源读取失败：${raw}` }
+  return {
+    status: 'error',
+    message: formatUserFacingError(error, {
+      prefix: '完整来源读取失败',
+      fallback: '请稍后重试；如持续失败，请联系管理员。',
+    }),
+  }
 }
 
 export async function loadGraphEvidenceChunk(evidence, getChunks) {
@@ -321,7 +357,10 @@ export function GraphEvidenceSourceMeta({
     {showFallback && <span className="graph-evidence-locator-fallback">{fallbackLabel}</span>}
     {summary.count > 1 && <details className="graph-evidence-locators">
       <summary>查看 {summary.count} 个来源定位</summary>
-      <ol className="graph-evidence-locator-list" aria-label="完整来源定位" title="字符区间为原始 0 起始、右开偏移">
+      {summary.truncated && <p className="graph-evidence-locator-truncated">
+        仅显示前 {summary.rows.length} 个来源定位，其余 {summary.omittedRowCount} 个因展示上限未展开。
+      </p>}
+      <ol className="graph-evidence-locator-list" aria-label={summary.truncated ? '来源定位列表（已截断）' : '完整来源定位'} title="字符区间为原始 0 起始、右开偏移">
         {summary.rows.map((row) => <li key={row.index}>{row.label || `来源定位 ${row.index + 1}`}</li>)}
       </ol>
     </details>}

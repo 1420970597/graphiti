@@ -29,6 +29,7 @@ BUSINESS_DIR = SERVER_ROOT / 'graph_service' / 'business'
 
 PURE_BUSINESS_MODULES = (
     'jobs',
+    'audit_integrity',
     'document_store',
     'document_integrity',
     'repository',
