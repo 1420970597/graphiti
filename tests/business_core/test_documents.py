@@ -1444,6 +1444,52 @@ def test_chunk_source_blocks_counts_long_section_prefix_toward_limit() -> None:
     assert all(chunk.section_path == section_path for chunk in chunks)
 
 
+def test_chunk_rendered_prefix_uses_common_section_so_chunks_fit_limit() -> None:
+    """Regression: a chunk accumulating fragments from multiple subsections must
+    still fit ``max_characters``. The rendered prefix is based on the common
+    section path of the chunk's parts, not a deeper stored section."""
+    scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
+    parent = 'ParentSection'
+    child_a = f'{parent}/ChildA'
+    child_b = f'{parent}/ChildB'
+    blocks = []
+    seq = 0
+    for child in (child_a, child_b):
+        for i in range(3):
+            section_path = (parent, child.split('/')[-1])
+            text = f'note {i} ' + ('x' * 30)
+            blocks.append(
+                DocumentSourceBlock(
+                    block_id=f'book:md:{seq}',
+                    document_id='book',
+                    block_type='paragraph',
+                    text=text,
+                    sequence=seq,
+                    section_path=section_path,
+                    locator=SourceLocator(
+                        kind='paragraph',
+                        block_start=seq,
+                        block_end=seq,
+                        char_start=0,
+                        char_end=len(text),
+                        section_path=section_path,
+                    ),
+                )
+            )
+            seq += 1
+
+    chunks = chunk_source_blocks(
+        blocks,
+        scope=scope,
+        parser_version='markdown-v1',
+        max_characters=256,
+        overlap_characters=20,
+    )
+
+    assert chunks
+    assert all(len(chunk.text) <= 256 for chunk in chunks)
+
+
 def test_section_prefix_uses_the_deepest_suffix_that_fits() -> None:
     section_path = ('A' * 100, 'B' * 100, 'C' * 100)
 

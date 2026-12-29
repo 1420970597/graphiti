@@ -15,6 +15,7 @@ limitations under the License.
 """
 
 import os
+from contextlib import suppress
 from unittest.mock import Mock
 
 import numpy as np
@@ -94,9 +95,25 @@ async def graph_driver(request):
     try:
         yield graph_driver  # provide driver to the test
     finally:
-        # always called, even if the test fails or raises
-        # await clean_up(graph_driver)
-        await graph_driver.close()
+        # Teardown must not depend on the yielded driver still being open:
+        # tests are allowed to close it (see test_episodic_edge and friends),
+        # and using it here raised DriverError: Driver closed.  Use a fresh
+        # driver so cleanup always runs and isolation between parametrized
+        # runs is preserved.  The yielded driver is closed best-effort below.
+        cleanup_driver = get_driver(driver)
+        try:
+            await clear_data(cleanup_driver, [group_id, group_id_2])
+            if cleanup_driver.provider == GraphProvider.FALKORDB:
+                for group in (group_id, group_id_2):
+                    # Clones share the cleanup driver's connection; do not
+                    # close them individually (that would close the shared
+                    # connection).  They are not retained.
+                    await clear_data(cleanup_driver.clone(database=group), [group_id, group_id_2])
+        finally:
+            await cleanup_driver.close()
+        # Best-effort close of the yielded driver if the test left it open.
+        with suppress(Exception):
+            await graph_driver.close()
 
 
 embedding_dim = 384
