@@ -1,10 +1,9 @@
 from __future__ import annotations
 
 import ipaddress
+import secrets
 from datetime import datetime
 from typing import Annotated, Any
-
-import secrets
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response, status
 from fastapi.concurrency import run_in_threadpool
@@ -326,7 +325,7 @@ async def logout(
 ):
     token = getattr(request.state, 'business_session_token', None)
     if token is not None:
-        user_store.revoke_session(token)
+        await run_in_threadpool(user_store.revoke_session, token)
     settings = get_settings()
     for cookie_name in (settings.business_session_cookie_name, settings.business_csrf_cookie_name):
         response.delete_cookie(
@@ -501,7 +500,8 @@ async def change_own_password(
     dependencies=[Depends(require_roles('system_admin'))],
 )
 async def list_users(user_store: UserStoreDep) -> list[UserSummary]:
-    return [UserSummary.model_validate(user) for user in user_store.list_users()]
+    users = await run_in_threadpool(user_store.list_users)
+    return [UserSummary.model_validate(user) for user in users]
 
 
 @router.post(
