@@ -713,6 +713,23 @@ class BusinessRepository:
                     )
                 ]
                 if pair_columns != ['plan_id', 'pair_id']:
+                    # The stale TODO 5.10 generation table referenced the old
+                    # single-column pair key. Preserve its rows in an
+                    # unconstrained staging table before rebuilding the parent
+                    # pair table so the drop does not fail on foreign keys.
+                    legacy_generation = self._connection.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                        "AND name = 'chain_scenario_question_generations'"
+                    ).fetchone()
+                    if legacy_generation is not None:
+                        self._connection.execute(
+                            'DROP TABLE IF EXISTS legacy_chain_scenario_question_generations'
+                        )
+                        self._connection.execute(
+                            'CREATE TABLE legacy_chain_scenario_question_generations AS '
+                            'SELECT * FROM chain_scenario_question_generations'
+                        )
+                        self._connection.execute('DROP TABLE chain_scenario_question_generations')
                     # Version 9 used pair_id alone as the primary key, so a
                     # stable combination ID could only belong to one plan.
                     # Rebuild the append-only ledger around (plan_id, pair_id)
@@ -780,6 +797,195 @@ class BusinessRepository:
                 )
                 self._connection.execute(
                     'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (11, ?)',
+                    (utc_now().isoformat(),),
+                )
+                self._connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS chain_scenario_question_generations (
+                        generation_id TEXT NOT NULL PRIMARY KEY,
+                        plan_id TEXT NOT NULL,
+                        pair_id TEXT NOT NULL,
+                        graph_scope TEXT NOT NULL,
+                        payload TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        review_status TEXT NOT NULL DEFAULT 'needs_review',
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        UNIQUE (plan_id, pair_id),
+                        FOREIGN KEY (plan_id, pair_id)
+                            REFERENCES scenario_chain_pairs (plan_id, pair_id)
+                    )
+                    """
+                )
+                generation_columns = {
+                    row['name']
+                    for row in self._connection.execute(
+                        'PRAGMA table_info(chain_scenario_question_generations)'
+                    )
+                }
+                generation_pair_fks = sorted(
+                    (
+                        row
+                        for row in self._connection.execute(
+                            'PRAGMA foreign_key_list(chain_scenario_question_generations)'
+                        )
+                        if row['table'] == 'scenario_chain_pairs'
+                    ),
+                    key=lambda row: row['seq'],
+                )
+                generation_unique_indexes = []
+                for index_row in self._connection.execute(
+                    'PRAGMA index_list(chain_scenario_question_generations)'
+                ).fetchall():
+                    if not index_row['unique']:
+                        continue
+                    index_name = index_row['name']
+                    generation_unique_indexes.append(
+                        [
+                            column['name']
+                            for column in sorted(
+                                self._connection.execute(
+                                    f'PRAGMA index_info({index_name!r})'
+                                ).fetchall(),
+                                key=lambda column: column['seqno'],
+                            )
+                        ]
+                    )
+                if (
+                    'review_status' not in generation_columns
+                    or [row['from'] for row in generation_pair_fks] != ['plan_id', 'pair_id']
+                    or [row['to'] for row in generation_pair_fks] != ['plan_id', 'pair_id']
+                    or ['plan_id', 'pair_id'] not in generation_unique_indexes
+                ):
+                    # The first TODO 5.10 slice used a pair_id-only foreign key
+                    # against the old v9 single-column pair key. Rebuild around
+                    # the TODO 5.9 composite (plan_id, pair_id) identity and
+                    # plan-scoped uniqueness, dropping orphaned or duplicate
+                    # rows that no longer satisfy the ledger.
+                    self._connection.execute(
+                        'DROP TABLE IF EXISTS chain_scenario_question_generations_migrated'
+                    )
+                    self._connection.execute(
+                        """
+                        CREATE TABLE chain_scenario_question_generations_migrated (
+                            generation_id TEXT NOT NULL PRIMARY KEY,
+                            plan_id TEXT NOT NULL,
+                            pair_id TEXT NOT NULL,
+                            graph_scope TEXT NOT NULL,
+                            payload TEXT NOT NULL,
+                            status TEXT NOT NULL,
+                            review_status TEXT NOT NULL DEFAULT 'needs_review',
+                            created_at TEXT NOT NULL,
+                            updated_at TEXT NOT NULL,
+                            UNIQUE (plan_id, pair_id),
+                            FOREIGN KEY (plan_id, pair_id)
+                                REFERENCES scenario_chain_pairs (plan_id, pair_id)
+                        )
+                        """
+                    )
+                    review_expression = (
+                        'g.review_status'
+                        if 'review_status' in generation_columns
+                        else "'needs_review'"
+                    )
+                    self._connection.execute(
+                        f"""
+                        INSERT OR IGNORE INTO chain_scenario_question_generations_migrated
+                            (generation_id, plan_id, pair_id, graph_scope, payload, status,
+                             review_status, created_at, updated_at)
+                        SELECT g.generation_id, g.plan_id, g.pair_id, g.graph_scope,
+                               g.payload, g.status, {review_expression},
+                               g.created_at, g.updated_at
+                        FROM chain_scenario_question_generations AS g
+                        WHERE EXISTS (
+                            SELECT 1 FROM scenario_chain_pairs AS pair
+                            WHERE pair.plan_id = g.plan_id
+                              AND pair.pair_id = g.pair_id
+                        )
+                        AND NOT EXISTS (
+                            SELECT 1 FROM chain_scenario_question_generations AS newer
+                            WHERE newer.plan_id = g.plan_id
+                              AND newer.pair_id = g.pair_id
+                              AND (
+                                  newer.updated_at > g.updated_at
+                                  OR (
+                                      newer.updated_at = g.updated_at
+                                      AND newer.generation_id > g.generation_id
+                                  )
+                              )
+                        )
+                        """
+                    )
+                    self._connection.execute('DROP TABLE chain_scenario_question_generations')
+                    self._connection.execute(
+                        'ALTER TABLE chain_scenario_question_generations_migrated '
+                        'RENAME TO chain_scenario_question_generations'
+                    )
+                legacy_generation = self._connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                    "AND name = 'legacy_chain_scenario_question_generations'"
+                ).fetchone()
+                if legacy_generation is not None:
+                    legacy_columns = {
+                        row['name']
+                        for row in self._connection.execute(
+                            'PRAGMA table_info(legacy_chain_scenario_question_generations)'
+                        )
+                    }
+                    legacy_review_expression = (
+                        'g.review_status' if 'review_status' in legacy_columns else "'needs_review'"
+                    )
+                    self._connection.execute(
+                        f"""
+                        INSERT OR IGNORE INTO chain_scenario_question_generations
+                            (generation_id, plan_id, pair_id, graph_scope, payload, status,
+                             review_status, created_at, updated_at)
+                        SELECT g.generation_id, g.plan_id, g.pair_id, g.graph_scope,
+                               g.payload, g.status, {legacy_review_expression},
+                               g.created_at, g.updated_at
+                        FROM legacy_chain_scenario_question_generations AS g
+                        WHERE EXISTS (
+                            SELECT 1 FROM scenario_chain_pairs AS pair
+                            WHERE pair.plan_id = g.plan_id
+                              AND pair.pair_id = g.pair_id
+                        )
+                        AND NOT EXISTS (
+                            SELECT 1 FROM chain_scenario_question_generations AS newer
+                            WHERE newer.plan_id = g.plan_id
+                              AND newer.pair_id = g.pair_id
+                        )
+                        """
+                    )
+                    self._connection.execute(
+                        'DROP TABLE legacy_chain_scenario_question_generations'
+                    )
+                self._connection.execute(
+                    """
+                    CREATE UNIQUE INDEX IF NOT EXISTS chain_scenario_question_generations_plan_pair
+                    ON chain_scenario_question_generations(plan_id, pair_id)
+                    """
+                )
+                self._connection.execute(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS immutable_question_generation_identity_update
+                    BEFORE UPDATE OF generation_id, plan_id, pair_id, graph_scope, created_at
+                    ON chain_scenario_question_generations
+                    WHEN NEW.generation_id != OLD.generation_id
+                      OR NEW.plan_id != OLD.plan_id
+                      OR NEW.pair_id != OLD.pair_id
+                      OR NEW.graph_scope != OLD.graph_scope
+                      OR NEW.created_at != OLD.created_at
+                    BEGIN
+                        SELECT RAISE(ABORT, 'question generation identity is immutable');
+                    END
+                    """
+                )
+                # Global migration versions are allocated across open PRs:
+                # 9-11 combination planning, 12-13 actor-scoped idempotency,
+                # and 14 chain-derived rubric. Question generation owns 15
+                # and must leave 12-14 unapplied until those migrations land.
+                self._connection.execute(
+                    'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (15, ?)',
                     (utc_now().isoformat(),),
                 )
                 self._connection.commit()
