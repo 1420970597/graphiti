@@ -379,9 +379,10 @@ def verify_storage_content(record: StorageRecord, content: bytes | bytearray | m
     validate_storage_record(record)
     if not isinstance(content, bytes | bytearray | memoryview):
         raise StorageProvenanceError('storage content must be bytes')
-    if len(content) != record.byte_count:
+    raw = content.tobytes() if isinstance(content, memoryview) else content
+    if len(raw) != record.byte_count:
         raise StorageProvenanceError('storage content length does not match record byte_count')
-    if hashlib.sha256(content).hexdigest() != record.sha256:
+    if hashlib.sha256(raw).hexdigest() != record.sha256:
         raise StorageProvenanceError('storage content digest does not match record sha256')
 
 

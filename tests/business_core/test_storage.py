@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+from array import array
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -386,6 +387,27 @@ def test_verify_content_checks_length_and_sha256() -> None:
         policy.verify_content(record, b'X' * len(CONTENT))
     with pytest.raises(StorageProvenanceError, match='bytes'):
         policy.verify_content(record, 'text')  # type: ignore[arg-type]
+
+
+def test_verify_content_uses_byte_length_for_non_byte_memoryview() -> None:
+    policy = StorageAccessPolicy()
+    values = array('I', [1, 2, 3])
+    raw = values.tobytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    record = _record(
+        StorageCategory.DOCUMENT_ORIGINAL,
+        sha256=digest,
+        byte_count=len(raw),
+        source_sha256=digest,
+    )
+    view = memoryview(values)
+
+    assert view.format != 'B'
+    assert len(view) != view.nbytes
+    assert len(view) != record.byte_count
+    policy.verify_content(record, view)
+    with pytest.raises(StorageProvenanceError, match='length'):
+        policy.verify_content(replace(record, byte_count=len(view)), view)
 
 
 def test_lifecycle_validation_rejects_invalid_states_and_metadata() -> None:
