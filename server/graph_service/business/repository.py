@@ -9,6 +9,14 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
+from graph_service.business.audit_integrity import (
+    canonical_audit_event_hash,
+    checkpoint_from_report,
+    ensure_distinct_audit_output_path,
+    export_audit_connection,
+    verify_audit_connection,
+    write_audit_checkpoint_file,
+)
 from graph_service.business.jobs import (
     GENERATION_JOB_TYPE,
     GENERATION_TASK_JOB_FILTER,
@@ -933,19 +941,17 @@ class BusinessRepository:
                     'SELECT event_hash FROM audit_events ORDER BY event_id DESC LIMIT 1'
                 ).fetchone()
                 previous_hash = previous['event_hash'] if previous else ''
-                event = {
-                    'actor': actor,
-                    'action': action,
-                    'object_ref': object_ref,
-                    'method': method,
-                    'status_code': status_code,
-                    'created_at': now,
-                    'previous_hash': previous_hash,
-                    'details': details or {},
-                }
-                event_hash = hashlib.sha256(
-                    json.dumps(event, sort_keys=True, separators=(',', ':')).encode()
-                ).hexdigest()
+                details_payload = details or {}
+                event_hash = canonical_audit_event_hash(
+                    actor=actor,
+                    action=action,
+                    object_ref=object_ref,
+                    method=method,
+                    status_code=status_code,
+                    created_at=now,
+                    previous_hash=previous_hash,
+                    details=details_payload,
+                )
                 self._connection.execute(
                     'INSERT INTO audit_events '
                     '(actor, action, object_ref, details_json, method, status_code, created_at, '
@@ -954,7 +960,7 @@ class BusinessRepository:
                         actor,
                         action,
                         object_ref,
-                        json.dumps(details or {}, sort_keys=True, separators=(',', ':')),
+                        json.dumps(details_payload, sort_keys=True, separators=(',', ':')),
                         method,
                         status_code,
                         now,
@@ -968,6 +974,35 @@ class BusinessRepository:
                 if owns_transaction and self._connection.in_transaction:
                     self._connection.rollback()
                 raise
+
+    def verify_audit_chain(
+        self, *, checkpoint: object | None = None, check_triggers: bool = True
+    ) -> dict[str, Any]:
+        with self._lock:
+            return verify_audit_connection(
+                self._connection, checkpoint=checkpoint, check_triggers=check_triggers
+            )
+
+    def create_audit_checkpoint(
+        self, output_path: str | Path | None = None
+    ) -> dict[str, Any]:
+        with self._lock:
+            if output_path is not None:
+                ensure_distinct_audit_output_path(self.database_path, output_path)
+            report = verify_audit_connection(self._connection)
+            checkpoint = checkpoint_from_report(report)
+            if output_path is not None:
+                write_audit_checkpoint_file(output_path, checkpoint)
+            return checkpoint
+
+    def export_audit_chain(
+        self, output_path: str | Path, *, checkpoint: object | None = None
+    ) -> dict[str, Any]:
+        with self._lock:
+            ensure_distinct_audit_output_path(self.database_path, output_path)
+            return export_audit_connection(
+                self._connection, output_path, checkpoint=checkpoint
+            )
 
     def get_system_settings(self) -> dict[str, dict[str, str | None]]:
         """Return stored runtime settings keyed by name.
