@@ -72,17 +72,6 @@ def _active_status_values() -> tuple[str, str, str]:
     )
 
 
-def _rotation_actor_key(actor_subject: str | None) -> str:
-    """Return the stable fair-scheduling bucket for one job actor.
-
-    Authenticated accounts use their stable subject. Legacy or internal jobs
-    without an actor share one unattributed bucket, so they still cannot
-    starve, or be starved by, attributed accounts. The prefix keeps the
-    unattributed key disjoint from every valid account subject.
-    """
-    return f'actor:{actor_subject}' if actor_subject else 'unattributed'
-
-
 def _bounded_resource_key(prefix: str, identity: str) -> str:
     value = f'{prefix}:{identity}'
     if len(value) <= 200:
