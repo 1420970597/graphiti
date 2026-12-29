@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import logging
 import sqlite3
 import threading
 import time
@@ -21,8 +20,9 @@ from graph_service.business.provider_config import (
     PROVIDER_CONFIG_FINGERPRINT_KEY,
     provider_config_fingerprint,
 )
+from graph_service.business.secret_provider import redacting_logger
 
-logger = logging.getLogger(__name__)
+logger = redacting_logger(__name__)
 _FINAL_STAGES = frozenset({'review', 'completed'})
 _WAL_RETRY_INTERVAL_SECONDS = 0.01
 _MALFORMED_RECONCILIATION_LOG_INTERVAL_SECONDS = 60.0

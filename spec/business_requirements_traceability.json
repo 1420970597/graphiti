@@ -382,6 +382,7 @@
         "frontend/src/ingestion-diagnostics.js",
         "frontend/src/IngestionFailureDiagnostics.jsx",
         "server/graph_service/business/provider_config.py",
+        "server/graph_service/business/secret_provider.py",
         "server/graph_service/business/ingestion_diagnostics.py"
       ],
       "tests": [
@@ -406,11 +407,12 @@
         "frontend/tests/document-list-row.test.js",
         "frontend/tests/ingestion-diagnostics.test.js",
         "server/tests/test_business_provider_config_binding.py",
+        "server/tests/test_business_secret_provider.py",
         "server/tests/test_business_ingest_failure_diagnostics.py",
         "server/tests/test_business_retention.py",
         "server/tests/test_business_retention_scheduler.py"
       ],
-      "gaps": "解析、评分、导出及直接单页增强仍为同步执行，未成为可恢复队列阶段；隔离 API 排队取消/重提与跨账号只读恢复已验证；`business-api` 已周期归档并清理已对账终态任务行/载荷/结果/幂等别名，保留 queued/running/retry_wait、未对账终态和仍拥有样本任务的最新生成作业，保留窗口内活动/保留任务幂等重放不变，失败隔离重试且多连接并发安全（回归见 `server/tests/test_business_retention.py` 与 `server/tests/test_business_retention_scheduler.py`）；仍缺生产环境多副本高可用队列、真实故障恢复演练、完整角色及跨设备浏览器验收。"
+      "gaps": "解析、评分、导出及直接单页增强仍为同步执行，未成为可恢复队列阶段；隔离 API 排队取消/重提与跨账号只读恢复已验证；`business-api` 已周期归档并清理已对账终态任务行/载荷/结果/幂等别名，保留 queued/running/retry_wait、未对账终态和仍拥有样本任务的最新生成作业，保留窗口内活动/保留任务幂等重放不变，失败隔离重试且多连接并发安全（回归见 `server/tests/test_business_retention.py` 与 `server/tests/test_business_retention_scheduler.py`）；已提供版本化 env 密钥边界与脱敏回归（`server/tests/test_business_secret_provider.py`），正式密钥管理/自动轮换仍未完成；仍缺生产环境多副本高可用队列、真实故障恢复演练、完整角色及跨设备浏览器验收。"
     },
     {
       "id": "FR-13",
@@ -477,6 +479,7 @@
         "server/graph_service/business/auth_router.py",
         "server/graph_service/business/auth.py",
         "server/graph_service/business/identity.py",
+        "server/graph_service/business/secret_provider.py",
         "server/graph_service/business/source_policy.py",
         "server/graph_service/business/jobs_router.py",
         "docker-compose.business.yml",
@@ -490,6 +493,7 @@
         "server/tests/test_business_auth_scope_regression.py",
         "server/tests/test_business_identity_migration.py",
         "server/tests/test_business_credential_security.py",
+        "server/tests/test_business_secret_provider.py",
         "server/tests/test_business_concurrent_startup.py",
         "server/tests/test_business_traceability.py",
         "server/tests/test_business_module_contracts.py"
