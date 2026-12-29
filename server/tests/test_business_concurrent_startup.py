@@ -882,7 +882,7 @@ def test_concurrent_api_and_worker_startup_on_fresh_database(tmp_path):
         _assert_expected_schema(connection)
         assert connection.execute(
             'SELECT version FROM schema_migrations ORDER BY version'
-        ).fetchall() == [(version,) for version in [*range(1, 9), 12, 13, 14, 15]]
+        ).fetchall() == [(version,) for version in [*range(1, 9), 12, 13, 14, 15, 16]]
         users = connection.execute(
             'SELECT username, roles_json, corpus_ids_json, graph_scopes_json FROM business_users'
         ).fetchall()
@@ -902,7 +902,7 @@ def test_concurrent_api_and_worker_startup_migrates_legacy_database(tmp_path):
         migrations = connection.execute(
             'SELECT version, applied_at FROM schema_migrations ORDER BY version'
         ).fetchall()
-        assert [row['version'] for row in migrations] == [*range(1, 9), 12, 13, 14, 15]
+        assert [row['version'] for row in migrations] == [*range(1, 9), 12, 13, 14, 15, 16]
         assert migrations[0]['applied_at'] == '2026-01-01T00:00:00+00:00'
 
         template = connection.execute(

@@ -422,7 +422,9 @@ test('formats unavailable graph backend errors as concise Chinese without hiding
   assert.equal(formatGraphSearchError(new Error('请求失败 (502)')), '图谱服务暂不可用，请稍后重试。')
   assert.equal(formatGraphSearchError(new Error('graph scope is not assigned')), '当前账号无权访问该图谱范围。')
   assert.equal(formatGraphSearchError(new Error('图谱服务返回异常')), '图谱服务返回异常')
-  assert.equal(formatGraphSearchError(new Error('Internal Error')), '图谱检索失败：Internal Error')
+  const unknownError = formatGraphSearchError(new Error('Internal Error'))
+  assert.match(unknownError, /^图谱检索失败：请稍后重试/)
+  assert.equal(unknownError.includes('Internal Error'), false)
   assert.equal(formatGraphSearchError(null), '图谱检索暂时失败，请稍后重试。')
 })
 
@@ -633,4 +635,8 @@ test('graph mutation identity requires a real relation uuid', () => {
   assert.match(mainSource, /if \(!graphRelationMutationId\(relation\)\)/)
   assert.match(mainSource, /const relationUuid = graphRelationMutationId\(graphReviewDialog\)/)
   assert.match(mainSource, /graphApi\.reviewRelation\(\s*relationUuid,/)
+  assert.match(
+    mainSource,
+    /expected_correction_revision:\s*relationCorrectionState\(graphReviewDialog\)\.revision/,
+  )
 })

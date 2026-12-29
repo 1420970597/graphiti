@@ -29,6 +29,7 @@ BUSINESS_DIR = SERVER_ROOT / 'graph_service' / 'business'
 
 PURE_BUSINESS_MODULES = (
     'jobs',
+    'audit_integrity',
     'document_store',
     'document_integrity',
     'repository',
@@ -53,6 +54,7 @@ PURE_BUSINESS_MODULES = (
     'page_enrichment_work',
     'owned_work',
     'provider_config',
+    'secret_provider',
     'model_admission',
     'retention',
     'source_deletion',
@@ -905,7 +907,7 @@ async def test_jobs_events_progress_terminal_and_response_boundary(
             )
         ).status_code == 422
 
-    events_before = await jobs_api.client.get(f'/api/v1/jobs/{job.job_id}/events', headers=headers)
+    await jobs_api.client.get(f'/api/v1/jobs/{job.job_id}/events', headers=headers)
     terminal_cancel = await jobs_api.client.post(
         f'/api/v1/jobs/{job.job_id}/cancel', headers=headers
     )

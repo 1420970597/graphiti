@@ -6,6 +6,7 @@ import re
 import unicodedata
 from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
 from difflib import SequenceMatcher
@@ -128,6 +129,7 @@ from graph_service.business.models import (
 )
 from graph_service.business.provenance import (
     EVIDENCE_DECLARATION_FIELDS,
+    normalize_episode_ids,
     verified_episode_reference,
     verified_stored_episode_reference_for_document,
 )
@@ -167,11 +169,43 @@ QUESTION_PROMPT_VERSION = 'question.v1'
 QUESTION_REFILL_PROMPT_VERSION = 'question.refill.v1'
 STAGE_SOURCES_VERSION = 'stage-sources.v1'
 QUESTION_DUPLICATE_THRESHOLD = 0.92
+QUESTION_SIMILARITY_VERSION = 'question-similarity.v1'
+QUESTION_SIMILARITY_METHOD = 'char_bigram_sequence_v1'
+QUESTION_DUPLICATE_REPORT_VERSION = 'question-duplicate-report.v1'
+GENERATION_TERMINATION_VERSION = 'generation-termination.v1'
 CORRECTION_DOCUMENT_IDS_METADATA_KEY = 'correction_document_ids'
 COVERAGE_ITERATION_VERSION = 'coverage-iteration.v1'
 COVERAGE_ITERATION_MAX_ROUNDS = 4
 COVERAGE_ITERATION_MAX_CANDIDATE_ATTEMPTS = 200
 COVERAGE_THRESHOLD_SCALE = 10_000
+_QUESTION_SIMILARITY_METHOD_PATTERN = re.compile(r'^[a-z][a-z0-9_.-]{0,99}$')
+_QUESTION_SIMILARITY_SCORERS: dict[str, Callable[[Any, Any], float]] = {}
+
+
+def register_question_similarity_method(name: str, scorer: Callable[[Any, Any], float]) -> None:
+    """Register a deterministic question similarity scorer for request policies.
+
+    Scorers compare two ``_QuestionSignature`` values and must return a finite
+    number in ``[0, 1]``. The existing numeric-expression, character-containment,
+    and length-ratio duplicate guards still run around the scorer.
+    """
+
+    if not isinstance(name, str) or not _QUESTION_SIMILARITY_METHOD_PATTERN.fullmatch(name):
+        raise ValueError('question similarity method name is invalid')
+    if not callable(scorer):
+        raise ValueError('question similarity scorer must be callable')
+    if name in _QUESTION_SIMILARITY_SCORERS:
+        raise ValueError(f'question similarity method {name!r} is already registered')
+    _QUESTION_SIMILARITY_SCORERS[name] = scorer
+
+
+def _registered_question_similarity_scorer(method: str) -> Callable[[Any, Any], float]:
+    scorer = _QUESTION_SIMILARITY_SCORERS.get(method)
+    if scorer is None:
+        raise ValueError(f'question similarity method {method!r} is not registered')
+    return scorer
+
+
 MULTI_TURN_ORCHESTRATION_VERSION = 'multi-turn.v1'
 MULTI_TURN_STEP_ORCHESTRATION_VERSION = 'multi-turn.v2'
 MULTI_TURN_MAX_ASSISTANT_TURNS = 8
@@ -226,17 +260,23 @@ class _AcceptedRelationSnapshot:
 
 
 def _review_supports_fingerprint(
-    review: dict[str, str] | None,
+    review: dict[str, Any] | None,
     fingerprint: str,
+    *,
+    correction_revision: int,
 ) -> bool:
     if review is None:
         return False
     reviewer = review.get('reviewer')
+    review_revision = review.get('correction_revision')
     return (
         review.get('status') == 'supported'
         and isinstance(reviewer, str)
         and bool(reviewer.strip())
         and review.get('evidence_sha256') == fingerprint
+        and not isinstance(review_revision, bool)
+        and isinstance(review_revision, int)
+        and review_revision == correction_revision
     )
 
 
@@ -409,6 +449,30 @@ class CoverageIterationPolicy(BaseModel):
     coverage_threshold: float = Field(default=1.0, ge=0, le=1)
 
 
+class QuestionSimilarityPolicy(BaseModel):
+    """Optional deterministic similarity policy for question deduplication.
+
+    The default method reproduces the historical conservative character-bigram
+    and sequence comparison. ``threshold`` is compared after the existing
+    numeric-expression, character-containment, and length-ratio guards. Extra
+    methods are registered explicitly in process; no model or embedding call is
+    implied by selecting a method.
+    """
+
+    model_config = ConfigDict(extra='forbid', frozen=True)
+
+    version: Literal['question-similarity.v1'] = QUESTION_SIMILARITY_VERSION
+    method: str = Field(default=QUESTION_SIMILARITY_METHOD, min_length=1, max_length=100)
+    threshold: float = Field(default=QUESTION_DUPLICATE_THRESHOLD, ge=0.5, le=1.0)
+
+    @field_validator('method')
+    @classmethod
+    def require_registered_method(cls, value: str) -> str:
+        if value not in _QUESTION_SIMILARITY_SCORERS:
+            raise ValueError('question similarity method is not registered')
+        return value
+
+
 class GenerationRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
@@ -417,6 +481,7 @@ class GenerationRequest(BaseModel):
     question_count: int = Field(default=1, ge=1, le=50)
     coverage_goals: list[str] = Field(default_factory=list, max_length=MAX_COVERAGE_GOALS)
     coverage_iteration: CoverageIterationPolicy | None = None
+    question_similarity: QuestionSimilarityPolicy | None = None
     think_template_ref: GenerationTemplateReference | None = None
     think_template: str | None = Field(default=None, max_length=10_000)
     think_template_version: str | None = Field(default=None, max_length=100)
@@ -666,6 +731,8 @@ def generation_request_identity_payload(request: GenerationRequest) -> dict[str,
     payload = request.model_dump(mode='json')
     if request.coverage_iteration is None:
         payload.pop('coverage_iteration', None)
+    if request.question_similarity is None:
+        payload.pop('question_similarity', None)
     # Default single-turn mode keeps the historical request shape and stored hash.
     if request.output_mode == 'single_turn':
         payload.pop('output_mode', None)
@@ -872,6 +939,225 @@ class SourceCoverage(BaseModel):
     uncovered_unit_count: int = Field(default=0, ge=0)
 
 
+class QuestionDuplicateMatch(BaseModel):
+    """One rejected duplicate candidate, identified by hashes rather than raw text."""
+
+    model_config = ConfigDict(extra='forbid', frozen=True)
+
+    candidate_index: int = Field(ge=1)
+    goal: str
+    round: int = Field(ge=1)
+    question_sha256: str = Field(min_length=64, max_length=64)
+    matched_source: Literal['existing_sample', 'generated_question', 'empty_normalized_text']
+    matched_reference: str | None = Field(default=None, max_length=300)
+    matched_question_sha256: str | None = Field(default=None, min_length=64, max_length=64)
+    similarity: float = Field(ge=0, le=1)
+    reason: Literal['exact_text', 'threshold_match', 'normalized_text_empty']
+
+
+class QuestionFormatRejection(BaseModel):
+    model_config = ConfigDict(extra='forbid', frozen=True)
+
+    candidate_index: int = Field(ge=1)
+    goal: str
+    round: int = Field(ge=1)
+    reason: Literal['non_text', 'blank']
+
+
+class QuestionUnanswerableMarker(BaseModel):
+    model_config = ConfigDict(extra='forbid', frozen=True)
+
+    candidate_index: int = Field(ge=1)
+    goal: str
+    round: int = Field(ge=1)
+    question_sha256: str = Field(min_length=64, max_length=64)
+    reason: Literal['no_retrievable_supporting_evidence'] = 'no_retrievable_supporting_evidence'
+    supporting_evidence_count: int = Field(default=0, ge=0)
+
+
+class QuestionDuplicateReport(BaseModel):
+    """Deterministic, content-free summary of question filtering and similarity."""
+
+    model_config = ConfigDict(extra='forbid', frozen=True)
+
+    version: Literal['question-duplicate-report.v1'] = QUESTION_DUPLICATE_REPORT_VERSION
+    similarity_version: Literal['question-similarity.v1'] = QUESTION_SIMILARITY_VERSION
+    method: str = Field(min_length=1, max_length=100)
+    threshold: float = Field(ge=0.5, le=1.0)
+    inspected_candidate_count: int = Field(default=0, ge=0)
+    admitted_question_count: int = Field(default=0, ge=0)
+    truncated_question_count: int = Field(default=0, ge=0)
+    duplicate_count: int = Field(default=0, ge=0)
+    format_rejected_count: int = Field(default=0, ge=0)
+    unanswerable_count: int = Field(default=0, ge=0)
+    duplicate_matches: list[QuestionDuplicateMatch] = Field(default_factory=list)
+    format_rejections: list[QuestionFormatRejection] = Field(default_factory=list)
+    unanswerable_questions: list[QuestionUnanswerableMarker] = Field(default_factory=list)
+
+
+_TerminationCategory = Literal[
+    'budget', 'coverage', 'retry', 'manual_stop', 'quality', 'recovery', 'other'
+]
+_TERMINATION_CATEGORY_BY_REASON: dict[str, _TerminationCategory] = {
+    'question_budget_exhausted': 'budget',
+    'goal_question_budget_exhausted': 'budget',
+    'candidate_attempt_budget_exhausted': 'budget',
+    'retry_budget_exhausted': 'retry',
+    'coverage_threshold_met': 'coverage',
+    'coverage_goals_unresolved': 'coverage',
+    'no_verified_graph_evidence': 'coverage',
+    'no_usable_questions': 'quality',
+    'no_supported_samples': 'quality',
+    'evidence_or_quality_filters': 'quality',
+    'model_returned_fewer_questions': 'quality',
+    'manual_stop': 'manual_stop',
+    'original_result_unavailable': 'recovery',
+    'recovered_after_worker_interruption': 'recovery',
+}
+
+
+def _termination_category(stop_reason: str) -> _TerminationCategory:
+    return _TERMINATION_CATEGORY_BY_REASON.get(stop_reason, 'other')
+
+
+class GenerationTermination(BaseModel):
+    """Structured stop record for budget, coverage, retry, manual, or failure stops."""
+
+    model_config = ConfigDict(extra='forbid', frozen=True)
+
+    version: Literal['generation-termination.v1'] = GENERATION_TERMINATION_VERSION
+    category: _TerminationCategory
+    reason: str = Field(min_length=1, max_length=100)
+    question_budget: int = Field(default=0, ge=0)
+    admitted_question_count: int = Field(default=0, ge=0)
+    persisted_sample_count: int = Field(default=0, ge=0)
+    duplicate_question_count: int = Field(default=0, ge=0)
+    unsupported_question_count: int = Field(default=0, ge=0)
+    question_generation_call_count: int = Field(default=0, ge=0)
+    candidate_attempt_count: int = Field(default=0, ge=0)
+    candidate_attempt_limit: int = Field(default=0, ge=0)
+    max_rounds_per_goal: int = Field(default=1, ge=1)
+    coverage_iteration_enabled: bool = False
+    coverage_threshold: float | None = Field(default=None, ge=0, le=1)
+    coverage_threshold_met: bool = False
+    covered_coverage_unit_count: int = Field(default=0, ge=0)
+    candidate_coverage_unit_count: int = Field(default=0, ge=0)
+    uncovered_goal_count: int = Field(default=0, ge=0)
+    manual_stop: bool = False
+    stage: str | None = Field(default=None, max_length=100)
+    progress: int | None = Field(default=None, ge=0, le=100)
+
+
+def manual_stop_termination(
+    *,
+    question_budget: int = 0,
+    admitted_question_count: int = 0,
+    persisted_sample_count: int = 0,
+    duplicate_question_count: int = 0,
+    unsupported_question_count: int = 0,
+    question_generation_call_count: int = 0,
+    candidate_attempt_count: int = 0,
+    candidate_attempt_limit: int = 0,
+    max_rounds_per_goal: int = 1,
+    coverage_iteration_enabled: bool = False,
+    coverage_threshold: float | None = None,
+    coverage_threshold_met: bool = False,
+    covered_coverage_unit_count: int = 0,
+    candidate_coverage_unit_count: int = 0,
+    uncovered_goal_count: int = 0,
+    stage: str | None = None,
+    progress: int | None = None,
+) -> GenerationTermination:
+    """Build the termination record persisted when a generation job is stopped."""
+
+    return GenerationTermination(
+        category='manual_stop',
+        reason='manual_stop',
+        question_budget=question_budget,
+        admitted_question_count=admitted_question_count,
+        persisted_sample_count=persisted_sample_count,
+        duplicate_question_count=duplicate_question_count,
+        unsupported_question_count=unsupported_question_count,
+        question_generation_call_count=question_generation_call_count,
+        candidate_attempt_count=candidate_attempt_count,
+        candidate_attempt_limit=candidate_attempt_limit,
+        max_rounds_per_goal=max_rounds_per_goal,
+        coverage_iteration_enabled=coverage_iteration_enabled,
+        coverage_threshold=coverage_threshold,
+        coverage_threshold_met=coverage_threshold_met,
+        covered_coverage_unit_count=covered_coverage_unit_count,
+        candidate_coverage_unit_count=candidate_coverage_unit_count,
+        uncovered_goal_count=uncovered_goal_count,
+        manual_stop=True,
+        stage=stage,
+        progress=progress,
+    )
+
+
+def manual_stop_termination_for_job_payload(
+    payload: Mapping[str, Any],
+    *,
+    stage: str | None = None,
+    progress: int | None = None,
+) -> GenerationTermination:
+    """Recover bounded request limits for a cancellation recorded outside the service."""
+
+    request_payload = payload.get('request') if isinstance(payload, Mapping) else None
+    request_payload = request_payload if isinstance(request_payload, Mapping) else {}
+    raw_question_budget = request_payload.get('question_count')
+    question_budget = (
+        raw_question_budget
+        if type(raw_question_budget) is int and 1 <= raw_question_budget <= 50
+        else 0
+    )
+    raw_policy = request_payload.get('coverage_iteration')
+    policy_payload = raw_policy if isinstance(raw_policy, Mapping) else None
+    coverage_iteration_enabled = policy_payload is not None
+    max_rounds_per_goal = 1
+    coverage_threshold: float | None = None
+    configured_attempts: int | None = None
+    if policy_payload is not None:
+        raw_rounds = policy_payload.get('max_rounds_per_goal')
+        if type(raw_rounds) is int and 1 <= raw_rounds <= COVERAGE_ITERATION_MAX_ROUNDS:
+            max_rounds_per_goal = raw_rounds
+        else:
+            max_rounds_per_goal = 2
+        raw_threshold = policy_payload.get('coverage_threshold')
+        if isinstance(raw_threshold, int | float) and not isinstance(raw_threshold, bool):
+            normalized_threshold: float | None = float(raw_threshold)
+        else:
+            normalized_threshold = None
+        if (
+            normalized_threshold is not None
+            and math.isfinite(normalized_threshold)
+            and 0 <= normalized_threshold <= 1
+        ):
+            coverage_threshold = normalized_threshold
+        else:
+            coverage_threshold = 1.0
+        raw_attempts = policy_payload.get('max_candidate_attempts')
+        if (
+            type(raw_attempts) is int
+            and 1 <= raw_attempts <= COVERAGE_ITERATION_MAX_CANDIDATE_ATTEMPTS
+        ):
+            configured_attempts = raw_attempts
+    derived_attempt_limit = question_budget * max_rounds_per_goal
+    candidate_attempt_limit = (
+        min(configured_attempts, derived_attempt_limit)
+        if configured_attempts is not None
+        else derived_attempt_limit
+    )
+    return manual_stop_termination(
+        question_budget=question_budget,
+        candidate_attempt_limit=candidate_attempt_limit,
+        max_rounds_per_goal=max_rounds_per_goal,
+        coverage_iteration_enabled=coverage_iteration_enabled,
+        coverage_threshold=coverage_threshold,
+        stage=stage,
+        progress=progress,
+    )
+
+
 class GenerationResult(BaseModel):
     task_id: str
     sample_ids: list[str]
@@ -896,6 +1182,9 @@ class GenerationResult(BaseModel):
     question_generation_call_count: int = 0
     candidate_attempt_count: int = 0
     candidate_attempt_limit: int = 0
+    question_similarity: QuestionSimilarityPolicy | None = None
+    duplicate_report: QuestionDuplicateReport | None = None
+    termination: GenerationTermination | None = None
 
 
 class StoredGenerationResultError(ValueError):
@@ -996,10 +1285,14 @@ _GENERATION_REQUEST_PAYLOAD_FIELDS_WITH_PROVIDER = _GENERATION_REQUEST_PAYLOAD_F
 _GENERATION_REQUEST_FIELDS = frozenset(GenerationRequest.model_fields)
 # Requests queued before the optional coverage iteration policy and multi-turn
 # configuration existed omit those fields and validate with the historical defaults.
-_LEGACY_GENERATION_REQUEST_FIELDS = _GENERATION_REQUEST_FIELDS - {'coverage_iteration'}
+_LEGACY_GENERATION_REQUEST_FIELDS = _GENERATION_REQUEST_FIELDS - {
+    'coverage_iteration',
+    'question_similarity',
+}
 _OPTIONAL_GENERATION_REQUEST_FIELDS = frozenset(
     {
         'coverage_iteration',
+        'question_similarity',
         'output_mode',
         'multi_turn_assistant_turns',
         'clarification_enabled',
@@ -2389,6 +2682,180 @@ class DatasetSampleRepository:
             values,
         ).fetchall()
 
+    def export_options(
+        self,
+        *,
+        task_id: str | None = None,
+        status: DatasetStatus | None = None,
+        allowed_graph_scopes: set[str] | None = None,
+        allowed_corpus_ids: set[str] | None = None,
+        filter_document_sources: bool = False,
+        require_document_authorization: bool = False,
+        require_graph_scope: bool = True,
+        require_evidence: bool = True,
+        require_document_group_match: bool = True,
+        require_authorized_corrections: bool = True,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        """Aggregate bounded export-filter options without hydrating sample payloads.
+
+        Every distinct query shares the same SQL authorization predicates as
+        :meth:`counts` and :meth:`list`, so hidden, malformed or out-of-scope
+        rows can neither appear as options nor inflate the totals.
+        """
+
+        if limit < 1:
+            raise ValueError('limit must be positive')
+        filters = {
+            'task_id': task_id,
+            'status': status,
+            'allowed_graph_scopes': allowed_graph_scopes,
+            'allowed_corpus_ids': allowed_corpus_ids,
+            'filter_document_sources': filter_document_sources,
+            'require_document_authorization': require_document_authorization,
+            'require_graph_scope': require_graph_scope,
+            'require_evidence': require_evidence,
+            'require_document_group_match': require_document_group_match,
+            'require_authorized_corrections': require_authorized_corrections,
+        }
+        where, values = self._filter_sql(**filters)
+        filtered = (
+            f'SELECT sample_id, task_id, payload FROM dataset_samples AS sample_record{where}'
+        )
+
+        def run_distinct(
+            select_sql: str,
+            order_sql: str,
+            where_sql: str = '',
+        ) -> tuple[list[Any], int]:
+            inner = f'SELECT DISTINCT {select_sql} FROM ({filtered}) AS filtered'
+            filtered_inner = f'SELECT * FROM ({inner}) WHERE {where_sql}' if where_sql else inner
+            rows = self.connection.execute(
+                f'{filtered_inner} ORDER BY {order_sql} LIMIT ?', [*values, limit]
+            ).fetchall()
+            total_query = (
+                f'SELECT COUNT(*) FROM ({inner}) WHERE {where_sql}'
+                if where_sql
+                else f'SELECT COUNT(*) FROM ({inner})'
+            )
+            total = int(self.connection.execute(total_query, values).fetchone()[0])
+            return rows, total
+
+        tasks_rows, tasks_total = run_distinct(
+            'task_id AS value',
+            'value',
+            "value IS NOT NULL AND TRIM(value) != ''",
+        )
+        sample_rows, sample_total = run_distinct(
+            'sample_id AS value',
+            'value',
+            "value IS NOT NULL AND TRIM(value) != ''",
+        )
+        graph_rows, graph_total = run_distinct(
+            'CASE WHEN json_valid(filtered.payload) THEN '
+            "CASE WHEN json_type(filtered.payload, '$.metadata.graph_scope') = 'text' "
+            "THEN json_extract(filtered.payload, '$.metadata.graph_scope') END END AS value",
+            'value',
+            "value IS NOT NULL AND TRIM(value) != ''",
+        )
+        snapshot_rows, snapshot_total = run_distinct(
+            'CASE WHEN json_valid(filtered.payload) THEN '
+            "CASE WHEN json_type(filtered.payload, '$.scenario_id') = 'text' "
+            "THEN json_extract(filtered.payload, '$.scenario_id') END END AS scenario_id, "
+            'CASE WHEN json_valid(filtered.payload) THEN '
+            "CASE WHEN json_type(filtered.payload, '$.scenario_version') = 'text' "
+            "THEN json_extract(filtered.payload, '$.scenario_version') END END AS scenario_version",
+            'scenario_id, scenario_version',
+            "scenario_id IS NOT NULL AND TRIM(scenario_id) != '' "
+            "AND scenario_version IS NOT NULL AND TRIM(scenario_version) != ''",
+        )
+        coverage_inner = (
+            f'SELECT DISTINCT coverage_unit.value AS value '
+            f'FROM ({filtered}) AS filtered, json_each('
+            'CASE WHEN json_valid(filtered.payload) THEN '
+            "CASE WHEN json_type(filtered.payload, '$.coverage_units') = 'array' "
+            "THEN json_extract(filtered.payload, '$.coverage_units') ELSE '[]' END "
+            "ELSE '[]' END"
+            ') AS coverage_unit '
+            "WHERE coverage_unit.type = 'text' AND TRIM(coverage_unit.value) != ''"
+        )
+        coverage_rows = self.connection.execute(
+            f'SELECT value FROM ({coverage_inner}) ORDER BY value LIMIT ?',
+            [*values, limit],
+        ).fetchall()
+        coverage_total = int(
+            self.connection.execute(f'SELECT COUNT(*) FROM ({coverage_inner})', values).fetchone()[
+                0
+            ]
+        )
+        return {
+            'approved_total': self.count(**filters),
+            'tasks': [str(row['value']) for row in tasks_rows],
+            'tasks_total': tasks_total,
+            'sample_ids': [str(row['value']) for row in sample_rows],
+            'sample_ids_total': sample_total,
+            'scenario_snapshots': [
+                {
+                    'scenario_id': str(row['scenario_id']),
+                    'scenario_version': str(row['scenario_version']),
+                }
+                for row in snapshot_rows
+            ],
+            'scenario_snapshots_total': snapshot_total,
+            'coverage_units': [str(row['value']) for row in coverage_rows],
+            'coverage_units_total': coverage_total,
+            'graph_scopes': [str(row['value']) for row in graph_rows],
+            'graph_scopes_total': graph_total,
+        }
+
+    def export_graph_scopes(
+        self,
+        *,
+        task_id: str | None = None,
+        status: DatasetStatus | None = None,
+        allowed_graph_scopes: set[str] | None = None,
+        allowed_corpus_ids: set[str] | None = None,
+        filter_document_sources: bool = False,
+        require_document_authorization: bool = False,
+        require_graph_scope: bool = True,
+        require_evidence: bool = True,
+        require_document_group_match: bool = True,
+        require_authorized_corrections: bool = True,
+    ) -> list[str]:
+        """Return every distinct authorized sample graph scope using SQL only.
+
+        This intentionally has no LIMIT because callers need the exact distinct
+        union across samples, documents and assigned scopes before applying the
+        response limit. Only scope strings leave SQLite; sample payloads are
+        never hydrated.
+        """
+
+        where, values = self._filter_sql(
+            task_id=task_id,
+            status=status,
+            allowed_graph_scopes=allowed_graph_scopes,
+            allowed_corpus_ids=allowed_corpus_ids,
+            filter_document_sources=filter_document_sources,
+            require_document_authorization=require_document_authorization,
+            require_graph_scope=require_graph_scope,
+            require_evidence=require_evidence,
+            require_document_group_match=require_document_group_match,
+            require_authorized_corrections=require_authorized_corrections,
+        )
+        filtered = f'SELECT payload FROM dataset_samples AS sample_record{where}'
+        query = (
+            'SELECT DISTINCT filtered_scope.value AS value FROM ('
+            'SELECT CASE WHEN json_valid(filtered.payload) THEN '
+            "CASE WHEN json_type(filtered.payload, '$.metadata.graph_scope') = 'text' "
+            "THEN json_extract(filtered.payload, '$.metadata.graph_scope') END END AS value "
+            f'FROM ({filtered}) AS filtered'
+            ') AS filtered_scope '
+            "WHERE filtered_scope.value IS NOT NULL AND TRIM(filtered_scope.value) != '' "
+            'ORDER BY filtered_scope.value'
+        )
+        rows = self.connection.execute(query, values).fetchall()
+        return [str(row['value']) for row in rows]
+
     def iter_list(
         self,
         *,
@@ -2675,6 +3142,7 @@ class GenerationService:
         generator_version: str | None = None,
         check_cancelled: JobCheck | None = None,
         on_progress: JobProgress | None = None,
+        on_termination: Callable[[dict[str, Any]], None] | None = None,
         defer_task_failure: bool = False,
         job_id: str | None = None,
         job_lease_token: str | None = None,
@@ -2690,9 +3158,13 @@ class GenerationService:
         self.generator_version = generator_version
         self.check_cancelled = check_cancelled
         self.on_progress = on_progress
+        self.on_termination = on_termination
         self.defer_task_failure = defer_task_failure
         self.job_id = job_id
         self.job_lease_token = job_lease_token
+        self.last_termination: GenerationTermination | None = None
+        self._current_stage: str | None = None
+        self._current_progress: int | None = None
         self._accepted_relation_snapshots: dict[str, _AcceptedRelationSnapshot] = {}
         self._conflicting_relation_edges: set[str] = set()
 
@@ -2789,7 +3261,9 @@ class GenerationService:
                             f'relation {edge_id} correction dependencies are no longer accessible'
                         )
                     if not _review_supports_fingerprint(
-                        reviews.get(edge_id), snapshot.review_fingerprint
+                        reviews.get(edge_id),
+                        snapshot.review_fingerprint,
+                        correction_revision=snapshot.revision,
                     ):
                         raise ValueError(
                             f'relation {edge_id} no longer has a current supporting review'
@@ -2871,6 +3345,8 @@ class GenerationService:
             self.check_cancelled()
 
     def _progress(self, stage: str, progress: int, detail: dict[str, Any] | None = None) -> None:
+        self._current_stage = stage
+        self._current_progress = progress
         if self.on_progress:
             self.on_progress(stage, progress, detail)
 
@@ -2898,8 +3374,39 @@ class GenerationService:
         goals = request.coverage_goals or ['scenario-relevant graph evidence']
         if request.question_count < len(goals):
             raise ValueError('question_count must be at least the number of coverage goals')
-        existing_scope_questions = self._existing_scope_questions(scope)
-        question_deduplicator = _QuestionDeduplicator(existing_scope_questions)
+        effective_similarity_policy = request.question_similarity or QuestionSimilarityPolicy()
+        existing_scope_entries = self._existing_scope_sample_questions(scope)
+        question_deduplicator = _QuestionDeduplicator(
+            [question for _, question in existing_scope_entries],
+            existing_references=[
+                ('existing_sample', sample_id) for sample_id, _ in existing_scope_entries
+            ],
+            policy=effective_similarity_policy,
+        )
+        goal_evidence: dict[str, list[EvidenceRef]] = {goal: [] for goal in goals}
+        goal_units: dict[str, list[CoverageUnit]] = {goal: [] for goal in goals}
+        candidate_units_by_id: dict[str, CoverageUnit] = {}
+        covered_goals: list[str] = []
+        goal_questions: dict[str, list[str]] = {}
+        evidence_count = 0
+        duplicate_counts = dict.fromkeys(goals, 0)
+        supported_counts = dict.fromkeys(goals, 0)
+        unsupported_counts = dict.fromkeys(goals, 0)
+        covered_units_by_goal = {goal: set() for goal in goals}
+        question_call_counts = dict.fromkeys(goals, 0)
+        attempt_counts_by_goal = dict.fromkeys(goals, 0)
+        candidate_attempt_count = 0
+        attempt_limit = _candidate_attempt_limit(request)
+        goal_stop_reasons: dict[str, set[str]] = {goal: set() for goal in goals}
+        prepared: list[DatasetSample] = []
+        prepared_packages: list[EvidencePackageSnapshot] = []
+        report_inspected_candidate_count = 0
+        report_truncated_question_count = 0
+        candidate_index = 0
+        duplicate_matches: list[QuestionDuplicateMatch] = []
+        format_rejections: list[QuestionFormatRejection] = []
+        unanswerable_questions: list[QuestionUnanswerableMarker] = []
+        self.last_termination = None
 
         self.business_repository.update_task(task.task_id, TaskStatus.QUESTION_GENERATION, 10)
         try:
@@ -2921,19 +3428,7 @@ class GenerationService:
                 unit.unit_id: unit for goal in goals for unit in goal_units[goal]
             }
             covered_goals = [goal for goal in goals if goal_evidence[goal]]
-            goal_questions: dict[str, list[str]] = {}
-            evidence_count = 0
-            duplicate_counts = dict.fromkeys(goals, 0)
-            supported_counts = dict.fromkeys(goals, 0)
-            unsupported_counts = dict.fromkeys(goals, 0)
-            covered_units_by_goal = {goal: set() for goal in goals}
-            question_call_counts = dict.fromkeys(goals, 0)
-            attempt_counts_by_goal = dict.fromkeys(goals, 0)
-            candidate_attempt_count = 0
-            attempt_limit = _candidate_attempt_limit(request)
-            goal_stop_reasons: dict[str, set[str]] = {goal: set() for goal in covered_goals}
-            prepared: list[DatasetSample] = []
-            prepared_packages: list[EvidencePackageSnapshot] = []
+            goal_stop_reasons = {goal: set() for goal in covered_goals}
 
             def record_goal_stop(goal: str, reason: str) -> None:
                 goal_stop_reasons[goal].add(reason)
@@ -3069,6 +3564,57 @@ class GenerationService:
                         'exhaustive graph coverage. Relation-type and source inventories are '
                         'limited to configured-goal candidate units and are not exhaustive.'
                     )
+                if stop_reason is None:
+                    raise ValueError('generation result requires a stop reason')
+                coverage_threshold_met = (
+                    request.coverage_iteration is not None
+                    and any(item.matched for item in coverage)
+                    and all(item.coverage_threshold_met for item in coverage if item.matched)
+                )
+                admitted_question_count = sum(len(items) for items in goal_questions.values())
+                duplicate_report = QuestionDuplicateReport(
+                    version=QUESTION_DUPLICATE_REPORT_VERSION,
+                    similarity_version=effective_similarity_policy.version,
+                    method=effective_similarity_policy.method,
+                    threshold=effective_similarity_policy.threshold,
+                    inspected_candidate_count=report_inspected_candidate_count,
+                    admitted_question_count=admitted_question_count,
+                    truncated_question_count=report_truncated_question_count,
+                    duplicate_count=sum(duplicate_counts.values()),
+                    format_rejected_count=len(format_rejections),
+                    unanswerable_count=len(unanswerable_questions),
+                    duplicate_matches=list(duplicate_matches),
+                    format_rejections=list(format_rejections),
+                    unanswerable_questions=list(unanswerable_questions),
+                )
+                termination = GenerationTermination(
+                    category=_termination_category(stop_reason),
+                    reason=stop_reason,
+                    question_budget=request.question_count,
+                    admitted_question_count=admitted_question_count,
+                    persisted_sample_count=len(sample_ids),
+                    duplicate_question_count=sum(duplicate_counts.values()),
+                    unsupported_question_count=sum(unsupported_counts.values()),
+                    question_generation_call_count=sum(question_call_counts.values()),
+                    candidate_attempt_count=candidate_attempt_count,
+                    candidate_attempt_limit=attempt_limit,
+                    max_rounds_per_goal=(
+                        request.coverage_iteration.max_rounds_per_goal
+                        if request.coverage_iteration is not None
+                        else 1
+                    ),
+                    coverage_iteration_enabled=request.coverage_iteration is not None,
+                    coverage_threshold=(
+                        request.coverage_iteration.coverage_threshold
+                        if request.coverage_iteration is not None
+                        else None
+                    ),
+                    coverage_threshold_met=coverage_threshold_met,
+                    covered_coverage_unit_count=len(covered_unit_ids),
+                    candidate_coverage_unit_count=len(candidate_units_by_id),
+                    uncovered_goal_count=len(uncovered_goals),
+                    manual_stop=False,
+                )
                 return GenerationResult(
                     task_id=task_id,
                     sample_ids=sample_ids,
@@ -3093,6 +3639,9 @@ class GenerationService:
                     question_generation_call_count=sum(question_call_counts.values()),
                     candidate_attempt_count=candidate_attempt_count,
                     candidate_attempt_limit=attempt_limit,
+                    question_similarity=request.question_similarity,
+                    duplicate_report=duplicate_report,
+                    termination=termination,
                 )
 
             def failed_result(stop_reason: str, error: str, summary: str) -> GenerationResult:
@@ -3185,7 +3734,8 @@ class GenerationService:
                 same percentage still advance the idle deadline.
                 """
 
-                nonlocal candidate_attempt_count
+                nonlocal candidate_attempt_count, candidate_index
+                nonlocal report_inspected_candidate_count, report_truncated_question_count
                 self._check_cancelled()
                 remaining_goal = budgets[goal] - supported_counts[goal]
                 remaining_global = request.question_count - len(prepared)
@@ -3219,36 +3769,79 @@ class GenerationService:
                 response = await self.llm_call(question_prompt)
                 self._check_cancelled()
                 question_call_counts[goal] += 1
+                round_number = question_call_counts[goal]
                 if policy is not None:
                     inspected = _parse_question_entries(response)[:ask]
                     attempt_counts_by_goal[goal] += len(inspected)
                     candidate_attempt_count += len(inspected)
-                    text_entries = [
-                        entry.strip()
-                        for entry in inspected
-                        if isinstance(entry, str) and entry.strip()
-                    ]
-                    admitted, duplicate_count = question_deduplicator.deduplicate(text_entries)
-                    duplicate_counts[goal] += duplicate_count
-                    question_deduplicator.remember(admitted)
+                    raw_entries = inspected
                     candidate_budget = ask
                 else:
-                    questions = _parse_questions(response)
-                    unique_questions, duplicate_count = question_deduplicator.deduplicate(questions)
-                    duplicate_counts[goal] += duplicate_count
-                    admitted = unique_questions[:ask]
-                    question_deduplicator.remember(admitted)
+                    raw_entries = _parse_question_entries(response)
+                    candidate_budget = budgets[goal]
+                working_deduplicator = question_deduplicator._clone()
+                unique_with_indices: list[tuple[str, int]] = []
+                for entry in raw_entries:
+                    candidate_index += 1
+                    report_inspected_candidate_count += 1
+                    if not isinstance(entry, str):
+                        if policy is None:
+                            raise ValueError('question-generation model questions must be text')
+                        format_rejections.append(
+                            QuestionFormatRejection(
+                                candidate_index=candidate_index,
+                                goal=goal,
+                                round=round_number,
+                                reason='non_text',
+                            )
+                        )
+                        continue
+                    question = entry.strip()
+                    if not question:
+                        format_rejections.append(
+                            QuestionFormatRejection(
+                                candidate_index=candidate_index,
+                                goal=goal,
+                                round=round_number,
+                                reason='blank',
+                            )
+                        )
+                        continue
+                    match = working_deduplicator.find_duplicate(
+                        question,
+                        candidate_index=candidate_index,
+                        goal=goal,
+                        round_number=round_number,
+                    )
+                    if match is not None:
+                        duplicate_counts[goal] += 1
+                        duplicate_matches.append(match)
+                        continue
+                    working_deduplicator.remember(
+                        [question], references=[f'candidate:{candidate_index}']
+                    )
+                    unique_with_indices.append((question, candidate_index))
+                admitted_entries = unique_with_indices[:ask]
+                report_truncated_question_count += len(unique_with_indices) - len(admitted_entries)
+                admitted = [question for question, _ in admitted_entries]
+                question_deduplicator.remember(
+                    admitted,
+                    references=[f'candidate:{index}' for _, index in admitted_entries],
+                )
+                if policy is None:
                     attempt_counts_by_goal[goal] += len(admitted)
                     candidate_attempt_count += len(admitted)
-                    candidate_budget = budgets[goal]
                 queued = [
                     _QueuedQuestion(
                         question=question,
                         evidence=question_evidence,
                         prompt_version=prompt_version,
                         budget=candidate_budget,
+                        candidate_index=index,
+                        round=round_number,
+                        question_sha256=_content_digest(question),
                     )
-                    for question in admitted
+                    for question, index in admitted_entries
                 ]
                 if queued:
                     goal_questions[goal] = [
@@ -3361,6 +3954,16 @@ class GenerationService:
                     answer_evidence = await self._retrieve(scope, question, limit=12)
                     if not answer_evidence:
                         unsupported_counts[goal] += 1
+                        unanswerable_questions.append(
+                            QuestionUnanswerableMarker(
+                                candidate_index=queued_question.candidate_index,
+                                goal=goal,
+                                round=queued_question.round,
+                                question_sha256=queued_question.question_sha256,
+                                reason='no_retrievable_supporting_evidence',
+                                supporting_evidence_count=0,
+                            )
+                        )
                         continue
                     evidence_count += len(answer_evidence)
                     graph_evidence = _merge_evidence_sources(question_evidence, answer_evidence)
@@ -3731,6 +4334,42 @@ class GenerationService:
                 {'completed_samples': len(prepared), 'target_samples': request.question_count},
             )
             return result
+        except JobCancelledError:
+            covered_unit_ids = sorted(
+                set().union(*covered_units_by_goal.values()) if covered_units_by_goal else set()
+            )
+            termination = manual_stop_termination(
+                question_budget=request.question_count,
+                admitted_question_count=sum(len(items) for items in goal_questions.values()),
+                persisted_sample_count=0,
+                duplicate_question_count=sum(duplicate_counts.values()),
+                unsupported_question_count=sum(unsupported_counts.values()),
+                question_generation_call_count=sum(question_call_counts.values()),
+                candidate_attempt_count=candidate_attempt_count,
+                candidate_attempt_limit=attempt_limit,
+                max_rounds_per_goal=(
+                    request.coverage_iteration.max_rounds_per_goal
+                    if request.coverage_iteration is not None
+                    else 1
+                ),
+                coverage_iteration_enabled=request.coverage_iteration is not None,
+                coverage_threshold=(
+                    request.coverage_iteration.coverage_threshold
+                    if request.coverage_iteration is not None
+                    else None
+                ),
+                coverage_threshold_met=False,
+                covered_coverage_unit_count=len(covered_unit_ids),
+                candidate_coverage_unit_count=len(candidate_units_by_id),
+                uncovered_goal_count=sum(1 for goal in goals if supported_counts[goal] == 0),
+                stage=self._current_stage,
+                progress=self._current_progress,
+            )
+            self.last_termination = termination
+            if self.on_termination is not None:
+                with suppress(Exception):
+                    self.on_termination(termination.model_dump(mode='json'))
+            raise
         except Exception as error:
             current = self.business_repository.get_task(task.task_id)
             if (
@@ -4483,7 +5122,11 @@ class GenerationService:
             if episode_id not in episode_references:
                 episode_references[episode_id] = self._verified_episode_reference(episode, group_id)
         relation_episode_ids = list(
-            dict.fromkeys(episode_id for edge in scoped_edges for episode_id in edge.episodes or [])
+            dict.fromkeys(
+                episode_id
+                for edge in scoped_edges
+                for episode_id in normalize_episode_ids(edge.episodes)
+            )
         )
         missing_episode_ids = [
             episode_id
@@ -4515,7 +5158,7 @@ class GenerationService:
         for edge in scoped_edges:
             if len(accepted_edge_ids) >= limit:
                 break
-            episode_ids = edge.episodes or []
+            episode_ids = normalize_episode_ids(edge.episodes)
             if not episode_ids or any(episode_id not in verified for episode_id in episode_ids):
                 continue
             source_refs = [verified[episode_id] for episode_id in episode_ids]
@@ -4546,6 +5189,7 @@ class GenerationService:
             ):
                 continue
             review = reviews.get(edge.uuid)
+            correction_revision = correction.revision if correction is not None else 0
             if relation_review_blocks_evidence(
                 edge.fact,
                 source_refs,
@@ -4555,13 +5199,14 @@ class GenerationService:
                 edge_name=edge.name,
                 source_node_uuid=source_node_uuid,
                 target_node_uuid=target_node_uuid,
+                expected_correction_revision=correction_revision,
             ):
                 continue
             self._record_relation_evidence_snapshot(
                 _AcceptedRelationSnapshot(
                     graph_scope=group_id,
                     edge_uuid=edge.uuid,
-                    revision=correction.revision if correction is not None else 0,
+                    revision=correction_revision,
                     document_ids=correction_document_ids(correction),
                     review_fingerprint=relation_evidence_hash(
                         edge.fact,
@@ -4604,7 +5249,9 @@ class GenerationService:
             evidence.extend(source_refs)
             accepted_edge_ids.add(edge.uuid)
         connected_episode_ids.update(
-            episode_id for edge in scoped_edges for episode_id in edge.episodes or []
+            episode_id
+            for edge in scoped_edges
+            for episode_id in normalize_episode_ids(edge.episodes)
         )
         standalone_episode_count = 0
         seen_standalone_episode_ids: set[str] = set()
@@ -4667,8 +5314,8 @@ class GenerationService:
             allowed_corpus_ids=self.allowed_corpus_ids,
         )
 
-    def _existing_scope_questions(self, graph_scope: str) -> list[str]:
-        """Collect questions from existing samples in the same authorized scope.
+    def _existing_scope_sample_questions(self, graph_scope: str) -> list[tuple[str, str]]:
+        """Collect existing scoped sample questions with stable sample references.
 
         Every status is compared because a question that already exists in the
         dataset is a duplicate regardless of its review outcome. Only samples with
@@ -4696,7 +5343,7 @@ class GenerationService:
                 require_graph_scope=True,
                 require_evidence=True,
             )
-            return [sample.question for sample in samples]
+            return [(sample.sample_id, sample.question) for sample in samples]
         samples = self.sample_repository.list(
             graph_scopes={graph_scope},
             allowed_corpus_ids=self.allowed_corpus_ids,
@@ -4709,10 +5356,13 @@ class GenerationService:
         )
         document_corpora: dict[str, tuple[str | None, str | None]] = {}
         return [
-            sample.question
+            (sample.sample_id, sample.question)
             for sample in samples
             if self._sample_corpus_authorized(sample, graph_scope, document_corpora)
         ]
+
+    def _existing_scope_questions(self, graph_scope: str) -> list[str]:
+        return [question for _, question in self._existing_scope_sample_questions(graph_scope)]
 
     def _sample_corpus_authorized(
         self,
@@ -5210,15 +5860,20 @@ class _QueuedQuestion:
     """One admitted question bound to the provider call that produced it.
 
     ``evidence`` is the exact question-stage evidence sent to the provider,
-    ``prompt_version`` is the prompt that produced the question, and ``budget``
-    is that call's request bound: the historical goal budget for one-pass
-    requests, and the actual ask for bounded iteration rounds.
+    ``prompt_version`` is the prompt that produced the question, ``budget`` is
+    that call's request bound (the historical goal budget for one-pass requests
+    and the actual ask for bounded iteration rounds), and ``candidate_index``,
+    ``round`` and ``question_sha256`` identify the candidate without storing its
+    text in the report.
     """
 
     question: str
     evidence: list[EvidenceRef]
     prompt_version: str
     budget: int
+    candidate_index: int
+    round: int
+    question_sha256: str
 
 
 @dataclass(frozen=True)
@@ -5227,6 +5882,17 @@ class _QuestionSignature:
     bigrams: frozenset[str]
     characters: Counter[str]
     numeric_expressions: tuple[tuple[str, ...], ...]
+
+
+_QuestionSource = Literal['existing_sample', 'generated_question']
+
+
+@dataclass(frozen=True)
+class _KnownQuestion:
+    signature: _QuestionSignature
+    question_sha256: str
+    source: _QuestionSource
+    reference: str
 
 
 _QUESTION_NUMERIC_SPAN = re.compile(r'[\d+\-*/×÷^=<>≤≥≠±%(). \t]+')
@@ -5256,36 +5922,196 @@ class _QuestionDeduplicator:
 
     ``generate`` calls this for every coverage goal, so recomputing signatures
     for the whole history on each goal would grow quadratically with the number
-    of existing and accepted questions.
+    of existing and accepted questions. The policy selects a registered
+    deterministic similarity scorer; the existing conservative guards remain.
     """
 
-    def __init__(self, existing_questions: list[str] | None = None) -> None:
-        self._seen = [_question_signature(question) for question in existing_questions or []]
+    def __init__(
+        self,
+        existing_questions: list[str] | None = None,
+        *,
+        existing_references: list[tuple[_QuestionSource, str]] | None = None,
+        policy: QuestionSimilarityPolicy | None = None,
+    ) -> None:
+        existing = list(existing_questions or [])
+        if existing_references is not None and len(existing_references) != len(existing):
+            raise ValueError('existing question references must match existing questions')
+        self.policy = policy or QuestionSimilarityPolicy()
+        self._scorer = _registered_question_similarity_scorer(self.policy.method)
+        references: list[tuple[_QuestionSource, str]] = (
+            existing_references
+            if existing_references is not None
+            else [('existing_sample', f'existing:{index + 1}') for index in range(len(existing))]
+        )
+        self._seen = [
+            _KnownQuestion(
+                signature=_question_signature(question),
+                question_sha256=_content_digest(question),
+                source=source,
+                reference=reference,
+            )
+            for question, (source, reference) in zip(existing, references, strict=True)
+        ]
+
+    def _clone(self) -> _QuestionDeduplicator:
+        clone = _QuestionDeduplicator.__new__(_QuestionDeduplicator)
+        clone.policy = self.policy
+        clone._scorer = self._scorer
+        clone._seen = list(self._seen)
+        return clone
+
+    def _match_known(
+        self, signature: _QuestionSignature, history: list[_KnownQuestion]
+    ) -> tuple[float, _KnownQuestion, Literal['exact_text', 'threshold_match']] | None:
+        if not signature.text:
+            return None
+        for prior in history:
+            similarity = _duplicate_similarity(
+                signature,
+                prior.signature,
+                scorer=self._scorer,
+                threshold=self.policy.threshold,
+            )
+            if similarity is None:
+                continue
+            reason: Literal['exact_text', 'threshold_match'] = (
+                'exact_text' if signature.text == prior.signature.text else 'threshold_match'
+            )
+            return similarity, prior, reason
+        return None
+
+    def find_duplicate(
+        self,
+        question: str,
+        *,
+        candidate_index: int,
+        goal: str,
+        round_number: int,
+    ) -> QuestionDuplicateMatch | None:
+        signature = _question_signature(question)
+        question_sha256 = _content_digest(question)
+        if not signature.text:
+            return QuestionDuplicateMatch(
+                candidate_index=candidate_index,
+                goal=goal,
+                round=round_number,
+                question_sha256=question_sha256,
+                matched_source='empty_normalized_text',
+                matched_reference=None,
+                matched_question_sha256=None,
+                similarity=0.0,
+                reason='normalized_text_empty',
+            )
+        matched = self._match_known(signature, self._seen)
+        if matched is None:
+            return None
+        similarity, prior, reason = matched
+        return QuestionDuplicateMatch(
+            candidate_index=candidate_index,
+            goal=goal,
+            round=round_number,
+            question_sha256=question_sha256,
+            matched_source=prior.source,
+            matched_reference=prior.reference,
+            matched_question_sha256=prior.question_sha256,
+            similarity=round(similarity, 6),
+            reason=reason,
+        )
 
     def deduplicate(self, questions: list[str]) -> tuple[list[str], int]:
-        seen = list(self._seen)
+        working = self._clone()
         unique: list[str] = []
         duplicate_count = 0
         for question in questions:
             signature = _question_signature(question)
-            if not signature.text or any(_questions_duplicate(signature, prior) for prior in seen):
+            if not signature.text or working._match_known(signature, working._seen) is not None:
                 duplicate_count += 1
                 continue
-            seen.append(signature)
+            working._seen.append(
+                _KnownQuestion(
+                    signature=signature,
+                    question_sha256=_content_digest(question),
+                    source='generated_question',
+                    reference=f'raw:{len(working._seen) + 1}',
+                )
+            )
             unique.append(question)
         return unique, duplicate_count
 
-    def remember(self, questions: list[str]) -> None:
-        self._seen.extend(_question_signature(question) for question in questions)
+    def remember(
+        self,
+        questions: list[str],
+        *,
+        references: list[str] | None = None,
+    ) -> None:
+        if references is not None and len(references) != len(questions):
+            raise ValueError('question references must match remembered questions')
+        for index, question in enumerate(questions):
+            self._seen.append(
+                _KnownQuestion(
+                    signature=_question_signature(question),
+                    question_sha256=_content_digest(question),
+                    source='generated_question',
+                    reference=(
+                        references[index]
+                        if references is not None
+                        else f'generated:{len(self._seen) + 1}'
+                    ),
+                )
+            )
 
 
 def _unique_questions(
-    questions: list[str], *, existing_questions: list[str] | None = None
+    questions: list[str],
+    *,
+    existing_questions: list[str] | None = None,
+    policy: QuestionSimilarityPolicy | None = None,
 ) -> tuple[list[str], int]:
-    return _QuestionDeduplicator(existing_questions).deduplicate(questions)
+    return _QuestionDeduplicator(existing_questions, policy=policy).deduplicate(questions)
 
 
-def _questions_duplicate(left: _QuestionSignature, right: _QuestionSignature) -> bool:
+def _duplicate_similarity(
+    left: _QuestionSignature,
+    right: _QuestionSignature,
+    *,
+    scorer: Callable[[Any, Any], float],
+    threshold: float,
+) -> float | None:
+    """Apply the conservative guards and return a matching similarity score."""
+
+    if not left.text or not right.text:
+        return None
+    if left.numeric_expressions != right.numeric_expressions:
+        return None
+    if left.text == right.text:
+        return 1.0
+    if sum(left.characters.values()) <= sum(right.characters.values()):
+        shorter, longer = left.characters, right.characters
+    else:
+        shorter, longer = right.characters, left.characters
+    if any(count > longer[character] for character, count in shorter.items()):
+        return None
+    shorter_length = min(len(left.text), len(right.text))
+    longer_length = max(len(left.text), len(right.text))
+    # Require comparable lengths even when repeated bigrams make the sets similar.
+    if 2 * shorter_length / (shorter_length + longer_length) < threshold:
+        return None
+    score = scorer(left, right)
+    if isinstance(score, bool) or not isinstance(score, int | float):
+        raise ValueError('question similarity method returned an invalid score')
+    normalized_score = float(score)
+    if not math.isfinite(normalized_score) or not 0 <= normalized_score <= 1:
+        raise ValueError('question similarity method returned an invalid score')
+    return normalized_score if normalized_score >= threshold else None
+
+
+def _questions_duplicate(
+    left: _QuestionSignature,
+    right: _QuestionSignature,
+    *,
+    method: str = QUESTION_SIMILARITY_METHOD,
+    threshold: float = QUESTION_DUPLICATE_THRESHOLD,
+) -> bool:
     """Decide whether two questions express the same request.
 
     Matches must preserve numeric expressions. Near matches may only add
@@ -5295,27 +6121,20 @@ def _questions_duplicate(left: _QuestionSignature, right: _QuestionSignature) ->
 
     if not left.text or not right.text:
         return left.text == right.text
-    if left.numeric_expressions != right.numeric_expressions:
-        return False
-    if left.text == right.text:
-        return True
-    if sum(left.characters.values()) <= sum(right.characters.values()):
-        shorter, longer = left.characters, right.characters
-    else:
-        shorter, longer = right.characters, left.characters
-    if any(count > longer[character] for character, count in shorter.items()):
-        return False
-    return _question_similarity(left, right) >= QUESTION_DUPLICATE_THRESHOLD
+    return (
+        _duplicate_similarity(
+            left,
+            right,
+            scorer=_registered_question_similarity_scorer(method),
+            threshold=threshold,
+        )
+        is not None
+    )
 
 
-def _question_similarity(left: _QuestionSignature, right: _QuestionSignature) -> float:
+def _char_bigram_sequence_similarity(left: _QuestionSignature, right: _QuestionSignature) -> float:
     if left.text == right.text:
         return 1.0
-    shorter_length = min(len(left.text), len(right.text))
-    longer_length = max(len(left.text), len(right.text))
-    # Require comparable lengths even when repeated bigrams make the sets similar.
-    if 2 * shorter_length / (shorter_length + longer_length) < QUESTION_DUPLICATE_THRESHOLD:
-        return 0.0
     if left.bigrams and right.bigrams:
         bigram_overlap = len(left.bigrams & right.bigrams) / len(left.bigrams | right.bigrams)
     else:
@@ -5326,6 +6145,32 @@ def _question_similarity(left: _QuestionSignature, right: _QuestionSignature) ->
     # overlap collapses, while the caller's guards keep distinct facts apart.
     sequence_overlap = SequenceMatcher(None, left.text, right.text, autojunk=False).ratio()
     return max(bigram_overlap, sequence_overlap)
+
+
+def _question_similarity(
+    left: _QuestionSignature,
+    right: _QuestionSignature,
+    *,
+    method: str = QUESTION_SIMILARITY_METHOD,
+) -> float:
+    if left.text == right.text:
+        return 1.0
+    shorter_length = min(len(left.text), len(right.text))
+    longer_length = max(len(left.text), len(right.text))
+    # Require comparable lengths even when repeated bigrams make the sets similar.
+    if 2 * shorter_length / (shorter_length + longer_length) < QUESTION_DUPLICATE_THRESHOLD:
+        return 0.0
+    scorer = _registered_question_similarity_scorer(method)
+    score = scorer(left, right)
+    if isinstance(score, bool) or not isinstance(score, int | float):
+        raise ValueError('question similarity method returned an invalid score')
+    normalized_score = float(score)
+    if not math.isfinite(normalized_score) or not 0 <= normalized_score <= 1:
+        raise ValueError('question similarity method returned an invalid score')
+    return normalized_score
+
+
+_QUESTION_SIMILARITY_SCORERS[QUESTION_SIMILARITY_METHOD] = _char_bigram_sequence_similarity
 
 
 @dataclass(frozen=True)

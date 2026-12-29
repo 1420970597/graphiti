@@ -9,6 +9,14 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
+from graph_service.business.audit_integrity import (
+    canonical_audit_event_hash,
+    checkpoint_from_report,
+    ensure_distinct_audit_output_path,
+    export_audit_connection,
+    verify_audit_connection,
+    write_audit_checkpoint_file,
+)
 from graph_service.business.evidence_packages import EvidencePackageSnapshot, EvidencePackageStore
 from graph_service.business.jobs import (
     GENERATION_JOB_TYPE,
@@ -336,6 +344,9 @@ class BusinessRepository:
                         reviewer TEXT NOT NULL,
                         note TEXT NOT NULL,
                         evidence_sha256 TEXT NOT NULL,
+                        correction_revision INTEGER NOT NULL DEFAULT 0 CHECK (
+                            correction_revision >= 0
+                        ),
                         updated_at TEXT NOT NULL,
                         PRIMARY KEY (graph_scope, edge_uuid)
                     )
@@ -527,6 +538,19 @@ class BusinessRepository:
                     """,
                 ):
                     self._connection.execute(statement)
+                review_columns = {
+                    row['name']
+                    for row in self._connection.execute('PRAGMA table_info(graph_relation_reviews)')
+                }
+                if 'correction_revision' not in review_columns:
+                    # Legacy reviews recorded no correction revision. Keep the
+                    # default 0 instead of assuming the latest revision; an edge
+                    # with corrections must be explicitly re-reviewed.
+                    self._connection.execute(
+                        'ALTER TABLE graph_relation_reviews ADD COLUMN '
+                        'correction_revision INTEGER NOT NULL DEFAULT 0 '
+                        'CHECK (correction_revision >= 0)'
+                    )
                 export_columns = {
                     row['name']
                     for row in self._connection.execute('PRAGMA table_info(dataset_exports)')
@@ -862,13 +886,62 @@ class BusinessRepository:
                     'CREATE INDEX IF NOT EXISTS generation_templates_kind_status '
                     'ON generation_templates(template_kind, status, updated_at DESC)'
                 )
+                # Version 15: versioned decision-chain-derived rubric persistence.
+                applied = self._connection.execute(
+                    'SELECT 1 FROM schema_migrations WHERE version = 15'
+                ).fetchone()
+                if applied is None:
+                    self._connection.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS decision_chain_rubrics (
+                            rubric_id TEXT NOT NULL,
+                            version INTEGER NOT NULL CHECK (version >= 1),
+                            graph_scope TEXT NOT NULL,
+                            decision_chain_id TEXT NOT NULL,
+                            decision_chain_version INTEGER NOT NULL
+                                CHECK (decision_chain_version >= 1),
+                            corpus_scope TEXT NOT NULL,
+                            status TEXT NOT NULL,
+                            payload TEXT NOT NULL,
+                            created_at TEXT NOT NULL,
+                            updated_at TEXT NOT NULL,
+                            PRIMARY KEY (rubric_id, version)
+                        )
+                        """
+                    )
+                    self._connection.execute(
+                        """
+                        CREATE INDEX IF NOT EXISTS decision_chain_rubrics_chain
+                            ON decision_chain_rubrics(decision_chain_id, version)
+                        """
+                    )
+                    self._connection.execute(
+                        """
+                        CREATE TRIGGER IF NOT EXISTS immutable_decision_chain_rubrics_update
+                        BEFORE UPDATE ON decision_chain_rubrics BEGIN
+                            SELECT RAISE(ABORT, 'decision chain rubric versions are immutable');
+                        END
+                        """
+                    )
+                    self._connection.execute(
+                        """
+                        CREATE TRIGGER IF NOT EXISTS immutable_decision_chain_rubrics_delete
+                        BEFORE DELETE ON decision_chain_rubrics BEGIN
+                            SELECT RAISE(ABORT, 'decision chain rubric versions are immutable');
+                        END
+                        """
+                    )
+                    self._connection.execute(
+                        'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (15, ?)',
+                        (utc_now().isoformat(),),
+                    )
 
-                # Version 15: immutable evidence-package snapshots for generation
+                # Version 16: immutable evidence-package snapshots for generation
                 # inputs. Each generated sample's exact evidence, scenario
                 # snapshot binding and provenance are frozen under a canonical
                 # hash and may only be inserted, never updated or deleted.
                 applied = self._connection.execute(
-                    'SELECT 1 FROM schema_migrations WHERE version = 15'
+                    'SELECT 1 FROM schema_migrations WHERE version = 16'
                 ).fetchone()
                 if applied is None:
                     self._connection.execute(
@@ -894,7 +967,7 @@ class BusinessRepository:
                     )
                     self._connection.execute(
                         'INSERT OR IGNORE INTO schema_migrations (version, applied_at) '
-                        'VALUES (15, ?)',
+                        'VALUES (16, ?)',
                         (utc_now().isoformat(),),
                     )
                 self._connection.execute(
@@ -985,19 +1058,17 @@ class BusinessRepository:
                     'SELECT event_hash FROM audit_events ORDER BY event_id DESC LIMIT 1'
                 ).fetchone()
                 previous_hash = previous['event_hash'] if previous else ''
-                event = {
-                    'actor': actor,
-                    'action': action,
-                    'object_ref': object_ref,
-                    'method': method,
-                    'status_code': status_code,
-                    'created_at': now,
-                    'previous_hash': previous_hash,
-                    'details': details or {},
-                }
-                event_hash = hashlib.sha256(
-                    json.dumps(event, sort_keys=True, separators=(',', ':')).encode()
-                ).hexdigest()
+                details_payload = details or {}
+                event_hash = canonical_audit_event_hash(
+                    actor=actor,
+                    action=action,
+                    object_ref=object_ref,
+                    method=method,
+                    status_code=status_code,
+                    created_at=now,
+                    previous_hash=previous_hash,
+                    details=details_payload,
+                )
                 self._connection.execute(
                     'INSERT INTO audit_events '
                     '(actor, action, object_ref, details_json, method, status_code, created_at, '
@@ -1006,7 +1077,7 @@ class BusinessRepository:
                         actor,
                         action,
                         object_ref,
-                        json.dumps(details or {}, sort_keys=True, separators=(',', ':')),
+                        json.dumps(details_payload, sort_keys=True, separators=(',', ':')),
                         method,
                         status_code,
                         now,
@@ -1020,6 +1091,35 @@ class BusinessRepository:
                 if owns_transaction and self._connection.in_transaction:
                     self._connection.rollback()
                 raise
+
+    def verify_audit_chain(
+        self, *, checkpoint: object | None = None, check_triggers: bool = True
+    ) -> dict[str, Any]:
+        with self._lock:
+            return verify_audit_connection(
+                self._connection, checkpoint=checkpoint, check_triggers=check_triggers
+            )
+
+    def create_audit_checkpoint(
+        self, output_path: str | Path | None = None
+    ) -> dict[str, Any]:
+        with self._lock:
+            if output_path is not None:
+                ensure_distinct_audit_output_path(self.database_path, output_path)
+            report = verify_audit_connection(self._connection)
+            checkpoint = checkpoint_from_report(report)
+            if output_path is not None:
+                write_audit_checkpoint_file(output_path, checkpoint)
+            return checkpoint
+
+    def export_audit_chain(
+        self, output_path: str | Path, *, checkpoint: object | None = None
+    ) -> dict[str, Any]:
+        with self._lock:
+            ensure_distinct_audit_output_path(self.database_path, output_path)
+            return export_audit_connection(
+                self._connection, output_path, checkpoint=checkpoint
+            )
 
     def get_system_settings(self) -> dict[str, dict[str, str | None]]:
         """Return stored runtime settings keyed by name.
@@ -1125,13 +1225,14 @@ class BusinessRepository:
 
     def get_graph_relation_reviews(
         self, graph_scope: str, edge_uuids: list[str]
-    ) -> dict[str, dict[str, str]]:
+    ) -> dict[str, dict[str, Any]]:
         if not edge_uuids:
             return {}
         placeholders = ', '.join('?' for _ in edge_uuids)
         with self._lock:
             rows = self._connection.execute(
-                'SELECT edge_uuid, status, reviewer, note, evidence_sha256, updated_at '
+                'SELECT edge_uuid, status, reviewer, note, evidence_sha256, '
+                'correction_revision, updated_at '
                 'FROM graph_relation_reviews '
                 f'WHERE graph_scope = ? AND edge_uuid IN ({placeholders})',
                 (graph_scope, *edge_uuids),
@@ -1142,6 +1243,7 @@ class BusinessRepository:
                 'reviewer': row['reviewer'],
                 'note': row['note'],
                 'evidence_sha256': row['evidence_sha256'],
+                'correction_revision': int(row['correction_revision']),
                 'updated_at': row['updated_at'],
             }
             for row in rows
@@ -1155,7 +1257,7 @@ class BusinessRepository:
         *,
         document_store: Any | None = None,
         allowed_corpus_ids: set[str] | None = None,
-    ) -> dict[str, list[dict[str, str]]]:
+    ) -> dict[str, list[dict[str, Any]]]:
         if not edge_uuids:
             return {}
         object_refs = [f'{graph_scope}:{edge_uuid}' for edge_uuid in edge_uuids]
@@ -1167,7 +1269,7 @@ class BusinessRepository:
                 'ORDER BY object_ref, event_id DESC',
                 ('graph_relation_reviewed', *object_refs),
             ).fetchall()
-        result: dict[str, list[dict[str, str]]] = {edge_uuid: [] for edge_uuid in edge_uuids}
+        result: dict[str, list[dict[str, Any]]] = {edge_uuid: [] for edge_uuid in edge_uuids}
         limit = max(1, min(per_edge_limit, 100))
         document_cache: dict[str, Any | None] = {}
 
@@ -1225,12 +1327,24 @@ class BusinessRepository:
                 details = {}
             if not dependencies_visible(details):
                 continue
+            raw_correction_revision = details.get('correction_revision', 0)
+            if (
+                isinstance(raw_correction_revision, bool)
+                or not isinstance(raw_correction_revision, int)
+                or raw_correction_revision < 0
+            ):
+                if allowed_corpus_ids is not None:
+                    continue
+                correction_revision = 0
+            else:
+                correction_revision = raw_correction_revision
             result[edge_uuid].append(
                 {
                     'status': str(details.get('status', 'unsupported')),
                     'reviewer': row['actor'],
                     'note': str(details.get('note', '')),
                     'evidence_sha256': str(details.get('evidence_sha256', '')),
+                    'correction_revision': correction_revision,
                     'updated_at': row['created_at'],
                 }
             )
@@ -1247,7 +1361,7 @@ class BusinessRepository:
         evidence_sha256: str,
         expected_correction_revision: int | None = None,
         correction_document_ids: tuple[str, ...] | list[str] | None = None,
-    ) -> dict[str, str]:
+    ) -> dict[str, Any]:
         if status not in {'supported', 'partially_supported', 'unsupported'}:
             raise ValueError('invalid graph relation review status')
         if expected_correction_revision is not None and (
@@ -1277,38 +1391,43 @@ class BusinessRepository:
                     seen_document_ids.add(document_id)
                     normalized_document_ids.append(document_id)
         now = utc_now().isoformat()
-        record = {
-            'status': status,
-            'reviewer': reviewer,
-            'note': note,
-            'evidence_sha256': evidence_sha256,
-            'updated_at': now,
-        }
         with self._lock:
             try:
                 self._connection.execute('BEGIN IMMEDIATE')
-                if expected_correction_revision is not None:
-                    row = self._connection.execute(
-                        'SELECT COALESCE(MAX(revision), 0) AS revision '
-                        'FROM graph_relation_endpoint_corrections '
-                        'WHERE graph_scope = ? AND edge_uuid = ?',
-                        (graph_scope, edge_uuid),
-                    ).fetchone()
-                    current_revision = int(row['revision']) if row is not None else 0
-                    if current_revision != expected_correction_revision:
-                        from graph_service.business.graph_corrections import CorrectionConflict
+                row = self._connection.execute(
+                    'SELECT COALESCE(MAX(revision), 0) AS revision '
+                    'FROM graph_relation_endpoint_corrections '
+                    'WHERE graph_scope = ? AND edge_uuid = ?',
+                    (graph_scope, edge_uuid),
+                ).fetchone()
+                current_revision = int(row['revision']) if row is not None else 0
+                if (
+                    expected_correction_revision is not None
+                    and current_revision != expected_correction_revision
+                ):
+                    from graph_service.business.graph_corrections import CorrectionConflict
 
-                        raise CorrectionConflict(
-                            'graph relation endpoint correction changed from revision '
-                            f'{expected_correction_revision} to {current_revision}'
-                        )
+                    raise CorrectionConflict(
+                        'graph relation endpoint correction changed from revision '
+                        f'{expected_correction_revision} to {current_revision}'
+                    )
+                record = {
+                    'status': status,
+                    'reviewer': reviewer,
+                    'note': note,
+                    'evidence_sha256': evidence_sha256,
+                    'correction_revision': current_revision,
+                    'updated_at': now,
+                }
                 self._connection.execute(
                     'INSERT INTO graph_relation_reviews '
-                    '(graph_scope, edge_uuid, status, reviewer, note, evidence_sha256, updated_at) '
-                    'VALUES (?, ?, ?, ?, ?, ?, ?) '
+                    '(graph_scope, edge_uuid, status, reviewer, note, evidence_sha256, '
+                    'correction_revision, updated_at) '
+                    'VALUES (?, ?, ?, ?, ?, ?, ?, ?) '
                     'ON CONFLICT(graph_scope, edge_uuid) DO UPDATE SET '
                     'status = excluded.status, reviewer = excluded.reviewer, '
                     'note = excluded.note, evidence_sha256 = excluded.evidence_sha256, '
+                    'correction_revision = excluded.correction_revision, '
                     'updated_at = excluded.updated_at',
                     (
                         graph_scope,
@@ -1317,6 +1436,7 @@ class BusinessRepository:
                         reviewer,
                         note,
                         evidence_sha256,
+                        current_revision,
                         now,
                     ),
                 )
@@ -1324,6 +1444,7 @@ class BusinessRepository:
                     'status': status,
                     'note': note,
                     'evidence_sha256': evidence_sha256,
+                    'correction_revision': current_revision,
                 }
                 if normalized_document_ids is not None:
                     audit_details['correction_document_ids'] = normalized_document_ids
@@ -1337,10 +1458,10 @@ class BusinessRepository:
                     details=audit_details,
                 )
                 self._connection.commit()
+                return record
             except BaseException:
                 self._connection.rollback()
                 raise
-        return record
 
     def create_template(self, request: ScenarioTemplateCreate) -> ScenarioTemplate:
         template_id = request.template_id or uuid4()
@@ -2533,21 +2654,46 @@ class BusinessRepository:
         return self._task_from_row(row) if row else None
 
     def list_tasks(self, graph_scopes: list[str] | set[str] | None = None) -> list[DatasetTask]:
-        if graph_scopes is None:
-            rows = self._connection.execute(
-                'SELECT * FROM dataset_tasks ORDER BY created_at DESC'
-            ).fetchall()
-        else:
+        tasks, _ = self.list_tasks_page(graph_scopes)
+        return tasks
+
+    def list_tasks_page(
+        self,
+        graph_scopes: list[str] | set[str] | None = None,
+        *,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> tuple[list[DatasetTask], int]:
+        """Return a stable task page and the total under the same scope filter."""
+
+        if limit is not None and limit < 1:
+            raise ValueError('limit must be positive')
+        if offset < 0:
+            raise ValueError('offset must be non-negative')
+        where = ''
+        parameters: list[Any] = []
+        if graph_scopes is not None:
             scopes = sorted(set(graph_scopes))
             if not scopes:
-                return []
+                return [], 0
             placeholders = ', '.join('?' for _ in scopes)
-            rows = self._connection.execute(
-                f'SELECT * FROM dataset_tasks WHERE graph_scope IN ({placeholders}) '
-                'ORDER BY created_at DESC',
-                scopes,
-            ).fetchall()
-        return [self._task_from_row(row) for row in rows]
+            where = f' WHERE graph_scope IN ({placeholders})'
+            parameters.extend(scopes)
+        total = int(
+            self._connection.execute(
+                f'SELECT COUNT(*) AS task_count FROM dataset_tasks{where}', parameters
+            ).fetchone()['task_count']
+        )
+        query = f'SELECT * FROM dataset_tasks{where} ORDER BY created_at DESC, task_id DESC'
+        page_parameters = list(parameters)
+        if limit is not None:
+            query += ' LIMIT ? OFFSET ?'
+            page_parameters.extend((limit, offset))
+        elif offset:
+            query += ' LIMIT -1 OFFSET ?'
+            page_parameters.append(offset)
+        rows = self._connection.execute(query, page_parameters).fetchall()
+        return [self._task_from_row(row) for row in rows], total
 
     def update_task(
         self, task_id: UUID, status: TaskStatus, progress: int, error: str | None = None

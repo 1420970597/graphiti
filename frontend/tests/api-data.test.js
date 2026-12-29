@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  bestCompletionRewardTotal,
   documentSourceFormatLabel,
   formatBestCompletionReward,
   formatRewardScore,
@@ -44,6 +45,16 @@ test('reward scores reject dirty totals without dropping valid completions', () 
   ]), '最高分 0.800')
   assert.equal(formatBestCompletionReward([{ reward: { total: null } }]), '未评分')
   assert.equal(formatBestCompletionReward('dirty'), '未评分')
+})
+
+test('best completion totals reduce huge completion arrays without argument spread limits', () => {
+  const completions = Array.from({ length: 200_000 }, (_, index) => ({
+    reward: index === 199_999 ? { total: 0.999 } : { total: index / 1_000_000 },
+  }))
+  assert.doesNotThrow(() => bestCompletionRewardTotal(completions))
+  assert.equal(bestCompletionRewardTotal(completions), 0.999)
+  assert.equal(formatBestCompletionReward(completions), '最高分 0.999')
+  assert.equal(bestCompletionRewardTotal([]), null)
 })
 
 test('reward normalization keeps nested display fields React-safe', () => {

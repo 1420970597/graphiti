@@ -10,14 +10,15 @@ import { Ban, Download, FileText, PackageOpen, RefreshCw, ShieldCheck } from 'lu
 import { formatDisplayDateTime } from '../date-format.js'
 import { formatDocumentFileSize } from '../document-formats.js'
 import { EXPORT_HISTORY_PAGE_SIZE, pageRangeLabel, previousPageOffset } from '../pagination.js'
+import { exportOptionTruncationSummary } from '../export-options.js'
 import { formatExportPreviewWarnings, formatExportSampleIssue } from '../user-facing-errors.js'
 
 export default function renderExportsPage(app) {
   const {
     changeExportFilter,
     currentDatasetExportRequest,
-    documentState,
-    documents,
+    exportOptions,
+    exportOptionsState,
     downloadExportRecord,
     exportCorpusIds,
     exportCoverageUnits,
@@ -48,8 +49,6 @@ export default function renderExportsPage(app) {
     reloadExportHistory,
     reloadSamples,
     revokeExportRecord,
-    sampleState,
-    samples,
     selectedExportManifest,
     setExportCorpusIds,
     setExportCoverageUnits,
@@ -73,8 +72,6 @@ export default function renderExportsPage(app) {
     Modal,
     MultiSelectField,
     PageHeader,
-    deriveExportFilterOptions,
-    filterApprovedExportSamples,
     getWorkspaceCapabilities,
     navigation,
     resolveDatasetExportAvailability,
@@ -86,14 +83,19 @@ export default function renderExportsPage(app) {
   const canDownloadExports = capabilities.exportDownload
   const canRevokeExports = capabilities.exportRevoke
   const request = currentDatasetExportRequest()
-  const filterOptions = deriveExportFilterOptions(samples, documents, identity?.graph_scopes)
-  const approvedSamples = filterApprovedExportSamples(samples, request, documents)
-  const approvedCount = approvedSamples.length
+  const filterOptions = exportOptions ?? {
+    tasks: [], sampleIds: [], scenarioSnapshots: [], coverageUnits: [],
+    corpusIds: [], graphScopes: [], approvedTotal: null, anyTruncated: false,
+  }
+  const approvedTotal = Number.isInteger(filterOptions.approvedTotal)
+    ? filterOptions.approvedTotal
+    : null
   const currentExportPreview = selectCurrentExportPreview(exportPreview, request)
   const currentMatchingCount = Number.isInteger(currentExportPreview?.matching_approved_sample_count)
     ? currentExportPreview.matching_approved_sample_count
     : null
-  const displayedMatchingCount = currentMatchingCount ?? approvedCount
+  const displayedMatchingCount = currentMatchingCount ?? approvedTotal
+  const exportOptionWarning = exportOptionTruncationSummary(filterOptions)
   const currentExportAvailability = resolveDatasetExportAvailability(currentExportPreview)
   const exportPreviewWarnings = formatExportPreviewWarnings(
     currentExportPreview?.warnings,
@@ -106,9 +108,9 @@ export default function renderExportsPage(app) {
   return <>
     <PageHeader eyebrow="数据集" title="数据集导出" action={<><Button variant="tertiary" size="small" iconLeft={<FileText size={15} />} onClick={() => navigate('help')}>格式说明</Button><Button variant="secondary" size="small" iconLeft={<RefreshCw size={15} />} onClick={reloadSamples}>刷新样本</Button></>} />
     <section className="panel">
-      <div className="panel-heading"><div><h2>导出筛选</h2><p>服务端仅导出已批准且通过来源证据校验的样本</p></div>{!currentExportPreview && <Tag size="sm" variant={approvedCount ? 'success' : 'neutral'} text={`${approvedCount} 条已批准（估算）`} />}</div>
-      {sampleState.error && <Callout variant="danger" title="样本清单读取失败" description={sampleState.error} />}
-      {documentState.error && <Callout variant="danger" title="语料或图谱选项读取失败" description={documentState.error} />}
+      <div className="panel-heading"><div><h2>导出筛选</h2><p>服务端仅导出已批准且通过来源证据校验的样本</p></div>{!currentExportPreview && !exportOptionsState.loading && !exportOptionsState.error && <Tag size="sm" variant={approvedTotal ? 'success' : 'neutral'} text={`${approvedTotal ?? 0} 条已批准（服务端统计）`} />}</div>
+      {exportOptionsState.error && <Callout variant="danger" title="导出筛选选项读取失败" description={exportOptionsState.error} />}
+      {exportOptionWarning && <Callout variant="warning" title="筛选选项已截断" description={exportOptionWarning} />}
       {!canExport && <Callout variant="info" title="只读导出历史" description="当前账号仅可查看导出记录，不能运行预检或下载数据集。" />}
       {canExport && <form className="form-grid" onSubmit={exportDataset}>
         <div className="form-two-col">
@@ -147,19 +149,19 @@ export default function renderExportsPage(app) {
           <label className="checkbox-row"><input type="checkbox" aria-label="仅训练列副本" checked={exportTrainerOnly} onChange={(event) => changeExportFilter(setExportTrainerOnly, event.target.checked)} />仅训练列副本（去除 metadata_json；规范包仍保留在导出历史）</label>
           <p className="secondary-text">默认下载含 metadata_json 的规范包。副本只移除该非训练列，不脱敏训练文本，也不是权威归档；manifest 记录副本与规范包的来源哈希。</p>
         </div>}
-        <div className="export-summary"><strong>{displayedMatchingCount}</strong><span>{currentExportPreview ? `条样本匹配预检。${currentExportPreview.eligible_sample_count} 条通过，${currentExportPreview.invalid_sample_count} 条未通过，schema ${currentExportPreview.schema_version}。${Number.isInteger(currentExportPreview.estimated_artifact_bytes) ? `预计产物 ${formatDocumentFileSize(currentExportPreview.estimated_artifact_bytes)}${currentExportPreview.artifact_estimate_exceeds_limit ? (currentExportPreview.artifact_estimate_kind === 'container_approximation' ? '（估算可能超限，实际产物以导出时重新测量为准）' : '（已达上限）') : ''}，产物上限 ${formatDocumentFileSize(currentExportPreview.artifact_byte_limit)}，样本上限 ${currentExportPreview.sample_limit} 条。` : ''}` : '条本地已批准样本符合当前筛选（估算；图谱范围按样本元数据，语料按样本证据与修订依赖文档匹配）。运行预检后显示服务端结果。'}</span></div>
+        <div className="export-summary"><strong>{displayedMatchingCount ?? '—'}</strong><span>{currentExportPreview ? `条样本匹配预检。${currentExportPreview.eligible_sample_count} 条通过，${currentExportPreview.invalid_sample_count} 条未通过，schema ${currentExportPreview.schema_version}。${Number.isInteger(currentExportPreview.estimated_artifact_bytes) ? `预计产物 ${formatDocumentFileSize(currentExportPreview.estimated_artifact_bytes)}${currentExportPreview.artifact_estimate_exceeds_limit ? (currentExportPreview.artifact_estimate_kind === 'container_approximation' ? '（估算可能超限，实际产物以导出时重新测量为准）' : '（已达上限）') : ''}，产物上限 ${formatDocumentFileSize(currentExportPreview.artifact_byte_limit)}，样本上限 ${currentExportPreview.sample_limit} 条。` : ''}` : exportOptionsState.loading ? '正在读取服务端筛选聚合…' : exportOptionsState.error ? '筛选聚合暂不可用；仍可运行服务端预检获取当前筛选结果。' : '条已批准样本（服务端聚合总计）。运行预检后显示当前筛选的精确计数、校验结果与体积估算。'}</span></div>
         {exportPreviewState.error && <Callout variant="danger" title="导出预检失败" description={exportPreviewState.error} />}
         {exportPreviewState.cancelled && <Callout variant="info" title="预检已取消" description="已中止本次导出预检，可重新运行预检。" />}
         {exportPreviewWarnings.map((warning, index) => <Callout key={`${index}-${warning}`} variant="warning" title="预检提醒" description={warning} />)}
         {exportPreviewSampleIssues.length > 0 && <section className="export-preview-issues"><div className="panel-heading"><div><h3>样本校验结果</h3><p>{currentExportPreview.sample_issues_truncated ? '仅显示前 100 条有问题的样本。' : '显示需要关注的样本。'}</p></div></div>{exportPreviewSampleIssues.map((issue, issueIndex) => <article key={issue.sample_id || issueIndex}><strong>{issue.sample_id}</strong>{issue.errors.map((error, errorIndex) => <p className="error-note" key={`error-${errorIndex}`}>{error}</p>)}{issue.warnings.map((warning, warningIndex) => <p className="secondary-text" key={`warning-${warningIndex}`}>{warning}</p>)}</article>)}</section>}
-        {sampleState.loading && <div className="loading-state">正在统计实际样本…</div>}
+        {exportOptionsState.loading && <div className="loading-state">正在读取服务端筛选聚合…</div>}
         {exportState.error && <Callout variant="danger" title="导出失败" description={exportState.error} />}
         {exportState.cancelled && <Callout variant="info" title="导出已取消等待" description="已中止等待导出；服务端可能仍会生成导出，请刷新导出历史确认。" />}
         {exportState.fileName && <Callout variant="success" title="文件已下载" description={exportState.artifactKind === 'trainer-only-projection'
           ? `${exportState.fileName} · 仅训练列副本 · 投影 schema ${exportState.projectionSchemaVersion || '服务端未返回版本号'} · 规范包 ${exportState.schemaVersion || '版本未知'} 已保留在导出历史${exportState.exportId ? `（导出 ID ${exportState.exportId}）` : ''}`
           : `${exportState.fileName} · schema ${exportState.schemaVersion || '服务端未返回版本号'}`} />}
         {currentExportPreview && !currentExportAvailability.canDownload && <Callout variant="warning" title={currentExportAvailability.title} description={currentExportAvailability.description} />}
-        <div className="form-submit-row"><span>服务端将在下载前再次验证来源和 schema。</span><div className="review-button-row"><Button variant="secondary" type="button" iconLeft={<ShieldCheck size={15} />} disabled={exportPreviewState.loading || sampleState.loading} onClick={previewDatasetExport}>{exportPreviewState.loading ? '预检中…' : '运行预检'}</Button>{exportPreviewState.loading && <Button variant="secondary" type="button" onClick={cancelDatasetExportPreview}>取消预检</Button>}<Button variant="primary" type="submit" disabled={exportState.loading || exportPreviewState.loading || sampleState.loading || !currentExportAvailability.canDownload} iconLeft={<PackageOpen size={15} />}>{exportState.loading ? '正在导出…' : '确认并下载'}</Button>{exportState.loading && <Button variant="secondary" type="button" onClick={cancelDatasetExport}>取消导出</Button>}</div></div>
+        <div className="form-submit-row"><span>服务端将在下载前再次验证来源和 schema。</span><div className="review-button-row"><Button variant="secondary" type="button" iconLeft={<ShieldCheck size={15} />} disabled={exportPreviewState.loading || exportOptionsState.loading} onClick={previewDatasetExport}>{exportPreviewState.loading ? '预检中…' : '运行预检'}</Button>{exportPreviewState.loading && <Button variant="secondary" type="button" onClick={cancelDatasetExportPreview}>取消预检</Button>}<Button variant="primary" type="submit" disabled={exportState.loading || exportPreviewState.loading || exportOptionsState.loading || !currentExportAvailability.canDownload} iconLeft={<PackageOpen size={15} />}>{exportState.loading ? '正在导出…' : '确认并下载'}</Button>{exportState.loading && <Button variant="secondary" type="button" onClick={cancelDatasetExport}>取消导出</Button>}</div></div>
       </form>}
     </section>
     <section className="panel page-panel">
