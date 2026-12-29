@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import math
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -253,15 +253,21 @@ def compute_dataset_quality_metrics(
     include_think: bool = True,
     instruction: str | None = None,
     category_metadata_key: str | None = None,
+    evidence_validation_failed_sample_ids: Collection[str] = (),
 ) -> DatasetQualityMetrics:
     """Compute descriptive quality metrics over an already scoped sample sequence.
 
     The caller is responsible for passing only samples the requesting principal
-    may read. Ordering of input samples does not affect the metric values or
-    mapping-key order.
+    may read. ``evidence_validation_failed_sample_ids`` lets a caller that has
+    document-store context report document-bound evidence/provenance validation
+    failures (for example, an authorized document with an invalid page or block
+    locator) without removing those samples from the evidence denominator.
+    Ordering of input samples does not affect the metric values or mapping-key
+    order.
     """
 
     sample_list = list(samples)
+    validation_failed_ids = set(evidence_validation_failed_sample_ids)
     configuration = _validate_configuration(
         duplicate_format=duplicate_format,
         include_think=include_think,
@@ -365,7 +371,7 @@ def compute_dataset_quality_metrics(
         if not sample.evidence:
             samples_without_evidence += 1
             continue
-        if _evidence_and_provenance_valid(sample):
+        if sample.sample_id not in validation_failed_ids and _evidence_and_provenance_valid(sample):
             supported_sample_count += 1
         else:
             samples_failing_validation += 1

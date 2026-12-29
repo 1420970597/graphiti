@@ -203,6 +203,15 @@ def test_evidence_support_rate_uses_scoped_samples_as_explicit_denominator() -> 
     assert support.validation_basis == 'evidence_reference_locations_and_provenance_fields'
     assert support.semantic_support_claimed is False
 
+    failed_document_validation = compute_dataset_quality_metrics(
+        [supported],
+        duplicate_format='alpaca',
+        evidence_validation_failed_sample_ids={supported.sample_id},
+    )
+    assert failed_document_validation.evidence_support.support_rate.numerator == 0
+    assert failed_document_validation.evidence_support.support_rate.denominator == 1
+    assert failed_document_validation.evidence_support.samples_failing_validation == 1
+
 
 def test_source_and_configured_category_distributions_do_not_invent_labels() -> None:
     samples = [
