@@ -1186,7 +1186,6 @@ export function AppContent({ sessionEpoch }) {
   const graphReviewRequest = useRef(0)
   const graphSearchRequest = useRef(0)
   const graphSearchController = useRef(null)
-  const [graphSearchCancelled, setGraphSearchCancelled] = useState(false)
   const graphSearchKey = useRef('')
   const graphScopeManual = useRef(false)
   const autoGraphScope = useRef('')
@@ -1216,11 +1215,13 @@ export function AppContent({ sessionEpoch }) {
   const [loginError, setLoginError] = useState('')
   const [users, setUsers] = useState([])
   const [usersState, setUsersState] = useState({ loading: false, error: '' })
+  const usersRequest = useRef(createRequestState())
   const [userDialog, setUserDialog] = useState(null)
   const [userSaving, setUserSaving] = useState(false)
   const [userError, setUserError] = useState('')
   const [systemSettings, setSystemSettings] = useState(null)
   const [systemSettingsState, setSystemSettingsState] = useState({ loading: false, error: '' })
+  const systemSettingsRequest = useRef(createRequestState())
   const [systemSettingsSaving, setSystemSettingsSaving] = useState(false)
   const [systemSettingsError, setSystemSettingsError] = useState('')
   const [systemSettingsSuccess, setSystemSettingsSuccess] = useState('')
@@ -1234,6 +1235,7 @@ export function AppContent({ sessionEpoch }) {
   const [generationTasks, setGenerationTasks] = useState([])
   const [generationTaskState, setGenerationTaskState] = useState({ loading: false, error: '' })
   const [generationTaskDetail, setGenerationTaskDetail] = useState(emptyGenerationTaskDetail)
+  const generationTasksRequest = useRef(createRequestState())
   const generationTaskDetailRequest = useRef(createRequestState())
   const [generationSaving, setGenerationSaving] = useState(false)
   const [generationError, setGenerationError] = useState('')
@@ -1300,9 +1302,9 @@ export function AppContent({ sessionEpoch }) {
   const [exportInstruction, setExportInstruction] = useState('')
   const [exportTrainerOnly, setExportTrainerOnly] = useState(false)
   const [includeThink, setIncludeThink] = useState(true)
-  const [exportState, setExportState] = useState({ loading: false, error: '', fileName: '', schemaVersion: '' })
+  const [exportState, setExportState] = useState({ loading: false, error: '', fileName: '', schemaVersion: '', cancelled: false })
   const [exportPreview, setExportPreview] = useState(null)
-  const [exportPreviewState, setExportPreviewState] = useState({ loading: false, error: '' })
+  const [exportPreviewState, setExportPreviewState] = useState({ loading: false, error: '', cancelled: false })
   const [exportHistory, setExportHistory] = useState([])
   const [exportHistoryState, setExportHistoryState] = useState({
     loading: false,
@@ -1330,8 +1332,6 @@ export function AppContent({ sessionEpoch }) {
   const exportPreviewController = React.useRef(null)
   const exportController = React.useRef(null)
   const [scoreCancelled, setScoreCancelled] = useState(false)
-  const [exportPreviewCancelled, setExportPreviewCancelled] = useState(false)
-  const [exportCancelled, setExportCancelled] = useState(false)
   const generationTemplateRequest = React.useRef(0)
   const generationTemplateController = React.useRef(null)
   const generationSnapshotRequest = React.useRef(0)
@@ -1383,6 +1383,23 @@ export function AppContent({ sessionEpoch }) {
     clearGraphFilters()
     clearGraphSearchState()
   }, [graphScope])
+
+  useEffect(() => {
+    if (page !== 'documents' || documentTab !== 'entities' || !tokenPresent) return undefined
+    return () => {
+      const controller = graphSearchController.current
+      graphSearchController.current = null
+      graphSearchRequest.current += 1
+      if (controller && !controller.signal.aborted) {
+        try { controller.abort() } catch { /* best effort */ }
+      }
+      if (controller) {
+        setGraphState((current) => current.loading
+          ? { loading: false, error: '', cancelled: false }
+          : current)
+      }
+    }
+  }, [page, documentTab, tokenPresent])
 
   useEffect(() => {
     if (!tokenPresent || graphScopeManual.current) return
@@ -1625,6 +1642,7 @@ export function AppContent({ sessionEpoch }) {
     return () => {
       active = false
       window.clearTimeout(timer)
+      invalidateRequest(scenarioListRequest.current)
     }
   }, [page, scenarioSearch, tokenPresent])
 
@@ -1634,7 +1652,7 @@ export function AppContent({ sessionEpoch }) {
     setOverviewStats({ loading: true, error: '', pendingReviewCount: null })
     const controller = new AbortController()
     samplesApi.counts({}, { signal: controller.signal }).then((counts) => {
-      if (active) {
+      if (active && !controller.signal.aborted) {
         setOverviewStats({
           loading: false,
           error: '',
@@ -1642,40 +1660,36 @@ export function AppContent({ sessionEpoch }) {
         })
       }
     }).catch((error) => {
-      if (active) {
+      if (active && !controller.signal.aborted && !isAbortError(error)) {
         setOverviewStats({ loading: false, error: error.message, pendingReviewCount: null })
       }
     })
-    return () => { active = false }
+    return () => {
+      active = false
+      controller.abort()
+    }
   }, [page, tokenPresent])
 
   useEffect(() => {
     if (page !== 'generation' || !tokenPresent) return undefined
     reloadGenerationTemplates()
-    return () => { generationTemplateRequest.current += 1 }
+    return () => {
+      generationTemplateRequest.current += 1
+      const controller = generationTemplateController.current
+      generationTemplateController.current = null
+      if (controller && !controller.signal.aborted) {
+        try { controller.abort() } catch { /* best effort */ }
+      }
+    }
   }, [page, tokenPresent])
 
   useEffect(() => {
     if (page !== 'generation' || !tokenPresent) return undefined
-    let active = true
-    async function loadTasks() {
-      setGenerationTaskState({ loading: true, error: '' })
-      try {
-        const [tasks, counts] = await Promise.all([
-          generationApi.listTasks(),
-          samplesApi.counts(),
-        ])
-        const records = mergeTaskSampleCounts(tasks, counts?.by_task)
-        if (active) {
-          setGenerationTasks(records)
-          setGenerationTaskState({ loading: false, error: '' })
-        }
-      } catch (error) {
-        if (active) setGenerationTaskState({ loading: false, error: `读取任务失败：${error.message}` })
-      }
+    void refreshGenerationTasks()
+    return () => {
+      invalidateRequest(generationTasksRequest.current)
+      invalidateRequest(generationTaskDetailRequest.current)
     }
-    loadTasks()
-    return () => { active = false }
   }, [page, tokenPresent])
 
   useEffect(() => {
@@ -1813,6 +1827,13 @@ export function AppContent({ sessionEpoch }) {
     const requestId = sampleDetailRequest.current + 1
     sampleDetailRequest.current = requestId
     sampleScoreRequest.current += 1
+    const previousScoreController = sampleScoreController.current
+    sampleScoreController.current = null
+    if (previousScoreController && !previousScoreController.signal.aborted) {
+      try { previousScoreController.abort() } catch { /* best effort */ }
+    }
+    sampleScoreIdempotency.current = { signature: '', key: '' }
+    setScoreCancelled(false)
     setSelectedSample(null)
     setPreferenceSelection(createEmptyPreferenceSelection())
     setReviewReason('')
@@ -1825,8 +1846,9 @@ export function AppContent({ sessionEpoch }) {
       return undefined
     }
     let active = true
+    const controller = new AbortController()
     setSampleDetailState({ loading: true, error: '' })
-    samplesApi.get(selectedSampleId).then((result) => {
+    samplesApi.get(selectedSampleId, { signal: controller.signal }).then((result) => {
       if (!active || sampleDetailRequest.current !== requestId) return
       const sample = normalizeSample(result)
       const sampleThink = sample.metadata?.include_think === false ? '' : sample.think ?? ''
@@ -1841,12 +1863,20 @@ export function AppContent({ sessionEpoch }) {
       setSampleDetailState({ loading: false, error: '' })
     }).catch((error) => {
       if (!active || sampleDetailRequest.current !== requestId) return
+      if (isAbortError(error)) return
       setSelectedSample(null)
       setSampleDetailState({ loading: false, error: `读取样本详情失败：${error.message}` })
     })
     return () => {
       active = false
+      controller.abort()
       sampleDetailRequest.current += 1
+      sampleScoreRequest.current += 1
+      const scoreController = sampleScoreController.current
+      sampleScoreController.current = null
+      if (scoreController && !scoreController.signal.aborted) {
+        try { scoreController.abort() } catch { /* best effort */ }
+      }
     }
   }, [page, selectedSampleId, sampleDetailReload, tokenPresent])
 
@@ -1855,21 +1885,34 @@ export function AppContent({ sessionEpoch }) {
     let active = true
     exportPreviewRequest.current += 1
     setExportPreview(null)
-    setExportPreviewState({ loading: false, error: '' })
-    setExportState({ loading: false, error: '', fileName: '', schemaVersion: '' })
+    setExportPreviewState({ loading: false, error: '', cancelled: false })
+    setExportState({ loading: false, error: '', fileName: '', schemaVersion: '', cancelled: false })
     setSampleState({ loading: true, error: '' })
-    const controller = new AbortController()
-    samplesApi.list({}, { signal: controller.signal }).then((result) => {
-      if (active) {
+    const samplesController = new AbortController()
+    samplesApi.list({}, { signal: samplesController.signal }).then((result) => {
+      if (active && !samplesController.signal.aborted) {
         setSamples(normalizeSampleList(result))
         setSampleState({ loading: false, error: '' })
       }
     }).catch((error) => {
-      if (active) setSampleState({ loading: false, error: `读取可导出样本失败：${error.message}` })
+      if (active && !samplesController.signal.aborted && !isAbortError(error)) {
+        setSampleState({ loading: false, error: `读取可导出样本失败：${error.message}` })
+      }
     })
     return () => {
       active = false
+      samplesController.abort()
       exportPreviewRequest.current += 1
+      const previewController = exportPreviewController.current
+      exportPreviewController.current = null
+      if (previewController && !previewController.signal.aborted) {
+        try { previewController.abort() } catch { /* best effort */ }
+      }
+      const exportRequestController = exportController.current
+      exportController.current = null
+      if (exportRequestController && !exportRequestController.signal.aborted) {
+        try { exportRequestController.abort() } catch { /* best effort */ }
+      }
     }
   }, [page, tokenPresent])
 
@@ -1877,7 +1920,10 @@ export function AppContent({ sessionEpoch }) {
     if (page !== 'exports' || !tokenPresent) return undefined
     let active = true
     reloadExportHistory({ isCancelled: () => !active })
-    return () => { active = false }
+    return () => {
+      active = false
+      invalidateRequest(exportHistoryRequest.current)
+    }
   }, [page, tokenPresent])
 
   useEffect(() => {
@@ -1903,43 +1949,73 @@ export function AppContent({ sessionEpoch }) {
 
   useEffect(() => {
     if (!shouldLoadSettingsUsers({ page, tokenPresent, identity })) {
+      invalidateRequest(usersRequest.current)
       setUsers([])
       return undefined
     }
     let active = true
-    setUsersState({ loading: true, error: '' })
+    const epoch = sessionEpoch.current
+    const key = 'users'
     const controller = new AbortController()
+    const request = beginRequest(usersRequest.current, { sessionEpoch: epoch, key, controller })
+    const isCurrent = () => active && !controller.signal.aborted && isCurrentRequest(
+      usersRequest.current,
+      request,
+      { sessionEpoch: sessionEpoch.current, key },
+    )
+    setUsersState({ loading: true, error: '' })
     usersApi.list({ signal: controller.signal }).then((result) => {
-      if (active) {
+      if (isCurrent()) {
         setUsers(normalizeUserList(result))
         setUsersState({ loading: false, error: '' })
       }
     }).catch((error) => {
-      if (active) setUsersState({ loading: false, error: error.message })
+      if (isCurrent() && !isAbortError(error)) {
+        setUsersState({ loading: false, error: error.message })
+      }
     })
-    return () => { active = false }
+    return () => {
+      active = false
+      controller.abort()
+      invalidateRequest(usersRequest.current)
+    }
   }, [page, tokenPresent, identity])
 
   useEffect(() => {
     if (!shouldLoadSettingsUsers({ page, tokenPresent, identity })) {
+      invalidateRequest(systemSettingsRequest.current)
       setSystemSettings(null)
       setSystemSettingsState({ loading: false, error: '' })
       return undefined
     }
     let active = true
+    const epoch = sessionEpoch.current
+    const key = 'system-settings'
+    const controller = new AbortController()
+    const request = beginRequest(systemSettingsRequest.current, { sessionEpoch: epoch, key, controller })
+    const isCurrent = () => active && !controller.signal.aborted && isCurrentRequest(
+      systemSettingsRequest.current,
+      request,
+      { sessionEpoch: sessionEpoch.current, key },
+    )
     setSystemSettingsError('')
     setSystemSettingsSuccess('')
     setSystemSettingsState({ loading: true, error: '' })
-    const controller = new AbortController()
     systemSettingsApi.get({ signal: controller.signal }).then((result) => {
-      if (active) {
+      if (isCurrent()) {
         setSystemSettings(normalizeSystemSettings(result))
         setSystemSettingsState({ loading: false, error: '' })
       }
     }).catch((error) => {
-      if (active) setSystemSettingsState({ loading: false, error: error.message })
+      if (isCurrent() && !isAbortError(error)) {
+        setSystemSettingsState({ loading: false, error: error.message })
+      }
     })
-    return () => { active = false }
+    return () => {
+      active = false
+      controller.abort()
+      invalidateRequest(systemSettingsRequest.current)
+    }
   }, [page, tokenPresent, identity])
 
   useEffect(() => {
@@ -2084,35 +2160,55 @@ export function AppContent({ sessionEpoch }) {
 
   function reloadUsers() {
     if (resolveSettingsAccess(identity) !== 'granted') {
+      invalidateRequest(usersRequest.current)
       setUsers([])
       return
     }
     const epoch = sessionEpoch.current
+    const key = 'users'
+    const controller = new AbortController()
+    const request = beginRequest(usersRequest.current, { sessionEpoch: epoch, key, controller })
+    const isCurrent = () => !controller.signal.aborted && isCurrentRequest(
+      usersRequest.current,
+      request,
+      { sessionEpoch: sessionEpoch.current, key },
+    )
     setUsersState({ loading: true, error: '' })
-    usersApi.list().then((result) => {
-      if (sessionEpoch.current !== epoch) return
+    usersApi.list({ signal: controller.signal }).then((result) => {
+      if (!isCurrent()) return
       setUsers(normalizeUserList(result))
       setUsersState({ loading: false, error: '' })
     }).catch((error) => {
-      if (sessionEpoch.current === epoch) setUsersState({ loading: false, error: error.message })
+      if (isCurrent() && !isAbortError(error)) {
+        setUsersState({ loading: false, error: error.message })
+      }
     })
   }
 
   function reloadSystemSettings() {
     if (resolveSettingsAccess(identity) !== 'granted') {
+      invalidateRequest(systemSettingsRequest.current)
       setSystemSettings(null)
       return
     }
     const epoch = sessionEpoch.current
+    const key = 'system-settings'
+    const controller = new AbortController()
+    const request = beginRequest(systemSettingsRequest.current, { sessionEpoch: epoch, key, controller })
+    const isCurrent = () => !controller.signal.aborted && isCurrentRequest(
+      systemSettingsRequest.current,
+      request,
+      { sessionEpoch: sessionEpoch.current, key },
+    )
     setSystemSettingsError('')
     setSystemSettingsSuccess('')
     setSystemSettingsState({ loading: true, error: '' })
-    systemSettingsApi.get().then((result) => {
-      if (sessionEpoch.current !== epoch) return
+    systemSettingsApi.get({ signal: controller.signal }).then((result) => {
+      if (!isCurrent()) return
       setSystemSettings(normalizeSystemSettings(result))
       setSystemSettingsState({ loading: false, error: '' })
     }).catch((error) => {
-      if (sessionEpoch.current === epoch) {
+      if (isCurrent() && !isAbortError(error)) {
         setSystemSettingsState({ loading: false, error: error.message })
       }
     })
@@ -2517,11 +2613,25 @@ export function AppContent({ sessionEpoch }) {
     updateGraphScope(nextScope)
   }
 
+  function abortExtractionProfileController() {
+    const controller = extractionProfileController.current
+    extractionProfileController.current = null
+    if (controller && !controller.signal.aborted) {
+      try { controller.abort() } catch { /* best effort */ }
+    }
+  }
+
+  function abortExtractionProfileRead() {
+    extractionProfileRequest.current += 1
+    abortExtractionProfileController()
+  }
+
   function updateGraphScope(nextScope) {
     const normalizedNextScope = typeof nextScope === 'string' ? nextScope : ''
     if (normalizedNextScope !== extractionProfileScope.current) {
       extractionProfileScope.current = normalizedNextScope
       extractionProfileRequest.current += 1
+      abortExtractionProfileController()
       setExtractionProfileMeta(null)
       setExtractionProfileDraft(createEmptyExtractionProfileDraft(normalizedNextScope))
       setExtractionProfileState({
@@ -2547,7 +2657,6 @@ export function AppContent({ sessionEpoch }) {
     const normalizedLimit = normalizeGraphSearchLimit(limit)
     const searchKey = graphSearchSnapshotKey({ graph_scope: scope, query, filters: normalizedFilters })
     graphSearchKey.current = searchKey
-    setGraphSearchCancelled(false)
     setGraphState({ loading: true, error: '', cancelled: false })
     try {
       const result = await graphApi.search(scope, query, normalizedLimit, normalizedFilters, { signal: controller.signal })
@@ -2688,7 +2797,7 @@ export function AppContent({ sessionEpoch }) {
   async function reloadExtractionProfile() {
     const scope = graphScope.trim()
     if (!scope) {
-      extractionProfileRequest.current += 1
+      abortExtractionProfileRead()
       setExtractionProfileMeta(null)
       setExtractionProfileDraft(createEmptyExtractionProfileDraft(''))
       setExtractionProfileState({ scope: '', loading: false, error: '请先填写图谱范围。' })
@@ -2697,7 +2806,7 @@ export function AppContent({ sessionEpoch }) {
     }
     const scopeError = textLimitError(scope, { label: '图谱范围', max: GRAPH_SCOPE_MAX_LENGTH })
     if (scopeError) {
-      extractionProfileRequest.current += 1
+      abortExtractionProfileRead()
       setExtractionProfileState({ scope, loading: false, error: scopeError })
       return
     }
@@ -2781,7 +2890,7 @@ export function AppContent({ sessionEpoch }) {
       next.set(scope, requestId)
       return next
     })
-    extractionProfileRequest.current += 1
+    abortExtractionProfileRead()
     setExtractionProfileErrorForScope(scope, '')
     try {
       const profile = parseExtractionProfileDraft(extractionProfileDraft)
@@ -2837,7 +2946,7 @@ export function AppContent({ sessionEpoch }) {
   useEffect(() => {
     if (page !== 'documents' || documentTab !== 'profile' || !tokenPresent) return undefined
     void reloadExtractionProfile()
-    return () => { extractionProfileRequest.current += 1 }
+    return () => { abortExtractionProfileRead() }
   }, [page, documentTab, graphScope, tokenPresent])
 
   async function openGraphReview(relation) {
@@ -3637,27 +3746,37 @@ export function AppContent({ sessionEpoch }) {
 
   async function refreshGenerationTasks() {
     const epoch = sessionEpoch.current
+    const key = 'generation-tasks'
     const controller = new AbortController()
+    const request = beginRequest(generationTasksRequest.current, {
+      sessionEpoch: epoch,
+      key,
+      controller,
+    })
+    const isCurrent = () => !controller.signal.aborted && isCurrentRequest(
+      generationTasksRequest.current,
+      request,
+      { sessionEpoch: sessionEpoch.current, key },
+    )
     setGenerationTaskState({ loading: true, error: '' })
     try {
       const [tasks, counts] = await Promise.all([
         generationApi.listTasks({ signal: controller.signal }),
         samplesApi.counts({}, { signal: controller.signal }),
       ])
+      if (!isCurrent()) return
       const records = mergeTaskSampleCounts(tasks, counts?.by_task)
-      if (sessionEpoch.current !== epoch) return
       setGenerationTasks(records)
       setGenerationTaskState({ loading: false, error: '' })
     } catch (error) {
-      if (sessionEpoch.current === epoch) {
-        setGenerationTaskState({ loading: false, error: `读取任务失败：${error.message}` })
-      }
+      if (!isCurrent() || isAbortError(error)) return
+      setGenerationTaskState({ loading: false, error: `读取任务失败：${error.message}` })
     }
   }
 
   async function openGenerationTaskDetails(taskId) {
     const controller = new AbortController()
-    const settle = beginGenerationTaskPageRequest(taskId, 0)
+    const settle = beginGenerationTaskPageRequest(taskId, 0, controller)
     setGenerationTaskDetail({ ...emptyGenerationTaskDetail(), open: true, loading: true, taskId })
     try {
       const [task, samplePageResult] = await Promise.all([
@@ -3680,7 +3799,7 @@ export function AppContent({ sessionEpoch }) {
           }
         : current)
     } catch (error) {
-      if (!settle()) return
+      if (!settle() || isAbortError(error)) return
       setGenerationTaskDetail((current) => current.taskId === taskId
         ? { ...current, loading: false, error: `读取任务详情失败：${error.message}` }
         : current)
@@ -3691,7 +3810,7 @@ export function AppContent({ sessionEpoch }) {
     const { taskId, nextOffset } = generationTaskDetail
     if (!taskId || nextOffset === null || generationTaskDetailRequest.current.active) return
     const controller = new AbortController()
-    const settle = beginGenerationTaskPageRequest(taskId, nextOffset)
+    const settle = beginGenerationTaskPageRequest(taskId, nextOffset, controller)
     setGenerationTaskDetail((current) => ({ ...current, loadingMore: true, error: '' }))
     try {
       const result = await samplesApi.page({
@@ -3708,17 +3827,17 @@ export function AppContent({ sessionEpoch }) {
         nextOffset: typeof result?.next_offset === 'number' ? result.next_offset : null,
       })
     } catch (error) {
-      if (!settle()) return
+      if (!settle() || isAbortError(error)) return
       setGenerationTaskDetail((current) => current.taskId === taskId
         ? { ...current, loadingMore: false, error: `读取更多样本失败：${error.message}` }
         : current)
     }
   }
 
-  function beginGenerationTaskPageRequest(taskId, offset) {
+  function beginGenerationTaskPageRequest(taskId, offset, controller = null) {
     const key = pageRequestKey({ taskId, offset })
     const state = generationTaskDetailRequest.current
-    const request = beginRequest(state, { sessionEpoch: sessionEpoch.current, key })
+    const request = beginRequest(state, { sessionEpoch: sessionEpoch.current, key, controller })
     return () => settleRequest(state, request, { sessionEpoch: sessionEpoch.current, key })
   }
 
@@ -3868,8 +3987,13 @@ export function AppContent({ sessionEpoch }) {
   async function reloadSamples() {
     const epoch = sessionEpoch.current
     exportPreviewRequest.current += 1
+    const previewController = exportPreviewController.current
+    exportPreviewController.current = null
+    if (previewController && !previewController.signal.aborted) {
+      try { previewController.abort() } catch { /* best effort */ }
+    }
     setExportPreview(null)
-    setExportPreviewState({ loading: false, error: '' })
+    setExportPreviewState({ loading: false, error: '', cancelled: false })
     if (page === 'review') {
       // Re-read the window the reviewer already had open, capped at the page
       // endpoint's maximum, so a write does not silently jump back to page one.
@@ -3879,14 +4003,23 @@ export function AppContent({ sessionEpoch }) {
       })
       return
     }
+    const key = pageRequestKey({ filter: 'all', offset: 0 })
+    const controller = new AbortController()
+    const request = beginRequest(sampleListRequest.current, { sessionEpoch: epoch, key, controller })
+    if (!request) return
+    const isCurrent = () => !controller.signal.aborted && isCurrentRequest(
+      sampleListRequest.current,
+      request,
+      { sessionEpoch: sessionEpoch.current, key },
+    )
     setSampleState({ loading: true, error: '' })
     try {
-      const result = await samplesApi.list({ status: '' })
-      if (sessionEpoch.current !== epoch) return
+      const result = await samplesApi.list({ status: '' }, { signal: controller.signal })
+      if (!isCurrent()) return
       setSamples(normalizeSampleList(result))
       setSampleState({ loading: false, error: '' })
     } catch (error) {
-      if (sessionEpoch.current === epoch) {
+      if (isCurrent() && !isAbortError(error)) {
         setSampleState({ loading: false, error: `读取样本失败：${error.message}` })
       }
     }
@@ -4002,7 +4135,11 @@ export function AppContent({ sessionEpoch }) {
         await reloadSamples()
       }
     } catch (error) {
-      if (sessionEpoch.current !== epoch || sampleDetailRequest.current !== detailToken) return
+      if (
+        sessionEpoch.current !== epoch
+        || sampleDetailRequest.current !== detailToken
+        || sampleScoreRequest.current !== requestId
+      ) return
       if (isAbortError(error)) {
         setScoreCancelled(true)
         setScoreSaving(false)
@@ -4026,6 +4163,7 @@ export function AppContent({ sessionEpoch }) {
     if (controller && !controller.signal.aborted) {
       try { controller.abort() } catch { /* best effort */ }
     }
+    setScoreError('')
     setScoreSaving(false)
     setScoreCancelled(true)
   }
@@ -4216,9 +4354,14 @@ export function AppContent({ sessionEpoch }) {
 
   function clearExportPreflight() {
     exportPreviewRequest.current += 1
+    const controller = exportPreviewController.current
+    exportPreviewController.current = null
+    if (controller && !controller.signal.aborted) {
+      try { controller.abort() } catch { /* best effort */ }
+    }
     setExportPreview(null)
-    setExportPreviewState({ loading: false, error: '' })
-    setExportState({ loading: false, error: '', fileName: '', schemaVersion: '' })
+    setExportPreviewState({ loading: false, error: '', cancelled: false })
+    setExportState({ loading: false, error: '', fileName: '', schemaVersion: '', cancelled: false })
   }
 
   function changeExportFilter(setter, value) {
@@ -4275,11 +4418,15 @@ export function AppContent({ sessionEpoch }) {
       try { previousController.abort() } catch { /* best effort */ }
     }
     exportController.current = controller
-    setExportCancelled(false)
+    const isCurrentExport = () => sessionEpoch.current === epoch
+      && pageRef.current === 'exports'
+      && exportController.current === controller
+      && !controller.signal.aborted
     setExportState({ loading: true, error: '', fileName: '', schemaVersion: '', cancelled: false })
     try {
       const result = await datasetsApi.export(request, { signal: controller.signal })
       if (sessionEpoch.current !== epoch) return
+      if (!isCurrentExport()) return
       const url = URL.createObjectURL(result.blob)
       const anchor = document.createElement('a')
       anchor.href = url
@@ -4300,6 +4447,7 @@ export function AppContent({ sessionEpoch }) {
       await reloadExportHistory()
     } catch (error) {
       if (sessionEpoch.current !== epoch) return
+      if (!isCurrentExport()) return
       if (isAbortError(error)) {
         setExportState({
           loading: false,
@@ -4337,7 +4485,7 @@ export function AppContent({ sessionEpoch }) {
       schemaVersion: '',
       cancelled: true,
     })
-    void reloadExportHistory()
+    if (pageRef.current === 'exports') void reloadExportHistory()
   }
 
   async function previewDatasetExport() {
@@ -4345,6 +4493,7 @@ export function AppContent({ sessionEpoch }) {
       setExportPreviewState({ loading: false, error: '当前账号无数据集导出权限。', cancelled: false })
       return
     }
+    const epoch = sessionEpoch.current
     const controller = new AbortController()
     const previousController = exportPreviewController.current
     if (previousController && !previousController.signal.aborted) {
@@ -4361,17 +4510,21 @@ export function AppContent({ sessionEpoch }) {
       return
     }
     const requestKey = JSON.stringify(request)
+    const isCurrentPreview = () => sessionEpoch.current === epoch
+      && pageRef.current === 'exports'
+      && exportPreviewRequest.current === requestId
+      && exportPreviewController.current === controller
+      && !controller.signal.aborted
     setExportPreview(null)
-    setExportPreviewCancelled(false)
     setExportPreviewState({ loading: true, error: '', cancelled: false })
     setExportState({ loading: false, error: '', fileName: '', schemaVersion: '', cancelled: false })
     try {
       const result = await datasetsApi.preview(request, { signal: controller.signal })
-      if (exportPreviewRequest.current !== requestId) return
+      if (!isCurrentPreview()) return
       setExportPreview({ ...result, requestKey })
       setExportPreviewState({ loading: false, error: '', cancelled: false })
     } catch (error) {
-      if (exportPreviewRequest.current !== requestId) return
+      if (!isCurrentPreview()) return
       if (isAbortError(error)) {
         setExportPreviewState({ loading: false, error: '', cancelled: true })
         return
@@ -4685,7 +4838,7 @@ export function AppContent({ sessionEpoch }) {
     invalidateRequest(exportHistoryRequest.current)
     invalidateRequest(exportHistoryAction.current)
     authVerificationRequest.current += 1
-    extractionProfileRequest.current += 1
+    abortExtractionProfileRead()
     extractionProfileSaveRequest.current += 1
     extractionProfileSavingRef.current.clear()
     graphSearchRequest.current += 1
@@ -4700,6 +4853,7 @@ export function AppContent({ sessionEpoch }) {
     sampleScoreRequest.current += 1
     sampleScoreController.current?.abort()
     sampleScoreController.current = null
+    sampleScoreIdempotency.current = { signature: '', key: '' }
     exportPreviewRequest.current += 1
     exportPreviewController.current?.abort()
     exportPreviewController.current = null
@@ -4708,8 +4862,10 @@ export function AppContent({ sessionEpoch }) {
     generationTemplateRequest.current += 1
     generationTemplateController.current?.abort()
     generationTemplateController.current = null
-    extractionProfileController.current?.abort()
-    extractionProfileController.current = null
+    invalidateRequest(generationTasksRequest.current)
+    invalidateRequest(generationTaskDetailRequest.current)
+    invalidateRequest(usersRequest.current)
+    invalidateRequest(systemSettingsRequest.current)
     generationSnapshotRequest.current += 1
     generationInstantiationRequest.current += 1
     invalidateDialogOperation(scenarioInstantiateOperation.current)
@@ -4824,6 +4980,7 @@ export function AppContent({ sessionEpoch }) {
     setSampleDetailReload(0)
     setScoreSaving(false)
     setScoreError('')
+    setScoreCancelled(false)
     setReviewSaving(false)
     setReviewError('')
     setReviewReason('')
@@ -4847,9 +5004,9 @@ export function AppContent({ sessionEpoch }) {
     setExportCorpusIds([])
     setExportGraphScopes([])
     setIncludeThink(true)
-    setExportState({ loading: false, error: '', fileName: '', schemaVersion: '' })
+    setExportState({ loading: false, error: '', fileName: '', schemaVersion: '', cancelled: false })
     setExportPreview(null)
-    setExportPreviewState({ loading: false, error: '' })
+    setExportPreviewState({ loading: false, error: '', cancelled: false })
     setExportHistory([])
     setExportHistoryState({ loading: false, error: '', refreshError: '', actionId: '' })
     setExportHistoryPage({ offset: 0, hasMore: false })
@@ -6391,15 +6548,23 @@ export function DocumentDetailView({
   const [chunkPreview, setChunkPreview] = useState(null)
   const [chunkPreviewContext, setChunkPreviewContext] = useState(null)
   const [chunkProfileState, setChunkProfileState] = useState({ loading: false, operation: '', error: '' })
+  const chunkProfileStateRef = useRef(chunkProfileState)
+  chunkProfileStateRef.current = chunkProfileState
   const chunkPreviewRequest = useRef(0)
   const chunkProfileController = useRef(null)
-  const [chunkProfileCancelled, setChunkProfileCancelled] = useState(false)
-  useEffect(() => () => {
+  const chunkProfileDocumentId = useRef(document.document_id)
+  // 'preview' | 'apply' while a cancelled-result notice is visible, else ''.
+  const [chunkProfileCancelled, setChunkProfileCancelled] = useState('')
+  function abortChunkProfileController() {
     const controller = chunkProfileController.current
     chunkProfileController.current = null
     if (controller && !controller.signal.aborted) {
       try { controller.abort() } catch { /* best effort */ }
     }
+    return controller
+  }
+  useEffect(() => () => {
+    abortChunkProfileController()
   }, [])
   const currentChunkRequestSnapshot = useRef('')
   currentChunkRequestSnapshot.current = chunkProfileRequestKey(chunkProfile)
@@ -6459,18 +6624,40 @@ export function DocumentDetailView({
       chunk_max_characters: String(document.chunk_max_characters),
       chunk_overlap_characters: String(document.chunk_overlap_characters),
     })
+    const currentState = chunkProfileStateRef.current
+    const activeController = chunkProfileController.current
+    const documentChanged = chunkProfileDocumentId.current !== document.document_id
+    chunkProfileDocumentId.current = document.document_id
+    abortChunkProfileController()
     chunkPreviewRequest.current += 1
     setChunkPreview(null)
     setChunkPreviewContext(null)
-    setChunkProfileState(preserveChunkProfileWrite)
+    if (activeController && currentState.loading) {
+      setChunkProfileCancelled(currentState.operation || 'preview')
+      setChunkProfileState({ loading: false, operation: '', error: '' })
+    } else {
+      if (documentChanged) setChunkProfileCancelled('')
+      setChunkProfileState(preserveChunkProfileWrite(currentState))
+    }
     setChunkPage(0)
     setChunkOnlyAnomalies(false)
   }, [document.document_id, document.chunking_strategy_version, document.chunk_min_characters, document.chunk_max_characters, document.chunk_overlap_characters])
   useEffect(() => {
+    const currentState = chunkProfileStateRef.current
+    const activeController = chunkProfileController.current
+    const documentChanged = chunkProfileDocumentId.current !== document.document_id
+    chunkProfileDocumentId.current = document.document_id
+    abortChunkProfileController()
     chunkPreviewRequest.current += 1
     setChunkPreview(null)
     setChunkPreviewContext(null)
-    setChunkProfileState(preserveChunkProfileWrite)
+    if (activeController && currentState.loading) {
+      setChunkProfileCancelled(currentState.operation || 'preview')
+      setChunkProfileState({ loading: false, operation: '', error: '' })
+    } else {
+      if (documentChanged) setChunkProfileCancelled('')
+      setChunkProfileState(preserveChunkProfileWrite(currentState))
+    }
     setChunkPage(0)
     setChunkOnlyAnomalies(false)
   }, [document, documentSourceSnapshot])
@@ -6550,30 +6737,31 @@ export function DocumentDetailView({
   const eligiblePageKey = eligiblePages.map((page) => page.page_number).join(',')
 
   function updateChunkProfile(key, value) {
-    const controller = chunkProfileController.current
+    abortChunkProfileController()
     chunkPreviewRequest.current += 1
-    chunkProfileController.current = null
-    if (controller && !controller.signal.aborted) {
-      try { controller.abort() } catch { /* best effort */ }
-    }
     setChunkProfile((current) => ({ ...current, [key]: value }))
     setChunkPreview(null)
     setChunkPreviewContext(null)
+    setChunkProfileCancelled('')
     setChunkProfileState({ loading: false, operation: '', error: '' })
     setChunkPage(0)
     setChunkOnlyAnomalies(false)
   }
 
   function refreshChunkDocument() {
-    const controller = chunkProfileController.current
+    const currentState = chunkProfileStateRef.current
+    const activeController = chunkProfileController.current
+    abortChunkProfileController()
     chunkPreviewRequest.current += 1
-    chunkProfileController.current = null
-    if (controller && !controller.signal.aborted) {
-      try { controller.abort() } catch { /* best effort */ }
-    }
     setChunkPreview(null)
     setChunkPreviewContext(null)
-    setChunkProfileState(preserveChunkProfileWrite)
+    if (activeController && currentState.loading) {
+      setChunkProfileCancelled(currentState.operation || 'preview')
+      setChunkProfileState({ loading: false, operation: '', error: '' })
+    } else {
+      setChunkProfileCancelled('')
+      setChunkProfileState(preserveChunkProfileWrite(currentState))
+    }
     setChunkPage(0)
     setChunkOnlyAnomalies(false)
     onRefresh()
@@ -6583,20 +6771,18 @@ export function DocumentDetailView({
     const requestProfile = parseChunkProfileForm(chunkProfile)
     if (!canWrite || !requestProfile || ingestionLocked || chunkProfileState.loading) return
     const controller = new AbortController()
-    const previousController = chunkProfileController.current
-    if (previousController && !previousController.signal.aborted) {
-      try { previousController.abort() } catch { /* best effort */ }
-    }
+    abortChunkProfileController()
     chunkProfileController.current = controller
     const requestId = chunkPreviewRequest.current + 1
     const sourceSnapshot = documentSourceSnapshot
     const profileSnapshot = chunkDocumentProfileSnapshot
     const requestSnapshot = chunkProfileRequestKey(requestProfile)
     chunkPreviewRequest.current = requestId
-    setChunkProfileCancelled(false)
-    setChunkProfileState({ loading: true, operation: 'preview', error: '', cancelled: false })
+    setChunkProfileCancelled('')
+    setChunkProfileState({ loading: true, operation: 'preview', error: '' })
     try {
       const preview = await documentsApi.previewChunkProfile(document.document_id, requestProfile, { signal: controller.signal })
+      if (chunkProfileController.current === controller) chunkProfileController.current = null
       if (!isCurrentChunkProfileRequest({
         requestId,
         latestRequestId: chunkPreviewRequest.current,
@@ -6619,11 +6805,11 @@ export function DocumentDetailView({
         setChunkPreviewContext(null)
         setChunkPage(0)
         setChunkOnlyAnomalies(false)
+        setChunkProfileCancelled('')
         setChunkProfileState({
           loading: false,
           operation: '',
           error: '分块预览响应与当前策略或参数不一致，请重新预览。',
-          cancelled: false,
         })
         return
       }
@@ -6631,7 +6817,8 @@ export function DocumentDetailView({
       setChunkPreviewContext(context)
       setChunkPage(0)
       setChunkOnlyAnomalies(false)
-      setChunkProfileState({ loading: false, operation: '', error: '', cancelled: false })
+      setChunkProfileCancelled('')
+      setChunkProfileState({ loading: false, operation: '', error: '' })
     } catch (error) {
       if (!isCurrentChunkProfileRequest({
         requestId,
@@ -6642,10 +6829,12 @@ export function DocumentDetailView({
         latestProfileSnapshot: currentChunkRequestSnapshot.current,
       })) return
       if (isAbortError(error)) {
-        setChunkProfileState({ loading: false, operation: '', error: '', cancelled: true })
+        setChunkProfileCancelled('preview')
+        setChunkProfileState({ loading: false, operation: '', error: '' })
         return
       }
-      setChunkProfileState({ loading: false, operation: '', error: error.message, cancelled: false })
+      setChunkProfileCancelled('')
+      setChunkProfileState({ loading: false, operation: '', error: error.message })
     } finally {
       if (chunkProfileController.current === controller) {
         chunkProfileController.current = null
@@ -6653,60 +6842,57 @@ export function DocumentDetailView({
     }
   }
 
-  function cancelChunkProfileOperation() {
-    const controller = chunkProfileController.current
+  function cancelChunkProfileOperation(operation = chunkProfileState.operation) {
+    abortChunkProfileController()
     chunkPreviewRequest.current += 1
-    chunkProfileController.current = null
-    if (controller && !controller.signal.aborted) {
-      try { controller.abort() } catch { /* best effort */ }
-    }
-    setChunkProfileState({ loading: false, operation: '', error: '', cancelled: true })
+    setChunkProfileState({ loading: false, operation: '', error: '' })
+    setChunkProfileCancelled(operation === 'apply' ? 'apply' : 'preview')
   }
 
   async function applyChunkProfile() {
     const payload = chunkApplyPayload
     if (!canWrite || !payload || ingestionLocked || chunkProfileState.loading) return
     const controller = new AbortController()
-    const previousController = chunkProfileController.current
-    if (previousController && !previousController.signal.aborted) {
-      try { previousController.abort() } catch { /* best effort */ }
-    }
+    abortChunkProfileController()
     chunkProfileController.current = controller
     const requestId = chunkPreviewRequest.current + 1
     const sourceSnapshot = documentSourceSnapshot
     const requestSnapshot = chunkProfileRequestKey(chunkProfile)
     chunkPreviewRequest.current = requestId
-    setChunkProfileCancelled(false)
-    setChunkProfileState({ loading: true, operation: 'apply', error: '', cancelled: false })
+    setChunkProfileCancelled('')
+    setChunkProfileState({ loading: true, operation: 'apply', error: '' })
     try {
       await documentsApi.applyChunkProfile(document.document_id, payload, { signal: controller.signal })
-      if (isCurrentChunkProfileRequest({
+      if (chunkProfileController.current === controller) chunkProfileController.current = null
+      if (!isCurrentChunkProfileRequest({
         requestId,
         latestRequestId: chunkPreviewRequest.current,
         sourceSnapshot,
         latestSourceSnapshot: currentDocumentSourceSnapshot.current,
         profileSnapshot: requestSnapshot,
         latestProfileSnapshot: currentChunkRequestSnapshot.current,
-      })) {
-        setChunkPreview(null)
-        setChunkPreviewContext(null)
-        setChunkPage(0)
-        setChunkOnlyAnomalies(false)
-      }
+      })) return
+      setChunkPreview(null)
+      setChunkPreviewContext(null)
+      setChunkPage(0)
+      setChunkOnlyAnomalies(false)
       await onRefresh()
       setChunkProfileState((current) => current.operation === 'apply'
-        ? { loading: false, operation: '', error: '', cancelled: false }
+        ? { loading: false, operation: '', error: '' }
         : current)
     } catch (error) {
-      if (isAbortError(error) && isCurrentChunkProfileRequest({
-        requestId,
-        latestRequestId: chunkPreviewRequest.current,
-        sourceSnapshot,
-        latestSourceSnapshot: currentDocumentSourceSnapshot.current,
-        profileSnapshot: requestSnapshot,
-        latestProfileSnapshot: currentChunkRequestSnapshot.current,
-      })) {
-        setChunkProfileState({ loading: false, operation: '', error: '', cancelled: true })
+      if (isAbortError(error)) {
+        if (isCurrentChunkProfileRequest({
+          requestId,
+          latestRequestId: chunkPreviewRequest.current,
+          sourceSnapshot,
+          latestSourceSnapshot: currentDocumentSourceSnapshot.current,
+          profileSnapshot: requestSnapshot,
+          latestProfileSnapshot: currentChunkRequestSnapshot.current,
+        })) {
+          setChunkProfileCancelled('apply')
+          setChunkProfileState({ loading: false, operation: '', error: '' })
+        }
         return
       }
       if (isCurrentChunkProfileRequest({
@@ -6721,10 +6907,11 @@ export function DocumentDetailView({
         setChunkPreviewContext(null)
         setChunkPage(0)
         setChunkOnlyAnomalies(false)
-        setChunkProfileState({ loading: false, operation: '', error: error.message, cancelled: false })
+        setChunkProfileCancelled('')
+        setChunkProfileState({ loading: false, operation: '', error: error.message })
       } else {
         setChunkProfileState((current) => current.operation === 'apply'
-          ? { loading: false, operation: '', error: error.message, cancelled: false }
+          ? { loading: false, operation: '', error: error.message }
           : current)
       }
     } finally {
@@ -6969,12 +7156,14 @@ export function DocumentDetailView({
         <div className="chunk-profile-actions">
           <Button variant="secondary" size="small" iconLeft={<ScanEye size={14} />} disabled={chunkProfileFieldsDisabled || !chunkProfileValid} onClick={previewChunkProfile}>{chunkProfileState.operation === 'preview' ? '生成预览…' : '预览分块'}</Button>
           <Button variant="primary" size="small" iconLeft={<Check size={14} />} disabled={chunkProfileFieldsDisabled || !chunkApplyPayload} onClick={applyChunkProfile}>{chunkProfileState.operation === 'apply' ? '应用中…' : '应用配置'}</Button>
+          {chunkProfileState.loading && <Button variant="secondary" size="small" type="button" aria-label={chunkProfileState.operation === 'apply' ? '取消应用分块配置' : '取消预览分块'} onClick={() => cancelChunkProfileOperation(chunkProfileState.operation)}>{chunkProfileState.operation === 'apply' ? '取消应用' : '取消预览'}</Button>}
         </div>
       </div>
       {!canWrite && <p className="chunk-profile-state">当前账号仅可查看文档分块。</p>}
       {ingestionLocked && <p className="chunk-profile-state">图谱摄取已开始，分块配置已锁定。</p>}
       {!chunkProfileValid && <p className="chunk-profile-error">请选择受支持的分块策略，并检查字符数范围；最小长度加重叠长度须小于最大长度。</p>}
       {chunkProfileState.error && <Callout variant="danger" title="分块配置未完成" description={chunkProfileState.error} />}
+      {chunkProfileCancelled && <Callout variant="info" title={chunkProfileCancelled === 'apply' ? '分块应用已取消' : '分块预览已取消'} description={chunkProfileCancelled === 'apply' ? '已中止等待应用分块配置；服务端可能仍会完成保存，请刷新详情确认。' : '已中止本次分块预览，可调整参数后重新预览。'} />}
       <ChunkPreviewSummary
         profile={chunkView.profile}
         summary={chunkSummary}

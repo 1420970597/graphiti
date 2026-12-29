@@ -101,12 +101,13 @@ test('system settings page exposes the four-eyes toggle with its risk indication
   assert.match(view, /尚未保存过界面设置，当前值来自部署默认配置/)
   assert.match(view, /title="保存失败"/)
 
-  const loadGuard = mainSource.indexOf(
-    'if (!shouldLoadSettingsUsers({ page, tokenPresent, identity }))',
-    mainSource.indexOf('systemSettingsApi.get(') - 600,
-  )
   const loadCall = mainSource.indexOf('systemSettingsApi.get(')
+  const loadGuard = mainSource.lastIndexOf(
+    'if (!shouldLoadSettingsUsers({ page, tokenPresent, identity }))',
+    loadCall,
+  )
   assert.ok(loadGuard >= 0 && loadCall > loadGuard)
+  assert.ok(loadCall - loadGuard < 1600)
 
   const saveStart = mainSource.indexOf('  async function saveScenarioReviewSeparation(')
   const saveEnd = mainSource.indexOf('  function reloadSessions()', saveStart)
