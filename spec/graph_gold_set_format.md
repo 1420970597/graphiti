@@ -169,3 +169,85 @@ real search traces for pipeline validation; their wider chunk page ranges exerci
 containment coverage and are not exact-localization results. They are not a manually
 reviewed real corpus gold set and do not establish corpus-level name or type accuracy,
 entity-resolution accuracy, or evidence-entailment rates.
+
+## Stratification, annotation protocol, and review calibration metadata
+
+`GraphGoldSet` accepts optional `stratification`, `annotation_protocol`, and
+`review_calibration_records` fields; existing revisions that omit them remain valid.
+`stratification` (`GoldStratification`) declares:
+
+- `split_roles`: `GoldSplitRole(split, role)` entries with `role` equal to `tuning` or
+  `held_out`. When present, this mapping must declare every split used by an example
+  and must not reference unused splits, so tuning and held-out splits remain
+  explicitly separated. Every split has exactly one role.
+- `required_modalities` and `required_scopes`: unique stratum labels using the same
+  lowercase identifier pattern as example `modality` and `scope` fields. Callers can
+  declare labels such as `pdf_text`/`ocr` and `single_chunk`/`cross_chunk`/
+  `cross_document` (or caller-defined single-book/cross-book labels). Declared
+  requirements are metadata; missing labels are reported rather than treated as
+  present coverage.
+
+`evaluate_graph_gold_set` accepts an optional `split_role='tuning'|'held_out'`
+selection filter, which requires declared `split_roles`. The report and serialized
+`selection` retain the selected role. `report.stratification` (and serialized
+`stratification`) reports `declared`, `split_roles`, required labels,
+`missing_required_modalities`, `missing_required_scopes`, per-cell
+`(split, split_role, modality, scope)` example/entity/relation/query counts sorted
+deterministically, tuning/held-out/unassigned example counts, and
+`required_strata_complete` (`null` when no requirements are declared). These are
+coverage counts only, not accuracy or completeness claims for the corpus.
+
+`annotation_protocol` (`GoldAnnotationProtocol`) is a structured, versioned protocol
+whose required nonblank text fields define `entity_type_rules`,
+`relation_triple_rules`, `evidence_span_rules` (including supporting ranges/pages),
+`normalization_rules`, `entailment_rules`, and `adjudication_rules`. Its `version`
+must equal the existing `annotation_protocol_version`. A gold set without the
+structured object remains readable, but its serialized report marks the protocol
+status as `version_only_not_a_review_verification`; even a structured protocol does
+not independently verify reviewer identity, reviewer conduct, or label correctness.
+
+`review_calibration_records` (`GoldReviewCalibrationRecord`) records caller-supplied
+human review calibration metadata: unique `calibration_id`, `reviewer`,
+`protocol_version` matching `annotation_protocol_version`, timezone-aware
+`reviewed_at` not preceding `created_at`, nonempty unique `example_ids` present in the
+gold set, `reviewed_annotation_count >= 1`, `corrected_annotation_count >= 0`
+with `corrected_annotation_count <= reviewed_annotation_count`, and nonblank
+`notes`. The report exposes a deterministic `review_calibration` summary with record
+count, reviewed/uncalibrated example counts for the whole gold set and selected
+evaluation subset, summed reviewed/corrected annotation counts, and record details.
+The record is a declarative audit trail only; the evaluator does not verify reviewers
+or treat calibration counts as accuracy, agreement, or approval.
+
+## Caller-labeled normalization and entailment reporting
+
+`EntityPrediction.entity_id` remains the optional canonical gold-identity claim used
+for identity-sensitive matching. The separate `metrics.entity_normalization` result
+scores those claims deterministically for GraphGoldSet predictions whose normalized
+name (including explicit entity aliases) matches at least one gold entity:
+
+- `correct`: supplied `entity_id` belongs to a same-name gold entity.
+- `incorrect`: supplied `entity_id` does not belong to any same-name gold entity.
+- `unprovided`: name-matched prediction without an `entity_id` and with unique gold
+  identity for that name.
+- `ambiguous`: name-matched prediction without an `entity_id` when duplicate gold
+  entities share the normalized name.
+- `unmatched`: prediction whose normalized name matches no gold entity.
+- `evaluated_items`: `correct + incorrect`; `accuracy` is `correct / evaluated_items`
+  and is `null` when no prediction supplied an identity claim.
+
+`RelationTriple.evidence_entailment` accepts only `entailed`, `not_entailed`,
+`ambiguous`, or `None` and is caller-supplied adjudication. The separate
+`metrics.evidence_entailment` result evaluates only gold-matched predicted relations
+(one-to-one by normalized relation identity, preferring labeled duplicates within
+gold multiplicity): `entailed`, `not_entailed`, and `ambiguous` counts;
+`evaluated_items` is their sum; `entailed_rate` is `entailed / evaluated_items` and
+is `null` without labels; `unlabeled` counts matched predictions without a label;
+`unmatched_labeled` counts labeled predictions that do not match a gold relation;
+`labeled_without_evidence` counts matched labeled predictions that supplied no
+evidence locators. The serialized status is
+`caller_supplied_entailment_labels_only` when labels exist and
+`not_evaluated_no_caller_labels` otherwise, while entity normalization is similarly
+marked `caller_supplied_identity_labels_only` or
+`not_evaluated_no_canonical_ids`. Neither metric runs automatic NLI, checks source
+text, proves semantic correctness, or turns synthetic tests into corpus-level
+accuracy claims.

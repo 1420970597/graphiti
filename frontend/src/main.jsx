@@ -15,7 +15,7 @@ import { Tag } from '@openuidev/react-ui/Tag'
 import { TextArea } from '@openuidev/react-ui/TextArea'
 import '@openuidev/react-ui/styles/index.css'
 import './styles.css'
-import { accountApi, authApi, datasetsApi, documentsApi, generationApi, generationTemplatesApi, graphApi, isAbortError, jobsApi, registerSessionExpiryHandler, samplesApi, scenariosApi, systemSettingsApi, usersApi } from './api.js'
+import { accountApi, authApi, datasetsApi, documentsApi, generationApi, generationTemplatesApi, graphApi, isAbortError, jobsApi, registerIdentityRefreshHandler, registerSessionExpiryHandler, samplesApi, scenariosApi, systemSettingsApi, usersApi } from './api.js'
 import { DocumentExportPolicy } from './DocumentExportPolicy.jsx'
 import { DocumentDeletionRequest } from './DocumentDeletionRequest.jsx'
 import { formatDisplayDate, formatDisplayDateTime, formatDisplayTime } from './date-format.js'
@@ -1257,6 +1257,8 @@ export function AppContent({ sessionEpoch }) {
   const previousGraphScope = useRef(graphScope)
   const identityKey = identity?.user_id ?? identity?.subject ?? ''
   const previousIdentityKey = useRef(identityKey)
+  const identityRef = useRef(identity)
+  identityRef.current = identity
   const [documentDialogOpen, setDocumentDialogOpen] = useState(false)
   const [documentChunkStrategy, setDocumentChunkStrategy] = useState(DEFAULT_CHUNK_STRATEGY_VERSION)
   const [documentSaving, setDocumentSaving] = useState(false)
@@ -1631,6 +1633,20 @@ export function AppContent({ sessionEpoch }) {
     setLoginOpen(true)
     setLoginError('登录状态已失效，请重新登录')
     setLoginSaving(false)
+  }), [])
+
+  // The API layer revalidates /me once after a 403 and publishes the complete
+  // verified identity here. Menus and capabilities update immediately after a
+  // role or scope change; a different account also discards old private state.
+  useEffect(() => registerIdentityRefreshHandler((result) => {
+    if (!isVerifiedSessionIdentity(result)) return
+    const nextIdentity = normalizeIdentity(result)
+    if (!nextIdentity) return
+    const currentIdentity = identityRef.current
+    const currentKey = currentIdentity?.user_id ?? currentIdentity?.subject ?? ''
+    const nextKey = nextIdentity.user_id ?? nextIdentity.subject ?? ''
+    if (currentIdentity && currentKey !== nextKey) resetPrivateWorkspaceState()
+    setIdentity(nextIdentity)
   }), [])
 
   useEffect(() => {

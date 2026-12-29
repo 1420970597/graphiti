@@ -4,6 +4,8 @@
 
 除明确引用的实际记录外，以下内容均未完成正式业务评审或批准，不代表阶段 0 或需求验收通过。测量统计、测试计数与验证边界统一以 [文档与图谱验证记录](document_graph_validation.md) 为准，本文不重复易过期的临时计数。
 
+**决策基线登记（0.2–0.11）**：为让阶段 0 的未决技术选择有明确默认值且不阻塞后续实现，本文在 0.2–0.11 各节补充“决策基线（待签收）”，并在 [机器可读决策记录](business_decision_records.json) 中登记一一对应的记录（`DEC-0.2-DEPLOYMENT` 等）。条目由 `scripts/check_business_decision_records.py` 和 `server/tests/test_business_decision_records.py` 校验 TODO 0.2–0.11 覆盖、九类未决选择、负责人角色、验收口径、实现/测试证据及需求引用。所有条目当前状态均为 `decided_pending_signoff`，**不表示业务、架构、安全或数据治理签收**；正式签收必须单独记录签署人、日期和证据。
+
 ## 0.2 部署形态、浏览器、环境、身份与隔离
 
 **状态**：业务应用为 B/S 模块化单体加独立 worker。FastAPI 在 `business_app.py` 提供 `/api/v1`，React 静态页由 nginx 提供，worker 消费 SQLite 队列。生产 Compose 包含 `web`、`business-api`、`business-worker` 和 `neo4j`，开发、测试与生产配置分离。`web`、API、worker 使用非 root 镜像并启用只读根文件系统；Neo4j 不在只读根范围内，也未发布宿主机端口。旧 `server/` 参考 REST 与 `mcp_server/` 不属于业务部署。
@@ -12,7 +14,9 @@
 
 **边界**：模块共享同一 SQLite 仓储，尚未强制模块私有表与依赖契约（TODO 1.16、1.17）。无正式浏览器与版本兼容矩阵；已记录的只读浏览器核验为 `1ef441c` 图谱页桌面与移动视口，仅覆盖该快照的图谱查询、证据按需展示和纠错确认前流程，未覆盖其后的 UI 改动、完整登录/角色流程、辅助技术或真实设备，范围与边界见 [业务工作台界面设计指引](business_ui.md) 和 [文档与图谱验证记录](document_graph_validation.md) 的只读浏览器核验主题记录。无企业 SSO/MFA，单节点无高可用。
 
-**待确认**：产品与架构负责人确认浏览器范围、环境分层及是否接入统一身份源。安全负责人确认 MFA 与会话策略。架构负责人确认模块契约与是否拆分服务。
+**决策基线（待签收）**：首期锁定上述单主机 Compose 四服务形态和开发/测试/生产配置分层，`server/` 参考 REST 与 `mcp_server/` 不进入业务运行时；生产只暴露 `web` 宿主端口，API 不发布宿主端口。浏览器范围定为支持 ES2022 与 `ReadableStream` 的 Chromium、Firefox、Safari 最近两个主版本，验收入口视口为 1440×900、390×844、760px 断点和 320px 只读布局，不含 IE 或旧版非标准浏览器。身份来源定为本地 SQLite 账户与五类固定角色，不接入企业 SSO/MFA；数据隔离粒度按显式 `corpus_ids`/`graph_scopes`，`data_admin`/`system_admin` 可跨范围，其余角色未分配即无权限。
+
+**验收口径**：Compose 配置校验与隔离生产拓扑冒烟通过（四服务、非 root/只读根、API 无宿主端口、无 MCP/开发服务）；身份、会话、范围与 worker 重新授权回归通过；前端测试/构建及约定视口只读键盘核验通过。**仍未包含**：企业 SSO/MFA、正式浏览器认证矩阵、完整登录态/真实设备/辅助技术验收及多副本高可用。**签收角色**：产品/架构负责人（形态、浏览器、环境分层）、安全负责人（身份与会话）、架构负责人（模块契约与拆分）。**机器记录**：`DEC-0.2-DEPLOYMENT`、`DEC-0.2-IDENTITY`（[business_decision_records.json](business_decision_records.json)，待签收）。
 
 **核对**：[business_app.py](../server/graph_service/business_app.py)、[auth.py](../server/graph_service/business/auth.py)、[identity.py](../server/graph_service/business/identity.py)、[docker-compose.business.yml](../docker-compose.business.yml)、[test_business_auth.py](../server/tests/test_business_auth.py)、[test_business_auth_scope_regression.py](../server/tests/test_business_auth_scope_regression.py)、[验证记录](document_graph_validation.md)。
 
@@ -44,7 +48,9 @@
 
 **其他限制**：仅单节点 SQLite 与本地卷，无对象存储、分布式队列、正式密钥管理/轮换与备份恢复演练。导出归档存 SQLite BLOB，7 天到期清理（启动时与每小时），大导出体积未评估。
 
-**待确认**：架构与安全运维负责人决定是否迁移关系库、对象存储、多副本队列与正式密钥管理，明确同步/异步边界并安排恢复演练验收。部署环境负责人确定 API 与 worker 的模型出站范围和代理策略。
+**决策基线（待签收）**：首期采用单节点 SQLite `business.db` 承载元数据、用户/会话、队列、模型调用准入、审计哈希链与导出归档；原始文档/页面/分块存 `/data/documents` 本地持久卷；图谱存 Neo4j 5.26 Community 的 `neo4j_data`；保留归档存 `/data/business-retention-archive` 持久卷。队列固定为内置 SQLite 状态机（worker 并发 1–16、默认 4，含幂等、资源互斥、租约与围栏），首期不引入关系库、对象存储、Redis/Celery 或外部 KMS；密钥只通过未入库部署 env 文件经 Compose 注入，不进入设置、任务载荷、日志或导出 manifest。各模块保留 `BEGIN IMMEDIATE` 内的局部幂等迁移；任何多副本部署前必须先补统一迁移协调与恢复演练。同步边界维持现有定义：文档登记/解析、直接单页增强、教师评分与导出在 API 请求内同步执行，批量页增强、文档入图与生成由 worker 异步执行。
+
+**验收口径**：队列/租约恢复、单节点并发冷启动、凭据脱敏、有界保留及隔离恢复演练测试通过；生产 Compose 使用持久卷且 web/API/worker 非 root 只读根；归档目录在备份范围内。**仍未包含**：关系库、对象存储、分布式队列、多副本高可用、统一跨模块迁移协调器、正式密钥管理/轮换、离线加密备份及 Neo4j 与业务数据配对恢复演练。**签收角色**：架构负责人、安全/运维负责人。**机器记录**：`DEC-0.3-STORAGE`（[business_decision_records.json](business_decision_records.json)，待签收）。
 
 **核对**：[provider_config.py](../server/graph_service/business/provider_config.py)、[jobs.py](../server/graph_service/business/jobs.py)、[model_admission.py](../server/graph_service/business/model_admission.py)、[worker.py](../server/graph_service/business/worker.py)、[repository.py](../server/graph_service/business/repository.py)、[identity.py](../server/graph_service/business/identity.py)、[docker-compose.business.yml](../docker-compose.business.yml)、[business_deployment.md](business_deployment.md)、[test_business_jobs.py](../server/tests/test_business_jobs.py)、[test_business_model_admission.py](../server/tests/test_business_model_admission.py)、[test_business_worker.py](../server/tests/test_business_worker.py)、[test_business_worker_retry_arbitration.py](../server/tests/test_business_worker_retry_arbitration.py)、[test_business_ingest_source_snapshot.py](../server/tests/test_business_ingest_source_snapshot.py)、[test_business_ingest_terminal_recovery.py](../server/tests/test_business_ingest_terminal_recovery.py)、[test_business_concurrent_startup.py](../server/tests/test_business_concurrent_startup.py)、[test_business_credential_security.py](../server/tests/test_business_credential_security.py)、[test_business_provider_config_binding.py](../server/tests/test_business_provider_config_binding.py)、[test_business_export_lifecycle.py](../server/tests/test_business_export_lifecycle.py)、[验证记录](document_graph_validation.md)。
 
@@ -54,7 +60,9 @@
 
 **边界**：未实现显式图谱替代或退役，也未实现旧范围重解析与图谱删除。历史向量维度不兼容（记录过 384 与当前 4096）尚无迁移或重建策略。跨图谱联合查询未实现，只有管理员可按角色跨范围访问。数据保留与删除见 0.10。
 
-**待确认**：数据管理员与架构负责人确认语料与 `group_id` 映射规则、跨范围访问授权方式，以及图谱版次替换、删除和重嵌入策略。
+**决策基线（待签收）**：语料映射固定为显式 `corpus_id` + `group_id` 绑定到每个登记文档，按 `(corpus_id, group_id, file_sha256)` 去重；相同字节可在另一图谱范围独立登记，同授权范围内重复返回 409。检索、生成与导出始终同时按语料和图谱范围过滤，不提供隐式跨图谱联合查询；只有 `data_admin`/`system_admin` 可跨范围访问。图谱替换首期采用新建 `group_id`/`graph_scope` 后重新入图/重嵌入，不在旧范围原地替换、退役或删除；嵌入配置与向量维度固定到图谱范围，历史 384 维与当前 4096 维不得混用，需使用新范围重建。
+
+**验收口径**：范围唯一性、来源核对、图谱范围授权与越权拒绝回归通过；不兼容嵌入配置在同一范围 fail-closed。**仍未包含**：显式图谱替换/退役/删除 API、旧范围重解析/删除、向量迁移/重建工具、跨图谱联合查询、语料命名规则的业务确认。**签收角色**：数据负责人、架构负责人。**机器记录**：`DEC-0.4-SCOPE`（[business_decision_records.json](business_decision_records.json)，待签收）。
 
 **核对**：[documents_router.py](../server/graph_service/business/documents_router.py)、[document_store.py](../server/graph_service/business/document_store.py)、[documents.py](../business_core/documents.py)、[graph_router.py](../server/graph_service/business/graph_router.py)、[test_business_provenance.py](../server/tests/test_business_provenance.py)、[test_business_graph_ingestion.py](../server/tests/test_business_graph_ingestion.py)、[test_business_graph_correction_api.py](../server/tests/test_business_graph_correction_api.py)、[test_business_document_scope_uniqueness.py](../server/tests/test_business_document_scope_uniqueness.py)。
 
@@ -64,7 +72,9 @@
 
 **验证边界**：真实 PDF 初次文本层测量、两页视觉复看、非 PDF 定位核验、旧扫描书历史运行、合成金标、单查询 trace、离线分块策略对比、容器/前端记录与实现核对见 [文档与图谱验证记录](document_graph_validation.md) 的对应主题记录。`1ef441c` 的双书各 2 页端到端与双视口只读浏览器核验仅覆盖两书 2×2 页小样本（3 个分块/episode、24 实体、40 关系）及该快照的图谱页只读流程，无人工复核/批准，不覆盖后续 UI/接口改动或完整登录工作流。这些结果只支持结构或哈希自洽、局部流程观察，不构成全量 OCR、视觉增强、入图、事实准确率、语料级评测或人工复核验收。当前没有经领域人员复核的金标，不能推出语料级准确率或证据蕴含结论；多轮生成已纳入正式需求但尚未实现，综合质量评测仍属于后续阶段。
 
-**待确认**：业务负责人确认语言、扫描件比例、单文件与总语料规模、OCR/视觉精度目标及图表和区域来源范围。数据管理员确认多格式真实原件验收样本。
+**决策基线（待签收）**：首期格式范围固定为 PDF、DOC、DOCX、TXT、Markdown、HTML、HTM，未知扩展名显式拒绝，不按来源/权利/类型设准入门槛，同时保留用户声明的来源、授权、用途与语言字段。单文件 512 MiB（登记路由 513 MiB 整请求余量）作为首期代码与运行上限，不视为业务确认规模。PDF 保留页码/块定位与页级 OCR/视觉增强，非 PDF 保留结构块或文档相对定位且不伪造页码；首期不保证区域级边界框引用，不可靠图像必须标记为未解析而非写入确定描述。
+
+**验收口径**：各支持格式注册/解析/定位与来源快照测试通过；上传代理与 API 准入边界测试通过；PDF 页级增强与原件哈希核对通过，未知格式或未解析视觉内容显式报错。**仍未包含**：区域级视觉引用、扫描 PDF 全量 OCR/视觉精度目标、真实用户 DOC/DOCX/HTML 原件验收、语言/扫描件比例/总语料规模业务确认，以及 EPUB/RTF/ODT/PPTX 等新格式。**签收角色**：业务负责人、数据负责人、架构负责人。**机器记录**：`DEC-0.5-DOCUMENTS`（[business_decision_records.json](business_decision_records.json)，待签收）。
 
 **核对**：[验证记录](document_graph_validation.md)、[test_real_pdf_corpus.py](../tests/business_core/test_real_pdf_corpus.py)、[test_document_formats.py](../tests/business_core/test_document_formats.py)、[test_business_documents_api.py](../server/tests/test_business_documents_api.py)、[test_graph_evaluation.py](../tests/business_core/test_graph_evaluation.py)。
 
@@ -76,7 +86,9 @@
 
 **调用出口**：配置外部模型时，API 在检索查询向量、直接单页增强 API 和教师评分时直接调用外部嵌入、LLM 或视觉模型；worker 在页增强任务（含 UI 提交的一页或多页）、文档入图和生成任务中调用外部模型。Compose 中 API 通过 `application`、worker 通过 `provider_egress` 接入非 internal 桥接网络，在默认 Docker 配置下具备出站能力，且未限制目的地址。出站放行或收紧由部署环境的防火墙、代理或网络策略决定，不能用“仅 worker 可出站”描述当前拓扑。
 
-**待确认**：模型平台负责人与业务/合规负责人确认供应商、模型与阶段路由、结构化输出能力、超时/重试/token 预算、可发送数据范围及区域/保留政策。部署环境负责人确认 API 与 worker 的出口限制与代理/DNS 规则。
+**决策基线（待签收）**：首期所有 LLM 阶段（问题、think、答案、教师评分、页面增强、Graphiti 抽取）统一路由到同一 OpenAI 兼容端点，由 `LLM_API_KEY`/`LLM_BASE_URL`/`LLM_MODEL_ID` 配置；不做逐阶段模型路由，不设独立奖励模型。嵌入独立配置（`EMBEDDING_MODEL_ID`/`EMBEDDING_API_KEY`/`EMBEDDING_BASE_URL`，默认 4096 维），未配置远端时用本地 FastEmbed 缓存并补零。生成参数只暴露 temperature（默认 0.2，0–2）、问题数 1–50、覆盖目标 ≤30；生成/教师评分 90 秒超时（连接 10 秒）无调用内重试，页面增强 SDK 90 秒超时、`max_retries=2`、`json_object`，worker 对 429/5xx 按 `Retry-After` 或有界线性退避最多重试 3 次。队列任务固定非敏感 provider 目标/模型/指纹，漂移或不可验证旧载荷 fail-closed；API 与 worker 的模型出站由部署防火墙/代理/DNS 策略限制，首期不做应用层数据白名单或区域策略。
+
+**验收口径**：provider 绑定、模型调用准入、worker 重试仲裁、生成 API 与凭据脱敏测试通过；非法或漂移配置在构造模型/图客户端前拒绝；部署方可将 API 与 worker 出站限制到获准端点而不暴露 Neo4j 或凭据。**仍未包含**：逐阶段模型路由、独立奖励模型、流式输出、token/max_tokens 预算、页面增强之外的强制结构化输出、供应商/区域/数据保留合规审批与应用级可配置数据白名单。**签收角色**：模型平台负责人、业务/合规负责人、部署环境负责人。**机器记录**：`DEC-0.6-LLM`（[business_decision_records.json](business_decision_records.json)，待签收）。
 
 **核对**：[generation.py](../server/graph_service/business/generation.py)、[generation_router.py](../server/graph_service/business/generation_router.py)、[page_enrichment.py](../server/graph_service/business/page_enrichment.py)、[retrieval.py](../server/graph_service/business/retrieval.py)、[config.py](../server/graph_service/config.py)、[zep_graphiti.py](../server/graph_service/zep_graphiti.py)、[docker-compose.business.yml](../docker-compose.business.yml)、[business_deployment.md](business_deployment.md)。
 
@@ -86,7 +98,9 @@
 
 **边界**：业务页面未导入或挂载 `react-lang` Renderer，业务 API 也未返回 OpenUI Lang 响应；界面为常规 React 页面加自定义图谱和交互组件，数据生成等业务功能已由这些页面提供，不依赖 OpenUI Lang。页面骨架、主题变量、密度和复用组件约定见 [业务工作台界面设计指引](business_ui.md)，属于现有代码与页面约定，不是完整设计系统或所有模块的强制契约。无障碍目前依赖 Radix 焦点管理与 `1ef441c` 双视口只读核验中的局部真实键盘检查；该核验不覆盖 `1ef441c` 之后的 UI 改动、完整登录态、五类角色、读屏/辅助技术、对比度、200% 缩放或真实设备，也无自动化 a11y 验收。前端单元/构建结果与只读浏览器记录见 [文档与图谱验证记录](document_graph_validation.md) 的前端及只读浏览器主题记录；这些记录不能视为完整登录态、最新 UI 或辅助技术验收。
 
-**待确认**：前端与设计负责人确认维持 OpenUI 组件库接入还是启用 Lang Renderer，并确认主题覆盖与组件封装约定、无障碍检查方法和浏览器支持范围。
+**决策基线（待签收）**：首期维持锁定的 OpenUI 组件库接入（`@openuidev/react-ui@0.20.6`、`@openuidev/react-headless@0.20.6` peer、`@openuidev/react-lang@1.3.0`、`@radix-ui/react-dialog@1.3.4`、React 19.3.1），**不挂载** OpenUI Lang Renderer，业务 API 也不返回 Lang 响应；页面为常规 React 页面，复用 OpenUI 组件、共享 `Field`/`Table`/`Tag`/`Modal` 封装和 `frontend/src/styles.css` 既有主题 CSS 变量，不另建组件库或主题分支。图谱画布为辅助视图，文本关系列表/详情为主路径。无障碍基线为语义标签、可见焦点、可键盘触发、Radix Dialog 焦点管理、`prefers-reduced-motion`、760/390/320px 窄屏布局，验证采用现有组件/状态测试、构建和约定视口手工键盘核验；不新增浏览器自动化依赖。
+
+**验收口径**：前端 `npm test` 与 `npm run build` 通过且不引入未锁定 OpenUI/自动化依赖；代表性图谱、证据、审核、场景、文档列表测试通过；页面继续复用锁定组件与主题变量。**仍未包含**：完整 WCAG/读屏/对比度/200% 缩放/真实设备验收、自动化无障碍框架、Lang Renderer 采用、超出既有 CSS 变量的主题体系、九页完整登录/角色视觉验收。**签收角色**：设计负责人、架构负责人、产品负责人。**机器记录**：`DEC-0.7-OPENUI`（[business_decision_records.json](business_decision_records.json)，待签收）。
 
 **核对**：[package.json](../frontend/package.json)、[package-lock.json](../frontend/package-lock.json)、[main.jsx](../frontend/src/main.jsx)、[high-priority-ui-state.test.js](../frontend/tests/high-priority-ui-state.test.js)、[验证记录](document_graph_validation.md)。
 
@@ -96,7 +110,9 @@
 
 **边界**：目标训练框架版本、ShareGPT 角色命名、DPO 可选字段（prompt_id、images 等）尚未确认。开发镜像仍未安装 LLaMA-Factory、datasets、transformers、torch 或 peft，也未下载模型权重或运行训练；上述外部读取仅在独立隔离容器的离线合成夹具和本地合成分词器上验证，不代表正式训练规模、模型训练或真实已审批样本验收。正式导出仅允许 approved，未实现草稿内部测试导出；已有合成导出边界回归（空集、批次/工作集/产物字节上限、中文 UTF-8、单轮/think 开关、审核过滤与证据/provenance，见 `server/tests/test_business_export_boundaries.py`），对象存储与正式大批次边界未验收。
 
-**待确认**：算法与训练数据负责人确认目标框架、四种内置格式与 LLaMA-Factory 包装映射、正式训练规模及真实已审批样本读取器/validator 验收方案。数据管理员确认导出审批责任人（见 0.10）。
+**决策基线（待签收）**：首期外部训练目标锁定为 LLaMA-Factory 0.9.5 的 SFT/DPO，经 `llamafactory.sft.zip.v2` / `llamafactory.dpo.zip.v2`（仅 `data.jsonl` + `dataset_info.json`，`metadata_json` 为非训练追溯列，可选派生 `trainer_only` 副本）交付；内置版本化 schema/读取器覆盖 `alpaca.single-turn.v4`、`alpaca.multi-turn.v1`、`sharegpt.single-turn.v4`、`sharegpt.multi-turn.v1`、`grpo.parquet.v9`、`dpo.preference.v5` 并兼容历史 v3/v4/v7/v8 读取。多轮导出仅支持 Alpaca 与 ShareGPT；GRPO/DPO/LLaMA-Factory 对多轮样本显式拒绝。应用镜像不安装 LLaMA-Factory/torch/datasets，不执行训练；0.9.5 官方读取/分词仅在离线合成夹具验证。正式导出仅允许 approved 样本、要求非空且非 `unknown` 的代码版本，写 manifest 前由内置读取器校验并固化 7 天默认有效期；不提供草稿内部测试导出。
+
+**验收口径**：内置 schema 读取/写出往返、导出完整性与边界、离线 LLaMA-Factory 合成夹具四组兼容测试通过；规范 LLaMA-Factory 包保留 `metadata_json` 且多轮组合被显式拒绝。**仍未包含**：正式训练规模与真实已审批样本框架验收、其他目标训练框架、ShareGPT 角色命名最终确认、DPO 可选字段（prompt_id/images）与训练任务编排。**签收角色**：算法/训练数据负责人、数据负责人、架构负责人。**机器记录**：`DEC-0.8-TRAINING`（[business_decision_records.json](business_decision_records.json)，待签收）。
 
 **核对**：[exports.py](../server/graph_service/business/exports.py)、[datasets.py](../business_core/datasets.py)、[project_llamafactory_trainer.py](../scripts/project_llamafactory_trainer.py)、[test_datasets.py](../tests/business_core/test_datasets.py)、[test_llamafactory_int.py](../tests/business_core/test_llamafactory_int.py)、[test_business_export_integrity.py](../server/tests/test_business_export_integrity.py)、[test_business_export_lifecycle.py](../server/tests/test_business_export_lifecycle.py)。
 
@@ -112,7 +128,9 @@
 
 **新增需求边界**：已实现 DecisionChain 契约与 SQLite append-only/versioned 持久化（稳定链路身份/版本、图谱范围、有序步骤、步骤关系/前置条件、实体/边 UUID、证据 locator、抽取配置版本/哈希、审核状态、修正依赖、范围隔离与 schema migration），见 `server/graph_service/business/decision_chains.py`、repository 与 `server/tests/test_business_decision_chains.py`；但链路抽取、人工审核闭环、金标指标、回归与链路到场景的 m×n 组合仍未实现。现有流程仍无多轮会话/轮次 schema、工具调用消息或澄清回合开关。现有 rubric 是任务方配置后由教师模型评分，不是由图谱决策链自动归纳出的准则。除已实现的 DecisionChain 契约与持久化外，其余均为本次补充的待实施能力，不得从现有单轮或通用评分测试推断已完成。
 
-**待确认**：业务与审核负责人确认覆盖单元分类、停止条件与预算、rubric 维度/权重/合格阈值、think/答案模板正式内容及人工审核门槛，并明确教师评分不替代人工审核。链路起止/步骤定义、链路人工复核门槛、m×n 上限与部分失败口径另见 0.12；多轮/工具/澄清策略见 0.13；链路派生 rubric 和 teacher calibration 见 0.14。
+**决策基线（待签收）**：首期覆盖范围固定为配置目标检索结果（`coverage_scope=configured_goal_retrieval_results`、`coverage_exhaustive=false`）：默认目标为 `scenario-relevant graph evidence`，覆盖单元限定为已验证图谱边关系类型与场景字段证据，仅输出配置目标候选的关系类型/主文档来源非穷尽清单。有界缺口迭代为可选策略 `coverage-iteration.v1`：显式轮次、万分位整数阈值、`question_count` 是入库样本上限（1–50）、候选尝试独立上限（默认 `question_count × 每目标轮次`）、跨轮次/历史去重与明确停止原因；不提供全图覆盖矩阵、主题/子图/场景类别维度或问题编辑锁定。rubric 由任务配置的版本化维度组成，要求 2–20 个唯一候选、归一权重、0–1 分数；教师评分只是建议信号，不替代人工审核。think/答案使用版本化模板注册表且仅启用已发布版本；样本须经 `reviewer`/`data_admin` 人工批准/拒绝后方可正式导出，DPO chosen/rejected 由审核者人工选择。
+
+**验收口径**：生成 API、模板注册表、覆盖清单、导出审核门禁与证据竞态测试通过；结果明确标注非穷尽覆盖、未覆盖目标/单元、重复/无证据与停止原因；无人工批准的样本不能进入正式导出。**仍未包含**：全图覆盖矩阵、主题/子图/场景类别维度、稀疏区域分析、问题锁定，以及覆盖阈值/rubric 维度权重/模板内容/人工审核比例的正式业务签收。链路与多轮/工具/澄清/链路派生 rubric 分别见 0.12–0.14。**签收角色**：业务负责人、审核负责人、数据/模型负责人。**机器记录**：`DEC-0.9-COVERAGE`（[business_decision_records.json](business_decision_records.json)，待签收）。
 
 **核对**：[models.py](../server/graph_service/business/models.py)、[repository.py](../server/graph_service/business/repository.py)、[router.py](../server/graph_service/business/router.py)、[test_business_api.py](../server/tests/test_business_api.py)、[test_business_generation_api.py](../server/tests/test_business_generation_api.py)、[test_business_generation_evidence_race.py](../server/tests/test_business_generation_evidence_race.py)。
 
@@ -122,15 +140,19 @@
 
 **删除意向登记（仅待审核）**：文档级删除请求当前只登记待审核意向，不执行删除。`data_admin`/`system_admin` 在文档语料与图谱范围内提交当前来源快照摘要和去掉首尾空白后再受 2000 字符上限约束的有界原因（空、含 NUL 或非法 Unicode 文本的原因被拒绝）；同一来源、同一稳定账号 ID 与同一原因的精确重试返回原回执，审计仍只有一条。来源已变化、其他账号或原因、或已有不一致的待审核请求返回固定 409，历史回执保留且不被覆盖。读取接口对有文档范围的角色只返回已授权文档状态和待审核请求是否匹配当前来源（当前来源摘要仅返回给 `data_admin`/`system_admin`），不返回原因或请求人；它在共享业务数据库的同一读取快照内同时取得持久文档行与待审核请求，并按与写入相同的身份一致性和来源校验后再投影。来源快照在 `BEGIN IMMEDIATE` 内从持久列、载荷身份与当前页面/结构块/分块重新校验；请求行与审计同事务提交，审计细节只含原因哈希与长度，不含原文或文档内容，审计失败整体回滚。该领域审计与中间件为每次请求追加的常规请求审计是两条独立记录。非法请求返回固定有界 422，不回显被拒原因或请求体。该流程不删除文件、页面、文本、图谱、样本或导出，不启动 worker，也不改变来源导出策略。
 
+**统一来源/使用与删除状态披露**：只读认证接口 `GET /api/v1/governance/status` 按 `resource_type`、`corpus_id`、`graph_scope` 过滤并分页，沿用角色与语料/图谱范围过滤，统一公开文档、场景模板/快照、图谱范围与导出记录的来源/使用声明及当前可追踪删除状态。文档复用来源导出策略（仅暴露 `export_enabled`）和待审核删除意向（`pending_review`、请求 ID/时间、来源是否匹配当前快照、`downstream_impact=unassessed`）；导出按 manifest 返回 `active`/`expired`/`revoked`、到期/撤销/归档时间及载荷是否可用；场景模板/快照与图谱范围尚无删除流程，明确返回 `not_tracked` 与 `unassessed`，图谱范围汇总其有范围授权的文档来源声明。响应不包含删除或策略原因、请求人/操作者、存储路径、正文、页面/分块或凭据；场景 `source` 仅按白名单投影 `url`/`license`/`usage_note`/`source_reference` 字符串字段，导出 `source_document_versions` 与 `scenario_snapshot_hashes` 也按显式字段白名单逐项过滤，丢弃任意未知或嵌套私有键。旧库读取为只读且不创建来源策略/删除请求表。该接口只公开状态，不执行删除、保留期限或图谱退役。
+
 **有界保留（定时服务 + 运维 CLI）**：[retention.py](../server/graph_service/business/retention.py) 的 `python -m graph_service.business.retention plan|run` 固定一次运行时间并派生显式截止时间（`cutoff = now - retention`），行时间戳小于等于截止时间才符合条件，恰好等于也符合。`run` 每类最多 `BUSINESS_RETENTION_MAX_BATCHES` 批、每批 `BUSINESS_RETENTION_BATCH_SIZE` 行，重复运行幂等。每次运行内按排序键游标推进，因此排在前面的畸形或尚未到期行不会无限阻塞后面的合格行；预算用尽时报告携带 `next_cursor`，`plan|run --cursor`（按类别的 JSON 对象）可在下一次有界调用中确定性地继续，游标内嵌产生它的 cutoff，仅在同类、同一 `--now` 与保留设置下被接受，游标只含最后检查的时间戳与 id/token，大小受数据库键值约束；`skipped` 只统计实际检查过但不符合条件的行，`has_more` 表示批次预算可能截断扫描。会话扫描使用两个互不重叠的索引查询（到期查询覆盖词法预过滤范围内的行并同时复核解析后的两个时间点，撤销查询只覆盖范围之外的行），因此同时到期且撤销的会话在 `plan` 与 `run` 中都只计数一次。`plan` 在只读连接上执行同一扫描，报告预计归档和清理的数量，不创建或迁移数据库，也不写文件。默认窗口：已过期/已撤销会话 30 天、已对账终态任务的旧事件 90 天、已对账终态任务行及载荷/幂等别名 90 天（`BUSINESS_JOB_RETENTION_DAYS`）、已归档导出 manifest 365 天；其余设置见 `.env.business.example`。`business-api` 是唯一定时维护所有者：启动时及每隔 `BUSINESS_RETENTION_SWEEP_INTERVAL_SECONDS`（默认 3600 秒）执行一次有界 sweep，复用同一导出过期清理（7 天到期清空导出产物 BLOB）与 `BusinessRetention.run`，每类仍受批大小和批数上限约束；sweep 的导出清理与保留阶段相互独立，单次失败只记录日志并在下一周期重试，不阻塞 API 启动或停止服务；缺失的懒建表类别跳过。SQLite `BEGIN IMMEDIATE` 与共享锁使并发 sweep、API 写入、worker 重启或多 worker 副本不会重复清理或清理在途记录。会话只删除已不可用行且不归档（避免延长 bearer 摘要的磁盘生命），未来 `--now` 的会话截止时间最多取首次运行的实际当前时间，后续批次沿用该截止时间；任务事件只在任务终态且 `domain_reconciled=1` 时归档后删除，并保留每个任务最新一条事件。终态任务保留只归档并删除已对账的 `succeeded`/`failed`/`cancelled` 行，连同剩余事件、载荷、结果、主幂等键和持久别名一起写入校验归档后在同一事务删除；`queued`/`running`/`retry_wait`、未对账终态行、仍拥有样本的任务的最新生成作业及其幂等键保持不动，活动与保留任务的幂等重放语义不变，超过保留窗口后被归档清空的键才可重新绑定，归档可通过 `restore` 幂等恢复任务、事件和别名。导出只处理 `archived_at` 已到期、manifest 可解析且内容已清空的归档行，绝不读取不一致归档行的大 BLOB，压缩为保留导出 ID、请求身份摘要与撤销状态的墓碑，因此稳定导出 ID 重放、等价请求查找与已撤销重放阻断保持原答案，完整 manifest 留在归档文件中可恢复。审计策略边界：`audit_events` 为追加式哈希链并由触发器禁止改删，自动遗留 sweep 永不清除、改写或轮转审计事件，只增加 `created_at` 与 `(action, object_ref)` 索引；`archive-audit` 只复制含完整 `previous_hash`/`event_hash` 的有界前缀到校验文件，不清理，`--after-event-id` 可从上一批末尾继续；审计长期保留、离线轮转和备份仍由运维按独立策略执行（整库备份仍支持），没有自动审计删除路径。
 
 **归档与回滚**：归档以独占方式创建仅属主可读写的 `<name>.partial` 流式写入，flush/fsync 后原子改名，并 fsync 目录项；目录 fsync 失败同样视为发布失败。归档前逐级 fsync 目录链，每次重试也重新同步已存在的上级目录，之后才允许提交。旁车 manifest 记录 SHA-256 与行数；回读实际旁车与数据文件、绑定完整元数据校验通过后，源行删除、归档元数据、墓碑和维护审计在同一 `BEGIN IMMEDIATE` 事务内提交。任一步失败回滚数据库并移除本次已发布文件（仅该次发布的文件；提交结果不确定时保留文件供排查），不会被当作已提交归档；归档总字节、单条记录、行数以及读取/恢复内存均有上限，批次按实际 UTF-8 序列化记录大小选出最大可容纳前缀，单条记录即使在空归档中也放不下时留在原处并在 `deferred`（审计归档另列事件 ID）中显式报告，不会永久卡住后续行；恰好可容纳但放不进当前归档的记录在游标越过它之前停止批次，留待下次。恢复按记录流式处理。`restore --archive-id` 重新校验文件，拒绝被更新墓碑取代的旧归档，保持归档/不可下载状态与撤销状态，只补齐缺失行，已存在行优先，残缺父行跳过，重复恢复幂等。生产 SQLite 上的并发运行由 `BEGIN IMMEDIATE` 串行化，批内重新检查保护条件。
 
 **边界**：来源禁用只阻断导出预检、正式导出和下载；样本读取继续按自身角色与范围授权。来源禁用不删除原文件、页面、抽取文本、图谱或样本。定时保留只覆盖上述有界类别，仍没有删除审核/批准执行、处理副本删除或图谱事实退役；删除请求接口只登记待审核意向。归档目录必须放在持久卷并在备份范围内，否则无法恢复；归档文件本身没有自动轮转/异地复制，磁盘容量告警也尚未内置。数据库管理员直接篡改 SQLite 文件未防护。正式导出仅做角色授权：`data_preparer`/`data_admin`/`system_admin` 可导出，导出列表对 `reviewer`/`read_only` 可见但受范围过滤；无具名审批人流程。保留期限、删除流程与审批责任人仍需业务确认；当前 7 天导出清理加有界定时保留不等于完整业务保留策略。
 
-**待确认**：业务负责人、数据治理/法务建议与安全负责人共同确认原文件、页面、文本、提示、样本、导出与审计的保留期限，删除请求流程与责任人，导出批准责任人和声明合规口径。
+**决策基线（待签收）**：首期采用有界运行保留基线：导出下载有效期默认 7 天（`system_admin` 可设 1–3650 天，创建时固化到 manifest `expires_at`）；已过期/已撤销会话 30 天；已对账终态任务事件 90 天；已对账终态任务行/载荷/结果/幂等别名 90 天；已归档导出 manifest 365 天；归档目录为持久卷 `/data/business-retention-archive` 并须纳入备份。`business-api` 是唯一定时所有者（启动及默认每 3600 秒，有界批次与游标）；会话不可用即删不归档，终态任务先归档后删除且保护活动/未对账任务及仍拥有样本的最新生成任务，归档导出压缩为可重放/可撤销墓碑，`audit_events` 追加式哈希链永不自动删除或轮转（`archive-audit` 只复制前缀）。来源禁用即时撤销并清空相关归档，重新启用不恢复；文档删除请求只登记待审核意向，不删除文件/页面/文本/图谱/样本；导出授权按 `data_preparer`/`data_admin`/`system_admin` 角色与范围执行，首期不设具名逐次审批工作流。
 
-**核对**：[source_policy.py](../server/graph_service/business/source_policy.py)、[source_deletion.py](../server/graph_service/business/source_deletion.py)、[source_deletion_router.py](../server/graph_service/business/source_deletion_router.py)、[exports.py](../server/graph_service/business/exports.py)、[retention.py](../server/graph_service/business/retention.py)、[business_app.py](../server/graph_service/business_app.py)、[DocumentDeletionRequest.jsx](../frontend/src/DocumentDeletionRequest.jsx)、[test_business_source_policy.py](../server/tests/test_business_source_policy.py)、[test_business_source_deletion.py](../server/tests/test_business_source_deletion.py)、[document-deletion-request.test.js](../frontend/tests/document-deletion-request.test.js)、[test_business_export_lifecycle.py](../server/tests/test_business_export_lifecycle.py)、[test_business_retention.py](../server/tests/test_business_retention.py)、[test_business_retention_scheduler.py](../server/tests/test_business_retention_scheduler.py)。
+**验收口径**：保留/定时器/来源策略/删除意向/导出生命周期测试通过，覆盖归档恢复与墓碑重放；重复或并发 sweep 幂等且不删除活动/未对账任务或审计；禁用来源阻止预检/下载并撤销归档，来源变化时删除意向返回 409。**仍未包含**：原文件/页面/文本/提示/样本/审计备份的业务批准保留期限、删除审批与执行、处理副本删除、图谱退役、归档轮转/异地/磁盘告警、具名导出审批人流程及声明合规口径。**签收角色**：业务负责人、数据治理/法务、安全负责人、运维负责人。**机器记录**：`DEC-0.10-RETENTION`（[business_decision_records.json](business_decision_records.json)，待签收）。
+
+**核对**：[source_policy.py](../server/graph_service/business/source_policy.py)、[source_deletion.py](../server/graph_service/business/source_deletion.py)、[source_deletion_router.py](../server/graph_service/business/source_deletion_router.py)、[governance.py](../server/graph_service/business/governance.py)、[governance_router.py](../server/graph_service/business/governance_router.py)、[exports.py](../server/graph_service/business/exports.py)、[retention.py](../server/graph_service/business/retention.py)、[business_app.py](../server/graph_service/business_app.py)、[DocumentDeletionRequest.jsx](../frontend/src/DocumentDeletionRequest.jsx)、[test_business_source_policy.py](../server/tests/test_business_source_policy.py)、[test_business_source_deletion.py](../server/tests/test_business_source_deletion.py)、[test_business_governance_status.py](../server/tests/test_business_governance_status.py)、[document-deletion-request.test.js](../frontend/tests/document-deletion-request.test.js)、[test_business_export_lifecycle.py](../server/tests/test_business_export_lifecycle.py)、[test_business_retention.py](../server/tests/test_business_retention.py)、[test_business_retention_scheduler.py](../server/tests/test_business_retention_scheduler.py)。
 
 ## 0.11 模块边界、API/事件契约与部署单元
 
@@ -138,7 +160,9 @@
 
 **边界**：尚未禁止模块直接读写其他模块私有表；依赖方向、模块间 API/事件 schema、错误语义与兼容策略仍未完整落实。当前仅有 [test_business_module_contracts.py](../server/tests/test_business_module_contracts.py) 的关键依赖方向与 `/api/v1/jobs` v1 契约回归，以及 [test_business_jobs.py](../server/tests/test_business_jobs.py) 的队列基础测试（TODO 1.16、1.17 未完成），不代表所有模块已有完整契约测试。无模块间消息总线，队列事件表即持久事件流。生产部署单元为 `web`、API、worker、Neo4j；拆分服务须有独立扩展或隔离依据，目前没有拆服务决策。
 
-**待确认**：架构负责人确认首期模块化单体加 worker 的边界、依赖方向、私有数据与共享契约归属、API/事件兼容策略，并决定是否仅为明确扩展或隔离需求拆分服务。
+**决策基线（待签收）**：首期部署单元固定为模块化单体 `business_app.py`（FastAPI API）+ `worker.py`（队列 worker 进程类型）+ `web` + Neo4j，不预先拆分微服务；只有出现明确的独立扩展或隔离需求后才评估新部署单元。逻辑模块归属固定为身份权限、场景/任务、文档解析与存储、图谱/检索、生成/审核评分、导出、运维/来源策略/保留。依赖方向：`business_core` 为纯领域/契约，不依赖服务端、HTTP 或 Graphiti；`graphiti_core` 不反向依赖业务模块；纯领域/存储/队列模块不导入 HTTP router 或 FastAPI/Starlette；共享 `BusinessRepository`（SQLite）与 `DocumentStore`（本地卷）作为首期显式共享基础设施。公共 API 契约为 `/api/v1` 前缀与已记录的 `/api/v1/jobs` v1 字段/事件/取消语义，版本内只做向后兼容的增量变更；持久队列事件表即事件流，不引入消息总线。
+
+**验收口径**：AST 模块契约与 jobs v1 契约测试通过，现有 API/worker 契约测试通过；新增模块边界或拆分服务前必须补公开契约与测试。**仍未包含**：模块私有表禁令、worker 与 `documents_router` 解耦、`source_policy`/`documents_router` 混合职责拆分、跨模块 outbox/saga 事务、jobs 之外的完整 API/事件 schema 与弃用/版本协商测试、微服务拆分或外部消息总线（TODO 1.16/1.17 继续跟踪）。**签收角色**：架构负责人、运维负责人。**机器记录**：`DEC-0.11-MODULES`（[business_decision_records.json](business_decision_records.json)，待签收）。
 
 **核对**：[business_app.py](../server/graph_service/business_app.py)、[router.py](../server/graph_service/business/router.py)、[graph_router.py](../server/graph_service/business/graph_router.py)、[jobs.py](../server/graph_service/business/jobs.py)、[docker-compose.business.yml](../docker-compose.business.yml)、[business_module_contracts.md](business_module_contracts.md)、[test_business_module_contracts.py](../server/tests/test_business_module_contracts.py)、[test_business_jobs.py](../server/tests/test_business_jobs.py)、[check_business_traceability.py](../scripts/check_business_traceability.py)、[追踪矩阵](business_requirements_traceability.md)。
 
