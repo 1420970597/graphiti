@@ -5,6 +5,13 @@ from typing import Any, Literal
 import pytest
 
 import business_core.datasets as datasets_module
+from business_core.clarification import (
+    CLARIFICATION_CONTRACT_VERSION,
+    ClarificationTriggerKind,
+    ClarificationTriggerPredicate,
+    UserTurnSourceKind,
+    clarification_context_update_for,
+)
 from business_core.datasets import (
     CONVERSATION_SCHEMA_VERSION,
     DatasetConversation,
@@ -1052,3 +1059,322 @@ def test_aliases_callable():
     ):
         conv = fn(_approved())
         assert conv.conversation_id == 'conversation-1'
+
+
+def _clarification_turns() -> list[dict[str, Any]]:
+    evidence = _evidence()
+    context_update = clarification_context_update_for(
+        trigger_id='clarify-scope',
+        kind=ClarificationTriggerKind.MISSING_REQUIREMENT,
+        pending_fields=['scope'],
+        source_kind=UserTurnSourceKind.USER_PROVIDED,
+    )
+    return [
+        {
+            'turn_index': 0,
+            'turn_id': 'turn-0',
+            'role': 'user',
+            'question': '初始问题？',
+            'evidence': copy.deepcopy(evidence),
+            'depends_on': [],
+        },
+        {
+            'turn_index': 1,
+            'turn_id': 'turn-1',
+            'role': 'assistant',
+            'think': '需要澄清。',
+            'answer': '请补充作用范围？',
+            'evidence': copy.deepcopy(evidence),
+            'depends_on': [0],
+            'think_provenance': _stage('think'),
+            'answer_provenance': _stage('answer'),
+            'clarification_trigger_id': 'clarify-scope',
+        },
+        {
+            'turn_index': 2,
+            'turn_id': 'turn-2',
+            'role': 'user',
+            'question': '东区',
+            'evidence': copy.deepcopy(evidence),
+            'depends_on': [0, 1],
+            'clarification_trigger_id': 'clarify-scope',
+            'clarification': {
+                'schema_version': CLARIFICATION_CONTRACT_VERSION,
+                'trigger_id': 'clarify-scope',
+                'kind': ClarificationTriggerKind.MISSING_REQUIREMENT.value,
+                'reason': '问题缺少明确的作用范围。',
+                'pending_fields': ['scope'],
+                'predicate': ClarificationTriggerPredicate.SCENARIO_FIELD_MISSING_OR_BLANK.value,
+                'field_path': '/scope',
+                'context_update': context_update,
+            },
+            'user_source': {
+                'kind': UserTurnSourceKind.USER_PROVIDED.value,
+                'source_ref': 'operator:clarification-1',
+            },
+        },
+        {
+            'turn_index': 3,
+            'turn_id': 'turn-3',
+            'role': 'assistant',
+            'think': '最终推理。',
+            'answer': '最终回答。',
+            'evidence': copy.deepcopy(evidence),
+            'depends_on': [0, 1, 2],
+            'think_provenance': _stage('think'),
+            'answer_provenance': _stage('answer'),
+        },
+    ]
+
+
+def _clarification_conversation() -> dict[str, Any]:
+    return _approved(clarification_enabled=True, turns=_clarification_turns())
+
+
+def _reverse_mapping_keys(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {key: _reverse_mapping_keys(value[key]) for key in reversed(list(value))}
+    if isinstance(value, list):
+        return [_reverse_mapping_keys(item) for item in value]
+    return value
+
+
+def test_wrapper_and_metadata_aliases_preserve_compatibility_with_conflict_checks():
+    conv = validate_multi_turn_conversation(
+        {
+            'conversation': _approved(),
+            'status': 'approved',
+            'scenario_id': 'scenario-1',
+            'scenario_version': '3',
+            'metadata': {'clarification_enabled': False, 'include_think': True},
+            'config': {'clarification_switch': False},
+        }
+    )
+    assert conv.status is DatasetStatus.APPROVED
+    assert conv.clarification_enabled is False
+
+    for alias in ('clarification_enabled', 'clarification', 'clarification_switch'):
+        direct = _approved()
+        direct['metadata'] = {alias: False}
+        assert validate_multi_turn_conversation(direct).clarification_enabled is False
+        direct['metadata'] = {alias: True}
+        with pytest.raises(MultiTurnValidationError, match='conflicting alias fields'):
+            validate_multi_turn_conversation(direct)
+
+    conflict_cases = [
+        {'metadata': {'clarification_enabled': True}},
+        {'config': {'clarification_switch': True}},
+        {'metadata': {'include_think': False}},
+        {'metadata': {'graph_scope': 'other-graph'}},
+        {'scenario_id': 'scenario-other'},
+        {'scenario_version': '999'},
+        {'output_mode': 'single_turn'},
+    ]
+    for overrides in conflict_cases:
+        payload: dict[str, Any] = {
+            'conversation': _approved(),
+            'status': 'approved',
+            **overrides,
+        }
+        with pytest.raises(MultiTurnValidationError, match='conflicting alias fields|output_mode'):
+            validate_multi_turn_conversation(payload)
+
+    with pytest.raises(MultiTurnValidationError, match='unknown field'):
+        validate_multi_turn_conversation(
+            {'conversation': _approved(), 'config': {'unknown_switch': True}}
+        )
+
+    canonical = _tool_conversation()
+    for key in ('include_think', 'graph_scope', 'scenario_snapshot_id'):
+        canonical.pop(key)
+    canonical['schemaVersion'] = canonical.pop('schema_version')
+    wrapped = validate_multi_turn_conversation(
+        {
+            'conversation': canonical,
+            'include_think': True,
+            'graph_scope': 'books-graph',
+            'scenario_snapshot_id': 'scenario-1:3',
+        }
+    )
+    assert wrapped.tools[0].name == 'search'
+    assert wrapped.include_think is True
+
+
+def test_clarification_turns_require_matching_request_pair_and_consistent_sources():
+    conv = validate_multi_turn_conversation(_clarification_conversation())
+    assert conv.turns[1].clarification_trigger_id == 'clarify-scope'
+    assert isinstance(conv.turns[2].clarification, dict)
+
+    mismatch = _clarification_conversation()
+    mismatch['turns'][1]['clarification_trigger_id'] = 'other-scope'
+    with pytest.raises(MultiTurnValidationError, match='matching user turn'):
+        validate_multi_turn_conversation(mismatch)
+
+    dangling = _clarification_conversation()
+    del dangling['turns'][2:]
+    dangling['clarification_enabled'] = False
+    with pytest.raises(MultiTurnValidationError, match='clarification_enabled'):
+        validate_multi_turn_conversation(dangling)
+
+    dangling_user = _clarification_conversation()
+    dangling_user['turns'][1].pop('clarification_trigger_id')
+    with pytest.raises(MultiTurnValidationError, match='preceding assistant trigger'):
+        validate_multi_turn_conversation(dangling_user)
+
+    tool_request = _clarification_conversation()
+    tool_request['turns'][1]['tool_calls'] = [
+        {'id': 'call-1', 'name': 'search', 'arguments': {'q': 'term'}}
+    ]
+    with pytest.raises(MultiTurnValidationError, match='must not include tool_calls'):
+        validate_multi_turn_conversation(tool_request)
+
+    conflict_source = _clarification_conversation()
+    conflict_source['turns'][2]['response_source'] = 'scenario_field'
+    with pytest.raises(MultiTurnValidationError, match='conflicts with user_source kind'):
+        validate_multi_turn_conversation(conflict_source)
+
+    legacy = _clarification_conversation()
+    legacy['turns'][2].pop('clarification')
+    legacy['turns'][2].pop('user_source')
+    legacy['turns'][2].pop('clarification_trigger_id')
+    legacy['turns'][2]['clarification'] = True
+    legacy['turns'][2]['response_source'] = 'user'
+    legacy['turns'][1].pop('clarification_trigger_id')
+    assert validate_multi_turn_conversation(legacy).turns[2].response_source == 'user'
+
+
+def test_turn_evidence_citations_and_stage_provenance_are_validated():
+    for turn_index in (0, 1):
+        payload = _approved()
+        payload['turns'][turn_index]['evidence'] = []
+        with pytest.raises(MultiTurnValidationError, match='requires at least one evidence'):
+            validate_multi_turn_conversation(payload)
+
+    invalid_reference = _approved()
+    invalid_reference['turns'][1]['evidence'] = [
+        {'kind': 'document_chunk', 'source_id': 'books:book-1:0', 'excerpt': 'x'}
+    ]
+    with pytest.raises(
+        MultiTurnValidationError, match='identify a document page or scenario field'
+    ):
+        validate_multi_turn_conversation(invalid_reference)
+
+    non_finite = _approved()
+    non_finite['turns'][1]['answer_provenance']['parameters'] = {'temperature': float('nan')}
+    with pytest.raises(MultiTurnValidationError, match='non-finite'):
+        validate_multi_turn_conversation(non_finite)
+
+
+def test_configured_step_evidence_rules_and_tool_bindings_are_enforced():
+    def step_conversation(*, evidence_required: bool = False) -> dict[str, Any]:
+        turns = _base_turns()
+        turns[1]['step_id'] = 'final'
+        turns[2]['step_id'] = 'final'
+        if not evidence_required:
+            turns[1]['evidence'] = []
+            turns[2]['evidence'] = []
+            turns[0]['evidence'] = []
+        else:
+            turns[2]['evidence'] = []
+        turns[1]['decision_chain_step_ids'] = ['chain-final']
+        turns[2]['decision_chain_step_ids'] = ['chain-final']
+        return _approved(
+            turns=turns,
+            steps=[
+                {
+                    'step_id': 'final',
+                    'kind': 'assistant',
+                    'purpose': '给出最终回答。',
+                    'evidence_required': evidence_required,
+                    'decision_chain_step_ids': ['chain-final'],
+                }
+            ],
+        )
+
+    conv = validate_multi_turn_conversation(step_conversation(evidence_required=False))
+    assert [turn.step_id for turn in conv.turns] == [None, 'final', 'final']
+
+    with pytest.raises(MultiTurnValidationError, match='requires at least one evidence'):
+        validate_multi_turn_conversation(step_conversation(evidence_required=True))
+
+    missing_step = _approved(
+        turns=_base_turns(),
+        steps=[{'step_id': 'final', 'kind': 'assistant', 'purpose': '给出最终回答。'}],
+    )
+    with pytest.raises(MultiTurnValidationError, match='requires a configured step_id'):
+        validate_multi_turn_conversation(missing_step)
+
+    duplicate_steps = step_conversation(evidence_required=False)
+    duplicate_steps['steps'].append(copy.deepcopy(duplicate_steps['steps'][0]))
+    with pytest.raises(MultiTurnValidationError, match='duplicate configured step id'):
+        validate_multi_turn_conversation(duplicate_steps)
+
+    tool_turns = _tool_turns()
+    tool_turns[1]['step_id'] = 'lookup-step'
+    tool_turns[1]['tool_calls'][0]['step_id'] = 'lookup-step'
+    tool_turns[2]['step_id'] = 'lookup-step'
+    tool_turns[3]['step_id'] = 'final'
+    steps = [
+        {
+            'step_id': 'lookup-step',
+            'kind': 'tool_call',
+            'purpose': '调用受控模拟工具。',
+            'tool_name': 'search',
+            'tool_arguments': {'q': 'term'},
+        },
+        {'step_id': 'final', 'kind': 'assistant', 'purpose': '给出最终回答。'},
+    ]
+    bound = validate_multi_turn_conversation(_tool_conversation(turns=tool_turns, steps=steps))
+    assert bound.turns[1].tool_calls[0].step_id == 'lookup-step'
+
+    wrong_arguments = copy.deepcopy(tool_turns)
+    wrong_arguments[1]['tool_calls'][0]['arguments'] = {'q': 'other'}
+    with pytest.raises(MultiTurnValidationError, match='do not match its configured step'):
+        validate_multi_turn_conversation(_tool_conversation(turns=wrong_arguments, steps=steps))
+
+
+def test_deterministic_tool_ordering_and_canonical_jsonl_serialization():
+    calls = [
+        {'id': 'call-1', 'name': 'search', 'arguments': {'q': 'a'}},
+        {'id': 'call-2', 'name': 'search', 'arguments': {'q': 'b'}},
+    ]
+    results = [
+        {
+            'role': 'tool',
+            'tool_call_id': 'call-2',
+            'content': '{"r": "b"}',
+            'provenance': {'origin': 'controlled_simulation'},
+        },
+        {
+            'role': 'tool',
+            'tool_call_id': 'call-1',
+            'content': '{"r": "a"}',
+            'provenance': {'origin': 'controlled_simulation'},
+        },
+    ]
+    reordered = _tool_conversation(turns=_tool_turns(calls=calls, results=results))
+    with pytest.raises(MultiTurnValidationError, match='order of their tool calls'):
+        validate_multi_turn_conversation(reordered)
+
+    for field_name in ('call_index',):
+        payload = _approved()
+        payload['turns'][1][field_name] = True
+        with pytest.raises(MultiTurnValidationError, match='integer'):
+            validate_multi_turn_conversation(payload)
+
+    tool_payload = _tool_conversation()
+    tool_payload['turns'][1]['call_index'] = False
+    with pytest.raises(MultiTurnValidationError, match='integer'):
+        validate_multi_turn_conversation(tool_payload)
+
+    payload = _clarification_conversation()
+    first = serialize_multi_turn_jsonl([payload])
+    second = serialize_multi_turn_jsonl([_reverse_mapping_keys(payload)])
+    assert first == second
+    record = read_multi_turn_jsonl(first)[0]
+    assert [turn['turn_id'] for turn in record['turns']] == [
+        'turn-0',
+        'turn-1',
+        'turn-2',
+        'turn-3',
+    ]

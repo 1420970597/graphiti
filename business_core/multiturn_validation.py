@@ -30,7 +30,10 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError,
 
 from business_core.datasets import (
     CONVERSATION_SCHEMA_VERSION,
+    MAX_CONVERSATION_STEPS,
+    MAX_CONVERSATION_TOOLS,
     MAX_CONVERSATION_TURNS,
+    MAX_MULTI_TURN_CONFIG_BYTES,
     ConversationMode,
     ConversationTurnRole,
     DatasetConversation,
@@ -39,13 +42,16 @@ from business_core.datasets import (
     DatasetValidationError,
     GenerationStageProvenance,
     MultiTurnStep,
+    MultiTurnStepKind,
+    _has_non_finite_json_number,
     _is_nonblank,
     _read_jsonl,
     _strict_json_dumps,
     _strict_json_loads,
+    _validate_evidence_reference_payload,
 )
 from business_core.documents import EvidenceRef
-from business_core.tool_schemas import ToolSchemaError
+from business_core.tool_schemas import ToolSchemaError, canonical_json_text
 from business_core.tool_schemas import (
     validate_tool_payload as validate_canonical_tool_payload,
 )
@@ -54,6 +60,14 @@ from business_core.tool_schemas import (
 )
 
 _MISSING = object()
+
+_CLARIFICATION_SWITCH_KEYS: tuple[str, ...] = (
+    'clarification_enabled',
+    'clarification',
+    'allow_clarification',
+    'clarification_switch',
+    'clarificationSwitch',
+)
 
 # Strict supported multi-turn conversation schema versions. The current base
 # contract defines conversation.multi-turn.v1; unknown versions fail closed.
@@ -236,6 +250,35 @@ def _keep_same_value(label: str, primary: Any, secondary: Any) -> Any:
     return primary
 
 
+def _clarification_switch_value(
+    data: dict[str, Any],
+    metadata: dict[str, Any],
+    config: dict[str, Any],
+) -> Any:
+    """Resolve the clarification switch aliases across payload layers."""
+
+    value = _take_alias(data, _CLARIFICATION_SWITCH_KEYS)
+    for layer in (config, metadata):
+        layer_value = _metadata_value(layer, _CLARIFICATION_SWITCH_KEYS)
+        value = _keep_same_value('clarification_enabled', value, layer_value)
+    return value
+
+
+def _inject_wrapper_alias(
+    wrapper: dict[str, Any],
+    key: str,
+    value: Any,
+    *,
+    label: str,
+) -> None:
+    if value is _MISSING:
+        return
+    if key not in wrapper:
+        wrapper[key] = value
+    elif wrapper[key] != value:
+        raise MultiTurnValidationError(f'conflicting alias fields for {label}')
+
+
 def _parse_json_value_strict(value: str, *, context: str) -> Any:
     try:
         return _strict_json_loads(value, context=context)
@@ -367,6 +410,8 @@ def _normalize_role_and_fields(raw_turn: dict[str, Any]) -> Any:
     clarification = item.get('clarification')
     if 'clarification' in item and clarification is None:
         item.pop('clarification')
+    elif 'clarification' in item and not isinstance(clarification, (bool, dict)):
+        raise MultiTurnValidationError('clarification must be a boolean or object')
     user_source = item.get('user_source', _MISSING)
     if user_source is _MISSING or user_source is None:
         item.pop('user_source', None)
@@ -505,7 +550,23 @@ def _normalize_payload(payload: Any) -> tuple[dict[str, Any], bool]:
     if not isinstance(original, dict):
         raise MultiTurnValidationError('multi-turn payload must be a mapping')
     canonical_candidate = original.get('conversation', original)
-    if _looks_like_full_canonical_conversation(canonical_candidate):
+    if (
+        isinstance(canonical_candidate, dict)
+        and _looks_like_full_canonical_conversation(canonical_candidate)
+        and canonical_candidate.get('schema_version') == CONVERSATION_SCHEMA_VERSION
+        and all(
+            key in canonical_candidate
+            for key in (
+                'conversation_id',
+                'scenario_id',
+                'scenario_version',
+                'scenario_snapshot_id',
+                'graph_scope',
+                'include_think',
+                'turns',
+            )
+        )
+    ):
         try:
             DatasetConversation.model_validate(canonical_candidate)
         except (ValidationError, ValueError) as exc:
@@ -539,30 +600,83 @@ def _normalize_payload(payload: Any) -> tuple[dict[str, Any], bool]:
         ):
             if optional_key in wrapper and wrapper[optional_key] in (None, []):
                 wrapper.pop(optional_key)
-        outer_status = _take_alias(data, ('status', 'review_status', 'approval_status'))
-        if outer_status is _MISSING:
-            outer_status = _metadata_value(metadata, ('status', 'review_status', 'approval_status'))
-        if outer_status is not _MISSING:
-            if 'status' not in wrapper:
-                wrapper['status'] = outer_status
-            elif wrapper['status'] != outer_status:
-                raise MultiTurnValidationError('conflicting alias fields for status')
-        outer_graph_scope = _take_alias(data, ('graph_scope',))
-        if outer_graph_scope is _MISSING:
-            outer_graph_scope = metadata.get('graph_scope', _MISSING)
-        if outer_graph_scope is not _MISSING:
-            if 'graph_scope' not in wrapper:
-                wrapper['graph_scope'] = outer_graph_scope
-            elif wrapper['graph_scope'] != outer_graph_scope:
-                raise MultiTurnValidationError('conflicting alias fields for graph_scope')
-        outer_include_think = _take_alias(data, ('include_think',))
-        if outer_include_think is _MISSING:
-            outer_include_think = metadata.get('include_think', _MISSING)
-        if outer_include_think is not _MISSING:
-            if 'include_think' not in wrapper:
-                wrapper['include_think'] = outer_include_think
-            elif wrapper['include_think'] != outer_include_think:
-                raise MultiTurnValidationError('conflicting alias fields for include_think')
+        outer_status = _keep_same_value(
+            'status',
+            _take_alias(data, ('status', 'review_status', 'approval_status')),
+            _metadata_value(metadata, ('status', 'review_status', 'approval_status')),
+        )
+        _inject_wrapper_alias(wrapper, 'status', outer_status, label='status')
+        outer_graph_scope = _keep_same_value(
+            'graph_scope',
+            _take_alias(data, ('graph_scope', 'graphScope')),
+            _metadata_value(metadata, ('graph_scope', 'graphScope')),
+        )
+        _inject_wrapper_alias(wrapper, 'graph_scope', outer_graph_scope, label='graph_scope')
+        outer_include_think = _keep_same_value(
+            'include_think',
+            _take_alias(data, ('include_think', 'includeThink')),
+            _metadata_value(metadata, ('include_think', 'includeThink')),
+        )
+        _inject_wrapper_alias(wrapper, 'include_think', outer_include_think, label='include_think')
+        outer_clarification = _clarification_switch_value(data, metadata, config)
+        _inject_wrapper_alias(
+            wrapper,
+            'clarification_enabled',
+            outer_clarification,
+            label='clarification_enabled',
+        )
+        outer_scenario_id = _keep_same_value(
+            'scenario_id',
+            _take_alias(data, ('scenario_id', 'scenarioId')),
+            _metadata_value(metadata, ('scenario_id', 'scenarioId')),
+        )
+        _inject_wrapper_alias(wrapper, 'scenario_id', outer_scenario_id, label='scenario_id')
+        outer_scenario_version = _keep_same_value(
+            'scenario_version',
+            _take_alias(data, ('scenario_version', 'scenarioVersion')),
+            _metadata_value(metadata, ('scenario_version', 'scenarioVersion')),
+        )
+        _inject_wrapper_alias(
+            wrapper, 'scenario_version', outer_scenario_version, label='scenario_version'
+        )
+        outer_snapshot = _keep_same_value(
+            'scenario_snapshot_id',
+            _take_alias(
+                data,
+                (
+                    'scenario_snapshot_id',
+                    'scenarioSnapshotId',
+                    'scenario_snapshot',
+                    'snapshot_id',
+                ),
+            ),
+            _metadata_value(
+                metadata,
+                (
+                    'scenario_snapshot_id',
+                    'scenarioSnapshotId',
+                    'scenario_snapshot',
+                    'snapshot_id',
+                ),
+            ),
+        )
+        _inject_wrapper_alias(
+            wrapper,
+            'scenario_snapshot_id',
+            outer_snapshot,
+            label='scenario_snapshot_id',
+        )
+        outer_output_mode = _keep_same_value(
+            'output_mode',
+            _take_alias(data, ('output_mode',)),
+            _metadata_value(metadata, ('output_mode',)),
+        )
+        if outer_output_mode is not _MISSING and outer_output_mode != 'multi_turn':
+            raise MultiTurnValidationError('output_mode must be multi_turn')
+        allowed_config = set(_CLARIFICATION_SWITCH_KEYS)
+        unknown_config = set(config) - allowed_config
+        if unknown_config:
+            raise MultiTurnValidationError(f'unknown field: {sorted(unknown_config)[0]}')
         data = wrapper
         metadata = {}
         config = {}
@@ -578,27 +692,7 @@ def _normalize_payload(payload: Any) -> tuple[dict[str, Any], bool]:
     data['schema_version'] = schema_version
 
     # clarification switch
-    clarification = _keep_same_value(
-        'clarification_enabled',
-        _take_alias(
-            data,
-            (
-                'clarification_enabled',
-                'clarification',
-                'allow_clarification',
-                'clarification_switch',
-                'clarificationSwitch',
-            ),
-        ),
-        _metadata_value(config, ('clarification_enabled', 'clarification', 'allow_clarification')),
-    )
-    clarification = _keep_same_value(
-        'clarification_enabled',
-        clarification,
-        _metadata_value(
-            metadata, ('clarification_enabled', 'clarification', 'allow_clarification')
-        ),
-    )
+    clarification = _clarification_switch_value(data, metadata, config)
     data['clarification_enabled'] = False if clarification is _MISSING else clarification
 
     # review status
@@ -636,21 +730,29 @@ def _normalize_payload(payload: Any) -> tuple[dict[str, Any], bool]:
                 'snapshot_id',
             ),
         ),
-        metadata.get('scenario_snapshot_id', _MISSING),
+        _metadata_value(
+            metadata,
+            (
+                'scenario_snapshot_id',
+                'scenarioSnapshotId',
+                'scenario_snapshot',
+                'snapshot_id',
+            ),
+        ),
     )
     if snapshot is not _MISSING:
         data['scenario_snapshot_id'] = snapshot
     graph_scope = _keep_same_value(
         'graph_scope',
         _take_alias(data, ('graph_scope', 'graphScope')),
-        metadata.get('graph_scope', _MISSING),
+        _metadata_value(metadata, ('graph_scope', 'graphScope')),
     )
     if graph_scope is not _MISSING:
         data['graph_scope'] = graph_scope
     include_think = _keep_same_value(
         'include_think',
         _take_alias(data, ('include_think', 'includeThink')),
-        metadata.get('include_think', _MISSING),
+        _metadata_value(metadata, ('include_think', 'includeThink')),
     )
     if include_think is not _MISSING:
         data['include_think'] = include_think
@@ -709,13 +811,18 @@ def _normalize_payload(payload: Any) -> tuple[dict[str, Any], bool]:
             'approval_status',
             'graph_scope',
             'include_think',
+            'includeThink',
             'scenario_snapshot_id',
+            'scenarioSnapshotId',
+            'scenario_snapshot',
+            'snapshot_id',
+            *_CLARIFICATION_SWITCH_KEYS,
         }
         unknown_metadata = set(metadata) - allowed_metadata
         if unknown_metadata:
             raise MultiTurnValidationError(f'unknown field: {sorted(unknown_metadata)[0]}')
     if config:
-        allowed_config = {'clarification_enabled', 'clarification', 'allow_clarification'}
+        allowed_config = set(_CLARIFICATION_SWITCH_KEYS)
         unknown_config = set(config) - allowed_config
         if unknown_config:
             raise MultiTurnValidationError(f'unknown field: {sorted(unknown_config)[0]}')
@@ -901,6 +1008,25 @@ def _validate_stage_provenance(stage: GenerationStageProvenance | None, *, label
         return
     if not stage.model_id.strip() or not stage.prompt_version.strip():
         raise MultiTurnValidationError(f'{label} requires nonblank model_id and prompt_version')
+    if _has_non_finite_json_number(stage.parameters):
+        raise MultiTurnValidationError(
+            f'{label} parameters must not contain non-finite JSON numbers (NaN or Infinity)'
+        )
+
+
+def _validate_tool_payload_for_tool(
+    value: Any,
+    tool: ToolSchema,
+    *,
+    context: str,
+) -> None:
+    if tool.schema_version is not None:
+        try:
+            validate_canonical_tool_payload(value, tool.parameters, context=context)
+        except ToolSchemaError as exc:
+            raise MultiTurnValidationError(str(exc)) from exc
+        return
+    _validate_against_schema(value, tool.parameters, context=context)
 
 
 def _validate_tool_provenance(turn: Turn, *, require_provenance: bool) -> None:
@@ -1069,12 +1195,26 @@ def _validate_conversation(conv: MultiTurnConversation, *, require_provenance: b
         raise MultiTurnValidationError('conversation decision_chain_id must not be blank')
     if conv.scenario_chain_pair_id is not None and not conv.scenario_chain_pair_id.strip():
         raise MultiTurnValidationError('conversation scenario_chain_pair_id must not be blank')
-    if conv.steps:
-        for step in conv.steps:
-            try:
-                MultiTurnStep.model_validate(step)
-            except (ValidationError, ValueError) as exc:
-                raise MultiTurnValidationError(str(exc)) from exc
+    if len(conv.tools) > MAX_CONVERSATION_TOOLS:
+        raise MultiTurnValidationError(
+            f'conversation tools exceed the supported count of {MAX_CONVERSATION_TOOLS}'
+        )
+    raw_steps = conv.steps or []
+    if len(raw_steps) > MAX_CONVERSATION_STEPS:
+        raise MultiTurnValidationError(
+            f'conversation steps exceed the supported count of {MAX_CONVERSATION_STEPS}'
+        )
+    steps: list[MultiTurnStep] = []
+    step_index_by_id: dict[str, int] = {}
+    for raw_step in raw_steps:
+        try:
+            step = MultiTurnStep.model_validate(raw_step)
+        except (ValidationError, ValueError) as exc:
+            raise MultiTurnValidationError(str(exc)) from exc
+        if step.step_id in step_index_by_id:
+            raise MultiTurnValidationError(f'duplicate configured step id: {step.step_id}')
+        step_index_by_id[step.step_id] = len(steps)
+        steps.append(step)
 
     tools_by_name: dict[str, ToolSchema] = {}
     for tool in conv.tools:
@@ -1082,6 +1222,51 @@ def _validate_conversation(conv: MultiTurnConversation, *, require_provenance: b
             raise MultiTurnValidationError(f'duplicate tool name: {tool.name}')
         _validate_tool_schema_definition(tool)
         tools_by_name[tool.name] = tool
+
+    if conv.tools or steps:
+        try:
+            config_size = len(
+                canonical_json_text(
+                    {
+                        'tools': [tool.model_dump(mode='json') for tool in conv.tools],
+                        'steps': [step.model_dump(mode='json') for step in steps],
+                    },
+                    context='conversation configuration',
+                ).encode('utf-8')
+            )
+        except ToolSchemaError as exc:
+            raise MultiTurnValidationError(str(exc)) from exc
+        if config_size > MAX_MULTI_TURN_CONFIG_BYTES:
+            raise MultiTurnValidationError(
+                'conversation tools and steps exceed the allowed configuration size of '
+                f'{MAX_MULTI_TURN_CONFIG_BYTES} bytes'
+            )
+
+    if steps:
+        system_steps = [step for step in steps if step.kind is MultiTurnStepKind.SYSTEM]
+        if len(system_steps) > 1 or (
+            system_steps and steps[0].kind is not MultiTurnStepKind.SYSTEM
+        ):
+            raise MultiTurnValidationError(
+                'configured system step is only allowed once at the start'
+            )
+        if steps[-1].kind is not MultiTurnStepKind.ASSISTANT:
+            raise MultiTurnValidationError(
+                'configured conversation steps must end with an assistant step'
+            )
+        for step in steps:
+            if step.kind is not MultiTurnStepKind.TOOL_CALL:
+                continue
+            if not step.tool_name or step.tool_name not in tools_by_name:
+                raise MultiTurnValidationError(
+                    f'configured tool_call step {step.step_id} references unknown tool'
+                )
+            if step.tool_arguments is not None:
+                _validate_tool_payload_for_tool(
+                    step.tool_arguments,
+                    tools_by_name[step.tool_name],
+                    context=f'configured step {step.step_id} tool_arguments',
+                )
 
     tool_call_names: dict[str, str] = {}
     tool_call_indices: dict[str, int] = {}
@@ -1115,10 +1300,28 @@ def _validate_conversation(conv: MultiTurnConversation, *, require_provenance: b
             raise MultiTurnValidationError(
                 'initial conversation turn must not depend on earlier turns'
             )
+        if len(turn.depends_on) != len(set(turn.depends_on)):
+            raise MultiTurnValidationError(
+                'conversation turn depends_on must not contain duplicates'
+            )
+        if turn.depends_on != sorted(turn.depends_on):
+            raise MultiTurnValidationError('conversation turn depends_on must be ordered')
+        if any(index < 0 or index >= turn.turn_index for index in turn.depends_on):
+            raise MultiTurnValidationError(
+                'conversation turn depends_on must reference earlier turns'
+            )
         if turn.turn_index > 0 and turn.turn_index - 1 not in turn.depends_on:
             raise MultiTurnValidationError(
                 'conversation turn must depend on the immediately preceding turn'
             )
+        for reference in turn.evidence:
+            try:
+                _validate_evidence_reference_payload(
+                    reference.model_dump(mode='json'),
+                    context=f'conversation turn {turn.turn_id} evidence',
+                )
+            except DatasetValidationError as exc:
+                raise MultiTurnValidationError(str(exc)) from exc
         call_id = turn.tool_call_id if turn.role is ConversationTurnRole.TOOL else None
         try:
             DatasetConversationTurn.model_validate(
@@ -1160,6 +1363,14 @@ def _validate_conversation(conv: MultiTurnConversation, *, require_provenance: b
             raise MultiTurnValidationError(
                 'extra user turns are not allowed when clarification_enabled is false'
             )
+        for turn in conv.turns:
+            if (
+                turn.role is ConversationTurnRole.ASSISTANT
+                and turn.clarification_trigger_id is not None
+            ):
+                raise MultiTurnValidationError(
+                    'clarification request turn requires clarification_enabled'
+                )
     else:
         for position in user_positions:
             if position == first_dialogue_position:
@@ -1173,6 +1384,29 @@ def _validate_conversation(conv: MultiTurnConversation, *, require_provenance: b
     for position, turn in enumerate(conv.turns):
         if turn.role is not ConversationTurnRole.ASSISTANT and turn.tool_calls:
             raise MultiTurnValidationError('tool_calls are only allowed on assistant turns')
+        if (
+            turn.role is ConversationTurnRole.ASSISTANT
+            and turn.clarification_trigger_id is not None
+        ):
+            if not _is_nonblank(turn.clarification_trigger_id):
+                raise MultiTurnValidationError('clarification_trigger_id must not be blank')
+            if turn.tool_calls:
+                raise MultiTurnValidationError(
+                    'clarification request turn must not include tool_calls'
+                )
+            if position + 1 >= len(conv.turns):
+                raise MultiTurnValidationError(
+                    'clarification request turn must be followed by its matching user turn'
+                )
+            next_turn = conv.turns[position + 1]
+            if (
+                next_turn.role is not ConversationTurnRole.USER
+                or next_turn.clarification_trigger_id != turn.clarification_trigger_id
+                or position + 1 not in extra_user_positions
+            ):
+                raise MultiTurnValidationError(
+                    'clarification request turn must be followed by its matching user turn'
+                )
         if turn.role is not ConversationTurnRole.TOOL:
             if turn.tool_call_id is not None:
                 raise MultiTurnValidationError('tool_call_id is only allowed on tool turns')
@@ -1235,6 +1469,26 @@ def _validate_conversation(conv: MultiTurnConversation, *, require_provenance: b
                     'clarification response_source must be one of '
                     f'{CLARIFICATION_RESPONSE_SOURCES}, got {turn.response_source}'
                 )
+            if turn.response_source is not None and turn.user_source is not None:
+                kind = turn.user_source.get('kind')
+                compatible_sources = {
+                    'user_provided': {'user'},
+                    'synthetic_user_simulator': {'synthetic', 'synthetic_user'},
+                    'scenario_field': {'scenario_field'},
+                }
+                if turn.response_source not in compatible_sources.get(kind, set()):
+                    raise MultiTurnValidationError(
+                        'clarification response_source conflicts with user_source kind'
+                    )
+            if turn.clarification_trigger_id is not None or isinstance(turn.clarification, dict):
+                previous_turn = conv.turns[position - 1]
+                if (
+                    previous_turn.role is not ConversationTurnRole.ASSISTANT
+                    or previous_turn.clarification_trigger_id != turn.clarification_trigger_id
+                ):
+                    raise MultiTurnValidationError(
+                        'clarification user turn must match the preceding assistant trigger'
+                    )
         if turn.role is ConversationTurnRole.TOOL:
             if turn.response_source is not None:
                 raise MultiTurnValidationError(
@@ -1307,21 +1561,43 @@ def _validate_conversation(conv: MultiTurnConversation, *, require_provenance: b
                     raise MultiTurnValidationError(
                         f'tool call {call.name} schema_version does not match the declared tool'
                     )
-                if tool.schema_version is not None:
-                    try:
-                        validate_canonical_tool_payload(
-                            call.arguments,
-                            tool.parameters,
-                            context=f'tool call {call.name} arguments',
+                _validate_tool_payload_for_tool(
+                    call.arguments,
+                    tool,
+                    context=f'tool call {call.name} arguments',
+                )
+                if steps:
+                    configured_step_id = call.step_id or turn.step_id
+                    configured_step = step_index_by_id.get(configured_step_id or '')
+                    if configured_step is None:
+                        raise MultiTurnValidationError(
+                            'assistant tool call step_id must reference a configured step'
                         )
-                    except ToolSchemaError as exc:
-                        raise MultiTurnValidationError(str(exc)) from exc
-                else:
-                    _validate_against_schema(
-                        call.arguments,
-                        tool.parameters,
-                        context=f'tool call {call.name} arguments',
-                    )
+                    configured = steps[configured_step]
+                    if configured.kind is not MultiTurnStepKind.TOOL_CALL:
+                        raise MultiTurnValidationError(
+                            'assistant tool call step must be a tool_call step'
+                        )
+                    if configured.tool_name != call.name:
+                        raise MultiTurnValidationError(
+                            'assistant tool call tool_name does not match its configured step'
+                        )
+                    if configured.tool_arguments is not None:
+                        try:
+                            configured_arguments = canonical_json_text(
+                                configured.tool_arguments,
+                                context=f'configured step {configured.step_id} tool_arguments',
+                            )
+                            call_arguments = canonical_json_text(
+                                call.arguments,
+                                context=f'tool call {call.id} arguments',
+                            )
+                        except ToolSchemaError as exc:
+                            raise MultiTurnValidationError(str(exc)) from exc
+                        if configured_arguments != call_arguments:
+                            raise MultiTurnValidationError(
+                                'assistant tool call arguments do not match its configured step'
+                            )
                 seen_call_ids.add(call.id)
                 call_details[call.id] = call
                 pending.append(call.id)
@@ -1333,7 +1609,11 @@ def _validate_conversation(conv: MultiTurnConversation, *, require_provenance: b
             assert turn.tool_call_id is not None
             if turn.tool_call_id not in pending:
                 raise MultiTurnValidationError('tool response has no matching tool call')
-            pending.remove(turn.tool_call_id)
+            if pending[0] != turn.tool_call_id:
+                raise MultiTurnValidationError(
+                    'tool results must match the order of their tool calls'
+                )
+            pending.pop(0)
             call = call_details.get(turn.tool_call_id)
             if call is not None:
                 if turn.tool_name is not None and turn.tool_name != call.name:
@@ -1382,24 +1662,105 @@ def _validate_conversation(conv: MultiTurnConversation, *, require_provenance: b
             if call is not None and call.name in tools_by_name:
                 tool = tools_by_name[call.name]
                 if tool.response is not None:
-                    if tool.schema_version is not None:
-                        try:
-                            validate_canonical_tool_payload(
-                                parsed,
-                                tool.response,
-                                context=f'tool response {call.name}',
-                            )
-                        except ToolSchemaError as exc:
-                            raise MultiTurnValidationError(str(exc)) from exc
-                    else:
-                        _validate_against_schema(
-                            parsed,
-                            tool.response,
-                            context=f'tool response {call.name}',
-                        )
+                    _validate_tool_payload_for_tool(
+                        parsed,
+                        ToolSchema(
+                            name=tool.name,
+                            schema_version=tool.schema_version,
+                            description=tool.description,
+                            parameters=tool.response,
+                        ),
+                        context=f'tool response {call.name}',
+                    )
             _validate_tool_provenance(turn, require_provenance=require_provenance)
     if pending:
         raise MultiTurnValidationError('assistant tool call has no matching tool response')
+
+    if steps:
+        used_steps: set[str] = set()
+        previous_step_index = -1
+        for position, turn in enumerate(conv.turns):
+            if turn.step_id is None:
+                if position == first_dialogue_position and turn.role is ConversationTurnRole.USER:
+                    continue
+                if turn.role is ConversationTurnRole.USER and turn.clarification:
+                    continue
+                if (
+                    turn.role is ConversationTurnRole.ASSISTANT
+                    and turn.clarification_trigger_id is not None
+                ):
+                    continue
+                raise MultiTurnValidationError('conversation turn requires a configured step_id')
+            if turn.step_id not in step_index_by_id:
+                raise MultiTurnValidationError(
+                    f'conversation turn references unknown configured step {turn.step_id!r}'
+                )
+            step_index = step_index_by_id[turn.step_id]
+            if step_index < previous_step_index:
+                raise MultiTurnValidationError(
+                    'conversation turns must preserve configured step order'
+                )
+            previous_step_index = step_index
+            used_steps.add(turn.step_id)
+            step = steps[step_index]
+            expected_kinds = {
+                ConversationTurnRole.SYSTEM: {MultiTurnStepKind.SYSTEM},
+                ConversationTurnRole.USER: set(),
+                ConversationTurnRole.TOOL: {MultiTurnStepKind.TOOL_CALL},
+                ConversationTurnRole.ASSISTANT: (
+                    {MultiTurnStepKind.TOOL_CALL}
+                    if turn.tool_calls
+                    else {MultiTurnStepKind.ASSISTANT}
+                ),
+            }[turn.role]
+            if (
+                turn.role is ConversationTurnRole.ASSISTANT
+                and not turn.tool_calls
+                and any(
+                    next_turn.step_id == turn.step_id
+                    and next_turn.role is ConversationTurnRole.TOOL
+                    for next_turn in conv.turns[position + 1 :]
+                )
+            ):
+                expected_kinds = {MultiTurnStepKind.TOOL_CALL}
+            if step.kind not in expected_kinds:
+                raise MultiTurnValidationError(
+                    f'conversation turn role does not match configured step {turn.step_id!r}'
+                )
+            if list(turn.decision_chain_step_ids or []) != list(step.decision_chain_step_ids):
+                raise MultiTurnValidationError(
+                    'conversation turn decision chain steps must match its step config'
+                )
+        missing_steps = [step.step_id for step in steps if step.step_id not in used_steps]
+        if missing_steps:
+            raise MultiTurnValidationError('configured conversation steps must all be represented')
+    else:
+        for turn in conv.turns:
+            if turn.step_id is not None:
+                raise MultiTurnValidationError(
+                    'conversation turn step_id requires configured steps'
+                )
+
+    any_step_requires_evidence = any(step.evidence_required for step in steps)
+    for position, turn in enumerate(conv.turns):
+        if steps and turn.step_id is not None:
+            step = steps[step_index_by_id[turn.step_id]]
+            if step.evidence_required and not turn.evidence:
+                raise MultiTurnValidationError(
+                    f'conversation turn for configured step {step.step_id!r} requires '
+                    'at least one evidence reference'
+                )
+            continue
+        if turn.role is ConversationTurnRole.USER:
+            if steps and not any_step_requires_evidence and position == first_dialogue_position:
+                continue
+            if not turn.evidence:
+                raise MultiTurnValidationError('user turn requires at least one evidence reference')
+        elif turn.role in (ConversationTurnRole.ASSISTANT, ConversationTurnRole.TOOL):
+            if not turn.evidence:
+                raise MultiTurnValidationError(
+                    f'{turn.role.value} turn requires at least one evidence reference'
+                )
 
     for turn in conv.turns:
         _validate_stage_provenance(
@@ -1443,11 +1804,23 @@ def validate_multi_turn_conversation(
         if 'turn_index' not in turn:
             raise MultiTurnValidationError(f'turn {position} turn_index is required')
         _require_exact_int(turn.get('turn_index'), label=f'turn {position} turn_index')
+        if turn.get('call_index') is not None:
+            _require_exact_int(turn.get('call_index'), label=f'turn {position} call_index')
         depends_on = turn.get('depends_on', [])
         if not isinstance(depends_on, list):
             raise MultiTurnValidationError(f'turn {position} depends_on must be a list')
         for dependency in depends_on:
             _require_exact_int(dependency, label=f'turn {position} depends_on entry')
+        tool_calls = turn.get('tool_calls')
+        if isinstance(tool_calls, list):
+            for call_position, call in enumerate(tool_calls):
+                if not isinstance(call, dict):
+                    continue
+                if call.get('call_index') is not None:
+                    _require_exact_int(
+                        call.get('call_index'),
+                        label=f'turn {position} tool call {call_position} call_index',
+                    )
 
     supported = (
         tuple(allowed_schema_versions)

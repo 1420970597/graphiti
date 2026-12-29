@@ -2994,6 +2994,11 @@ def validate_sample(
                             f'conversation turn {turn.turn_id} {label} requires nonblank '
                             'model_id and prompt_version'
                         )
+                    elif stage is not None and _has_non_finite_json_number(stage.parameters):
+                        failures.append(
+                            f'conversation turn {turn.turn_id} {label} parameters must not '
+                            'contain non-finite JSON numbers (NaN or Infinity)'
+                        )
     seen_completion_ids: set[str] = set()
     for completion in sample.completions:
         if not _is_nonblank(completion.completion_id):
@@ -4157,6 +4162,11 @@ def _validate_multi_turn_metadata_and_conversation(
                 raise DatasetValidationError(
                     f'{context}: turn {turn.turn_id} {label} requires nonblank model_id and '
                     'prompt_version'
+                )
+            if stage is not None and _has_non_finite_json_number(stage.parameters):
+                raise DatasetValidationError(
+                    f'{context}: turn {turn.turn_id} {label} parameters must not contain '
+                    'non-finite JSON numbers (NaN or Infinity)'
                 )
     if 'clarification_contract_version' in metadata and (
         metadata['clarification_contract_version'] != CLARIFICATION_CONTRACT_VERSION
