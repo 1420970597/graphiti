@@ -200,8 +200,8 @@ UI 设计系统和各业务页面贯穿阶段 1-8。页面开发依赖对应的 
 - [ ] 6.6 对无证据事实、来源失效、模型超时和格式不符提供明确失败/待审核状态与有限重试。
 - [ ] 6.7 实现 think/答案并排审核页面，展示逐条证据引用和来源页面/字段。审核详情已按 `stage-sources.v1` 的 `stage_sources` 有序来源键展示 question/think/answer 阶段输入证据（精确 `${kind}:${source_id}` 连接，含冒号及跨 kind 同 ID；不按扁平证据顺序推断，也不表示语义引用已核验），显示已记录的模型/提示/模板版本，think 关闭时隐藏，历史样本显示未记录，并对版本/结构/成员/重复或 think 与 answer 不一致显示固定不可用提示，同时保留原有扁平来源与原始 provenance，场景字段路径和摘录分开展示；前端单测与构建通过，完整并排审核页面、逐结论证据校验和真实浏览器验收仍未交付。
 - [ ] 6.8 为模板渲染、证据引用校验、场景版本一致性和无效输出处理建立功能测试。
-- [ ] 6.9 明确单轮与多轮输出模式契约：conversation/turn schema、轮次级问题/回答/证据引用、场景快照版本；多轮生成已从未来阶段移入本阶段（FR-17）。依赖 5.9、6.1-6.8。
-- [ ] 6.10 多轮编排：assistant 中间回应、结构化工具调用/响应、最终回答；默认无需用户追加输入；上下文/重检索/场景版本一致性。依赖 6.9。
+- [x] 6.9 明确单轮与多轮输出模式契约：conversation/turn schema、轮次级问题/回答/证据引用、场景快照版本；多轮生成已从未来阶段移入本阶段（FR-17）。依赖 5.9、6.1-6.8。已实现 `DatasetSample.output_mode` 与 `conversation`（`conversation.multi-turn.v1`）/ `DatasetConversationTurn`：有序 `turn_index`/`turn_id`/`role`/`question`/`think`/`answer`/`content`/`evidence`/`depends_on`、逐回合 think/answer provenance、场景 id/version/snapshot id 与 graph_scope、think 开关下的严格省略/必填、证据必须匹配样本声明、禁止空/乱序/重复或额外澄清关闭 user 回合；单轮样本省略新字段保持历史构造/导出兼容，多轮样本在版本化多轮导出完成前被单轮导出器显式拒绝。测试见 `tests/business_core/test_dataset_conversation.py`。
+- [ ] 6.10 多轮编排：assistant 中间回应、结构化工具调用/响应、最终回答；默认无需用户追加输入；上下文/重检索/场景版本一致性。依赖 6.9。已完成默认无用户追加输入的多轮 assistant 编排：初始 user 问题后按序生成 1-8 个 assistant 回合，携带先前对话上下文并在同一 graph scope 内重检索，固定场景快照与 graph scope，产出逐回合证据与 provenance 及最终回答；`clarification_enabled` 开关确定性记录且不虚构额外 user 回合，外部业务工具执行保持禁用；空/畸形输出与持久化前来源漂移失败不留部分样本（`server/tests/test_business_multiturn_generation.py`）。结构化工具调用/响应及工具 schema/模拟 provenance 尚未实现（由 6.11 跟进）。
 - [ ] 6.11 工具 schema 与模拟 provenance：工具名称/schema/参数/响应/调用顺序可校验与追溯；工具响应标明来源；不执行外部业务系统。依赖 6.9、6.10。
 - [ ] 6.12 澄清/确认 user 回合开关：独立开关、实际/合成用户内容来源记录、触发规则。依赖 6.10、6.11。
 - [ ] 6.13 轮次级生成/校验/导出：轮次级 think/answer 校验、场景版本一致性、引用有效性；导出轮次顺序。依赖 6.4-6.8、6.9-6.12。
