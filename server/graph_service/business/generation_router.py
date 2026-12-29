@@ -806,6 +806,12 @@ def _conversation_turn_validation_errors(sample: DatasetSample) -> list[str]:
     step_by_id = {step.step_id: step for step in conversation.steps} if conversation.steps else {}
     tools_by_name = {tool.name: tool for tool in conversation.tools}
     for turn in conversation.turns:
+        step = step_by_id.get(turn.step_id or '')
+        if step is not None and step.evidence_required and not turn.evidence:
+            errors.append(
+                f'turn {turn.turn_id} for configured step {step.step_id} requires evidence'
+            )
+    for turn in conversation.turns:
         if turn.role is ConversationTurnRole.ASSISTANT:
             answer_provenance = turn.answer_provenance
             if answer_provenance is None:
@@ -887,7 +893,8 @@ def _conversation_turn_validation_errors(sample: DatasetSample) -> list[str]:
         elif turn.role is ConversationTurnRole.TOOL:
             if turn.tool_result_source is None:
                 errors.append(f'tool turn {turn.turn_id} is missing result source')
-            if not turn.evidence:
+            step = step_by_id.get(turn.step_id or '')
+            if (step is None or step.evidence_required) and not turn.evidence:
                 errors.append(f'tool turn {turn.turn_id} is missing evidence')
     return errors
 

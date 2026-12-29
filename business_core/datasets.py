@@ -1761,6 +1761,11 @@ class MultiTurnStep(BaseModel):
         else:
             self.allowed_roles = expected_roles
 
+        if self.evidence_required and AvailableContext.EVIDENCE not in self.available_context:
+            raise ValueError(
+                'multi-turn step with evidence_required must include evidence in available_context'
+            )
+
         if self.kind is MultiTurnStepKind.SYSTEM:
             if not _is_nonblank(self.system_content):
                 raise ValueError('system step requires nonblank system_content')
@@ -1862,8 +1867,6 @@ class DatasetConversationTurn(BaseModel):
                 raise ValueError('user turn must not include think, answer, or content')
             if self.think_provenance is not None or self.answer_provenance is not None:
                 raise ValueError('user turn must not include generation provenance')
-            if not self.evidence:
-                raise ValueError('user turn requires at least one evidence reference')
         elif role is ConversationTurnRole.ASSISTANT:
             if self.tool_calls:
                 if self.answer is not None and not self.answer.strip():
@@ -1897,8 +1900,6 @@ class DatasetConversationTurn(BaseModel):
                 raise ValueError('assistant turn requires answer_provenance')
             if (self.think is None) != (self.think_provenance is None):
                 raise ValueError('assistant think and think_provenance must be provided together')
-            if not self.evidence:
-                raise ValueError('assistant turn requires at least one evidence reference')
         elif role is ConversationTurnRole.SYSTEM:
             if not _is_nonblank(self.content):
                 raise ValueError('system turn requires nonblank content')
@@ -1935,8 +1936,6 @@ class DatasetConversationTurn(BaseModel):
                     raise ValueError(f'tool turn {label} must not be blank')
             if self.tool_calls:
                 raise ValueError('tool turn must not include tool_calls')
-            if not self.evidence:
-                raise ValueError('tool turn requires at least one evidence reference')
         return self
 
 
@@ -2257,6 +2256,34 @@ class DatasetConversation(BaseModel):
             for turn in self.turns:
                 if turn.step_id is not None:
                     raise ValueError('conversation turn step_id requires configured steps')
+
+        any_step_requires_evidence = any(step.evidence_required for step in self.steps)
+        for position, turn in enumerate(self.turns):
+            if self.steps and turn.step_id is not None:
+                step = self.steps[step_index_by_id[turn.step_id]]
+                if step.evidence_required and not turn.evidence:
+                    raise ValueError(
+                        f'conversation turn for configured step {step.step_id!r} requires '
+                        'at least one evidence reference'
+                    )
+                continue
+            if turn.role is ConversationTurnRole.USER:
+                if (
+                    self.steps
+                    and not any_step_requires_evidence
+                    and position == first_dialogue_position
+                ):
+                    continue
+                if not turn.evidence:
+                    raise ValueError('user turn requires at least one evidence reference')
+            elif turn.role in (
+                ConversationTurnRole.ASSISTANT,
+                ConversationTurnRole.TOOL,
+            ):
+                if not turn.evidence:
+                    raise ValueError(
+                        f'{turn.role.value} turn requires at least one evidence reference'
+                    )
 
         for turn in self.turns:
             if turn.role is not ConversationTurnRole.ASSISTANT:

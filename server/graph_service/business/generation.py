@@ -3550,13 +3550,15 @@ class GenerationService:
         step_start = 0
         if steps and steps[0].kind is MultiTurnStepKind.SYSTEM:
             system_step = steps[0]
+            system_evidence = _merge_evidence_sources(question_evidence, scenario_evidence)
+            _require_configured_step_evidence(system_step, system_evidence)
             turns.append(
                 DatasetConversationTurn(
                     turn_index=0,
                     turn_id='turn-0',
                     role=ConversationTurnRole.SYSTEM,
                     content=system_step.system_content or '',
-                    evidence=_merge_evidence_sources(question_evidence, scenario_evidence),
+                    evidence=system_evidence,
                     depends_on=[],
                     step_id=system_step.step_id,
                     decision_chain_step_ids=list(system_step.decision_chain_step_ids),
@@ -3600,6 +3602,7 @@ class GenerationService:
                 turn_evidence = _merge_evidence_sources(
                     cumulative_graph_evidence, scenario_evidence
                 )
+                _require_configured_step_evidence(step, turn_evidence)
                 think, think_provenance = await self._configured_multi_turn_think(
                     request=request,
                     step=step,
@@ -3660,6 +3663,7 @@ class GenerationService:
                 turn_evidence = _merge_evidence_sources(
                     cumulative_graph_evidence, scenario_evidence
                 )
+                _require_configured_step_evidence(step, turn_evidence)
                 think, think_provenance = await self._configured_multi_turn_think(
                     request=request,
                     step=step,
@@ -4781,6 +4785,13 @@ def _is_nonblank(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
+def _require_configured_step_evidence(step: MultiTurnStep, evidence: list[EvidenceRef]) -> None:
+    if step.evidence_required and not evidence:
+        raise ValueError(
+            f'configured multi-turn step {step.step_id!r} requires at least one evidence reference'
+        )
+
+
 def _configured_previous_message(turn: DatasetConversationTurn) -> dict[str, Any]:
     message: dict[str, Any] = {
         'turn_index': turn.turn_index,
@@ -4853,7 +4864,16 @@ def _configured_multi_turn_turn_prompt(
     think: str | None = None,
 ) -> str:
     contexts = set(step.available_context)
-    prompt = '输出内容用于离线训练数据制备。只能使用提供的证据与场景信息，不得补造事实。\n'
+    if step.evidence_required:
+        prompt = (
+            '输出内容用于离线训练数据制备。只能使用提供的证据与场景信息，不得补造事实。'
+            '本步骤要求使用提供的证据。\n'
+        )
+    else:
+        prompt = (
+            '输出内容用于离线训练数据制备。不得补造事实；如提供证据与场景信息，'
+            '只能使用提供的证据与场景信息。本步骤不要求提供证据。\n'
+        )
     prompt += f'模板版本内容：\n{template}\n'
     if AvailableContext.QUESTION in contexts:
         prompt += f'问题：\n{question}\n'
