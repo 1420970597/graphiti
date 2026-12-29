@@ -45,6 +45,9 @@ PRINCIPAL = BusinessPrincipal(subject='test-admin', roles={BusinessRole.SYSTEM_A
 
 def _settings() -> SimpleNamespace:
     return SimpleNamespace(
+        openai_api_key='test-key',
+        openai_base_url='https://llm.example/v1',
+        model_name='test-model',
         embedding_model_id='test-embedding',
         graphiti_embedding_model='test-embedding',
         embedding_base_url='https://embedding.example/v1',

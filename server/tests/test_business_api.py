@@ -626,7 +626,10 @@ def test_legacy_snapshot_scope_migration_backfills_only_unique_task_scope(tmp_pa
     timestamp = uniquely_scoped.created_at.isoformat()
     for graph_scope in ('scope-three-a', 'scope-three-b'):
         repository._connection.execute(
-            'INSERT INTO dataset_tasks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            'INSERT INTO dataset_tasks '
+            '(task_id, task_type, scenario_id, scenario_snapshot_version, graph_scope, '
+            'status, progress, error, idempotency_key, created_at, updated_at) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
             (
                 str(uuid4()),
                 'generation',

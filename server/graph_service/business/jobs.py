@@ -17,7 +17,11 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from graph_service.business.provider_config import provider_config_fingerprint
+from graph_service.business.provider_config import (
+    PROVIDER_CONFIG_FINGERPRINT_KEY,
+    PROVIDER_CONFIG_PAYLOAD_KEYS,
+    provider_config_fingerprint,
+)
 
 logger = logging.getLogger(__name__)
 _FINAL_STAGES = frozenset({'review', 'completed'})
@@ -779,7 +783,7 @@ class SQLiteJobQueue:
                 existing = self._find_idempotent_job(connection, idempotency_key)
                 if existing:
                     if existing['request_hash'] != request_hash and not (
-                        self._matches_historical_page_request(
+                        self._matches_historical_request(
                             existing, job_type, request_identity_payload
                         )
                     ):
@@ -807,9 +811,7 @@ class SQLiteJobQueue:
                     ).fetchone()
                 if active is not None:
                     if active['request_hash'] != request_hash and not (
-                        self._matches_historical_page_request(
-                            active, job_type, request_identity_payload
-                        )
+                        self._matches_historical_request(active, job_type, request_identity_payload)
                     ):
                         raise ActiveResourceConflictError(self._job_from_row(active))
                     if idempotency_key is not None:
@@ -928,6 +930,100 @@ class SQLiteJobQueue:
             (idempotency_key, row['job_id'], now),
         )
         return row
+
+    @classmethod
+    def _matches_historical_request(
+        cls,
+        existing: sqlite3.Row,
+        job_type: str,
+        request_identity_payload: dict[str, Any] | None,
+    ) -> bool:
+        return cls._matches_historical_page_request(
+            existing, job_type, request_identity_payload
+        ) or cls._matches_historical_document_ingest_request(
+            existing, job_type, request_identity_payload
+        )
+
+    @staticmethod
+    def _matches_historical_document_ingest_request(
+        existing: sqlite3.Row,
+        job_type: str,
+        request_identity_payload: dict[str, Any] | None,
+    ) -> bool:
+        """Match a pre-provider-binding document-ingest request.
+
+        The provider binding added base URL, model ID and fingerprint fields to
+        the request identity of newly queued document-ingest jobs. Pre-upgrade
+        rows hashed only the document request fields, so a retry of an accepted
+        request would otherwise conflict with itself. Recompute the historical
+        hash only after the stored payload and the incoming request agree on
+        actor, document and graph/corpus scope. If the stored row recorded any
+        provider binding, require a valid matching provider fingerprint and use
+        the stored provider values to reconstruct its historical identity.
+        Stored hashes and payloads are never rewritten.
+        """
+        if job_type != DOCUMENT_INGEST_JOB_TYPE or existing['job_type'] != job_type:
+            return False
+        if request_identity_payload is None:
+            return False
+        try:
+            stored_payload = json.loads(existing['payload'])
+        except (TypeError, ValueError):
+            return False
+        if not isinstance(stored_payload, dict):
+            return False
+        stored_actor = stored_payload.get('actor')
+        incoming_actor = request_identity_payload.get('actor')
+        if not isinstance(stored_actor, str) or not isinstance(incoming_actor, str):
+            return False
+        if stored_actor != incoming_actor:
+            return False
+        for field_name in ('document_id', 'graph_scope', 'corpus_id'):
+            stored_value = stored_payload.get(field_name)
+            incoming_value = request_identity_payload.get(field_name)
+            if not isinstance(stored_value, str) or stored_value != incoming_value:
+                return False
+
+        historical_identity = dict(request_identity_payload)
+        if any(key in stored_payload for key in PROVIDER_CONFIG_PAYLOAD_KEYS):
+            if 'base_url' not in stored_payload or 'model_id' not in stored_payload:
+                return False
+            stored_model_id = stored_payload.get('model_id')
+            incoming_model_id = request_identity_payload.get('model_id')
+            if (
+                not isinstance(stored_model_id, str)
+                or not isinstance(incoming_model_id, str)
+                or 'base_url' not in request_identity_payload
+            ):
+                return False
+            try:
+                stored_provider = provider_config_fingerprint(
+                    stored_payload.get('base_url'), stored_model_id
+                )
+                incoming_provider = provider_config_fingerprint(
+                    request_identity_payload.get('base_url'), incoming_model_id
+                )
+            except ValueError:
+                return False
+            if stored_provider != incoming_provider:
+                return False
+            if PROVIDER_CONFIG_FINGERPRINT_KEY in stored_payload:
+                stored_fingerprint = stored_payload.get(PROVIDER_CONFIG_FINGERPRINT_KEY)
+                if stored_fingerprint != stored_provider:
+                    return False
+                historical_identity[PROVIDER_CONFIG_FINGERPRINT_KEY] = stored_fingerprint
+            else:
+                historical_identity.pop(PROVIDER_CONFIG_FINGERPRINT_KEY, None)
+            historical_identity['base_url'] = stored_payload.get('base_url')
+            historical_identity['model_id'] = stored_model_id
+        else:
+            for key in PROVIDER_CONFIG_PAYLOAD_KEYS:
+                historical_identity.pop(key, None)
+
+        historical_hash = hashlib.sha256(
+            f'{job_type}\n{_canonical_json(historical_identity)}'.encode()
+        ).hexdigest()
+        return historical_hash == existing['request_hash']
 
     @staticmethod
     def _matches_historical_page_request(

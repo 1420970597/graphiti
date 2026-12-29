@@ -41,7 +41,12 @@ def _make_worker(tmp_path, monkeypatch, graph, inside_ingest):
         queue=queue,
         business_repository=None,  # type: ignore[arg-type]
         document_store=_DocumentStore(),  # type: ignore[arg-type]
-        settings=SimpleNamespace(business_worker_concurrency=1),
+        settings=SimpleNamespace(
+            openai_api_key='test-key',
+            openai_base_url='https://llm.example/v1',
+            model_name='test-model',
+            business_worker_concurrency=1,
+        ),
         worker_id='worker-test',
     )
     monkeypatch.setattr(

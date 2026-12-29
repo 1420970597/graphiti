@@ -101,7 +101,10 @@ from graph_service.business.jobs import (
 )
 from graph_service.business.models import TaskStatus
 from graph_service.business.page_enrichment_work import enrich_document_pages_work
-from graph_service.business.provider_config import validate_queued_provider_config
+from graph_service.business.provider_config import (
+    validate_queued_document_ingest_provider_config,
+    validate_queued_provider_config,
+)
 from graph_service.business.public_errors import (
     JOB_PUBLIC_AUTH_ERROR,
     JOB_PUBLIC_FALLBACK_ERROR,
@@ -1172,7 +1175,7 @@ class BusinessJobWorker:
                 raise IngestionWorkError(
                     make_ingestion_diagnostic(code, document_id=requested_document_id)
                 ) from error
-        validate_queued_provider_config(payload, self.settings)
+        validate_queued_document_ingest_provider_config(payload, self.settings)
 
         graphiti = _create_graphiti_client(
             self.settings,

@@ -377,7 +377,10 @@ def _seed_legacy_database(database_path: Path) -> LegacyExportSeed:
             ),
         )
         connection.execute(
-            'INSERT INTO dataset_tasks VALUES (?, ?, ?, 1, ?, ?, 0, NULL, NULL, ?, ?)',
+            'INSERT INTO dataset_tasks '
+            '(task_id, task_type, scenario_id, scenario_snapshot_version, graph_scope, '
+            'status, progress, error, idempotency_key, created_at, updated_at) '
+            'VALUES (?, ?, ?, 1, ?, ?, 0, NULL, NULL, ?, ?)',
             (task_id, 'generation', scenario_id, 'legacy-scope', 'queued', timestamp, timestamp),
         )
         connection.execute(
@@ -796,9 +799,14 @@ def test_concurrent_api_and_worker_startup_on_fresh_database(tmp_path):
     database_path = tmp_path / 'business.db'
     with closing(sqlite3.connect(database_path)) as connection:
         _assert_expected_schema(connection)
-        assert connection.execute(
-            'SELECT version FROM schema_migrations ORDER BY version'
-        ).fetchall() == [(version,) for version in range(1, 9)]
+        versions = [
+            row[0]
+            for row in connection.execute(
+                'SELECT version FROM schema_migrations ORDER BY version'
+            ).fetchall()
+        ]
+        assert versions == list(range(1, len(versions) + 1))
+        assert versions[:8] == list(range(1, 9))
         users = connection.execute(
             'SELECT username, roles_json, corpus_ids_json, graph_scopes_json FROM business_users'
         ).fetchall()
@@ -818,7 +826,9 @@ def test_concurrent_api_and_worker_startup_migrates_legacy_database(tmp_path):
         migrations = connection.execute(
             'SELECT version, applied_at FROM schema_migrations ORDER BY version'
         ).fetchall()
-        assert [row['version'] for row in migrations] == list(range(1, 9))
+        versions = [row['version'] for row in migrations]
+        assert versions == list(range(1, len(versions) + 1))
+        assert versions[:8] == list(range(1, 9))
         assert migrations[0]['applied_at'] == '2026-01-01T00:00:00+00:00'
 
         template = connection.execute(

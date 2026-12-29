@@ -309,10 +309,10 @@ compose() {
 前提与规则：
 
 - 编辑 `$BUSINESS_ENV` 时按“环境变量引号与转义”处理 `$`、`#`、空格和引号；不要将密钥放入镜像、Git、任务载荷或日志。
-- `LLM_MODEL_ID` 为空时，页增强、生成和教师评分的入队/路由会返回固定 503；`LLM_BASE_URL` 可留空（解析为 `https://api.openai.com/v1`），否则必须是绝对 HTTP/HTTPS 端点，只能含规范主机、可选端口 1–65535 和可选路径，拒绝 userinfo、查询/片段、反斜杠、内部空白、控制字符和畸形主机/端口。非法配置会在页增强/生成等入队前返回固定脱敏 503 `LLM provider configuration is invalid`，不写队列。
+- `LLM_MODEL_ID` 为空时，页增强、文档入图、生成和教师评分的入队/路由会返回固定 503；`LLM_BASE_URL` 可留空（解析为 `https://api.openai.com/v1`），否则必须是绝对 HTTP/HTTPS 端点，只能含规范主机、可选端口 1–65535 和可选路径，拒绝 userinfo、查询/片段、反斜杠、内部空白、控制字符和畸形主机/端口。非法配置会在页增强、文档入图或生成等入队前返回固定脱敏 503 `LLM provider configuration is invalid`，不写队列。
 - 设置外部嵌入模型时必须同时提供 `EMBEDDING_MODEL_ID`、`EMBEDDING_API_KEY` 和 `EMBEDDING_BASE_URL`。图谱范围会固定嵌入端点、模型和向量维度；已有数据的范围不能直接更换嵌入配置，需使用新图谱范围或先完成尚未实现的数据迁移。
 - 变更运行时模型配置：编辑 `$BUSINESS_ENV`，执行 `compose up -d --wait` 让 `business-api` 和 `business-worker` 一起加载新配置，再用 `compose ps` 和健康检查确认进程就绪。不要只重建其中一个后端服务。
-- 队列影响：页增强与单轮生成任务在入队时绑定规范化 base URL、模型 ID 和配置指纹（不保存密钥或其哈希）。修改端点或模型后，旧的 queued/retry_wait 页增强/生成任务会在调用模型前以固定脱敏原因 `queued job provider configuration differs from current settings; re-enqueue the job` 失败，不自动重试，需修复配置后重新提交；同一有效目标与模型下更换 API key 不会使这些任务失效。文档入图任务固定来源快照、嵌入配置和抽取配置，嵌入/抽取配置漂移或冲突会在任务事件和文档诊断中返回固定错误码（如 `INGEST_EMBEDDING_CONFIG_CHANGED`、`INGEST_EMBEDDING_PROFILE_CONFLICT`、`INGEST_EXTRACTION_PROFILE_INVALID`）。
+- 队列影响：页增强、单轮生成与文档入图任务在入队时绑定规范化 base URL、模型 ID 和配置指纹（不保存密钥或其哈希），该绑定进入任务载荷和幂等/活动资源请求身份；相同请求在相同 provider 配置下重放同一任务，修改 provider 配置或请求字段返回 409，不会把旧任务重放到新端点。修改端点或模型后，旧的 queued/retry_wait 页增强、生成或文档入图任务会在调用模型或构造图客户端前以固定脱敏原因 `queued job provider configuration differs from current settings; re-enqueue the job` 失败，不自动重试，需修复配置后重新提交；同一有效目标与模型下更换 API key 不会使这些任务失效。升级前已入队且未记录 provider 字段的历史文档入图任务仅在当前 provider 配置有效时继续执行，配置缺失或非法时以固定脱敏不可验证原因失败；已记录 provider 字段的历史任务仍须与当前设置匹配。文档入图任务还固定来源快照、嵌入配置和抽取配置，嵌入/抽取配置漂移或冲突会在任务事件和文档诊断中返回固定错误码（如 `INGEST_EMBEDDING_CONFIG_CHANGED`、`INGEST_EMBEDDING_PROFILE_CONFLICT`、`INGEST_EXTRACTION_PROFILE_INVALID`）。
 - 当前没有供应商连接测试、模型自检或配额查询；`/readyz` 不调用外部模型。配置是否可用只能在页面增强、入图、生成或教师评分的真实调用中观察；失败时依据任务事件、文档诊断和已脱敏日志定位，不要把 env 文件或完整容器配置发到工单。
 - 抽取配置（实体/关系类型、端点映射、抽取指令）在“文档与图谱 → 抽取配置”按图谱范围管理，不是供应商凭据设置；范围开始入图后配置锁定，需在入图前配置或使用新图谱范围。
 - 当前只支持手动编辑部署 env 后重建服务来更换密钥；没有密钥管理器集成、自动轮换或完整密钥生命周期流程。修改 `NEO4J_PASSWORD` 环境变量不会改变已有 Neo4j 数据卷的密码，可能导致认证失败；现有卷的 Neo4j 密码轮换流程未实现/未验证，须另行规划。
@@ -323,7 +323,7 @@ compose() {
 
 1. 在 Web 工作台进入“文档与图谱 → 登记文档”，填写语料库 ID、图谱范围以及可选的标题、作者、来源 URL、来源与权利说明、用途说明；分块参数可在入图前通过“分块预览/应用”核对。对应 API 为 `POST /api/v1/documents`（multipart，字段可放在表单或旧版查询参数，重复且冲突会 422）；`GET /api/v1/documents`、`GET /api/v1/documents/{document_id}` 和 `GET /api/v1/documents/formats` 分别用于列表、详情和格式查询。上传在 API 请求内同步解析并登记，解析完成后才返回文档记录；取消等待不保证服务器回滚已完成登记。相同 `(corpus_id, group_id, file_sha256)` 的重复登记返回 409 并给出已有文档 ID；相同字节可在不同范围独立登记。
 2. PDF 登记后在文档详情查看逐页解析状态，或在入图前对“待 OCR/待识别”页提交页面视觉识别任务：UI 选择页面后提交，API 为 `POST /api/v1/documents/{document_id}/page-enrichment-jobs`，请求体 `{"page_numbers":[...]}`（1–500 个唯一正整数；UI 按每批最多 500 页提交），返回 202 和 `page_enrichment` 任务。该任务只在 `ingest_status=not_started` 时允许，要求 `LLM_MODEL_ID` 与有效 provider 配置；识别失败页可在图谱摄取前重新选择提交。直接单页同步接口 `POST /api/v1/documents/{document_id}/pages/{page_number}/enrich` 仍存在，但会占用同步模型调用准入配额，批量操作优先使用队列任务。
-3. 入图：在文档列表/详情点击“写入图谱”，或调用 `POST /api/v1/documents/{document_id}/ingest`（返回 202 和 `document_ingest` 任务，可带可选 `Idempotency-Key`，长度 ≤200；相同键重放需请求一致，不同请求返回 409）。存在未完成视觉识别页时默认返回 409，必须在 UI 确认或在 API/查询参数显式设置 `allow_unresolved_pages=true`，此时只摄取当前已提取文本，未识别内容不纳入。文档没有可提取分块或来源结构不完整时分别返回 422/409。入图是异步任务，上传或入队成功不等于已入图谱；以任务 `succeeded` 且文档 `ingest_status=completed`、图谱检索返回来源校验通过为准。文档 `document_ingest` 终态失败会保留来源并释放为 `failed`，修复前置条件（凭据/模型响应/来源/嵌入及抽取配置等）后可在文档列表或工作台“重试写入图谱”；终态失败不会自动重提。
+3. 入图：在文档列表/详情点击“写入图谱”，或调用 `POST /api/v1/documents/{document_id}/ingest`（返回 202 和 `document_ingest` 任务，可带可选 `Idempotency-Key`，长度 ≤200；相同键或活动资源重放需请求与 provider 配置一致，不同请求或 provider 配置返回 409；升级前同配置的历史入图任务按键/活动资源兼容重放）。存在未完成视觉识别页时默认返回 409，必须在 UI 确认或在 API/查询参数显式设置 `allow_unresolved_pages=true`，此时只摄取当前已提取文本，未识别内容不纳入。文档没有可提取分块或来源结构不完整时分别返回 422/409。入图是异步任务，上传或入队成功不等于已入图谱；以任务 `succeeded` 且文档 `ingest_status=completed`、图谱检索返回来源校验通过为准。文档 `document_ingest` 终态失败会保留来源并释放为 `failed`，修复前置条件（凭据/模型响应/来源/嵌入及抽取配置等）后可在文档列表或工作台“重试写入图谱”；终态失败不会自动重提。
 4. 当前没有批量目录导入/CLI 导入工具、文档删除 API 或通用重解析/图谱替换流程；不要通过直接修改 SQLite 或 `/data` 卷文件绕过应用。导入数据的来源声明与版本随文档、来源块、分块、图谱证据和导出保留；更完整的解析/视觉边界见 `business_decisions.md` 0.5 和“尚未完成的运行与发布工作”。
 
 ### 队列与任务审核
@@ -333,7 +333,7 @@ compose() {
 - 查看任务：`GET /api/v1/jobs?status=<可重复>&job_type=<类型>&limit=<1-1000, 默认100>`、`GET /api/v1/jobs/{job_id}`、`GET /api/v1/jobs/{job_id}/events?limit=<1-1000, 默认100>`。UI 中“工作台”显示最近文档/任务和待处理计数，“文档与图谱”显示文档行内进度、事件和入图失败诊断，“数据生成 → 任务历史”可查看单轮生成任务详情；任务轮询不依赖长连接。`GET /api/v1/jobs/queue-depth` 仅 `data_admin`/`system_admin` 可用，返回聚合 `active`/`queued`/`running`/`retry_wait`、最老可领取等待时长、`expired_running_leases`、`unreconciled_terminal`、调用者活动数和配置上限；前端没有单独的管理员队列仪表盘，也没有告警或指标导出，解读方式见“队列可观测性与告警边界”。
 - 取消任务：`POST /api/v1/jobs/{job_id}/cancel`（`data_admin`、`data_preparer`、`system_admin`，且需可见性）。`queued`/`retry_wait` 立即转 `cancelled`；`running` 非最终阶段只设置 `cancellation_requested=true`，由 worker 在检查点或续租/进度/完成边界落实，响应可能仍为 `running`；`review`/`completed` 最终阶段会忽略取消请求并允许完成；终态任务重复取消不产生新事件。UI 仅在活动任务进度区提供取消按钮。
 - 重试与终态处置：可重试错误按队列策略自动重试，默认最多 3 次尝试，429/5xx 等遵循 `Retry-After` 或退避（上限 60 秒）；确定性错误不自动重试。终态失败没有通用重提 API：`document_ingest` 按上一节在修复后重新提交，页面增强在文档详情重新选择待处理/失败页提交新任务，`dataset_generation` 的失败或取消任务不能复用，必须新建任务（同一任务再次生成会返回固定 409 要求新建任务）。已损坏的未对账终态行只记录 warning 并保持 `domain_reconciled=0`，仓库没有队列修复命令，不要直接改数据库。
-- 任务诊断：文档入图失败查看文档诊断或任务事件 `detail`（固定 `error_code`、`failure_stage`、`retryable`、`error_summary`、`guidance`，不含原始提供方响应、文档正文或凭据）；模型鉴权失败、限流、空响应、非 JSON 等按指引处理。页增强/生成的 provider 配置漂移按上一节重新入队。前端只展示本人可见的最近任务窗口；可查询 `/api/v1/jobs`（`limit` 最大 1000，按 `updated_at` 倒序）和单任务事件，当前没有更早作业的 offset 分页接口，不能把窗口外任务当作不存在；未对账或历史损坏行仍应通过队列深度信号和 worker 日志排查。
+- 任务诊断：文档入图失败查看文档诊断或任务事件 `detail`（固定 `error_code`、`failure_stage`、`retryable`、`error_summary`、`guidance`，不含原始提供方响应、文档正文或凭据）；模型鉴权失败、限流、空响应、非 JSON 等按指引处理。页增强/生成/文档入图的 provider 配置漂移或不可验证状态按上一节修复配置后重新入队。前端只展示本人可见的最近任务窗口；可查询 `/api/v1/jobs`（`limit` 最大 1000，按 `updated_at` 倒序）和单任务事件，当前没有更早作业的 offset 分页接口，不能把窗口外任务当作不存在；未对账或历史损坏行仍应通过队列深度信号和 worker 日志排查。
 
 ### 健康检查与日志诊断
 

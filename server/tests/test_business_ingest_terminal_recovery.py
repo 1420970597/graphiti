@@ -31,6 +31,8 @@ SECRET = 'terminal-recovery-secret'
 def _settings() -> SimpleNamespace:
     return SimpleNamespace(
         openai_api_key=SECRET,
+        openai_base_url='https://synthetic.invalid/v1',
+        model_name='synthetic-model',
         business_worker_concurrency=1,
     )
 
