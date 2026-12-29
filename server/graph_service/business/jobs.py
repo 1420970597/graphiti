@@ -51,6 +51,14 @@ QUEUE_CAPACITY_EXCEEDED_ERROR = 'job queue is at capacity; retry later'
 ACTOR_QUOTA_EXCEEDED_ERROR = 'active job limit reached for this account; retry later'
 ACTIVE_RESOURCE_OVERLAP_ERROR = 'requested work overlaps an active job for the same resource'
 
+CANCELLATION_REASON_CANCELLED = 'cancelled'
+CANCELLATION_REASON_REQUESTED = 'cancellation_requested'
+CANCELLATION_REASON_ALREADY_REQUESTED = 'cancellation_already_requested'
+CANCELLATION_REASON_ALREADY_CANCELLED = 'already_cancelled'
+CANCELLATION_REASON_FINAL_STAGE = 'final_stage'
+CANCELLATION_REASON_ALREADY_SUCCEEDED = 'already_succeeded'
+CANCELLATION_REASON_ALREADY_FAILED = 'already_failed'
+
 
 def _active_status_values() -> tuple[str, str, str]:
     return (
@@ -58,6 +66,17 @@ def _active_status_values() -> tuple[str, str, str]:
         JobStatus.RUNNING.value,
         JobStatus.RETRY_WAIT.value,
     )
+
+
+def _rotation_actor_key(actor_subject: str | None) -> str:
+    """Return the stable fair-scheduling bucket for one job actor.
+
+    Authenticated accounts use their stable subject. Legacy or internal jobs
+    without an actor share one unattributed bucket, so they still cannot
+    starve, or be starved by, attributed accounts. The prefix keeps the
+    unattributed key disjoint from every valid account subject.
+    """
+    return f'actor:{actor_subject}' if actor_subject else 'unattributed'
 
 
 def _bounded_resource_key(prefix: str, identity: str) -> str:
@@ -222,6 +241,22 @@ class QueueDepth:
     unreconciled_terminal: int
 
 
+@dataclass(frozen=True)
+class CancellationOutcome:
+    """Request-specific result of one cancellation attempt.
+
+    ``effective`` is true when the job is cancelled or its cancellation is
+    already pending at the next worker boundary. It is false when the request
+    was ignored because the job is terminal or is protected in a final stage.
+    ``reason`` is a fixed machine code that can be returned by the API and
+    recorded in the job event audit trail without exposing payload data.
+    """
+
+    job: Job
+    effective: bool
+    reason: str
+
+
 class JobNotFoundError(JobQueueError):
     pass
 
@@ -358,6 +393,12 @@ class SQLiteJobQueue:
                     CREATE TABLE IF NOT EXISTS business_job_queue_migrations (
                         migration TEXT PRIMARY KEY,
                         applied_at TEXT NOT NULL
+                    )
+                    """,
+                    """
+                    CREATE TABLE IF NOT EXISTS business_job_queue_rotation (
+                        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                        last_actor_key TEXT
                     )
                     """,
                     """
@@ -1303,13 +1344,23 @@ class SQLiteJobQueue:
                             now=current,
                         )
 
-            row = connection.execute(
-                'SELECT * FROM business_jobs WHERE cancellation_requested = 0 AND '
+            # Fair scheduling: each eligible actor gets at most one candidate
+            # (its oldest claimable job, preserving FIFO inside the account),
+            # then actors rotate from the last served key. The cursor lives in
+            # SQLite inside this write transaction, so multiple worker
+            # connections and restarts observe the same rotation.
+            candidate_rows = connection.execute(
+                'SELECT * FROM ('
+                'SELECT *, ROW_NUMBER() OVER ('
+                "PARTITION BY COALESCE(actor_subject, '') "
+                'ORDER BY created_at, job_id'
+                ') AS actor_rank '
+                'FROM business_jobs WHERE cancellation_requested = 0 AND '
                 '((status IN (?, ?) AND available_at <= ?) OR '
                 '(status = ? AND lease_expires_at <= ? AND attempt < max_attempts) OR '
                 '(status = ? AND lease_expires_at <= ? AND job_type = ? '
-                'AND attempt >= max_attempts)) '
-                'ORDER BY created_at, job_id LIMIT 1',
+                'AND attempt >= max_attempts))'
+                ') WHERE actor_rank = 1',
                 (
                     JobStatus.QUEUED.value,
                     JobStatus.RETRY_WAIT.value,
@@ -1320,9 +1371,32 @@ class SQLiteJobQueue:
                     current,
                     'dataset_generation',
                 ),
-            ).fetchone()
-            if row is None:
+            ).fetchall()
+            if not candidate_rows:
                 return None
+            ordered_candidates = sorted(
+                candidate_rows,
+                key=lambda candidate: _rotation_actor_key(candidate['actor_subject']),
+            )
+            rotation = connection.execute(
+                'SELECT last_actor_key FROM business_job_queue_rotation WHERE singleton = 1'
+            ).fetchone()
+            last_actor_key = rotation['last_actor_key'] if rotation is not None else None
+            row = None
+            if last_actor_key is not None:
+                for candidate in ordered_candidates:
+                    if _rotation_actor_key(candidate['actor_subject']) > last_actor_key:
+                        row = candidate
+                        break
+            if row is None:
+                row = ordered_candidates[0]
+            chosen_actor_key = _rotation_actor_key(row['actor_subject'])
+            connection.execute(
+                'INSERT INTO business_job_queue_rotation (singleton, last_actor_key) '
+                'VALUES (1, ?) '
+                'ON CONFLICT(singleton) DO UPDATE SET last_actor_key = excluded.last_actor_key',
+                (chosen_actor_key,),
+            )
 
             previous_status = JobStatus(row['status'])
             final_recovery = (
@@ -1432,16 +1506,93 @@ class SQLiteJobQueue:
         if cancelled:
             raise JobCancelledError('job cancellation requested')
 
-    def request_cancel(self, job_id: UUID | str, *, now: datetime | None = None) -> Job:
+    def request_cancel_with_outcome(
+        self, job_id: UUID | str, *, now: datetime | None = None
+    ) -> CancellationOutcome:
         with self._transaction() as connection:
             current = _iso(now or _utc_now())
             row = self._get_row(connection, job_id)
             status = JobStatus(row['status'])
-            if status in {JobStatus.SUCCEEDED, JobStatus.FAILED, JobStatus.CANCELLED}:
-                return self._job_from_row(row)
+            if status is JobStatus.SUCCEEDED:
+                effective = False
+                reason = CANCELLATION_REASON_ALREADY_SUCCEEDED
+                connection.execute(
+                    'UPDATE business_jobs SET updated_at = ? WHERE job_id = ?',
+                    (current, row['job_id']),
+                )
+                updated = connection.execute(
+                    'SELECT * FROM business_jobs WHERE job_id = ?', (row['job_id'],)
+                ).fetchone()
+                self._append_event(
+                    connection,
+                    updated,
+                    'cancellation_ignored',
+                    detail_json=_canonical_json({'reason': reason}),
+                    now=current,
+                )
+                return CancellationOutcome(
+                    job=self._job_from_row(updated), effective=effective, reason=reason
+                )
+            if status is JobStatus.FAILED:
+                effective = False
+                reason = CANCELLATION_REASON_ALREADY_FAILED
+                connection.execute(
+                    'UPDATE business_jobs SET updated_at = ? WHERE job_id = ?',
+                    (current, row['job_id']),
+                )
+                updated = connection.execute(
+                    'SELECT * FROM business_jobs WHERE job_id = ?', (row['job_id'],)
+                ).fetchone()
+                self._append_event(
+                    connection,
+                    updated,
+                    'cancellation_ignored',
+                    detail_json=_canonical_json({'reason': reason}),
+                    now=current,
+                )
+                return CancellationOutcome(
+                    job=self._job_from_row(updated), effective=effective, reason=reason
+                )
+            if status is JobStatus.CANCELLED:
+                return CancellationOutcome(
+                    job=self._job_from_row(row),
+                    effective=True,
+                    reason=CANCELLATION_REASON_ALREADY_CANCELLED,
+                )
             if status is JobStatus.RUNNING:
                 if row['stage'] in _FINAL_STAGES:
-                    return self._job_from_row(row)
+                    effective = False
+                    reason = CANCELLATION_REASON_FINAL_STAGE
+                    connection.execute(
+                        'UPDATE business_jobs SET updated_at = ? WHERE job_id = ?',
+                        (current, row['job_id']),
+                    )
+                    updated = connection.execute(
+                        'SELECT * FROM business_jobs WHERE job_id = ?', (row['job_id'],)
+                    ).fetchone()
+                    self._append_event(
+                        connection,
+                        updated,
+                        'cancellation_ignored',
+                        detail_json=_canonical_json({'reason': reason}),
+                        now=current,
+                    )
+                    return CancellationOutcome(
+                        job=self._job_from_row(updated), effective=effective, reason=reason
+                    )
+                lease_expires_at = row['lease_expires_at']
+                if lease_expires_at is None or lease_expires_at <= current:
+                    self._set_terminal(
+                        connection, row, JobStatus.CANCELLED, 'cancelled', now=current
+                    )
+                    updated = connection.execute(
+                        'SELECT * FROM business_jobs WHERE job_id = ?', (row['job_id'],)
+                    ).fetchone()
+                    return CancellationOutcome(
+                        job=self._job_from_row(updated),
+                        effective=True,
+                        reason=CANCELLATION_REASON_CANCELLED,
+                    )
                 if not row['cancellation_requested']:
                     connection.execute(
                         'UPDATE business_jobs SET cancellation_requested = 1, updated_at = ? '
@@ -1451,10 +1602,32 @@ class SQLiteJobQueue:
                     updated = connection.execute(
                         'SELECT * FROM business_jobs WHERE job_id = ?', (row['job_id'],)
                     ).fetchone()
-                    self._append_event(connection, updated, 'cancellation_requested', now=current)
-            else:
-                self._set_terminal(connection, row, JobStatus.CANCELLED, 'cancelled', now=current)
-        return self.get(job_id)
+                    self._append_event(
+                        connection, updated, 'cancellation_requested', now=current
+                    )
+                    return CancellationOutcome(
+                        job=self._job_from_row(updated),
+                        effective=True,
+                        reason=CANCELLATION_REASON_REQUESTED,
+                    )
+                return CancellationOutcome(
+                    job=self._job_from_row(row),
+                    effective=True,
+                    reason=CANCELLATION_REASON_ALREADY_REQUESTED,
+                )
+            # queued or retry_wait
+            self._set_terminal(connection, row, JobStatus.CANCELLED, 'cancelled', now=current)
+            updated = connection.execute(
+                'SELECT * FROM business_jobs WHERE job_id = ?', (row['job_id'],)
+            ).fetchone()
+            return CancellationOutcome(
+                job=self._job_from_row(updated),
+                effective=True,
+                reason=CANCELLATION_REASON_CANCELLED,
+            )
+
+    def request_cancel(self, job_id: UUID | str, *, now: datetime | None = None) -> Job:
+        return self.request_cancel_with_outcome(job_id, now=now).job
 
     def cancel_revoked_authorization(
         self,
