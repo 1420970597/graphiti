@@ -19,7 +19,6 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from graph_service.business.provider_config import (
     PROVIDER_CONFIG_FINGERPRINT_KEY,
-    PROVIDER_CONFIG_PAYLOAD_KEYS,
     provider_config_fingerprint,
 )
 
@@ -950,17 +949,19 @@ class SQLiteJobQueue:
         job_type: str,
         request_identity_payload: dict[str, Any] | None,
     ) -> bool:
-        """Match a pre-provider-binding document-ingest request.
+        """Match a legacy document-ingest request with a recorded provider binding.
 
         The provider binding added base URL, model ID and fingerprint fields to
-        the request identity of newly queued document-ingest jobs. Pre-upgrade
-        rows hashed only the document request fields, so a retry of an accepted
-        request would otherwise conflict with itself. Recompute the historical
-        hash only after the stored payload and the incoming request agree on
-        actor, document and graph/corpus scope. If the stored row recorded any
-        provider binding, require a valid matching provider fingerprint and use
-        the stored provider values to reconstruct its historical identity.
-        Stored hashes and payloads are never rewritten.
+        the request identity of newly queued document-ingest jobs. Some legacy
+        payloads durably recorded the effective base URL and model ID (without a
+        fingerprint). Recompute the historical hash only after the stored payload
+        and the incoming request agree on actor, document and graph/corpus scope,
+        and only when the stored provider endpoint/model fingerprint validly
+        matches the incoming provider configuration. Payloads that do not record
+        both base URL and model ID are fully unbound: their original provider
+        configuration cannot be proven from durable data, so they always remain
+        a conflict even when the job is already completed. Stored hashes and
+        payloads are never rewritten.
         """
         if job_type != DOCUMENT_INGEST_JOB_TYPE or existing['job_type'] != job_type:
             return False
@@ -985,40 +986,36 @@ class SQLiteJobQueue:
                 return False
 
         historical_identity = dict(request_identity_payload)
-        if any(key in stored_payload for key in PROVIDER_CONFIG_PAYLOAD_KEYS):
-            if 'base_url' not in stored_payload or 'model_id' not in stored_payload:
+        if 'base_url' not in stored_payload or 'model_id' not in stored_payload:
+            return False
+        stored_model_id = stored_payload.get('model_id')
+        incoming_model_id = request_identity_payload.get('model_id')
+        if (
+            not isinstance(stored_model_id, str)
+            or not isinstance(incoming_model_id, str)
+            or 'base_url' not in request_identity_payload
+        ):
+            return False
+        try:
+            stored_provider = provider_config_fingerprint(
+                stored_payload.get('base_url'), stored_model_id
+            )
+            incoming_provider = provider_config_fingerprint(
+                request_identity_payload.get('base_url'), incoming_model_id
+            )
+        except ValueError:
+            return False
+        if stored_provider != incoming_provider:
+            return False
+        if PROVIDER_CONFIG_FINGERPRINT_KEY in stored_payload:
+            stored_fingerprint = stored_payload.get(PROVIDER_CONFIG_FINGERPRINT_KEY)
+            if stored_fingerprint != stored_provider:
                 return False
-            stored_model_id = stored_payload.get('model_id')
-            incoming_model_id = request_identity_payload.get('model_id')
-            if (
-                not isinstance(stored_model_id, str)
-                or not isinstance(incoming_model_id, str)
-                or 'base_url' not in request_identity_payload
-            ):
-                return False
-            try:
-                stored_provider = provider_config_fingerprint(
-                    stored_payload.get('base_url'), stored_model_id
-                )
-                incoming_provider = provider_config_fingerprint(
-                    request_identity_payload.get('base_url'), incoming_model_id
-                )
-            except ValueError:
-                return False
-            if stored_provider != incoming_provider:
-                return False
-            if PROVIDER_CONFIG_FINGERPRINT_KEY in stored_payload:
-                stored_fingerprint = stored_payload.get(PROVIDER_CONFIG_FINGERPRINT_KEY)
-                if stored_fingerprint != stored_provider:
-                    return False
-                historical_identity[PROVIDER_CONFIG_FINGERPRINT_KEY] = stored_fingerprint
-            else:
-                historical_identity.pop(PROVIDER_CONFIG_FINGERPRINT_KEY, None)
-            historical_identity['base_url'] = stored_payload.get('base_url')
-            historical_identity['model_id'] = stored_model_id
+            historical_identity[PROVIDER_CONFIG_FINGERPRINT_KEY] = stored_fingerprint
         else:
-            for key in PROVIDER_CONFIG_PAYLOAD_KEYS:
-                historical_identity.pop(key, None)
+            historical_identity.pop(PROVIDER_CONFIG_FINGERPRINT_KEY, None)
+        historical_identity['base_url'] = stored_payload.get('base_url')
+        historical_identity['model_id'] = stored_model_id
 
         historical_hash = hashlib.sha256(
             f'{job_type}\n{_canonical_json(historical_identity)}'.encode()
