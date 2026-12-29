@@ -517,6 +517,64 @@ def test_answer_validation_errors_requires_and_recomputes_enabled_think():
     assert any('think validation does not match its current content' in error for error in errors)
 
 
+def test_v1_validation_metadata_requires_every_generated_answer_and_think_field():
+    valid_answer = '结论：事实引用 [graph_edge:edge-1]。'
+    validation = _valid_stored_validation(answer=valid_answer)
+    assert answer_validation_errors(_stored_sample(validation, answer=valid_answer)) == []
+
+    answer_fields = (
+        'version',
+        'status',
+        'issues',
+        'content_sha256',
+        'template',
+        'template_adherence',
+        'citations',
+        'evidence_support',
+        'scenario_binding',
+    )
+    required_messages = {
+        'content_sha256': 'sample answer validation content digest is required',
+        'template': 'sample answer validation template is required',
+        'template_adherence': 'sample answer validation template adherence is required',
+        'citations': 'sample answer validation citations is required',
+        'evidence_support': 'sample answer validation evidence support is required',
+        'scenario_binding': 'sample answer validation scenario binding is required',
+    }
+    for field in answer_fields:
+        incomplete = _stored_sample(
+            {key: value for key, value in validation.items() if key != field},
+            answer=valid_answer,
+        )
+        errors = answer_validation_errors(incomplete)
+        assert errors, field
+        expected = required_messages.get(field)
+        if expected is not None:
+            assert expected in errors, (field, errors)
+
+    think_required_messages = {
+        'content_sha256': 'sample think validation content digest is required',
+        'template': 'sample think validation template is required',
+        'template_adherence': 'sample think validation template adherence is required',
+        'citations': 'sample think validation citations is required',
+        'evidence_support': 'sample think validation evidence support is required',
+        'scenario_binding': 'sample think validation scenario binding is required',
+    }
+    for field in answer_fields:
+        incomplete = _stored_sample(
+            {
+                **validation,
+                'think': {key: value for key, value in validation['think'].items() if key != field},
+            },
+            answer=valid_answer,
+        )
+        errors = answer_validation_errors(incomplete)
+        assert errors, field
+        expected = think_required_messages.get(field)
+        if expected is not None:
+            assert expected in errors, (field, errors)
+
+
 @pytest.mark.asyncio
 async def test_generation_validates_answer_citations_and_preserves_stage_provenance(
     generation_state,

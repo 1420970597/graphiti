@@ -1046,66 +1046,85 @@ def _validation_issue_list_errors(issues: Any, *, context: str) -> list[str]:
     return []
 
 
-def _metadata_validation_shape_errors(validation: Any) -> list[str]:
+_REQUIRED_VALIDATION_FIELDS = (
+    'version',
+    'status',
+    'issues',
+    'content_sha256',
+    'template',
+    'template_adherence',
+    'citations',
+    'evidence_support',
+    'scenario_binding',
+)
+
+
+def _citations_shape_errors(citations: Any, *, context: str) -> list[str]:
+    if not isinstance(citations, Mapping):
+        return [f'sample {context} citations must be an object']
+    items = citations.get('items')
+    if not isinstance(items, list):
+        return [f'sample {context} citation items must be a list']
+    if len(items) > _MAX_RECORDED_CITATIONS:
+        return [f'sample {context} citation items exceed the bound']
+    for item in items:
+        if (
+            not isinstance(item, Mapping)
+            or not isinstance(item.get('marker'), str)
+            or not isinstance(item.get('kind'), str)
+            or not isinstance(item.get('valid'), bool)
+        ):
+            return [f'sample {context} citation item is invalid']
+    return []
+
+
+def _validation_record_shape_errors(validation: Any, *, context: str) -> list[str]:
     if not isinstance(validation, Mapping):
-        return ['sample answer validation metadata must be an object']
+        return [f'sample {context} metadata must be an object']
     if validation.get('version') != ANSWER_VALIDATION_VERSION:
-        return ['sample answer validation version is unknown or unsupported']
+        return [f'sample {context} version is unknown or unsupported']
     status = validation.get('status')
     if status not in {'passed', 'needs_review', 'failed'}:
-        return ['sample answer validation status is invalid']
-    issue_errors = _validation_issue_list_errors(
-        validation.get('issues'), context='answer validation'
-    )
+        return [f'sample {context} status is invalid']
+    issue_errors = _validation_issue_list_errors(validation.get('issues'), context=context)
     if issue_errors:
         return issue_errors
+    for field in _REQUIRED_VALIDATION_FIELDS[3:]:
+        if field not in validation or validation.get(field) is None:
+            label = field.replace('_', ' ')
+            if field == 'content_sha256':
+                label = 'content digest'
+            return [f'sample {context} {label} is required']
     content_sha256 = validation.get('content_sha256')
-    if content_sha256 is not None and not isinstance(content_sha256, str):
-        return ['sample answer validation content digest is invalid']
-    citations = validation.get('citations')
-    if citations is not None:
-        if not isinstance(citations, Mapping):
-            return ['sample answer validation citations must be an object']
-        items = citations.get('items')
-        if not isinstance(items, list):
-            return ['sample answer validation citation items must be a list']
-        if len(items) > _MAX_RECORDED_CITATIONS:
-            return ['sample answer validation citation items exceed the bound']
-        for item in items:
-            if (
-                not isinstance(item, Mapping)
-                or not isinstance(item.get('marker'), str)
-                or not isinstance(item.get('kind'), str)
-                or not isinstance(item.get('valid'), bool)
-            ):
-                return ['sample answer validation citation item is invalid']
+    if not isinstance(content_sha256, str) or not content_sha256.strip():
+        return [f'sample {context} content digest is invalid']
+    template = validation.get('template')
+    if not isinstance(template, Mapping):
+        return [f'sample {context} template must be an object']
+    template_adherence = validation.get('template_adherence')
+    if not isinstance(template_adherence, Mapping):
+        return [f'sample {context} template adherence must be an object']
+    citation_errors = _citations_shape_errors(validation.get('citations'), context=context)
+    if citation_errors:
+        return citation_errors
+    evidence_support = validation.get('evidence_support')
+    if not isinstance(evidence_support, Mapping):
+        return [f'sample {context} evidence support must be an object']
     scenario = validation.get('scenario_binding')
-    if scenario is not None and not isinstance(scenario, Mapping):
-        return ['sample answer validation scenario binding must be an object']
+    if not isinstance(scenario, Mapping):
+        return [f'sample {context} scenario binding must be an object']
+    return []
+
+
+def _metadata_validation_shape_errors(validation: Any) -> list[str]:
+    shape_errors = _validation_record_shape_errors(validation, context='answer validation')
+    if shape_errors:
+        return shape_errors
     think_validation = validation.get('think')
     if think_validation is not None:
-        if not isinstance(think_validation, Mapping):
-            return ['sample think validation metadata must be an object']
-        if think_validation.get('status') not in {'passed', 'needs_review', 'failed'}:
-            return ['sample think validation status is invalid']
-        think_issue_errors = _validation_issue_list_errors(
-            think_validation.get('issues'), context='think validation'
-        )
-        if think_issue_errors:
-            return think_issue_errors
-        if 'content_sha256' in think_validation and not isinstance(
-            think_validation.get('content_sha256'), str
-        ):
-            return ['sample think validation content digest is invalid']
-        for field in (
-            'template',
-            'template_adherence',
-            'citations',
-            'evidence_support',
-            'scenario_binding',
-        ):
-            if field in think_validation and not isinstance(think_validation.get(field), Mapping):
-                return [f'sample think validation {field} must be an object']
+        think_errors = _validation_record_shape_errors(think_validation, context='think validation')
+        if think_errors:
+            return think_errors
     return []
 
 
@@ -1233,18 +1252,8 @@ def answer_validation_errors(sample: Any) -> list[str]:
                     errors.append(
                         'sample think validation status conflicts with its recorded issues'
                     )
-                for key in (
-                    'version',
-                    'status',
-                    'issues',
-                    'content_sha256',
-                    'template',
-                    'template_adherence',
-                    'citations',
-                    'evidence_support',
-                    'scenario_binding',
-                ):
-                    if key in stored_think and stored_think.get(key) != think_validation.get(key):
+                for key in _REQUIRED_VALIDATION_FIELDS:
+                    if stored_think.get(key) != think_validation.get(key):
                         errors.append('sample think validation does not match its current content')
                         break
     elif include_think is False and think is not None:
@@ -1253,9 +1262,7 @@ def answer_validation_errors(sample: Any) -> list[str]:
         return list(dict.fromkeys(errors))[:20]
 
     stored_answer_digest = validation.get('content_sha256')
-    if stored_answer_digest is not None and stored_answer_digest != recomputed.get(
-        'content_sha256'
-    ):
+    if stored_answer_digest != recomputed.get('content_sha256'):
         errors.append('sample answer validation content digest does not match its current content')
     stored_status = validation.get('status')
     if stored_status != 'passed':
@@ -1264,47 +1271,20 @@ def answer_validation_errors(sample: Any) -> list[str]:
         errors.append('sample answer validation status conflicts with its recorded issues')
     stored_scenario = validation.get('scenario_binding')
     recomputed_scenario = recomputed.get('scenario_binding')
-    if (
-        isinstance(stored_scenario, Mapping)
-        and isinstance(recomputed_scenario, Mapping)
-        and stored_scenario != recomputed_scenario
-    ):
+    if stored_scenario != recomputed_scenario:
         errors.append('sample answer validation scenario binding does not match the sample')
     stored_template = validation.get('template')
     recomputed_template = recomputed.get('template')
-    if (
-        isinstance(stored_template, Mapping)
-        and isinstance(recomputed_template, Mapping)
-        and (
-            stored_template.get('version') != recomputed_template.get('version')
-            or stored_template.get('sha256') != recomputed_template.get('sha256')
-        )
-    ):
+    if stored_template != recomputed_template:
         errors.append('sample answer validation template binding does not match metadata')
+    if validation.get('template_adherence') != recomputed.get('template_adherence'):
+        errors.append('sample answer validation template adherence does not match its content')
     stored_citations = validation.get('citations')
     recomputed_citations = recomputed.get('citations')
-    if isinstance(stored_citations, Mapping) and isinstance(recomputed_citations, Mapping):
-        if (
-            stored_citations.get('required') != recomputed_citations.get('required')
-            or stored_citations.get('valid') != recomputed_citations.get('valid')
-            or stored_citations.get('source_keys') != recomputed_citations.get('source_keys')
-        ):
-            errors.append('sample answer validation citations do not match its answer')
-        stored_items = stored_citations.get('items')
-        recomputed_items = recomputed_citations.get('items')
-        if isinstance(stored_items, list) and isinstance(recomputed_items, list):
-            stored_markers = [
-                (item.get('marker'), item.get('source_key'))
-                for item in stored_items
-                if isinstance(item, Mapping)
-            ]
-            recomputed_markers = [
-                (item.get('marker'), item.get('source_key'))
-                for item in recomputed_items
-                if isinstance(item, Mapping)
-            ]
-            if stored_markers != recomputed_markers:
-                errors.append('sample answer validation citation items do not match its answer')
+    if stored_citations != recomputed_citations:
+        errors.append('sample answer validation citations do not match its answer')
+    if validation.get('evidence_support') != recomputed.get('evidence_support'):
+        errors.append('sample answer validation evidence support does not match its answer')
     if stored_status == 'passed' and recomputed_issue_messages:
         errors.append('sample answer validation status does not match its current content')
     return list(dict.fromkeys(errors))[:20]

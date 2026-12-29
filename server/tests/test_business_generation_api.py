@@ -32,6 +32,11 @@ from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
 
 from graph_service.business import generation_router
+from graph_service.business.answer_validation import (
+    ANSWER_VALIDATION_VERSION,
+    validate_generated_answer,
+    validate_generated_think,
+)
 from graph_service.business.auth import BusinessPrincipal, BusinessRole, get_business_principal
 from graph_service.business.document_store import DocumentStore
 from graph_service.business.documents_router import (
@@ -4429,9 +4434,7 @@ def _direct_review_call(
     )
 
 
-def test_concurrent_reviews_across_two_connections_serialize_and_audit_once(
-    tmp_path, monkeypatch
-):
+def test_concurrent_reviews_across_two_connections_serialize_and_audit_once(tmp_path, monkeypatch):
     database_path = str(tmp_path / 'concurrent-review-connections.db')
     first_repository = BusinessRepository(database_path)
     second_repository = BusinessRepository(database_path)
@@ -4450,9 +4453,7 @@ def test_concurrent_reviews_across_two_connections_serialize_and_audit_once(
             await original_verify_graph_edges(*args, **kwargs)
             verification_barrier.wait(timeout=5)
 
-        monkeypatch.setattr(
-            generation_router, '_verify_graph_edges', synchronize_verification
-        )
+        monkeypatch.setattr(generation_router, '_verify_graph_edges', synchronize_verification)
 
         def review(
             repository: DatasetSampleRepository,
@@ -4471,12 +4472,8 @@ def test_concurrent_reviews_across_two_connections_serialize_and_audit_once(
 
         with ThreadPoolExecutor(max_workers=2) as executor:
             futures = [
-                executor.submit(
-                    review, first_samples, first_repository, '第一条驳回理由'
-                ),
-                executor.submit(
-                    review, second_samples, second_repository, '第二条驳回理由'
-                ),
+                executor.submit(review, first_samples, first_repository, '第一条驳回理由'),
+                executor.submit(review, second_samples, second_repository, '第二条驳回理由'),
             ]
             outcomes = [future.result(timeout=30) for future in futures]
 
@@ -4485,7 +4482,7 @@ def test_concurrent_reviews_across_two_connections_serialize_and_audit_once(
         assert len(successes) == 1, outcomes
         assert len(conflicts) == 1, outcomes
         assert conflicts[0].status_code == 409
-        assert all(isinstance(outcome, (DatasetSample, HTTPException)) for outcome in outcomes)
+        assert all(isinstance(outcome, DatasetSample | HTTPException) for outcome in outcomes)
         stored = first_samples.get(sample.sample_id)
         assert stored is not None
         assert stored.status is DatasetStatus.REJECTED
@@ -5604,6 +5601,113 @@ async def test_export_surfaces_isolated_surrogate_as_validation_error(
     assert 'not valid UTF-8' in exported.json()['detail']
 
 
+def _passed_v1_answer_validation_for_sample(sample: DatasetSample) -> dict[str, Any]:
+    metadata = sample.metadata
+    scenario_context = sample.scenario_context or ''
+    scenario_evidence_version = metadata.get('scenario_evidence_version')
+    scenario_snapshot_id = sample.provenance.scenario_snapshot_id
+    think_validation = validate_generated_think(
+        think=sample.think or '',
+        template=str(metadata['think_template_snapshot']),
+        template_version=str(metadata['think_template_version']),
+        evidence=sample.evidence,
+        scenario_id=sample.scenario_id,
+        scenario_version=sample.scenario_version,
+        scenario_snapshot_id=scenario_snapshot_id,
+        scenario_context=scenario_context,
+        scenario_evidence_version=(
+            scenario_evidence_version if isinstance(scenario_evidence_version, str) else None
+        ),
+    )
+    assert think_validation['status'] == 'passed', think_validation['issues']
+    think_validation['attempts'] = 1
+    answer_validation = validate_generated_answer(
+        answer=sample.answer,
+        template=str(metadata['answer_template_snapshot']),
+        template_version=str(metadata['answer_template_version']),
+        question=sample.question,
+        scenario_context=scenario_context,
+        scenario_evidence_version=(
+            scenario_evidence_version if isinstance(scenario_evidence_version, str) else None
+        ),
+        evidence=sample.evidence,
+        think_validation=think_validation,
+        scenario_id=sample.scenario_id,
+        scenario_version=sample.scenario_version,
+        scenario_snapshot_id=scenario_snapshot_id,
+    )
+    assert answer_validation['status'] == 'passed', answer_validation['issues']
+    answer_validation['attempts'] = 1
+    answer_validation['think']['attempts'] = 1
+    return answer_validation
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('target', 'field', 'expected_error'),
+    [
+        (
+            'answer',
+            'scenario_binding',
+            'sample answer validation scenario binding is required',
+        ),
+        (
+            'think',
+            'template_adherence',
+            'sample think validation template adherence is required',
+        ),
+    ],
+)
+async def test_export_rejects_v1_validation_metadata_missing_required_fields(
+    client, app_state, target, field, expected_error
+):
+    repository, samples, snapshot, task = app_state
+    sample = approved_sample(str(task.task_id), snapshot=snapshot)
+    sample.metadata.update(
+        {
+            'include_think': True,
+            'answer_template_snapshot': '按证据生成答案。',
+            'answer_template_version': 'answer-v1',
+            'think_template_snapshot': '按步骤整理。',
+            'think_template_version': 'think-v1',
+        }
+    )
+    validation = _passed_v1_answer_validation_for_sample(sample)
+    if target == 'answer':
+        validation = {key: value for key, value in validation.items() if key != field}
+    else:
+        validation = {
+            **validation,
+            'think': {key: value for key, value in validation['think'].items() if key != field},
+        }
+    sample.metadata.update(
+        {
+            'answer_validation_version': ANSWER_VALIDATION_VERSION,
+            'answer_validation': validation,
+        }
+    )
+    save_supported_reviews_for_sample(repository, sample)
+    samples.create_many([sample])
+
+    preview = await client.post(
+        '/api/v1/datasets/export/preview',
+        json={'format': 'alpaca', 'task_id': str(task.task_id)},
+    )
+    exported = await client.post(
+        '/api/v1/datasets/export',
+        json={'format': 'alpaca', 'task_id': str(task.task_id)},
+    )
+
+    assert preview.status_code == 200, preview.text
+    payload = preview.json()
+    assert payload['matching_approved_sample_count'] == 1
+    assert payload['eligible_sample_count'] == 0
+    assert payload['invalid_sample_count'] == 1
+    assert any(expected_error in error for error in payload['sample_issues'][0]['errors'])
+    assert exported.status_code == 422, exported.text
+    assert expected_error in exported.json()['detail']
+
+
 @pytest.mark.asyncio
 async def test_export_preview_reports_missing_parquet_dependency_as_service_unavailable(
     client, app_state, monkeypatch
@@ -5785,12 +5889,13 @@ async def test_export_preview_rejects_incomplete_rubric_and_dpo_review_provenanc
         )
     elif tamper == 'mismatched_reward_dimensions':
         assert sample.completions
+        assert all(completion.reward is not None for completion in sample.completions)
         sample = sample.model_copy(
             update={
                 'completions': [
                     completion.model_copy(
                         update={
-                            'reward': completion.reward.model_copy(
+                            'reward': cast(Any, completion.reward).model_copy(
                                 update={'dimensions': {'evidence': 0.9}}
                             )
                         }
@@ -6281,6 +6386,7 @@ async def test_grpo_and_dpo_exports_use_serializer_validation(client, app_state)
         'format': 0.84,
     }
     exported_prompt = parquet_row['prompt']
+    assert sample.rubric is not None
     for completion in parquet_row['completions']:
         reward = completion['reward']
         assert completion['reward_status'] == 'valid'
