@@ -3817,9 +3817,7 @@ async def test_generation_idempotency_and_active_task_conflict(client, app_state
 
 
 @pytest.mark.asyncio
-async def test_generation_active_conflict_omits_other_actors_job_id(
-    client, app_state, api_app
-):
+async def test_generation_active_conflict_omits_other_actors_job_id(client, app_state, api_app):
     _, _, snapshot, task = app_state
     owner_body = generation_request(snapshot).model_dump(mode='json')
     other_body = (
