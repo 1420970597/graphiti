@@ -518,7 +518,7 @@
         "frontend/tests/generation-results-state.test.js",
         "frontend/tests/multi-turn-conversation.test.js"
       ],
-      "gaps": "已实现 conversation.multi-turn.v1 单/多轮样本契约、默认无用户追加输入的多轮 assistant 编排、同范围上下文重检索、场景快照/图谱范围一致性、逐回合 think/answer/evidence provenance、clarification_enabled 记录且不虚构 user 回合，以及 TODO 6.11 工具声明/schema 版本、有界正则与整数语义的参数/响应 JSON schema 校验、结构化 tool_calls/tool 结果回合与连续调用顺序/配对/步骤/决策链/固定参数绑定校验、工具响应来源（user_provided/controlled_simulation/approved_read_only）、完整归一化步骤与工具 schema 元数据一致性/导出边界对齐、本地 LocalSimulatedToolExecutor（不访问网络或执行外部业务系统）、配置步骤 evidence_required 与 available_context 一致性及空证据集运行时/持久化校验（true 拒绝、false 允许省略）；TODO 6.12 独立 clarification_enabled 开关、确定性缺失/歧义/确认触发判定、实际 user_provided 与显式 synthetic_user_simulator 或 scenario_field 来源 provenance、待澄清字段/上下文更新/前后 assistant 回合关联及关闭时拒绝额外 user 回合已实现。新增 TODO 6.13/8.13/8.14 切片：`sharegpt.multi-turn.v1` 多轮导出映射与 `read_sharegpt_jsonl` 回读保留有序回合、工具配对与 `tool_result_source` 来源、澄清来源、think 开关、场景快照/图谱范围、逐轮证据/provenance 与 approved 门禁；`business_core/multiturn_validation.py` 扩展支持完整 6.11/6.12 规范化字段；Alpaca/GRPO/DPO/LLaMA-Factory SFT/DPO 在预检与正式导出明确拒绝多轮样本。仍缺其他目标格式的多轮 schema 映射/读取器、外部训练框架对多轮/工具消息的读取验证及依赖 6.4-6.8 的逐结论引用校验。"
+      "gaps": "已实现 conversation.multi-turn.v1 单/多轮样本契约、默认无用户追加输入的多轮 assistant 编排、同范围上下文重检索、场景快照/图谱范围一致性、逐回合 think/answer/evidence provenance、clarification_enabled 记录且不虚构 user 回合，以及 TODO 6.11 工具声明/schema 版本、有界正则与整数语义的参数/响应 JSON schema 校验、结构化 tool_calls/tool 结果回合与连续调用顺序/配对/步骤/决策链/固定参数绑定校验、工具响应来源（user_provided/controlled_simulation/approved_read_only）、完整归一化步骤与工具 schema 元数据一致性/导出边界对齐、本地 LocalSimulatedToolExecutor（不访问网络或执行外部业务系统）、配置步骤 evidence_required 与 available_context 一致性及空证据集运行时/持久化校验（true 拒绝、false 允许省略）；TODO 6.12 独立 clarification_enabled 开关、确定性缺失/歧义/确认触发判定、实际 user_provided 与显式 synthetic_user_simulator 或 scenario_field 来源 provenance、待澄清字段/上下文更新/前后 assistant 回合关联及关闭时拒绝额外 user 回合已实现。新增 TODO 6.13/8.13/8.14 切片：`sharegpt.multi-turn.v1` 多轮导出与 `read_sharegpt_jsonl` 回读保留有序回合、工具配对与 `tool_result_source` 来源、澄清来源、think 开关、场景快照/图谱范围、逐轮证据/provenance 与 approved 门禁；新增 `alpaca.multi-turn.v1` 导出与 `read_alpaca_jsonl` 回读，记录精确包含 `instruction`/`input`/`output`/`metadata`，`input` 以确定性紧凑 JSON 保留有序先前消息与场景上下文，`output` 为最终 assistant 值，复用同一会话/消息投影与校验并拒绝投影或证据/范围/场景/provenance/工具/澄清/think 策略漂移，同时保留单轮 v3/v4 读取；`business_core/multiturn_validation.py` 扩展支持完整 6.11/6.12 规范化字段；GRPO/DPO/LLaMA-Factory SFT/DPO 在预检与正式导出明确拒绝多轮样本，LLaMA-Factory v2 reader 显式拒绝伪造多轮记录。仍缺 GRPO/DPO/LLaMA-Factory 多轮 schema 映射/读取器、外部训练框架对多轮/工具消息的读取验证及依赖 6.4-6.8 的逐结论引用校验。"
     },
     {
       "id": "FR-18",
@@ -850,7 +850,7 @@
         "frontend/tests/generation-results-state.test.js",
         "frontend/tests/multi-turn-conversation.test.js"
       ],
-      "gaps": "单轮样本导出已实现；多轮 conversation/turn 契约、默认 assistant 编排、工具 schema/结构化调用/受控模拟 provenance、澄清 user 回合与来源 provenance 已实现。新增 `sharegpt.multi-turn.v1` 多轮导出与 `read_sharegpt_jsonl` 严格回读（保留角色顺序、工具配对/`tool_result_source`、clarification/`user_source`、think 开关、场景/图谱、证据/provenance 与 approved 门禁），`multiturn_validation.py` 覆盖完整 6.11/6.12 字段；Alpaca/GRPO/DPO/LLaMA-Factory SFT/DPO 在预检/正式导出明确拒绝多轮样例，ShareGPT 混合单/多轮制品也显式拒绝；测试见 `tests/business_core/test_multiturn_export.py`、`server/tests/test_business_multiturn_export.py`、`tests/business_core/test_multiturn_validation.py`。仍缺其他目标格式的多轮 schema 映射/读取器以及外部训练框架对多轮/工具消息的读取验收（TODO 8.13 其余部分）。"
+      "gaps": "单轮样本导出已实现；多轮 conversation/turn 契约、默认 assistant 编排、工具 schema/结构化调用/受控模拟 provenance、澄清 user 回合与来源 provenance 已实现。新增 `sharegpt.multi-turn.v1` 与 `alpaca.multi-turn.v1` 多轮导出及对应 `read_sharegpt_jsonl`/`read_alpaca_jsonl` 严格回读（保留角色/有序消息、工具配对/`tool_result_source`、clarification/`user_source`、think 开关、场景/图谱、证据/provenance 与 approved 门禁；Alpaca 以紧凑 JSON `input` 保留先前消息和场景上下文并以最终 assistant 值为 `output`），`multiturn_validation.py` 覆盖完整 6.11/6.12 字段；GRPO/DPO/LLaMA-Factory SFT/DPO 在预检/正式导出明确拒绝多轮样例，LLaMA-Factory v2 reader 显式拒绝伪造多轮记录，Alpaca 与 ShareGPT 混合单/多轮制品也显式拒绝；测试见 `tests/business_core/test_multiturn_export.py`、`server/tests/test_business_multiturn_export.py`、`tests/business_core/test_multiturn_validation.py`。仍缺 GRPO/DPO/LLaMA-Factory 多轮 schema 映射/读取器以及外部训练框架对多轮/工具消息的读取验收（TODO 8.13 其余部分）。"
     },
     {
       "id": "AC-12",
@@ -1039,7 +1039,7 @@
         "server/tests/test_business_multiturn_export.py",
         "frontend/tests/multi-turn-conversation.test.js"
       ],
-      "gaps": "默认 agent 式多轮可从初始 user 问题生成有序 assistant 中间/最终回合，携带上下文、同范围重检索并固定场景快照与图谱范围，逐回合保存 think/answer/evidence/provenance；已支持显式配置 system/assistant/tool_call 步骤、结构化工具调用/结果配对与受控模拟响应来源、本地模拟执行器（不访问外部业务系统）、回合/步骤/决策链步骤关联及步骤 evidence_required 空证据集生成/持久化校验（true 拒绝、false 允许省略）；已支持澄清/确认 user 回合（TODO 6.12）与 `sharegpt.multi-turn.v1` 逐轮导出/回读（保留 ordered turns、工具配对与显式 provenance、澄清来源、think 开关、场景/图谱/证据/provenance）；仍缺非 ShareGPT 格式多轮 reader、外部训练框架读取验收和逐轮审核界面/真实浏览器端到端验收（TODO 6.13、8.13、8.14）。"
+      "gaps": "默认 agent 式多轮可从初始 user 问题生成有序 assistant 中间/最终回合，携带上下文、同范围重检索并固定场景快照与图谱范围，逐回合保存 think/answer/evidence/provenance；已支持显式配置 system/assistant/tool_call 步骤、结构化工具调用/结果配对与受控模拟响应来源、本地模拟执行器（不访问外部业务系统）、回合/步骤/决策链步骤关联及步骤 evidence_required 空证据集生成/持久化校验（true 拒绝、false 允许省略）；已支持澄清/确认 user 回合（TODO 6.12）与 `sharegpt.multi-turn.v1`/`alpaca.multi-turn.v1` 逐轮导出/回读（保留 ordered turns、工具配对与显式 provenance、澄清来源、think 开关、场景/图谱/证据/provenance）；仍缺 GRPO/DPO/LLaMA-Factory 格式多轮 reader、外部训练框架读取验收和逐轮审核界面/真实浏览器端到端验收（TODO 6.13、8.13、8.14）。"
     },
     {
       "id": "AC-18",
@@ -1067,7 +1067,7 @@
         "frontend/tests/generation-results-state.test.js",
         "frontend/tests/multi-turn-conversation.test.js"
       ],
-      "gaps": "已实现独立 clarification_enabled 请求/会话/元数据/前端开关，关闭时严格拒绝额外 user 回合；启用且显式配置确定性缺失/歧义/确认触发规则时生成带明确标记的前置 assistant 澄清提问与 user 回合，记录触发原因/待澄清字段/场景字段或问题词项判定、实际 user_provided 与显式 synthetic_user_simulator（模型/提示版本）或 scenario_field 来源、上下文更新、前后 assistant 回合关联及证据/场景/图谱范围绑定，并在未配置来源或无触发命中时不虚构额外 user 回合；前端配置与审核展示已有单测。`sharegpt.multi-turn.v1` 多轮导出与 `read_sharegpt_jsonl` 回读已覆盖额外 user 回合必须跟随 assistant、`clarification`/`user_source` 来源保留及开关关闭时拒绝额外 user 回合；非 ShareGPT 多轮格式显式拒绝。仍缺其他格式多轮映射/读取、外部训练框架读取验收和真实浏览器端到端验收（TODO 6.13、8.13、8.14）。"
+      "gaps": "已实现独立 clarification_enabled 请求/会话/元数据/前端开关，关闭时严格拒绝额外 user 回合；启用且显式配置确定性缺失/歧义/确认触发规则时生成带明确标记的前置 assistant 澄清提问与 user 回合，记录触发原因/待澄清字段/场景字段或问题词项判定、实际 user_provided 与显式 synthetic_user_simulator（模型/提示版本）或 scenario_field 来源、上下文更新、前后 assistant 回合关联及证据/场景/图谱范围绑定，并在未配置来源或无触发命中时不虚构额外 user 回合；前端配置与审核展示已有单测。`sharegpt.multi-turn.v1` 与 `alpaca.multi-turn.v1` 多轮导出与对应回读已覆盖额外 user 回合必须跟随 assistant、`clarification`/`user_source` 来源保留及开关关闭时拒绝额外 user 回合；GRPO/DPO/LLaMA-Factory 多轮格式显式拒绝。仍缺这些格式多轮映射/读取、外部训练框架读取验收和真实浏览器端到端验收（TODO 6.13、8.13、8.14）。"
     },
     {
       "id": "AC-19",

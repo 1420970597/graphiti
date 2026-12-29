@@ -7,9 +7,10 @@ call/result pairing, explicit ``tool_result_source`` provenance, clarification
 turns and ``user_source`` provenance, review approval state, and provides a
 deterministic strict-JSONL serializer/reader. It also preserves the extended
 TODO 6.11/6.12 canonical fields (tool schema versions, call indexes, step/decision
-chain bindings, clarification context) while the ShareGPT exporter/reader in
-``business_core.datasets`` wires the versioned multi-turn record contract; other
-single-turn formats reject multi-turn samples explicitly.
+chain bindings, clarification context) while the ShareGPT and Alpaca
+exporter/reader implementations in ``business_core.datasets`` wire the versioned
+multi-turn record contracts; GRPO, DPO and LLaMA-Factory packages reject
+multi-turn samples explicitly.
 
 Supported JSON Schema subset for declared tool parameters/response:
 ``type`` (string/integer/number/boolean/array/object/null), ``properties``,

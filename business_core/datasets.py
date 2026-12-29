@@ -3,9 +3,9 @@
 The internal model keeps provenance and review state alongside generated content. The
 exporters intentionally operate on approved samples by default and expose the schema
 version in every result so a downstream training job can reproduce its input. Single-turn
-formats keep their established schemas; ShareGPT additionally supports the versioned
-multi-turn conversation mapping while the other single-turn formats reject multi-turn
-samples explicitly before export.
+formats keep their established schemas; Alpaca and ShareGPT additionally support the
+versioned multi-turn conversation mappings while GRPO, DPO and LLaMA-Factory packages
+reject multi-turn samples explicitly before export.
 """
 
 from __future__ import annotations
@@ -33,6 +33,7 @@ from pydantic import (
 )
 
 from business_core.clarification import (
+    CLARIFICATION_CONTRACT_VERSION,
     ClarificationTurnContext,
     UserTurnSource,
     clarification_context_update_for,
@@ -1030,10 +1031,42 @@ def _require_schema_metadata(
     return metadata
 
 
+def _metadata_labels_multi_turn(metadata: Mapping[str, Any]) -> bool:
+    """Return whether record metadata identifies a versioned multi-turn record."""
+
+    return (
+        metadata.get('schema_version')
+        in {ALPACA_MULTI_TURN_SCHEMA_VERSION, SHAREGPT_MULTI_TURN_SCHEMA_VERSION}
+        or 'conversation' in metadata
+        or 'conversation_schema_version' in metadata
+        or metadata.get('output_mode') == ConversationMode.MULTI_TURN.value
+    )
+
+
+def _is_alpaca_multi_turn_record(record: Mapping[str, Any]) -> bool:
+    """Route multi-turn Alpaca records to their versioned validator.
+
+    Legacy single-turn artifacts keep their existing validation path and error
+    wording. A record that declares the multi-turn schema, embeds the canonical
+    conversation, or labels itself multi-turn is validated strictly as
+    multi-turn (including malformed or unknown schema versions).
+    """
+
+    metadata = record.get('metadata')
+    return isinstance(metadata, Mapping) and _metadata_labels_multi_turn(metadata)
+
+
 def read_alpaca_jsonl(
     content: bytes | str, *, require_approved: bool = True
 ) -> list[dict[str, Any]]:
-    """Read and validate Alpaca single-turn JSONL exported by this package."""
+    """Read and validate Alpaca single-turn or multi-turn JSONL.
+
+    The reader remains backward compatible with ``alpaca.single-turn.v4`` and
+    historical ``alpaca.single-turn.v3`` artifacts. Records carrying the
+    versioned ``alpaca.multi-turn.v1`` schema are validated together with their
+    deterministic prior-message input projection and embedded canonical
+    ``conversation.multi-turn.v1`` payload.
+    """
 
     records = _read_jsonl(content, format_name='Alpaca')
     required = {'instruction', 'input', 'output', 'metadata'}
@@ -1043,6 +1076,14 @@ def read_alpaca_jsonl(
             raise DatasetValidationError(f'Alpaca record {index} is missing required fields')
         if set(record) - required:
             raise DatasetValidationError(f'Alpaca record {index} contains unexpected fields')
+        if _is_alpaca_multi_turn_record(record):
+            _validate_alpaca_multi_turn_record(
+                record,
+                index=index,
+                require_approved=require_approved,
+                seen_sample_ids=seen_sample_ids,
+            )
+            continue
         if any(not isinstance(record[field], str) for field in ('instruction', 'input', 'output')):
             raise DatasetValidationError(f'Alpaca record {index} text fields must be strings')
         if not record['instruction'].strip() and not record['input'].strip():
@@ -1539,6 +1580,7 @@ class GenerationStageProvenance(BaseModel):
 
 
 CONVERSATION_SCHEMA_VERSION = 'conversation.multi-turn.v1'
+ALPACA_MULTI_TURN_SCHEMA_VERSION = 'alpaca.multi-turn.v1'
 SHAREGPT_MULTI_TURN_SCHEMA_VERSION = 'sharegpt.multi-turn.v1'
 MULTI_TURN_SAMPLE_SCHEMA_VERSION = 'dataset.sample.v3'
 MULTI_TURN_STEP_SCHEMA_VERSION = 'multi-turn-step.v1'
@@ -3325,29 +3367,37 @@ def validate_export_sample_format(sample: DatasetSample, *, format_name: str) ->
         raise DatasetValidationError(f'unsupported dataset export format: {format_name}')
     if not _is_multi_turn_export_sample(sample):
         return
-    if format_name == 'sharegpt':
+    if format_name in {'alpaca', 'sharegpt'}:
         return
     label = _EXPORT_FORMAT_LABELS[format_name]
     raise DatasetValidationError(
         f'{sample.sample_id}: {label} export does not support multi-turn conversation '
-        'samples; use the versioned ShareGPT multi-turn schema or export single-turn samples'
+        'samples; use the versioned Alpaca or ShareGPT multi-turn schema or export '
+        'single-turn samples'
     )
 
 
-_MIXED_SHAREGPT_ERROR = (
-    'ShareGPT export cannot mix single-turn and multi-turn samples in one '
-    'artifact; export single-turn and multi-turn samples separately'
-)
+_MIXED_EXPORT_MODE_ERRORS = {
+    'alpaca': (
+        'Alpaca export cannot mix single-turn and multi-turn samples in one '
+        'artifact; export single-turn and multi-turn samples separately'
+    ),
+    'sharegpt': (
+        'ShareGPT export cannot mix single-turn and multi-turn samples in one '
+        'artifact; export single-turn and multi-turn samples separately'
+    ),
+}
 
 
 def export_selection_mode_error(
     samples: Iterable[DatasetSample], *, format_name: str
 ) -> str | None:
-    if format_name != 'sharegpt':
+    message = _MIXED_EXPORT_MODE_ERRORS.get(format_name)
+    if message is None:
         return None
     modes = {_is_multi_turn_export_sample(sample) for sample in samples}
     if len(modes) > 1:
-        return _MIXED_SHAREGPT_ERROR
+        return message
     return None
 
 
@@ -3359,8 +3409,9 @@ def validate_export_selection_format(
     checked = list(samples)
     for sample in checked:
         validate_export_sample_format(sample, format_name=format_name)
-    if export_selection_mode_error(checked, format_name=format_name) is not None:
-        raise DatasetValidationError(_MIXED_SHAREGPT_ERROR)
+    mode_error = export_selection_mode_error(checked, format_name=format_name)
+    if mode_error is not None:
+        raise DatasetValidationError(mode_error)
     return checked
 
 
@@ -3381,6 +3432,8 @@ def dataset_export_schema_version(format_name: str, samples: Iterable[DatasetSam
         _is_multi_turn_export_sample(sample) for sample in samples
     ):
         return SHAREGPT_MULTI_TURN_SCHEMA_VERSION
+    if format_name == 'alpaca' and any(_is_multi_turn_export_sample(sample) for sample in samples):
+        return ALPACA_MULTI_TURN_SCHEMA_VERSION
     return mapping[format_name]
 
 
@@ -3400,8 +3453,9 @@ def _checked_samples(
         if sample.sample_id in seen_sample_ids:
             raise DatasetValidationError('sample_id values must be unique within an export')
         seen_sample_ids.add(sample.sample_id)
-    if export_selection_mode_error(checked, format_name=format_name) is not None:
-        raise DatasetValidationError(_MIXED_SHAREGPT_ERROR)
+    mode_error = export_selection_mode_error(checked, format_name=format_name)
+    if mode_error is not None:
+        raise DatasetValidationError(mode_error)
     return checked
 
 
@@ -3807,21 +3861,28 @@ def _sharegpt_multi_turn_messages(
     return messages
 
 
-def _sharegpt_multi_turn_metadata(
+def _multi_turn_scenario_context(sample: DatasetSample) -> str:
+    scenario_context = sample.scenario_context
+    if scenario_context:
+        return _require_marker_free(
+            scenario_context, context=sample.sample_id, field='scenario_context'
+        )
+    return scenario_context
+
+
+def _multi_turn_export_metadata(
     sample: DatasetSample,
     conversation: DatasetConversation,
     *,
+    schema_version: str,
     include_think: bool,
+    instruction: str | None = None,
 ) -> dict[str, Any]:
-    metadata = _metadata(sample, SHAREGPT_MULTI_TURN_SCHEMA_VERSION, include_think=include_think)
-    instruction = _instruction_text(sample)
+    metadata = _metadata(sample, schema_version, include_think=include_think)
+    resolved_instruction = _instruction_text(sample, override=instruction)
     question = _require_marker_free(sample.question, context=sample.sample_id, field='question')
     answer = _require_marker_free(sample.answer, context=sample.sample_id, field='answer')
-    scenario_context = sample.scenario_context
-    if scenario_context:
-        scenario_context = _require_marker_free(
-            scenario_context, context=sample.sample_id, field='scenario_context'
-        )
+    scenario_context = _multi_turn_scenario_context(sample)
     metadata.update(
         {
             'output_mode': ConversationMode.MULTI_TURN.value,
@@ -3829,7 +3890,7 @@ def _sharegpt_multi_turn_metadata(
             'conversation': conversation.model_dump(mode='json', exclude_none=True),
             'clarification_enabled': conversation.clarification_enabled,
             'graph_scope': conversation.graph_scope,
-            'instruction': instruction,
+            'instruction': resolved_instruction,
             'scenario_context': scenario_context,
             'question': question,
             'answer': answer,
@@ -3850,6 +3911,78 @@ def _sharegpt_multi_turn_metadata(
                 value = _scrub_think_metadata(value)
             metadata[key] = value
     return metadata
+
+
+def _sharegpt_multi_turn_metadata(
+    sample: DatasetSample,
+    conversation: DatasetConversation,
+    *,
+    include_think: bool,
+) -> dict[str, Any]:
+    return _multi_turn_export_metadata(
+        sample,
+        conversation,
+        schema_version=SHAREGPT_MULTI_TURN_SCHEMA_VERSION,
+        include_think=include_think,
+    )
+
+
+def _alpaca_multi_turn_fields(
+    conversation: DatasetConversation,
+    *,
+    instruction: str,
+    include_think: bool,
+    scenario_context: str,
+    context: str,
+) -> dict[str, str]:
+    """Project a canonical conversation to Alpaca instruction/input/output fields.
+
+    Prior messages reuse the ordered ShareGPT turn projection exactly, including
+    tool calls/results/provenance, clarification metadata, step and chain
+    bindings, and the explicit think policy. They are carried with the scenario
+    context as deterministic compact JSON in ``input``; the final assistant
+    value becomes ``output``.
+    """
+
+    messages = _sharegpt_multi_turn_messages(
+        conversation,
+        instruction=instruction,
+        include_think=include_think,
+        context=context,
+    )
+    if not messages or messages[-1].get('from') != 'gpt':
+        raise DatasetValidationError(
+            f'{context}: multi-turn conversation must end with a final assistant message'
+        )
+    input_payload = {
+        'messages': messages[:-1],
+        'scenario_context': scenario_context,
+    }
+    input_text = _strict_json_dumps(
+        input_payload,
+        context=f'{context}: Alpaca multi-turn input',
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(',', ':'),
+    )
+    return {
+        'instruction': instruction,
+        'input': input_text,
+        'output': messages[-1]['value'],
+    }
+
+
+def _alpaca_multi_turn_training_projection(
+    sample: DatasetSample, include_think: bool, *, instruction: str | None = None
+) -> dict[str, str]:
+    conversation = _prepared_multi_turn_conversation(sample, include_think=include_think)
+    return _alpaca_multi_turn_fields(
+        conversation,
+        instruction=_instruction_text(sample, override=instruction),
+        include_think=include_think,
+        scenario_context=_multi_turn_scenario_context(sample),
+        context=sample.sample_id,
+    )
 
 
 def _sharegpt_multi_turn_training_projection(
@@ -3884,25 +4017,12 @@ def _sharegpt_message_mismatch_reason(actual: Any, expected: list[dict[str, Any]
     return 'message content does not match the canonical conversation'
 
 
-def _validate_sharegpt_multi_turn_record(
+def _validate_multi_turn_metadata_and_conversation(
     record: dict[str, Any],
+    metadata: dict[str, Any],
     *,
-    index: int,
-    require_approved: bool,
-    seen_sample_ids: set[str],
-) -> None:
-    context = f'ShareGPT record {index}'
-    metadata = _require_schema_metadata(
-        record,
-        schema_versions=(SHAREGPT_MULTI_TURN_SCHEMA_VERSION,),
-        index=index,
-    )
-    _validate_jsonl_metadata(
-        metadata,
-        context=context,
-        require_approved=require_approved,
-        seen_sample_ids=seen_sample_ids,
-    )
+    context: str,
+) -> tuple[DatasetConversation, bool, str, str]:
     include_think = metadata['include_think']
     if metadata.get('output_mode') != ConversationMode.MULTI_TURN.value:
         raise DatasetValidationError(f'{context} metadata.output_mode must be multi_turn')
@@ -4038,6 +4158,63 @@ def _validate_sharegpt_multi_turn_record(
                     f'{context}: turn {turn.turn_id} {label} requires nonblank model_id and '
                     'prompt_version'
                 )
+    if 'clarification_contract_version' in metadata and (
+        metadata['clarification_contract_version'] != CLARIFICATION_CONTRACT_VERSION
+    ):
+        raise DatasetValidationError(
+            f'{context} clarification_contract_version must be {CLARIFICATION_CONTRACT_VERSION}'
+        )
+    if 'clarification_triggers' in metadata:
+        raw_triggers = metadata['clarification_triggers']
+        if not isinstance(raw_triggers, list) or any(
+            not isinstance(item, Mapping) for item in raw_triggers
+        ):
+            raise DatasetValidationError(
+                f'{context} metadata.clarification_triggers must be a list of objects'
+            )
+        trigger_ids: list[str] = []
+        for raw_trigger in raw_triggers:
+            trigger_id = raw_trigger.get('trigger_id')
+            if not _is_nonblank(trigger_id) or trigger_id in trigger_ids:
+                raise DatasetValidationError(
+                    f'{context} metadata.clarification_triggers require unique nonblank trigger_id'
+                )
+            trigger_ids.append(trigger_id)
+        conversation_trigger_ids = {
+            turn.clarification_trigger_id
+            for turn in conversation.turns
+            if turn.clarification_trigger_id is not None
+        }
+        if not conversation_trigger_ids.issubset(trigger_ids):
+            raise DatasetValidationError(
+                f'{context}: conversation clarification triggers must match '
+                'metadata.clarification_triggers'
+            )
+    return conversation, include_think, instruction, scenario_context
+
+
+def _validate_sharegpt_multi_turn_record(
+    record: dict[str, Any],
+    *,
+    index: int,
+    require_approved: bool,
+    seen_sample_ids: set[str],
+) -> None:
+    context = f'ShareGPT record {index}'
+    metadata = _require_schema_metadata(
+        record,
+        schema_versions=(SHAREGPT_MULTI_TURN_SCHEMA_VERSION,),
+        index=index,
+    )
+    _validate_jsonl_metadata(
+        metadata,
+        context=context,
+        require_approved=require_approved,
+        seen_sample_ids=seen_sample_ids,
+    )
+    conversation, include_think, instruction, _ = _validate_multi_turn_metadata_and_conversation(
+        record, metadata, context=context
+    )
     conversations = record.get('conversations')
     expected_messages = _sharegpt_multi_turn_messages(
         conversation,
@@ -4050,6 +4227,53 @@ def _validate_sharegpt_multi_turn_record(
         raise DatasetValidationError(
             f'{context} conversations must preserve ordered turns, roles, tool pairing, '
             f'clarification provenance and think policy exactly: {reason}'
+        )
+
+
+def _validate_alpaca_multi_turn_record(
+    record: dict[str, Any],
+    *,
+    index: int,
+    require_approved: bool,
+    seen_sample_ids: set[str],
+) -> None:
+    context = f'Alpaca record {index}'
+    if any(not isinstance(record.get(field), str) for field in ('instruction', 'input', 'output')):
+        raise DatasetValidationError(f'{context} text fields must be strings')
+    metadata = _require_schema_metadata(
+        record,
+        schema_versions=(ALPACA_MULTI_TURN_SCHEMA_VERSION,),
+        index=index,
+    )
+    _validate_jsonl_metadata(
+        metadata,
+        context=context,
+        require_approved=require_approved,
+        seen_sample_ids=seen_sample_ids,
+    )
+    conversation, include_think, instruction, scenario_context = (
+        _validate_multi_turn_metadata_and_conversation(record, metadata, context=context)
+    )
+    expected_fields = _alpaca_multi_turn_fields(
+        conversation,
+        instruction=instruction,
+        include_think=include_think,
+        scenario_context=scenario_context,
+        context=context,
+    )
+    if record['instruction'] != expected_fields['instruction']:
+        raise DatasetValidationError(
+            f'{context} instruction must match metadata.instruction and the projected '
+            'leading system message'
+        )
+    if record['input'] != expected_fields['input']:
+        raise DatasetValidationError(
+            f'{context} input must match the deterministic prior-message and '
+            'scenario_context projection'
+        )
+    if record['output'] != expected_fields['output']:
+        raise DatasetValidationError(
+            f'{context} output must match the final assistant projection and think policy'
         )
 
 
@@ -4083,7 +4307,13 @@ def training_content_projection(
     if format_name not in TRAINING_CONTENT_FORMATS:
         raise DatasetValidationError(f'unsupported dataset export format: {format_name}')
     validate_export_sample_format(sample, format_name=format_name)
-    if format_name in {'alpaca', 'llamafactory_sft'}:
+    if format_name == 'alpaca':
+        if _is_multi_turn_export_sample(sample):
+            return _alpaca_multi_turn_training_projection(
+                sample, include_think, instruction=instruction
+            )
+        return _alpaca_training_fields(sample, include_think, instruction=instruction)
+    if format_name == 'llamafactory_sft':
         return _alpaca_training_fields(sample, include_think, instruction=instruction)
     if format_name == 'sharegpt':
         if _is_multi_turn_export_sample(sample):
@@ -4101,6 +4331,7 @@ class SftAlpacaExporter:
     # artifacts already persisted and packaged stay readable.
     legacy_schema_versions = ('alpaca.single-turn.v3',)
     readable_schema_versions = (schema_version, *legacy_schema_versions)
+    multi_turn_schema_version = ALPACA_MULTI_TURN_SCHEMA_VERSION
 
     export_format = 'alpaca'
 
@@ -4118,13 +4349,37 @@ class SftAlpacaExporter:
         )
         exported: list[dict[str, Any]] = []
         for sample in records:
-            record = {
-                **_alpaca_training_fields(sample, include_think, instruction=instruction),
-                'metadata': _metadata(sample, cls.schema_version, include_think=include_think),
-            }
+            if _is_multi_turn_export_sample(sample):
+                conversation = _prepared_multi_turn_conversation(
+                    sample, include_think=include_think
+                )
+                resolved_instruction = _instruction_text(sample, override=instruction)
+                record = {
+                    **_alpaca_multi_turn_fields(
+                        conversation,
+                        instruction=resolved_instruction,
+                        include_think=include_think,
+                        scenario_context=_multi_turn_scenario_context(sample),
+                        context=sample.sample_id,
+                    ),
+                    'metadata': _multi_turn_export_metadata(
+                        sample,
+                        conversation,
+                        schema_version=cls.multi_turn_schema_version,
+                        include_think=include_think,
+                        instruction=instruction,
+                    ),
+                }
+                format_label = 'Alpaca multi-turn'
+            else:
+                record = {
+                    **_alpaca_training_fields(sample, include_think, instruction=instruction),
+                    'metadata': _metadata(sample, cls.schema_version, include_think=include_think),
+                }
+                format_label = 'Alpaca SFT'
             if not include_think:
                 _reject_exported_think_markers(
-                    record, context=sample.sample_id, format_name='Alpaca SFT'
+                    record, context=sample.sample_id, format_name=format_label
                 )
             exported.append(record)
         return exported
@@ -5125,6 +5380,11 @@ def _reconstruct_llamafactory_v2_records(
             if not isinstance(record[field], str):
                 raise DatasetValidationError(f'{context} {field} must be a string')
         metadata = _parse_llamafactory_metadata_json(record['metadata_json'], context=context)
+        if _metadata_labels_multi_turn(metadata):
+            raise DatasetValidationError(
+                f'{context} does not support multi-turn conversation records; '
+                'use a supported multi-turn format or export single-turn samples'
+            )
         semantic: dict[str, Any] = {
             field: record[field] for field in training_fields if field != 'system'
         }
@@ -5313,7 +5573,15 @@ def _validate_llamafactory_records(
     *,
     reader: Any,
     require_approved: bool,
+    format_name: str,
 ) -> list[dict[str, Any]]:
+    for index, record in enumerate(records, start=1):
+        metadata = record.get('metadata')
+        if isinstance(metadata, Mapping) and _metadata_labels_multi_turn(metadata):
+            raise DatasetValidationError(
+                f'{format_name} record {index} does not support multi-turn conversation '
+                'records; use a supported multi-turn format or export single-turn samples'
+            )
     jsonl = '\n'.join(
         _strict_json_dumps(
             record,
@@ -5343,7 +5611,10 @@ def read_llamafactory_sft_zip(
 
     records = _parse_llamafactory_zip_records(content, format_name='LLaMA-Factory SFT', dpo=False)
     return _validate_llamafactory_records(
-        records.canonical, reader=read_alpaca_jsonl, require_approved=require_approved
+        records.canonical,
+        reader=read_alpaca_jsonl,
+        require_approved=require_approved,
+        format_name='LLaMA-Factory SFT',
     )
 
 
@@ -5354,7 +5625,10 @@ def read_llamafactory_dpo_zip(
 
     records = _parse_llamafactory_zip_records(content, format_name='LLaMA-Factory DPO', dpo=True)
     validated = _validate_llamafactory_records(
-        records.canonical, reader=read_dpo_jsonl, require_approved=require_approved
+        records.canonical,
+        reader=read_dpo_jsonl,
+        require_approved=require_approved,
+        format_name='LLaMA-Factory DPO',
     )
     _validate_llamafactory_dpo_system(validated)
     return validated
@@ -5408,7 +5682,10 @@ def project_llamafactory_trainer_zip(content: bytes, *, format_name: str) -> byt
             'packages are not projected'
         )
     validated = _validate_llamafactory_records(
-        records.canonical, reader=reader, require_approved=True
+        records.canonical,
+        reader=reader,
+        require_approved=True,
+        format_name=reader_format,
     )
     if dpo:
         _validate_llamafactory_dpo_system(validated)
