@@ -99,6 +99,7 @@
 - **取消授权顺序**：先检查角色，再查找任务或检查可见性。无权限角色对任何合法 UUID（包括不存在或隐藏任务）返回 403 `insufficient business role`。
 - **可见性**：`_require_access` 要求 `payload.graph_scope` 为字符串，否则所有角色（含管理员）返回 404。非 `data_admin`/`system_admin` 须匹配 `graph_scopes`，`all_scopes=true` 对其隐藏。语料范围取 `payload.corpus_ids`，缺省时若 `payload.corpus_id` 为字符串则取 `[corpus_id]`，必须是字符串列表且为调用者 `corpus_ids` 子集，否则 404。管理员可跨图谱/语料，但仍需字符串 `graph_scope`。
 - **隐藏与列表**：不存在、越权、越范围或缺少可判定范围的隐藏任务统一返回 404 `{"detail": "job not found"}`，不返回 payload、错误、结果或事件内容。列表跳过隐藏任务并继续扫描补足 `limit`，排序 `updated_at DESC, job_id DESC`。
+- **其他工作区列表边界**：`GET /api/v1/documents`、`GET /api/v1/tasks`、`GET /api/v1/users` 保持原数组响应体并支持可选 `limit`/`offset`（`documents` 还支持既有 `corpus_id`/`search`），响应头 `X-Total-Count`/`X-Limit`/`X-Offset`/`X-Next-Offset` 与同作用域总数一致；省略 `limit` 的旧客户端仍获得原全量语义。`GET /api/v1/documents/stats` 返回授权范围内的文档/待识别页聚合计数；`GET /api/v1/datasets/export/options` 在 SQL 中聚合已批准样本的任务、样本 ID、场景快照、覆盖单元、图谱范围及授权文档语料选项，每类最多返回 `limit`（默认 100，最大 500）并带 `*_total`/`*_truncated` 与 `any_truncated`，不水合样本 payload；不可见、越范围或损坏行不进入条目与总数。前端导出筛选只读该聚合结果，精确筛选计数仍以服务端预检为准。
 
 ### 4.2 返回字段与内部字段边界
 

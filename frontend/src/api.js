@@ -2,6 +2,7 @@ import { isVerifiedSessionIdentity } from './api-data.js'
 import { parseContentDispositionFileName } from './content-disposition.js'
 import { assertRequestPathLength } from './input-limits.js'
 import { JOB_EVENTS_PAGE_SIZE, jobEventsMetadataFromHeaders, jobListMetadataFromHeaders, withJobEventsMetadata, withJobListMetadata } from './job-pagination.js'
+import { listMetadataFromHeaders, withListMetadata } from './pagination.js'
 import { createSessionExpiryGuard, isSessionExpiryExemptPath } from './session-expiry.js'
 
 const API_ROOT = '/api/v1'
@@ -586,8 +587,20 @@ export const generationApi = {
   createTask(values) {
     return request('/tasks', { method: 'POST', body: JSON.stringify(values) })
   },
-  listTasks(options = {}) {
-    return request('/tasks', options?.signal ? { signal: options.signal } : {})
+  async listTasks({ limit = null, offset = 0, signal = null } = {}) {
+    const parameters = new URLSearchParams()
+    if (limit !== null) parameters.set('limit', String(limit))
+    if (offset) parameters.set('offset', String(offset))
+    const query = parameters.size ? `?${parameters}` : ''
+    const { data, headers } = await request(`/tasks${query}`, {
+      includeResponseMetadata: true,
+      ...(signal ? { signal } : {}),
+    })
+    if (!Array.isArray(data)) return data
+    return withListMetadata(
+      data,
+      listMetadataFromHeaders(headers, { limit, offset }),
+    )
   },
   getTask(taskId, options = {}) {
     return request(`/tasks/${encodeURIComponent(taskId)}`, options?.signal ? { signal: options.signal } : {})
@@ -743,6 +756,14 @@ export const datasetsApi = {
     if (offset) parameters.set('offset', String(offset))
     return request(`/datasets/exports?${parameters}`, resolvedSignal ? { signal: resolvedSignal } : {})
   },
+  exportOptions({ limit = 100, signal = null } = {}, options = {}) {
+    const resolvedSignal = signal ?? options?.signal ?? null
+    const parameters = new URLSearchParams({ limit: String(limit) })
+    return request(
+      `/datasets/export/options?${parameters}`,
+      resolvedSignal ? { signal: resolvedSignal } : {},
+    )
+  },
   downloadExport(exportId, options = {}) {
     return requestBlob(`/datasets/exports/${encodeURIComponent(exportId)}/download`, {
       ...options,
@@ -825,8 +846,20 @@ export const accountApi = {
 }
 
 export const usersApi = {
-  list(options = {}) {
-    return request('/users', options?.signal ? { signal: options.signal } : {})
+  async list({ limit = null, offset = 0, signal = null } = {}) {
+    const parameters = new URLSearchParams()
+    if (limit !== null) parameters.set('limit', String(limit))
+    if (offset) parameters.set('offset', String(offset))
+    const query = parameters.size ? `?${parameters}` : ''
+    const { data, headers } = await request(`/users${query}`, {
+      includeResponseMetadata: true,
+      ...(signal ? { signal } : {}),
+    })
+    if (!Array.isArray(data)) return data
+    return withListMetadata(
+      data,
+      listMetadataFromHeaders(headers, { limit, offset }),
+    )
   },
   create(values) {
     return request('/users', { method: 'POST', body: JSON.stringify(values) })
@@ -855,7 +888,10 @@ export const documentsApi = {
   formats() {
     return request('/documents/formats')
   },
-  list(corpusId = '', { search = '', limit = null, offset = 0, signal = null } = {}, options = {}) {
+  stats(options = {}) {
+    return request('/documents/stats', options?.signal ? { signal: options.signal } : {})
+  },
+  async list(corpusId = '', { search = '', limit = null, offset = 0, signal = null } = {}, options = {}) {
     const resolvedSignal = signal ?? options?.signal ?? null
     const parameters = new URLSearchParams()
     if (corpusId) parameters.set('corpus_id', corpusId)
@@ -863,7 +899,15 @@ export const documentsApi = {
     if (limit !== null) parameters.set('limit', String(limit))
     if (offset) parameters.set('offset', String(offset))
     const query = parameters.size ? `?${parameters}` : ''
-    return request(`/documents${query}`, resolvedSignal ? { signal: resolvedSignal } : {})
+    const { data, headers } = await request(`/documents${query}`, {
+      includeResponseMetadata: true,
+      ...(resolvedSignal ? { signal: resolvedSignal } : {}),
+    })
+    if (!Array.isArray(data)) return data
+    return withListMetadata(
+      data,
+      listMetadataFromHeaders(headers, { limit, offset }),
+    )
   },
   get(documentId, options = {}) {
     return request(`/documents/${encodeURIComponent(documentId)}`, options?.signal ? { signal: options.signal } : {})

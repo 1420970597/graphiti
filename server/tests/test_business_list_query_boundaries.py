@@ -2542,3 +2542,202 @@ async def test_sample_search_matches_before_pagination(
     assert by_id.status_code == 200, by_id.text
     assert [item['sample_id'] for item in by_id.json()['items']] == [matching[2].sample_id]
     assert by_id.json()['total'] == 1
+
+
+@pytest.mark.asyncio
+async def test_export_options_aggregate_visible_scope_and_report_truncation(
+    synthetic_api: SyntheticApi, monkeypatch
+) -> None:
+    visible_document = _save_document(
+        synthetic_api.documents, document_id='options-visible-document'
+    )
+    hidden_document = _save_document(
+        synthetic_api.documents,
+        document_id='options-hidden-document',
+        corpus_id=CORPUS_B,
+        group_id=GRAPH_B,
+    )
+    visible_sample = _sample(
+        sample_id='options-visible-sample',
+        documents=[visible_document],
+        graph_scope=GRAPH_A,
+        coverage_units=['goal-visible'],
+    ).model_copy(update={'task_id': 'options-task-visible'})
+    hidden_sample = _sample(
+        sample_id='options-hidden-sample',
+        documents=[hidden_document],
+        graph_scope=GRAPH_B,
+        coverage_units=['goal-hidden'],
+        question='HIDDEN-OPTION-PAYLOAD',
+    ).model_copy(update={'task_id': 'options-task-hidden', 'scenario_id': 'hidden-scenario'})
+    DatasetSampleRepository(synthetic_api.repository).create_many([visible_sample, hidden_sample])
+    malformed_payload = '{"broken":' + 'm' * 50_000
+    _raw_sample_insert(
+        synthetic_api.repository,
+        sample_id='options-malformed-sample',
+        task_id='options-task-malformed',
+        payload=malformed_payload,
+        created_at='2020-01-01T00:00:00+00:00',
+    )
+    hydrated: list[str] = []
+    original_validate = DatasetSample.model_validate_json
+
+    def tracking_validate(cls, payload, *args, **kwargs):
+        hydrated.append(str(payload))
+        return original_validate(payload, *args, **kwargs)
+
+    monkeypatch.setattr(
+        DatasetSample, 'model_validate_json', classmethod(tracking_validate), raising=True
+    )
+    synthetic_api.as_principal(_restricted_principal())
+    response = await synthetic_api.client.get('/api/v1/datasets/export/options')
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload['approved_total'] == 1
+    assert payload['tasks'] == ['options-task-visible']
+    assert payload['tasks_total'] == 1
+    assert payload['sample_ids'] == ['options-visible-sample']
+    assert payload['sample_ids_total'] == 1
+    assert payload['coverage_units'] == ['goal-visible']
+    assert payload['corpus_ids'] == [CORPUS_A]
+    assert payload['graph_scopes'] == [GRAPH_A]
+    assert payload['any_truncated'] is False
+    assert 'HIDDEN-OPTION-PAYLOAD' not in response.text
+    assert hydrated == []
+
+    synthetic_api.as_principal(
+        BusinessPrincipal(
+            subject='synthetic-admin',
+            roles={BusinessRole.SYSTEM_ADMIN},
+            graph_scopes={GRAPH_A, GRAPH_B},
+            corpus_ids={CORPUS_A, CORPUS_B},
+        )
+    )
+    limited = await synthetic_api.client.get('/api/v1/datasets/export/options', params={'limit': 1})
+    assert limited.status_code == 200, limited.text
+    limited_payload = limited.json()
+    assert limited_payload['approved_total'] == 2
+    assert limited_payload['sample_ids_total'] == 2
+    assert len(limited_payload['sample_ids']) == 1
+    assert limited_payload['sample_ids_truncated'] is True
+    assert limited_payload['tasks_total'] == 2
+    assert len(limited_payload['tasks']) == 1
+    assert limited_payload['tasks_truncated'] is True
+    assert limited_payload['any_truncated'] is True
+    assert hydrated == []
+
+    synthetic_api.as_principal(_restricted_principal(graph_scopes=set(), corpus_ids=set()))
+    empty = await synthetic_api.client.get('/api/v1/datasets/export/options')
+    assert empty.status_code == 200
+    assert empty.json()['approved_total'] == 0
+    assert empty.json()['sample_ids'] == []
+    assert empty.json()['corpus_ids'] == []
+
+
+@pytest.mark.asyncio
+async def test_document_stats_and_list_pagination_are_scope_filtered(
+    synthetic_api: SyntheticApi,
+) -> None:
+    _save_document(synthetic_api.documents, document_id='stats-ready', title='Ready')
+    synthetic_api.documents._connection.execute(
+        'UPDATE business_documents SET payload = json_set(payload, '
+        "'$.ingest_status', 'not_started') WHERE document_id = ?",
+        ('stats-ready',),
+    )
+    synthetic_api.documents._connection.commit()
+    unresolved = _save_document(
+        synthetic_api.documents, document_id='stats-unresolved', title='Unresolved'
+    )
+    _save_document(
+        synthetic_api.documents,
+        document_id='stats-hidden',
+        corpus_id=CORPUS_B,
+        group_id=GRAPH_B,
+    )
+    # Mark one visible document as having an unresolved visual page.
+    page = unresolved.pages[0].model_copy(update={'image_status': 'unresolved'})
+    updated = unresolved.model_copy(update={'pages': [page]})
+    synthetic_api.documents.update(updated)
+    failed = _save_document(
+        synthetic_api.documents, document_id='stats-failed-copy', title='Failed'
+    )
+    synthetic_api.documents._connection.execute(
+        "UPDATE business_documents SET payload = json_set(payload, '$.ingest_status', 'failed') "
+        'WHERE document_id = ?',
+        (failed.document_id,),
+    )
+    synthetic_api.documents._connection.commit()
+
+    synthetic_api.as_principal(_restricted_principal())
+    stats = await synthetic_api.client.get('/api/v1/documents/stats')
+    assert stats.status_code == 200, stats.text
+    stats_payload = stats.json()
+    assert stats_payload['total'] == 3
+    assert stats_payload['documents_ready_for_ingestion'] == 1
+    assert stats_payload['documents_failed_ingestion'] == 1
+    assert stats_payload['unresolved_page_count'] == 1
+
+    first = await synthetic_api.client.get('/api/v1/documents', params={'limit': 1})
+    second = await synthetic_api.client.get('/api/v1/documents', params={'limit': 1, 'offset': 1})
+    assert first.status_code == 200, first.text
+    assert second.status_code == 200, second.text
+    assert first.headers['X-Total-Count'] == '3'
+    assert first.headers['X-Limit'] == '1'
+    assert first.headers['X-Offset'] == '0'
+    assert first.headers['X-Next-Offset'] == '1'
+    assert len(first.json()) == 1
+    assert len(second.json()) == 1
+
+    synthetic_api.as_principal(_restricted_principal(graph_scopes=set(), corpus_ids=set()))
+    empty_stats = await synthetic_api.client.get('/api/v1/documents/stats')
+    assert empty_stats.status_code == 200
+    assert empty_stats.json() == {
+        'total': 0,
+        'documents_ready_for_ingestion': 0,
+        'documents_failed_ingestion': 0,
+        'unresolved_page_count': 0,
+    }
+
+
+@pytest.mark.asyncio
+async def test_task_list_supports_offset_pagination_and_total_headers(
+    synthetic_api: SyntheticApi,
+) -> None:
+    task_rows = [
+        ('aaaaaaaa-1111-4111-8111-111111111111', GRAPH_A, '2026-01-03T00:00:00+00:00'),
+        ('bbbbbbbb-2222-4222-8222-222222222222', GRAPH_A, '2026-01-02T00:00:00+00:00'),
+        ('cccccccc-3333-4333-8333-333333333333', GRAPH_B, '2026-01-01T00:00:00+00:00'),
+    ]
+    for task_id, graph_scope, timestamp in task_rows:
+        synthetic_api.repository._connection.execute(
+            'INSERT INTO dataset_tasks '
+            '(task_id, task_type, scenario_id, scenario_snapshot_version, graph_scope, '
+            'status, progress, error, idempotency_key, created_at, updated_at) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            (
+                task_id,
+                'dataset_generation',
+                SCENARIO_ID,
+                1,
+                graph_scope,
+                'queued',
+                0,
+                None,
+                None,
+                timestamp,
+                timestamp,
+            ),
+        )
+    synthetic_api.repository._connection.commit()
+    synthetic_api.as_principal(_restricted_principal())
+    first = await synthetic_api.client.get('/api/v1/tasks', params={'limit': 1})
+    second = await synthetic_api.client.get('/api/v1/tasks', params={'limit': 1, 'offset': 1})
+    assert first.status_code == 200, first.text
+    assert second.status_code == 200, second.text
+    assert first.headers['X-Total-Count'] == '2'
+    assert first.headers['X-Limit'] == '1'
+    assert first.headers['X-Offset'] == '0'
+    assert first.headers['X-Next-Offset'] == '1'
+    assert [item['task_id'] for item in first.json()] == ['aaaaaaaa-1111-4111-8111-111111111111']
+    assert [item['task_id'] for item in second.json()] == ['bbbbbbbb-2222-4222-8222-222222222222']
+    assert 'X-Next-Offset' not in second.headers

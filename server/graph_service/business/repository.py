@@ -2441,21 +2441,46 @@ class BusinessRepository:
         return self._task_from_row(row) if row else None
 
     def list_tasks(self, graph_scopes: list[str] | set[str] | None = None) -> list[DatasetTask]:
-        if graph_scopes is None:
-            rows = self._connection.execute(
-                'SELECT * FROM dataset_tasks ORDER BY created_at DESC'
-            ).fetchall()
-        else:
+        tasks, _ = self.list_tasks_page(graph_scopes)
+        return tasks
+
+    def list_tasks_page(
+        self,
+        graph_scopes: list[str] | set[str] | None = None,
+        *,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> tuple[list[DatasetTask], int]:
+        """Return a stable task page and the total under the same scope filter."""
+
+        if limit is not None and limit < 1:
+            raise ValueError('limit must be positive')
+        if offset < 0:
+            raise ValueError('offset must be non-negative')
+        where = ''
+        parameters: list[Any] = []
+        if graph_scopes is not None:
             scopes = sorted(set(graph_scopes))
             if not scopes:
-                return []
+                return [], 0
             placeholders = ', '.join('?' for _ in scopes)
-            rows = self._connection.execute(
-                f'SELECT * FROM dataset_tasks WHERE graph_scope IN ({placeholders}) '
-                'ORDER BY created_at DESC',
-                scopes,
-            ).fetchall()
-        return [self._task_from_row(row) for row in rows]
+            where = f' WHERE graph_scope IN ({placeholders})'
+            parameters.extend(scopes)
+        total = int(
+            self._connection.execute(
+                f'SELECT COUNT(*) AS task_count FROM dataset_tasks{where}', parameters
+            ).fetchone()['task_count']
+        )
+        query = f'SELECT * FROM dataset_tasks{where} ORDER BY created_at DESC, task_id DESC'
+        page_parameters = list(parameters)
+        if limit is not None:
+            query += ' LIMIT ? OFFSET ?'
+            page_parameters.extend((limit, offset))
+        elif offset:
+            query += ' LIMIT -1 OFFSET ?'
+            page_parameters.append(offset)
+        rows = self._connection.execute(query, page_parameters).fetchall()
+        return [self._task_from_row(row) for row in rows], total
 
     def update_task(
         self, task_id: UUID, status: TaskStatus, progress: int, error: str | None = None

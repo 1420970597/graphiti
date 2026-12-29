@@ -78,6 +78,7 @@ from pydantic import (
 )
 
 from graph_service.business.auth import (
+    BusinessPrincipal,
     BusinessPrincipalDep,
     get_business_principal,
     require_corpus_scope,
@@ -520,6 +521,15 @@ class DocumentSummary(BaseModel):
 class DocumentFormatsResponse(BaseModel):
     extensions: list[str]
     max_file_bytes: int
+
+
+class DocumentOverviewStats(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    total: int = Field(ge=0)
+    documents_ready_for_ingestion: int = Field(ge=0)
+    documents_failed_ingestion: int = Field(ge=0)
+    unresolved_page_count: int = Field(ge=0)
 
 
 class DocumentIngestionResult(DocumentSummary):
@@ -1072,33 +1082,79 @@ async def list_document_formats() -> DocumentFormatsResponse:
     )
 
 
+def _document_access_scope(
+    principal: BusinessPrincipal,
+    corpus_id: str | None,
+) -> tuple[set[str] | None, set[str] | None] | None:
+    if corpus_id is not None:
+        require_corpus_scope(principal, corpus_id)
+    if principal.can_access_all_scopes:
+        return None, None
+    corpus_ids = set(principal.corpus_ids or set())
+    group_ids = set(principal.graph_scopes or set())
+    if not corpus_ids or not group_ids:
+        return None
+    return corpus_ids, group_ids
+
+
+@router.get('/documents/stats', response_model=DocumentOverviewStats)
+async def get_document_stats(
+    repository: DocumentStoreDep,
+    principal: BusinessPrincipalDep,
+) -> DocumentOverviewStats:
+    scope = _document_access_scope(principal, None)
+    if scope is None:
+        return DocumentOverviewStats(
+            total=0,
+            documents_ready_for_ingestion=0,
+            documents_failed_ingestion=0,
+            unresolved_page_count=0,
+        )
+    corpus_ids, group_ids = scope
+    stats = repository.overview_stats(corpus_ids=corpus_ids, group_ids=group_ids)
+    return DocumentOverviewStats.model_validate(stats)
+
+
 @router.get('/documents', response_model=list[DocumentSummary])
 async def list_documents(
     repository: DocumentStoreDep,
     principal: BusinessPrincipalDep,
+    response: Response,
     corpus_id: str | None = Query(default=None, max_length=200),
     search: str | None = Query(default=None, max_length=200),
     limit: int | None = Query(default=None, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
 ) -> list[DocumentSummary]:
-    if corpus_id is not None:
-        require_corpus_scope(principal, corpus_id)
-    if principal.can_access_all_scopes:
-        corpus_ids = None
-        group_ids = None
-    else:
-        corpus_ids = set(principal.corpus_ids or set())
-        group_ids = set(principal.graph_scopes or set())
-        if not corpus_ids or not group_ids:
-            return []
+    scope = _document_access_scope(principal, corpus_id)
+    if scope is None:
+        response.headers['X-Total-Count'] = '0'
+        response.headers['X-Offset'] = str(offset)
+        if limit is not None:
+            response.headers['X-Limit'] = str(limit)
+        return []
+    corpus_ids, group_ids = scope
+    search_term = search.strip() if search else None
     summaries = repository.list_summaries(
         corpus_id,
         corpus_ids=corpus_ids,
         group_ids=group_ids,
-        search=search.strip() if search else None,
+        search=search_term,
         limit=limit,
         offset=offset,
     )
+    total = repository.count_summaries(
+        corpus_id,
+        corpus_ids=corpus_ids,
+        group_ids=group_ids,
+        search=search_term,
+    )
+    response.headers['X-Total-Count'] = str(total)
+    response.headers['X-Offset'] = str(offset)
+    if limit is not None:
+        response.headers['X-Limit'] = str(limit)
+    next_offset = offset + len(summaries)
+    if next_offset < total:
+        response.headers['X-Next-Offset'] = str(next_offset)
     return [DocumentSummary.model_validate(summary) for summary in summaries]
 
 
