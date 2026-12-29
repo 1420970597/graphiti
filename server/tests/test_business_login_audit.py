@@ -13,7 +13,7 @@ from httpx import ASGITransport, AsyncClient
 
 from graph_service import business_app as business_app_module
 from graph_service.business.auth import get_business_user_store
-from graph_service.business.identity import BusinessUserStore
+from graph_service.business.identity import BusinessUserStore, normalize_username
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.router import get_business_repository
 from graph_service.business_app import app
@@ -41,6 +41,10 @@ INVALID_SUBMITTED_USERNAME = 'SUBMITTED-UNKNOWN-ACCOUNT-7f3c'
 INVALID_PASSWORD = 'SUBMITTED-WRONG-PASSWORD-9a12'
 HEADER_MARKER = 'SENSITIVE-HEADER-VALUE-5b7e'
 USER_AGENT_MARKER = 'SENSITIVE-AGENT-VALUE-c41d'
+BEARER_MARKER = 'SENSITIVE-BEARER-TOKEN-7d2f'
+COOKIE_MARKER = 'SENSITIVE-COOKIE-VALUE-a64b'
+FORWARDED_MARKER = '198.51.100.77'
+RAW_BODY_MARKER = 'SENSITIVE-RAW-BODY-VALUE-3e91'
 AUDIT_ERROR_MARKER = 'SENSITIVE-AUDIT-ERROR-MARKER-e28a'
 FIXED_AUDIT_FAILURE = {'detail': 'business audit record could not be persisted'}
 FIXED_LOGIN_FAILURE = {'detail': 'username or password is invalid'}
@@ -124,16 +128,23 @@ def _assert_login_event(
     actor: str,
     outcome: str,
     status_code: int,
+    target: str | None = None,
+    source: str | None = None,
 ) -> None:
     assert event['actor'] == actor
     assert event['action'] == 'business_login'
     assert event['object_ref'] == '/api/v1/auth/login'
     assert event['method'] == 'POST'
     assert event['status_code'] == status_code
-    assert json.loads(event['details_json']) == {
+    expected_details = {
         'operation': 'login',
         'outcome': outcome,
     }
+    if target is not None:
+        expected_details['target'] = target
+    if source is not None:
+        expected_details['source'] = source
+    assert json.loads(event['details_json']) == expected_details
 
 
 @pytest.mark.asyncio
@@ -172,10 +183,21 @@ async def test_login_records_one_fixed_audit_event_per_outcome_without_sensitive
     ):
         assert sensitive not in serialized
 
+    sensitive_headers = {
+        'Authorization': f'Bearer {BEARER_MARKER}',
+        'Cookie': f'graphiti_business_session={COOKIE_MARKER}',
+        'X-Real-IP': HEADER_MARKER,
+        'X-Forwarded-For': FORWARDED_MARKER,
+        'User-Agent': USER_AGENT_MARKER,
+    }
     invalid = await client.post(
         '/api/v1/auth/login',
-        headers={'X-Real-IP': HEADER_MARKER, 'User-Agent': USER_AGENT_MARKER},
-        json={'username': INVALID_SUBMITTED_USERNAME, 'password': INVALID_PASSWORD},
+        headers=sensitive_headers,
+        json={
+            'username': INVALID_SUBMITTED_USERNAME,
+            'password': INVALID_PASSWORD,
+            'raw_body_marker': RAW_BODY_MARKER,
+        },
     )
     invalid_body = invalid.json()
     assert invalid.status_code == 401
@@ -188,13 +210,18 @@ async def test_login_records_one_fixed_audit_event_per_outcome_without_sensitive
         actor='anonymous',
         outcome='invalid_credentials',
         status_code=401,
+        target=normalize_username(INVALID_SUBMITTED_USERNAME),
+        source='127.0.0.1',
     )
     serialized = _serialized_audit_rows(repository)
     for sensitive in (
-        INVALID_SUBMITTED_USERNAME,
         INVALID_PASSWORD,
         HEADER_MARKER,
         USER_AGENT_MARKER,
+        BEARER_MARKER,
+        COOKIE_MARKER,
+        FORWARDED_MARKER,
+        RAW_BODY_MARKER,
     ):
         assert sensitive not in serialized
 
@@ -215,13 +242,27 @@ async def test_login_records_one_fixed_audit_event_per_outcome_without_sensitive
         assert failed.status_code == 401
         assert failed.json() == invalid_body
         assert failed.headers['www-authenticate'] == 'Bearer'
-    assert len(_login_events(repository)) == 2 + users._LOGIN_ACCOUNT_SOURCE_LIMIT
+    failed_events = _login_events(repository)[2:]
+    assert len(failed_events) == users._LOGIN_ACCOUNT_SOURCE_LIMIT
+    for event in failed_events:
+        _assert_login_event(
+            event,
+            actor='anonymous',
+            outcome='invalid_credentials',
+            status_code=401,
+            target=throttle_username,
+            source='127.0.0.1',
+        )
 
     before_rate_limit = len(_login_events(repository))
     rate_limited = await client.post(
         '/api/v1/auth/login',
-        headers={'X-Real-IP': HEADER_MARKER, 'User-Agent': USER_AGENT_MARKER},
-        json={'username': throttle_username, 'password': throttle_password},
+        headers=sensitive_headers,
+        json={
+            'username': f'  {throttle_username.upper()}  ',
+            'password': throttle_password,
+            'raw_body_marker': RAW_BODY_MARKER,
+        },
     )
     assert rate_limited.status_code == 429
     assert rate_limited.json() == {'detail': 'too many login attempts'}
@@ -233,22 +274,30 @@ async def test_login_records_one_fixed_audit_event_per_outcome_without_sensitive
         actor='anonymous',
         outcome='rate_limited',
         status_code=429,
+        target=throttle_username,
+        source='127.0.0.1',
     )
     serialized = _serialized_audit_rows(repository)
     for sensitive in (
-        throttle_username,
         throttle_password,
         INVALID_PASSWORD,
         HEADER_MARKER,
         USER_AGENT_MARKER,
+        BEARER_MARKER,
+        COOKIE_MARKER,
+        FORWARDED_MARKER,
+        RAW_BODY_MARKER,
     ):
         assert sensitive not in serialized
 
     all_events = _assert_hash_chain(repository)
     assert len(all_events) == before_rate_limit + 1
-    assert all(
-        json.loads(row['details_json']).keys() == {'operation', 'outcome'} for row in all_events
-    )
+    for row in all_events:
+        details = json.loads(row['details_json'])
+        if details['outcome'] == 'success':
+            assert details.keys() == {'operation', 'outcome'}
+        else:
+            assert details.keys() == {'operation', 'outcome', 'target', 'source'}
     for sensitive in (
         ADMIN_PASSWORD,
         INVALID_SUBMITTED_USERNAME,
@@ -257,6 +306,10 @@ async def test_login_records_one_fixed_audit_event_per_outcome_without_sensitive
         throttle_password,
         HEADER_MARKER,
         USER_AGENT_MARKER,
+        BEARER_MARKER,
+        COOKIE_MARKER,
+        FORWARDED_MARKER,
+        RAW_BODY_MARKER,
     ):
         assert sensitive not in caplog.text
 
@@ -460,6 +513,17 @@ async def test_login_rate_limit_source_trusts_only_single_x_real_ip_from_proxy(
     )
     assert untrusted.status_code == 401
     assert observed[-1] == '127.0.0.1'
+    _assert_login_event(
+        _login_events(harness.repository)[-1],
+        actor='anonymous',
+        outcome='invalid_credentials',
+        status_code=401,
+        target=normalize_username(ADMIN_USERNAME),
+        source='127.0.0.1',
+    )
+    untrusted_audit = _serialized_audit_rows(harness.repository)
+    assert forwarded['X-Real-IP'] not in untrusted_audit
+    assert forwarded['X-Forwarded-For'] not in untrusted_audit
 
     monkeypatch.setattr(
         'graph_service.business.auth_router.get_settings', lambda: settings(trust=True)
@@ -471,16 +535,26 @@ async def test_login_rate_limit_source_trusts_only_single_x_real_ip_from_proxy(
     )
     assert trusted.status_code == 401
     assert observed[-1] == forwarded['X-Real-IP']
+    _assert_login_event(
+        _login_events(harness.repository)[-1],
+        actor='anonymous',
+        outcome='invalid_credentials',
+        status_code=401,
+        target=normalize_username(ADMIN_USERNAME),
+        source=forwarded['X-Real-IP'],
+    )
+    assert forwarded['X-Forwarded-For'] not in _serialized_audit_rows(harness.repository)
 
     # Only one parseable address is accepted; chains, garbage and empty values
     # fall back to the direct peer, and X-Forwarded-For alone is never used.
-    for headers in (
+    fallback_headers = (
         {'X-Real-IP': '203.0.113.7, 198.51.100.9'},
         {'X-Real-IP': 'not-an-ip'},
         {'X-Real-IP': 'fe80::1%eth0'},
         {'X-Real-IP': ''},
         {'X-Forwarded-For': '198.51.100.9'},
-    ):
+    )
+    for headers in fallback_headers:
         response = await client.post(
             '/api/v1/auth/login',
             headers=headers,
@@ -488,3 +562,71 @@ async def test_login_rate_limit_source_trusts_only_single_x_real_ip_from_proxy(
         )
         assert response.status_code == 401
         assert observed[-1] == '127.0.0.1', headers
+        _assert_login_event(
+            _login_events(harness.repository)[-1],
+            actor='anonymous',
+            outcome='invalid_credentials',
+            status_code=401,
+            target=normalize_username(ADMIN_USERNAME),
+            source='127.0.0.1',
+        )
+    audit_text = _serialized_audit_rows(harness.repository)
+    for untrusted_value in ('198.51.100.9', 'not-an-ip', 'fe80::1%eth0'):
+        assert untrusted_value not in audit_text
+
+
+@pytest.mark.asyncio
+async def test_record_login_audit_requires_normalized_attempt_details_for_failures(
+    harness: SimpleNamespace,
+) -> None:
+    users: BusinessUserStore = harness.users
+    repository: BusinessRepository = harness.repository
+
+    for outcome, status_code in (
+        ('invalid_credentials', 401),
+        ('rate_limited', 429),
+    ):
+        with pytest.raises(ValueError, match='target and source'):
+            users.record_login_audit(
+                actor='anonymous',
+                outcome=outcome,
+                status_code=status_code,
+            )
+        with pytest.raises(ValueError, match='target and source'):
+            users.record_login_audit(
+                actor='anonymous',
+                outcome=outcome,
+                status_code=status_code,
+                target='STRAßE',
+            )
+
+    users.record_login_audit(
+        actor='anonymous',
+        outcome='rate_limited',
+        status_code=429,
+        target='  STRAßE  ',
+        source='::ffff:203.0.113.7',
+    )
+    event = _login_events(repository)[-1]
+    _assert_login_event(
+        event,
+        actor='anonymous',
+        outcome='rate_limited',
+        status_code=429,
+        target='strasse',
+        source='203.0.113.7',
+    )
+    assert _assert_hash_chain(repository)
+
+    users.record_login_audit(
+        actor=harness.admin['user_id'],
+        outcome='success',
+        status_code=200,
+    )
+    success = _login_events(repository)[-1]
+    _assert_login_event(
+        success,
+        actor=harness.admin['user_id'],
+        outcome='success',
+        status_code=200,
+    )
