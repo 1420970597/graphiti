@@ -11,6 +11,10 @@ from uuid import UUID, uuid4
 from business_core.documents import EvidenceRef
 from pydantic import Field, model_validator
 
+from graph_service.business.graph_corrections import (
+    correction_document_ids,
+    get_correction_history,
+)
 from graph_service.business.models import BusinessModel, utc_now
 from graph_service.business.repository import BusinessRepository
 
@@ -150,9 +154,7 @@ class DecisionChainData(BusinessModel):
                     )
         if self.status in (DecisionChainStatus.ACCEPTED, DecisionChainStatus.REJECTED):
             if self.reviewer is None or not self.reviewer.strip():
-                raise ValueError(
-                    'accepted or rejected decision chain requires a nonblank reviewer'
-                )
+                raise ValueError('accepted or rejected decision chain requires a nonblank reviewer')
             if self.reviewed_at is None:
                 raise ValueError('accepted or rejected decision chain requires reviewed_at')
             if self.reviewed_evidence_sha256 is None:
@@ -244,9 +246,7 @@ def create_decision_chain_version(
             if current is None:
                 raise KeyError('decision chain not found')
             if current.graph_scope != request.graph_scope:
-                raise ValueError(
-                    'decision chain graph scope cannot change across versions'
-                )
+                raise ValueError('decision chain graph scope cannot change across versions')
             if expected_version is not None and current.version != expected_version:
                 raise DecisionChainVersionConflictError(
                     f'decision chain changed from version {expected_version} '
@@ -293,9 +293,7 @@ def create_decision_chain_version(
             repository._connection.rollback()
             raise
 
-    stored = get_decision_chain(
-        repository, chain.chain_id, chain.version, allow_cross_scope=True
-    )
+    stored = get_decision_chain(repository, chain.chain_id, chain.version, allow_cross_scope=True)
     if stored is None:
         raise RuntimeError('decision chain version was not persisted')
     return stored
@@ -343,9 +341,7 @@ def _insert_chain(
         except Exception:
             repository._connection.rollback()
             raise
-    stored = get_decision_chain(
-        repository, chain.chain_id, chain.version, allow_cross_scope=True
-    )
+    stored = get_decision_chain(repository, chain.chain_id, chain.version, allow_cross_scope=True)
     if stored is None:
         raise RuntimeError('decision chain version was not persisted')
     return stored
@@ -463,8 +459,7 @@ def list_decision_chains(
             ).fetchall()
         else:
             rows = repository._connection.execute(
-                'SELECT * FROM decision_chains WHERE graph_scope = ? '
-                'ORDER BY chain_id, version',
+                'SELECT * FROM decision_chains WHERE graph_scope = ? ORDER BY chain_id, version',
                 (resolved_scope,),
             ).fetchall()
     chains = [_parse_chain(row) for row in rows]
@@ -491,8 +486,6 @@ def _get_latest_chain(repository: BusinessRepository, chain_id: UUID) -> Decisio
     return get_decision_chain(repository, chain_id, allow_cross_scope=True)
 
 
-
-
 def decision_chain_evidence_fingerprint(chain: DecisionChainData) -> str:
     payload = {
         'graph_scope': chain.graph_scope,
@@ -515,9 +508,7 @@ def decision_chain_evidence_fingerprint(chain: DecisionChainData) -> str:
             }
             for step in chain.steps
         ],
-        'step_relations': [
-            relation.model_dump(mode='json') for relation in chain.step_relations
-        ],
+        'step_relations': [relation.model_dump(mode='json') for relation in chain.step_relations],
         'entity_uuids': sorted(chain.entity_uuids),
         'edge_uuids': sorted(chain.edge_uuids),
         'evidence': [ref.model_dump(mode='json') for ref in chain.evidence],
@@ -591,3 +582,110 @@ def invalidate_decision_chain_review(
     return create_decision_chain_version(
         repository, chain.chain_id, request, expected_version=chain.version, actor=actor
     )
+
+
+def decision_chain_visible_document_ids(chain: DecisionChain | DecisionChainCreate) -> set[str]:
+    ids: set[str] = set()
+    for ref in getattr(chain, 'evidence', None) or []:
+        if getattr(ref, 'document_id', None):
+            ids.add(ref.document_id)
+    for step in getattr(chain, 'steps', None) or []:
+        for ref in getattr(step, 'evidence', None) or []:
+            if getattr(ref, 'document_id', None):
+                ids.add(ref.document_id)
+    return ids
+
+
+def _decision_chain_correction_dependency_document_ids(
+    chain: DecisionChain | DecisionChainCreate,
+    *,
+    repository: BusinessRepository | None = None,
+    graph_scope: str | None,
+) -> set[str] | None:
+    dependencies = list(getattr(chain, 'correction_dependencies', None) or [])
+    for step in getattr(chain, 'steps', None) or []:
+        dependencies.extend(getattr(step, 'correction_dependencies', None) or [])
+    if not dependencies:
+        return set()
+    if repository is None:
+        return None
+    grouped: dict[tuple[str, str], set[int]] = {}
+    for dependency in dependencies:
+        dependency_scope = getattr(dependency, 'graph_scope', None)
+        edge_uuid = getattr(dependency, 'edge_uuid', None)
+        if (
+            not isinstance(graph_scope, str)
+            or not isinstance(dependency_scope, str)
+            or dependency_scope != graph_scope
+            or not isinstance(edge_uuid, str)
+            or not edge_uuid
+        ):
+            return None
+        revisions = grouped.setdefault((dependency_scope, edge_uuid), set())
+        revision = getattr(dependency, 'revision', 0)
+        if isinstance(revision, bool) or not isinstance(revision, int) or revision < 0:
+            return None
+        revisions.add(revision)
+    document_ids: set[str] = set()
+    for (dependency_scope, edge_uuid), revisions in grouped.items():
+        try:
+            history = get_correction_history(repository, dependency_scope, edge_uuid)
+        except Exception:
+            return None
+        if not history:
+            if any(revision > 0 for revision in revisions):
+                return None
+            continue
+        corrections_by_revision = {correction.revision: correction for correction in history}
+        chosen = {history[0].revision: history[0]}
+        for revision in revisions:
+            if revision == 0:
+                continue
+            match = corrections_by_revision.get(revision)
+            if match is None:
+                return None
+            chosen[match.revision] = match
+        for correction in chosen.values():
+            document_ids.update(correction_document_ids(correction))
+    return document_ids
+
+
+def _decision_chain_correction_dependencies_visible(
+    chain: DecisionChain | DecisionChainCreate,
+    *,
+    repository: BusinessRepository | None = None,
+    document_store: Any | None = None,
+    graph_scope: str | None = None,
+    allowed_corpus_ids: set[str] | None = None,
+) -> bool:
+    scope = graph_scope if graph_scope is not None else getattr(chain, 'graph_scope', None)
+    if document_store is None:
+        return allowed_corpus_ids is None
+    dependency_document_ids = _decision_chain_correction_dependency_document_ids(
+        chain, repository=repository, graph_scope=scope
+    )
+    if dependency_document_ids is None:
+        return False
+    visible_ids = decision_chain_visible_document_ids(chain) | dependency_document_ids
+    for document_id in visible_ids:
+        try:
+            document = document_store.get(document_id)
+        except Exception:
+            return False
+        if document is None:
+            return False
+        if getattr(document, 'group_id', None) != scope:
+            return False
+        if getattr(document, 'ingest_status', None) != 'completed':
+            return False
+        if not getattr(document, 'corpus_id', None):
+            return False
+        if allowed_corpus_ids is not None and document.corpus_id not in allowed_corpus_ids:
+            return False
+    return True
+
+
+def decision_chain_correction_dependencies_visible(
+    chain: DecisionChain | DecisionChainCreate, **kwargs: Any
+) -> bool:
+    return _decision_chain_correction_dependencies_visible(chain, **kwargs)

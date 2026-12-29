@@ -160,7 +160,7 @@
 
 ## 0.14 决策链路驱动的 GRPO rubric
 
-**当前状态**：已有版本化 rubric schema、外部 LLM 多候选评分、逐维分数/理由校验和评分摘要；已实现链路派生版本化 rubric 契约（全部步骤/前置依赖/任务目标映射、证据支持/场景约束一致性/答案完整性/模板遵从基线维度、每条 criterion 可判定描述/适用证据/链路 step refs/权重/0–1 量表/阈值/版本来源、链路 ID/version/fingerprint 与可选场景/模板版本来源输入、仅 accepted 且 review-valid/eligible 链路可派生、稳定指纹、复核/失效/范围隔离与不可变持久化/API，TODO 7.9 范围），但尚未接入教师评分请求或 GRPO completion reward 强制关联；`chain-rubric.v1` 权重/阈值为待业务确认的 `provisional_default`，仍无会话级 completion 正式 reward 定义、reward 校准结果或具名人工抽样比例。
+**当前状态**：已有版本化 rubric schema、外部 LLM 多候选评分、逐维分数/理由校验和评分摘要；已实现链路派生版本化 rubric 契约（全部步骤/前置依赖/任务目标映射、证据支持/场景约束一致性/答案完整性/模板遵从基线维度、每条 criterion 可判定描述/适用证据/链路 step refs/权重/0–1 量表/阈值/版本来源、链路 ID/version/fingerprint 与可选场景/模板版本来源输入、仅 accepted 且 review-valid/eligible 链路可派生、稳定指纹、复核/失效、范围隔离、文档/修订依赖可见性（隐藏证据返回 404 且不派生/变更）与不可变持久化/API，TODO 7.9 范围），但尚未接入教师评分请求或 GRPO completion reward 强制关联；`chain-rubric.v1` 权重/阈值为待业务确认的 `provisional_default`，仍无会话级 completion 正式 reward 定义、reward 校准结果或具名人工抽样比例。
 
 **待决策**：确认如何把链路步骤/依赖映射为可判定评分维度，教师模型可观察的证据输入，尺度/权重/合格阈值、同 prompt 候选组大小、完整多轮 trajectory 的评分粒度，以及缺失/格式异常/教师超时的处理方式。确定教师模型与评分 prompt 版本策略、人工抽样和校准指标；reward 是否只用于训练或也参与候选筛选，须明确区分。教师高分不能单独绕过事实证据与人工审核门禁。
 

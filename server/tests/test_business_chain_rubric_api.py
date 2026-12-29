@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -17,6 +18,8 @@ from graph_service.business.decision_chains import (
     create_decision_chain_version,
     decision_chain_evidence_fingerprint,
 )
+from graph_service.business.documents_router import get_document_store
+from graph_service.business.graph_corrections import save_correction
 from graph_service.business.models import (
     GenerationTemplateCreate,
     GenerationTemplateKind,
@@ -49,10 +52,10 @@ def _evidence(document_id: str, source_id: str) -> EvidenceRef:
     )
 
 
-def _chain_payload(*, graph_scope: str = GRAPH_SCOPE, title: str = 'Chain') -> dict:
+def _chain_payload(*, graph_scope: str = GRAPH_SCOPE, title: str = 'Chain', **overrides) -> dict:
     evidence_one = _evidence('doc-1', 'chunk-1')
     evidence_two = _evidence('doc-2', 'chunk-2')
-    return {
+    payload = {
         'graph_scope': graph_scope,
         'title': title,
         'description': 'Decision chain description',
@@ -85,10 +88,12 @@ def _chain_payload(*, graph_scope: str = GRAPH_SCOPE, title: str = 'Chain') -> d
         'extraction_profile_version': 1,
         'extraction_profile_hash': 'a' * 64,
     }
+    payload.update(overrides)
+    return payload
 
 
-def _accepted_chain(repository: BusinessRepository, *, title: str = 'Chain'):
-    payload = _chain_payload(title=title)
+def _accepted_chain(repository: BusinessRepository, *, title: str = 'Chain', **overrides):
+    payload = _chain_payload(title=title, **overrides)
     draft = create_decision_chain(
         repository,
         DecisionChainCreate.model_validate(payload),
@@ -126,6 +131,29 @@ def _set_principal(
     )
 
 
+class FakeDocumentStore:
+    def __init__(self, documents: dict[str, SimpleNamespace]) -> None:
+        self.documents = documents
+
+    def get(self, document_id: str) -> SimpleNamespace | None:
+        return self.documents.get(document_id)
+
+
+def _document(
+    document_id: str,
+    *,
+    corpus_id: str = CORPUS_ID,
+    group_id: str = GRAPH_SCOPE,
+    ingest_status: str = 'completed',
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        document_id=document_id,
+        corpus_id=corpus_id,
+        group_id=group_id,
+        ingest_status=ingest_status,
+    )
+
+
 @pytest.fixture
 def repository():
     value = BusinessRepository(':memory:')
@@ -133,14 +161,26 @@ def repository():
     value.close()
 
 
+@pytest.fixture
+def document_store() -> FakeDocumentStore:
+    return FakeDocumentStore(
+        {
+            'doc-1': _document('doc-1'),
+            'doc-2': _document('doc-2'),
+        }
+    )
+
+
 @pytest_asyncio.fixture
-async def client(repository: BusinessRepository):
+async def client(repository: BusinessRepository, document_store: FakeDocumentStore):
     app.dependency_overrides[get_business_repository] = lambda: repository
+    app.dependency_overrides[get_document_store] = lambda: document_store
     try:
         async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as value:
             yield value
     finally:
         app.dependency_overrides.pop(get_business_repository, None)
+        app.dependency_overrides.pop(get_document_store, None)
         app.dependency_overrides.pop(get_business_principal, None)
 
 
@@ -326,8 +366,7 @@ async def test_chain_rubric_api_derives_reviews_versions_and_isolates_scope(
         f'/api/v1/decision-chains/{chain.chain_id}/rubrics',
         params={'graph_scope': GRAPH_SCOPE},
     )
-    assert hidden_list.status_code == 200
-    assert hidden_list.json() == []
+    assert hidden_list.status_code == 404
 
     _set_principal(
         {BusinessRole.REVIEWER},
@@ -410,3 +449,202 @@ async def test_chain_rubric_api_derives_reviews_versions_and_isolates_scope(
     )
     assert malformed_scope.status_code == 422
     assert 'graph_scope' in malformed_scope.json()['detail']
+
+
+def _rubric_state(repository: BusinessRepository) -> tuple[int, int, list[tuple[str, int, str]]]:
+    rubric_count = repository._connection.execute(
+        'SELECT COUNT(*) FROM decision_chain_rubrics'
+    ).fetchone()[0]
+    audit_count = repository._connection.execute(
+        "SELECT COUNT(*) FROM audit_events WHERE action = 'decision_chain_rubric_version_created'"
+    ).fetchone()[0]
+    rows = repository._connection.execute(
+        'SELECT rubric_id, version, status FROM decision_chain_rubrics ORDER BY rubric_id, version'
+    ).fetchall()
+    return rubric_count, audit_count, [(row[0], row[1], row[2]) for row in rows]
+
+
+@pytest.mark.asyncio
+async def test_hidden_chain_evidence_routes_hide_rubric_and_do_not_mutate(
+    client: AsyncClient,
+    repository: BusinessRepository,
+    document_store: FakeDocumentStore,
+) -> None:
+    document_store.documents['doc-1'] = _document('doc-1', corpus_id=OTHER_CORPUS)
+    document_store.documents['doc-2'] = _document('doc-2', corpus_id=OTHER_CORPUS)
+    chain = _accepted_chain(repository, title='Hidden corpus chain')
+    initial_state = _rubric_state(repository)
+
+    _set_principal(
+        {BusinessRole.DATA_PREPARER},
+        subject='restricted-preparer',
+        corpus_ids={CORPUS_ID},
+    )
+    hidden_derive = await client.post(
+        f'/api/v1/decision-chains/{chain.chain_id}/rubrics',
+        json={'corpus_scope': []},
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert hidden_derive.status_code == 404
+    assert _rubric_state(repository) == initial_state
+
+    _set_principal({BusinessRole.DATA_ADMIN}, subject='admin-1', corpus_ids=None)
+    derived = await client.post(
+        f'/api/v1/decision-chains/{chain.chain_id}/rubrics',
+        json={'corpus_scope': []},
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert derived.status_code == 200, derived.text
+    rubric_id = derived.json()['rubric_id']
+    before = _rubric_state(repository)
+
+    _set_principal(
+        {BusinessRole.REVIEWER},
+        subject='restricted-reviewer',
+        corpus_ids={CORPUS_ID},
+    )
+    hidden_list = await client.get(
+        f'/api/v1/decision-chains/{chain.chain_id}/rubrics',
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert hidden_list.status_code == 404
+    hidden_get = await client.get(
+        f'/api/v1/chain-rubrics/{rubric_id}', params={'graph_scope': GRAPH_SCOPE}
+    )
+    assert hidden_get.status_code == 404
+    hidden_version = await client.get(
+        f'/api/v1/chain-rubrics/{rubric_id}',
+        params={'graph_scope': GRAPH_SCOPE, 'version': 1},
+    )
+    assert hidden_version.status_code == 404
+    hidden_versions = await client.get(
+        f'/api/v1/chain-rubrics/{rubric_id}/versions',
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert hidden_versions.status_code == 404
+    hidden_review = await client.post(
+        f'/api/v1/chain-rubrics/{rubric_id}/review',
+        json={'action': 'accept', 'note': 'hidden', 'expected_version': 1},
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert hidden_review.status_code == 404
+    hidden_reject = await client.post(
+        f'/api/v1/chain-rubrics/{rubric_id}/review',
+        json={'action': 'reject', 'note': 'hidden', 'expected_version': 1},
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert hidden_reject.status_code == 404
+
+    _set_principal(
+        {BusinessRole.DATA_PREPARER},
+        subject='restricted-preparer',
+        corpus_ids={CORPUS_ID},
+    )
+    hidden_rederive = await client.post(
+        f'/api/v1/decision-chains/{chain.chain_id}/rubrics',
+        json={
+            'corpus_scope': [],
+            'rubric_id': rubric_id,
+            'expected_version': 1,
+            'task_goals': ['hidden goal'],
+        },
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert hidden_rederive.status_code == 404
+    fresh_hidden_derive = await client.post(
+        f'/api/v1/decision-chains/{chain.chain_id}/rubrics',
+        json={'corpus_scope': []},
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert fresh_hidden_derive.status_code == 404
+    assert _rubric_state(repository) == before
+
+    _set_principal({BusinessRole.DATA_ADMIN}, subject='admin-1', corpus_ids=None)
+    document_store.documents.pop('doc-1')
+    hidden_invalidate = await client.post(
+        f'/api/v1/chain-rubrics/{rubric_id}/invalidate',
+        json={'reason': 'hidden evidence', 'expected_version': 1},
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert hidden_invalidate.status_code == 404
+    assert _rubric_state(repository) == before
+
+
+@pytest.mark.asyncio
+async def test_hidden_correction_dependency_document_hides_rubric(
+    client: AsyncClient,
+    repository: BusinessRepository,
+    document_store: FakeDocumentStore,
+) -> None:
+    save_correction(
+        repository,
+        graph_scope=GRAPH_SCOPE,
+        edge_uuid='edge-1',
+        expected_revision=0,
+        raw_evidence_sha256='b' * 64,
+        source_node_uuid='entity-1',
+        target_node_uuid='entity-2',
+        action='merge',
+        endpoint='source',
+        target_uuid='entity-1-merged',
+        merge_document_ids=('hidden-correction-document',),
+        actor='admin-1',
+        reason='hidden correction dependency',
+    )
+    document_store.documents['hidden-correction-document'] = _document(
+        'hidden-correction-document', corpus_id=OTHER_CORPUS
+    )
+    chain = _accepted_chain(
+        repository,
+        title='Correction dependency chain',
+        correction_dependencies=[
+            {
+                'graph_scope': GRAPH_SCOPE,
+                'edge_uuid': 'edge-1',
+                'revision': 1,
+            }
+        ],
+    )
+    _set_principal({BusinessRole.DATA_ADMIN}, subject='admin-1', corpus_ids=None)
+    derived = await client.post(
+        f'/api/v1/decision-chains/{chain.chain_id}/rubrics',
+        json={'corpus_scope': []},
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert derived.status_code == 200, derived.text
+    rubric_id = derived.json()['rubric_id']
+    before = _rubric_state(repository)
+
+    _set_principal(
+        {BusinessRole.REVIEWER},
+        subject='restricted-reviewer',
+        corpus_ids={CORPUS_ID},
+    )
+    hidden_get = await client.get(
+        f'/api/v1/chain-rubrics/{rubric_id}', params={'graph_scope': GRAPH_SCOPE}
+    )
+    assert hidden_get.status_code == 404
+    hidden_list = await client.get(
+        f'/api/v1/decision-chains/{chain.chain_id}/rubrics',
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert hidden_list.status_code == 404
+    hidden_review = await client.post(
+        f'/api/v1/chain-rubrics/{rubric_id}/review',
+        json={'action': 'accept', 'note': 'hidden', 'expected_version': 1},
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert hidden_review.status_code == 404
+
+    _set_principal(
+        {BusinessRole.DATA_PREPARER},
+        subject='restricted-preparer',
+        corpus_ids={CORPUS_ID},
+    )
+    hidden_derive = await client.post(
+        f'/api/v1/decision-chains/{chain.chain_id}/rubrics',
+        json={'corpus_scope': []},
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert hidden_derive.status_code == 404
+    assert _rubric_state(repository) == before
