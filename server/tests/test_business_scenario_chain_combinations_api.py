@@ -141,3 +141,80 @@ async def test_combination_plan_api_corpus_visibility(
     assert response.json()['schedulable_count'] == 0
     assert response.json()['entries'][0]['status'] == 'ineligible'
     assert 'correction dependencies are not visible' in response.json()['entries'][0]['blocked_reason']
+
+@pytest.mark.asyncio
+async def test_combination_plan_corpus_visibility_duplicate_and_get(
+    client: AsyncClient, repository: BusinessRepository
+) -> None:
+    document, _ = make_source_fixture('doc-1', f'{CORPUS_ID}:doc-1:0', 'text')
+    configure_api(edges=[], episodes=[], documents=[document], roles={BusinessRole.DATA_ADMIN})
+    chain = _make_accepted_chain(repository, graph_scope=GRAPH_SCOPE)
+    snapshot = _make_snapshot(repository, graph_scope=GRAPH_SCOPE)
+    body = _plan_body(chain, snapshot)
+
+    set_principal(
+        {BusinessRole.REVIEWER},
+        subject='broad',
+        graph_scopes={GRAPH_SCOPE},
+        corpus_ids={CORPUS_ID},
+    )
+    broad_response = await client.post(
+        '/api/v1/combination-plans', json=body, params={'graph_scope': GRAPH_SCOPE}
+    )
+    assert broad_response.status_code == 200, broad_response.text
+    broad_plan_id = broad_response.json()['plan_id']
+    broad_pair_id = broad_response.json()['entries'][0]['pair_id']
+    assert broad_response.json()['schedulable_count'] == 1
+
+    set_principal(
+        {BusinessRole.REVIEWER},
+        subject='narrow',
+        graph_scopes={GRAPH_SCOPE},
+        corpus_ids=set(),
+    )
+    narrow_response = await client.post(
+        '/api/v1/combination-plans', json=body, params={'graph_scope': GRAPH_SCOPE}
+    )
+    assert narrow_response.status_code == 200, narrow_response.text
+    narrow_plan_id = narrow_response.json()['plan_id']
+    narrow_pair_id = narrow_response.json()['entries'][0]['pair_id']
+    assert narrow_plan_id != broad_plan_id
+    assert narrow_response.json()['schedulable_count'] == 0
+    assert narrow_response.json()['entries'][0]['status'] == 'ineligible'
+
+    # A duplicate POST by the narrower caller reuses the narrower plan, not the
+    # broader caller's eligible plan.
+    duplicate_response = await client.post(
+        '/api/v1/combination-plans', json=body, params={'graph_scope': GRAPH_SCOPE}
+    )
+    assert duplicate_response.status_code == 200, duplicate_response.text
+    assert duplicate_response.json()['plan_id'] == narrow_plan_id
+
+    # Corpus/evidence visibility is enforced on GET endpoints.
+    assert (
+        await client.get(
+            f'/api/v1/combination-plans/{broad_plan_id}',
+            params={'graph_scope': GRAPH_SCOPE},
+        )
+    ).status_code == 404
+    assert (
+        await client.get(
+            f'/api/v1/scenario-chain-pairs/{broad_pair_id}',
+            params={'graph_scope': GRAPH_SCOPE},
+        )
+    ).status_code == 404
+
+    set_principal(
+        {BusinessRole.REVIEWER},
+        subject='broad',
+        graph_scopes={GRAPH_SCOPE},
+        corpus_ids={CORPUS_ID},
+    )
+    broad_plan_get = await client.get(
+        f'/api/v1/combination-plans/{narrow_plan_id}', params={'graph_scope': GRAPH_SCOPE}
+    )
+    assert broad_plan_get.status_code == 200, broad_plan_get.text
+    broad_pair_get = await client.get(
+        f'/api/v1/scenario-chain-pairs/{narrow_pair_id}', params={'graph_scope': GRAPH_SCOPE}
+    )
+    assert broad_pair_get.status_code == 200, broad_pair_get.text

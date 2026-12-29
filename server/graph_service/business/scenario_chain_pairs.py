@@ -152,6 +152,49 @@ def _chain_blocked_reason(chain: DecisionChain) -> str | None:
     return None
 
 
+def _combination_plan_visible(
+    plan: CombinationPlan,
+    repository: BusinessRepository,
+    document_store: Any,
+    principal: BusinessPrincipal | None,
+) -> bool:
+    # Without a principal, preserve the legacy graph-scope behavior used by
+    # service callers that do not perform corpus checks.
+    if principal is None:
+        return True
+    # A caller may always read a plan it created, even when the plan records
+    # combinations that are ineligible for that caller's corpus grants.
+    if plan.created_by == principal.subject:
+        return True
+    if document_store is None:
+        return True
+    allowed_corpus_ids = (
+        None if principal.can_access_all_scopes else set(principal.corpus_ids or set())
+    )
+    seen_chains: set[tuple[UUID, int, str]] = set()
+    for entry in plan.entries:
+        key = (entry.chain_id, entry.chain_version, entry.graph_scope)
+        if key in seen_chains:
+            continue
+        seen_chains.add(key)
+        chain = get_decision_chain(
+            repository,
+            entry.chain_id,
+            entry.chain_version,
+            graph_scope=entry.graph_scope,
+        )
+        if chain is None:
+            return False
+        if not decision_chain_correction_dependencies_visible(
+            chain,
+            document_store=document_store,
+            graph_scope=entry.graph_scope,
+            allowed_corpus_ids=allowed_corpus_ids,
+        ):
+            return False
+    return True
+
+
 def create_combination_plan(
     repository: BusinessRepository,
     request: CombinationPlanCreate,
@@ -194,12 +237,9 @@ def create_combination_plan(
         ).encode('utf-8')
     ).hexdigest()
 
-    existing_plans = list_combination_plans(repository, graph_scope=graph_scope)
-    for existing in existing_plans:
-        if getattr(existing, 'request_hash', None) == request_hash:
-            return existing
-
-    # De-duplicate selections while preserving order.
+    # Resolve inputs first so chain/scenario and current-principal visibility are
+    # checked before any request-hash reuse. A plan created by a broader corpus
+    # caller must not be reused by a narrower caller with the same request.
     unique_chains: list[ChainSelection] = []
     seen_chains: set[tuple[str, int]] = set()
     for selection in request.chains:
@@ -255,6 +295,18 @@ def create_combination_plan(
         if snapshot.graph_scope is None:
             raise ValueError('scenario snapshot graph scope is missing')
         resolved_scenarios.append((selection, snapshot, None))
+
+    existing_plans = list_combination_plans(
+        repository,
+        graph_scope=graph_scope,
+        principal=principal,
+        document_store=document_store,
+    )
+    for existing in existing_plans:
+        if getattr(existing, 'request_hash', None) == request_hash and _combination_plan_visible(
+            existing, repository, document_store, principal
+        ):
+            return existing
 
     now = utc_now()
     plan_id = uuid.uuid4()
@@ -442,6 +494,8 @@ def get_combination_plan(
     plan = CombinationPlan.model_validate(json.loads(row['payload']))
     if resolved_scope is not None and plan.graph_scope != resolved_scope:
         return None
+    if not _combination_plan_visible(plan, repository, document_store, principal):
+        return None
     return plan
 
 
@@ -451,6 +505,7 @@ def list_combination_plans(
     graph_scope: str | None = None,
     scope: str | None = None,
     principal: BusinessPrincipal | None = None,
+    document_store: Any = None,
     limit: int = 100,
     offset: int = 0,
     allow_cross_scope: bool = False,
@@ -493,6 +548,11 @@ def list_combination_plans(
     plans = [CombinationPlan.model_validate(json.loads(row['payload'])) for row in rows]
     if resolved_scope is not None:
         plans = [p for p in plans if p.graph_scope == resolved_scope]
+    plans = [
+        plan
+        for plan in plans
+        if _combination_plan_visible(plan, repository, document_store, principal)
+    ]
     return plans
 
 
@@ -503,6 +563,7 @@ def get_scenario_chain_pair(
     graph_scope: str | None = None,
     scope: str | None = None,
     principal: BusinessPrincipal | None = None,
+    document_store: Any = None,
     allow_cross_scope: bool = False,
     cross_scope: bool = False,
     admin: bool = False,
@@ -545,4 +606,14 @@ def get_scenario_chain_pair(
     pair = ScenarioChainPair.model_validate(json.loads(row['payload']))
     if resolved_scope is not None and pair.graph_scope != resolved_scope:
         return None
+    if principal is not None:
+        accessible_plan = get_combination_plan(
+            repository,
+            pair.plan_id,
+            graph_scope=pair.graph_scope,
+            principal=principal,
+            document_store=document_store,
+        )
+        if accessible_plan is None:
+            return None
     return pair

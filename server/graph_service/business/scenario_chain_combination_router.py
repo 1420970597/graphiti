@@ -61,6 +61,7 @@ async def create_combination_plan_endpoint(
 async def get_combination_plan_endpoint(
     repository: BusinessRepositoryDep,
     principal: BusinessPrincipalDep,
+    document_store: DocumentStoreDep,
     plan_id: Annotated[UUID, Path(...)],
     graph_scope: Annotated[str, Query(min_length=1, max_length=200)],
 ) -> dict[str, Any]:
@@ -69,6 +70,7 @@ async def get_combination_plan_endpoint(
         plan_id,
         graph_scope=graph_scope,
         principal=principal,
+        document_store=document_store,
     )
     if plan is None:
         raise HTTPException(status_code=404, detail='combination plan not found')
@@ -79,6 +81,7 @@ async def get_combination_plan_endpoint(
 async def list_combination_plans_endpoint(
     repository: BusinessRepositoryDep,
     principal: BusinessPrincipalDep,
+    document_store: DocumentStoreDep,
     graph_scope: Annotated[str, Query(min_length=1, max_length=200)],
     limit: Annotated[int, Query(ge=1, le=1000)] = 100,
     offset: Annotated[int, Query(ge=0)] = 0,
@@ -87,6 +90,7 @@ async def list_combination_plans_endpoint(
         repository,
         graph_scope=graph_scope,
         principal=principal,
+        document_store=document_store,
         limit=limit,
         offset=offset,
     )
@@ -97,6 +101,7 @@ async def list_combination_plans_endpoint(
 async def get_scenario_chain_pair_endpoint(
     repository: BusinessRepositoryDep,
     principal: BusinessPrincipalDep,
+    document_store: DocumentStoreDep,
     pair_id: Annotated[UUID, Path(...)],
     graph_scope: Annotated[str, Query(min_length=1, max_length=200)],
 ) -> dict[str, Any]:
@@ -105,6 +110,7 @@ async def get_scenario_chain_pair_endpoint(
         pair_id,
         graph_scope=graph_scope,
         principal=principal,
+        document_store=document_store,
     )
     if pair is None:
         raise HTTPException(status_code=404, detail='scenario chain pair not found')
