@@ -17,7 +17,11 @@ from graph_service.business.documents_router import (
     PageEnrichmentJobsRequest,
     create_page_enrichment_job,
 )
-from graph_service.business.generation import GenerationModelParameters, GenerationRequest
+from graph_service.business.generation import (
+    GenerationModelParameters,
+    GenerationRequest,
+    generation_request_identity_payload,
+)
 from graph_service.business.generation_router import generate_task_samples
 from graph_service.business.jobs import (
     IdempotencyConflictError,
@@ -186,9 +190,7 @@ def _legacy_generation_payload(
     principal: BusinessPrincipal | None = None,
 ) -> dict[str, Any]:
     effective_principal = principal or _principal()
-    request_payload = request.model_dump(mode='json')
-    if request_payload.get('coverage_iteration') is None:
-        request_payload.pop('coverage_iteration', None)
+    request_payload = generation_request_identity_payload(request)
     return {
         'task_id': str(task.task_id),
         'request': request_payload,

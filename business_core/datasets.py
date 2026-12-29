@@ -1298,6 +1298,283 @@ class GenerationStageProvenance(BaseModel):
     parameters: dict[str, Any] = Field(default_factory=dict)
 
 
+CONVERSATION_SCHEMA_VERSION = 'conversation.multi-turn.v1'
+MULTI_TURN_SAMPLE_SCHEMA_VERSION = 'dataset.sample.v3'
+MAX_CONVERSATION_TURNS = 64
+
+
+class ConversationMode(StrEnum):
+    SINGLE_TURN = 'single_turn'
+    MULTI_TURN = 'multi_turn'
+
+
+class ConversationTurnRole(StrEnum):
+    SYSTEM = 'system'
+    USER = 'user'
+    ASSISTANT = 'assistant'
+    TOOL = 'tool'
+
+
+class DatasetConversationTurn(BaseModel):
+    """One ordered message in a multi-turn dataset conversation.
+
+    User turns carry the question, assistant turns carry optional template
+    reasoning plus the visible answer, and system/tool turns carry their text in
+    ``content``. Every generated turn keeps its own evidence references and
+    generation provenance instead of relying on the sample-level summary.
+    """
+
+    model_config = ConfigDict(extra='forbid')
+
+    turn_index: int = Field(ge=0)
+    turn_id: str = Field(min_length=1, max_length=200)
+    role: ConversationTurnRole
+    question: str | None = None
+    think: str | None = None
+    answer: str | None = None
+    content: str | None = None
+    evidence: list[EvidenceRef] = Field(default_factory=list)
+    depends_on: list[int] = Field(default_factory=list)
+    think_provenance: GenerationStageProvenance | None = None
+    answer_provenance: GenerationStageProvenance | None = None
+
+    @model_validator(mode='after')
+    def validate_turn(self) -> DatasetConversationTurn:
+        if not self.turn_id.strip():
+            raise ValueError('conversation turn id must not be blank')
+        if len(self.depends_on) != len(set(self.depends_on)):
+            raise ValueError('conversation turn depends_on must not contain duplicates')
+        if self.depends_on != sorted(self.depends_on):
+            raise ValueError('conversation turn depends_on must be ordered')
+        if any(index < 0 or index >= self.turn_index for index in self.depends_on):
+            raise ValueError('conversation turn depends_on must reference earlier turns')
+
+        role = self.role
+        if role is ConversationTurnRole.USER:
+            if not _is_nonblank(self.question):
+                raise ValueError('user turn requires a nonblank question')
+            if self.think is not None or self.answer is not None or self.content is not None:
+                raise ValueError('user turn must not include think, answer, or content')
+            if self.think_provenance is not None or self.answer_provenance is not None:
+                raise ValueError('user turn must not include generation provenance')
+            if not self.evidence:
+                raise ValueError('user turn requires at least one evidence reference')
+        elif role is ConversationTurnRole.ASSISTANT:
+            if not _is_nonblank(self.answer):
+                raise ValueError('assistant turn requires a nonblank answer')
+            if self.question is not None or self.content is not None:
+                raise ValueError('assistant turn must not include question or content')
+            if self.think is not None and not self.think.strip():
+                raise ValueError('assistant turn think must not be blank when provided')
+            if self.answer_provenance is None:
+                raise ValueError('assistant turn requires answer_provenance')
+            if (self.think is None) != (self.think_provenance is None):
+                raise ValueError('assistant think and think_provenance must be provided together')
+            if not self.evidence:
+                raise ValueError('assistant turn requires at least one evidence reference')
+        elif role is ConversationTurnRole.SYSTEM:
+            if not _is_nonblank(self.content):
+                raise ValueError('system turn requires nonblank content')
+            if self.question is not None or self.think is not None or self.answer is not None:
+                raise ValueError('system turn must only provide content')
+            if self.think_provenance is not None or self.answer_provenance is not None:
+                raise ValueError('system turn must not include generation provenance')
+        else:
+            if not _is_nonblank(self.content):
+                raise ValueError('tool turn requires nonblank content')
+            if self.question is not None or self.think is not None or self.answer is not None:
+                raise ValueError('tool turn must only provide content')
+            if self.think_provenance is not None:
+                raise ValueError('tool turn must not include think_provenance')
+            if not self.evidence:
+                raise ValueError('tool turn requires at least one evidence reference')
+        return self
+
+
+class DatasetConversation(BaseModel):
+    """Versioned conversation contract carried by a multi-turn dataset sample."""
+
+    model_config = ConfigDict(extra='forbid')
+
+    schema_version: str = Field(default=CONVERSATION_SCHEMA_VERSION, min_length=1)
+    conversation_id: str = Field(min_length=1, max_length=200)
+    mode: ConversationMode = ConversationMode.MULTI_TURN
+    scenario_id: str = Field(min_length=1, max_length=200)
+    scenario_version: str = Field(min_length=1, max_length=100)
+    scenario_snapshot_id: str = Field(min_length=1, max_length=300)
+    graph_scope: str = Field(min_length=1, max_length=200)
+    include_think: bool
+    clarification_enabled: bool = False
+    turns: list[DatasetConversationTurn] = Field(min_length=2, max_length=MAX_CONVERSATION_TURNS)
+
+    @model_validator(mode='after')
+    def validate_conversation(self) -> DatasetConversation:
+        if self.schema_version != CONVERSATION_SCHEMA_VERSION:
+            raise ValueError(f'conversation schema_version must be {CONVERSATION_SCHEMA_VERSION}')
+        if not self.conversation_id.strip():
+            raise ValueError('conversation id must not be blank')
+        if self.mode is not ConversationMode.MULTI_TURN:
+            raise ValueError('conversation mode must be multi_turn')
+        for label, value in (
+            ('scenario_id', self.scenario_id),
+            ('scenario_version', self.scenario_version),
+            ('scenario_snapshot_id', self.scenario_snapshot_id),
+            ('graph_scope', self.graph_scope),
+        ):
+            if not value.strip():
+                raise ValueError(f'conversation {label} must not be blank')
+        expected_snapshot_id = f'{self.scenario_id}:{self.scenario_version}'
+        if self.scenario_snapshot_id != expected_snapshot_id:
+            raise ValueError('conversation scenario_snapshot_id must match scenario id and version')
+
+        seen_ids: set[str] = set()
+        for position, turn in enumerate(self.turns):
+            if turn.turn_index != position:
+                raise ValueError(
+                    'conversation turns must be ordered with contiguous turn_index values from 0'
+                )
+            if turn.turn_id in seen_ids:
+                raise ValueError('conversation turn ids must be unique')
+            seen_ids.add(turn.turn_id)
+            if turn.turn_index == 0 and turn.depends_on:
+                raise ValueError('initial conversation turn must not depend on earlier turns')
+            if turn.turn_index > 0 and turn.turn_index - 1 not in turn.depends_on:
+                raise ValueError('conversation turn must depend on the immediately preceding turn')
+
+        roles = [turn.role for turn in self.turns]
+        if roles.count(ConversationTurnRole.SYSTEM) > 1 or (
+            ConversationTurnRole.SYSTEM in roles and roles[0] is not ConversationTurnRole.SYSTEM
+        ):
+            raise ValueError('system turn is only allowed once at the start of a conversation')
+        non_system_positions = [
+            index for index, role in enumerate(roles) if role is not ConversationTurnRole.SYSTEM
+        ]
+        if not non_system_positions:
+            raise ValueError('conversation requires user and assistant turns')
+        first_dialogue_position = non_system_positions[0]
+        if roles[first_dialogue_position] is not ConversationTurnRole.USER:
+            raise ValueError('conversation must start with a user turn')
+        if roles[-1] is not ConversationTurnRole.ASSISTANT:
+            raise ValueError('conversation must end with an assistant turn')
+        if ConversationTurnRole.ASSISTANT not in roles:
+            raise ValueError('conversation requires at least one assistant turn')
+
+        user_positions = [
+            index for index, role in enumerate(roles) if role is ConversationTurnRole.USER
+        ]
+        if not self.clarification_enabled:
+            if len(user_positions) != 1 or user_positions[0] != first_dialogue_position:
+                raise ValueError(
+                    'extra user turns are not allowed when clarification_enabled is false'
+                )
+        else:
+            for position in user_positions:
+                if position == first_dialogue_position:
+                    continue
+                if position == 0 or roles[position - 1] is not ConversationTurnRole.ASSISTANT:
+                    raise ValueError('clarification user turn must follow an assistant turn')
+        for position, role in enumerate(roles):
+            if role is ConversationTurnRole.TOOL and (
+                position == 0 or roles[position - 1] is not ConversationTurnRole.ASSISTANT
+            ):
+                raise ValueError('tool turn must follow an assistant turn')
+
+        for turn in self.turns:
+            if turn.role is not ConversationTurnRole.ASSISTANT:
+                if turn.think is not None or turn.think_provenance is not None:
+                    raise ValueError('think content is only allowed on assistant turns')
+                continue
+            if self.include_think:
+                if not _is_nonblank(turn.think):
+                    raise ValueError(
+                        'assistant turn think is required when include_think is enabled'
+                    )
+                if turn.think_provenance is None:
+                    raise ValueError(
+                        'assistant turn think_provenance is required when include_think is enabled'
+                    )
+            else:
+                if turn.think is not None or turn.think_provenance is not None:
+                    raise ValueError(
+                        'assistant turn think must be omitted when include_think is disabled'
+                    )
+        return self
+
+
+def _conversation_consistency_errors(sample: Any) -> list[str]:
+    conversation = sample.conversation
+    if sample.output_mode == ConversationMode.SINGLE_TURN:
+        if conversation is not None:
+            return ['single_turn dataset samples must not include a conversation']
+        return []
+    if conversation is None:
+        return ['multi_turn dataset samples require a conversation']
+
+    errors: list[str] = []
+    if conversation.mode != ConversationMode.MULTI_TURN:
+        errors.append('conversation mode must be multi_turn')
+    if (
+        conversation.scenario_id != sample.scenario_id
+        or conversation.scenario_version != sample.scenario_version
+    ):
+        errors.append('conversation scenario version must match the sample')
+    if conversation.scenario_snapshot_id != sample.provenance.scenario_snapshot_id:
+        errors.append('conversation scenario snapshot must match sample provenance')
+    graph_scope = sample.metadata.get('graph_scope')
+    if not isinstance(graph_scope, str) or not graph_scope.strip():
+        errors.append('multi_turn sample metadata requires graph_scope')
+    elif graph_scope != conversation.graph_scope:
+        errors.append('conversation graph_scope must match sample metadata')
+    include_think = sample.metadata.get('include_think')
+    if not isinstance(include_think, bool):
+        errors.append('multi_turn sample metadata requires boolean include_think')
+    elif include_think != conversation.include_think:
+        errors.append('conversation include_think must match sample metadata')
+    metadata_mode = sample.metadata.get('output_mode')
+    if metadata_mode is not None and metadata_mode != sample.output_mode.value:
+        errors.append('sample metadata output_mode must match output_mode')
+
+    turns = conversation.turns
+    user_turns = [turn for turn in turns if turn.role == ConversationTurnRole.USER]
+    if not user_turns:
+        errors.append('conversation requires an initial user turn')
+    elif user_turns[0].question != sample.question:
+        errors.append('sample question must match the initial user turn')
+    if not turns or turns[-1].role != ConversationTurnRole.ASSISTANT:
+        errors.append('conversation must end with an assistant turn')
+    else:
+        final_turn = turns[-1]
+        if final_turn.answer != sample.answer:
+            errors.append('sample answer must match the final assistant turn')
+        if conversation.include_think:
+            if not _is_nonblank(final_turn.think):
+                errors.append(
+                    'final assistant turn think is required when include_think is enabled'
+                )
+            elif sample.think != final_turn.think:
+                errors.append('sample think must match the final assistant turn')
+        else:
+            if final_turn.think is not None:
+                errors.append(
+                    'final assistant turn think must be omitted when include_think is disabled'
+                )
+            if sample.think is not None:
+                errors.append('sample think must be omitted when include_think is disabled')
+
+    declared = {(reference.kind, reference.source_id): reference for reference in sample.evidence}
+    for turn in turns:
+        missing = False
+        for reference in turn.evidence:
+            expected = declared.get((reference.kind, reference.source_id))
+            if expected is None or expected != reference:
+                missing = True
+                break
+        if missing:
+            errors.append('conversation turn evidence must match declared sample evidence')
+            break
+    return errors
+
+
 class GenerationProvenance(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
@@ -1455,7 +1732,7 @@ class Rubric(BaseModel):
 
 
 class DatasetSample(BaseModel):
-    """Format-neutral, single-turn sample used by all first-release exporters."""
+    """Format-neutral dataset sample supporting single- and multi-turn output."""
 
     model_config = ConfigDict(extra='forbid')
 
@@ -1478,6 +1755,8 @@ class DatasetSample(BaseModel):
     rejected: str | None = None
     review_reason: str | None = Field(default=None, max_length=2_000)
     metadata: dict[str, Any] = Field(default_factory=dict)
+    output_mode: ConversationMode = ConversationMode.SINGLE_TURN
+    conversation: DatasetConversation | None = None
 
     @field_validator('sample_id', 'task_id', 'scenario_id', 'scenario_version')
     @classmethod
@@ -1490,6 +1769,13 @@ class DatasetSample(BaseModel):
     def validate_preference_pair(self) -> DatasetSample:
         if (self.chosen is None) != (self.rejected is None):
             raise ValueError('chosen and rejected must be provided together')
+        return self
+
+    @model_validator(mode='after')
+    def validate_conversation_contract(self) -> DatasetSample:
+        errors = _conversation_consistency_errors(self)
+        if errors:
+            raise ValueError('; '.join(errors))
         return self
 
 
@@ -1524,6 +1810,27 @@ def validate_sample(
         failures.append('answer must not be empty')
     if not sample.question.strip():
         failures.append('question must not be empty')
+    failures.extend(_conversation_consistency_errors(sample))
+    if sample.conversation is not None:
+        try:
+            conversation = DatasetConversation.model_validate(
+                sample.conversation.model_dump(mode='python')
+            )
+        except ValueError as error:
+            failures.append(f'conversation is invalid: {error}')
+        else:
+            for turn in conversation.turns:
+                for reference in turn.evidence:
+                    try:
+                        _validate_evidence_reference_payload(
+                            reference.model_dump(mode='json'),
+                            context=f'conversation turn {turn.turn_id} evidence',
+                        )
+                    except DatasetValidationError as error:
+                        failures.append(
+                            str(error).removeprefix(f'conversation turn {turn.turn_id} evidence: ')
+                        )
+                        break
     seen_completion_ids: set[str] = set()
     for completion in sample.completions:
         if not _is_nonblank(completion.completion_id):
@@ -1606,6 +1913,29 @@ def validate_export_sample_limits(sample: DatasetSample) -> None:
         failures.append('coverage_units exceed the export count bound')
     elif any(len(unit) > MAX_SAMPLE_COVERAGE_UNIT_CHARS for unit in sample.coverage_units):
         failures.append('coverage unit exceeds the export text bound')
+    if sample.conversation is not None:
+        if len(sample.conversation.turns) > MAX_CONVERSATION_TURNS:
+            failures.append('conversation turns exceed the export count bound')
+        for turn in sample.conversation.turns:
+            turn_text = [
+                value
+                for value in (turn.question, turn.think, turn.answer, turn.content)
+                if value is not None
+            ]
+            if any(len(value) > MAX_SAMPLE_TEXT_CHARS for value in turn_text):
+                failures.append('conversation turn text exceeds the export text bound')
+                break
+            if len(turn.evidence) > MAX_SAMPLE_EVIDENCE_COUNT:
+                failures.append(
+                    'conversation turn evidence exceeds the export evidence count bound'
+                )
+                break
+            if any(
+                len(reference.model_dump_json().encode('utf-8')) > MAX_SAMPLE_EVIDENCE_REF_BYTES
+                for reference in turn.evidence
+            ):
+                failures.append('conversation turn evidence exceeds the export byte bound')
+                break
     for label, value, limit in (
         ('metadata', sample.metadata, MAX_SAMPLE_METADATA_BYTES),
         (
@@ -1784,6 +2114,14 @@ def duplicate_training_content_message(
     )
 
 
+def _require_single_turn_export_sample(sample: DatasetSample) -> None:
+    if sample.output_mode is ConversationMode.MULTI_TURN or sample.conversation is not None:
+        raise DatasetValidationError(
+            f'{sample.sample_id}: multi-turn conversation samples require a versioned '
+            'multi-turn export schema and cannot be exported as single-turn'
+        )
+
+
 def _checked_samples(
     samples: Iterable[DatasetSample],
     *,
@@ -1795,6 +2133,7 @@ def _checked_samples(
     seen_sample_ids: set[str] = set()
     for sample in checked:
         validate_sample(sample, require_approved=require_approved)
+        _require_single_turn_export_sample(sample)
         if sample.sample_id in seen_sample_ids:
             raise DatasetValidationError('sample_id values must be unique within an export')
         seen_sample_ids.add(sample.sample_id)
@@ -2039,6 +2378,7 @@ def training_content_projection(
 
     if format_name not in TRAINING_CONTENT_FORMATS:
         raise DatasetValidationError(f'unsupported dataset export format: {format_name}')
+    _require_single_turn_export_sample(sample)
     if format_name in {'alpaca', 'llamafactory_sft'}:
         return _alpaca_training_fields(sample, include_think, instruction=instruction)
     if format_name == 'sharegpt':

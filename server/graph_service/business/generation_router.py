@@ -398,6 +398,11 @@ async def _matching_export_samples(
     if max_samples is not None and max_samples < 1:
         raise ValueError('max_samples must be positive')
     del graphiti
+    if request.review_status is not None and request.review_status is not DatasetStatus.APPROVED:
+        raise HTTPException(
+            status_code=422,
+            detail='only approved samples can be exported; review_status must be approved',
+        )
     sample_ids = set(request.sample_ids)
     requested_corpora = set(request.corpus_ids)
     for corpus_id in requested_corpora:
@@ -419,7 +424,13 @@ async def _matching_export_samples(
     filter_document_sources = document_sources_share_sqlite(document_store, business_repository)
 
     def matches_post_filters(sample: DatasetSample) -> bool:
+        if sample.status is not DatasetStatus.APPROVED:
+            return False
         if sample_ids and sample.sample_id not in sample_ids:
+            return False
+        if request.sample_id_start is not None and sample.sample_id < request.sample_id_start:
+            return False
+        if request.sample_id_end is not None and sample.sample_id > request.sample_id_end:
             return False
         if requested_graph_scopes and sample.metadata.get('graph_scope') not in (
             requested_graph_scopes
@@ -447,6 +458,8 @@ async def _matching_export_samples(
             task_id=request.task_id,
             status=DatasetStatus.APPROVED,
             sample_ids=request.sample_ids or None,
+            sample_id_start=request.sample_id_start,
+            sample_id_end=request.sample_id_end,
             scenario_id=str(request.scenario_id) if request.scenario_id is not None else None,
             scenario_version=(
                 str(request.scenario_snapshot_version)
@@ -924,10 +937,18 @@ def _sample_export_filter_errors(
     business_repository: BusinessRepository,
 ) -> list[str]:
     errors: list[str] = []
+    if sample.status is not DatasetStatus.APPROVED:
+        errors.append('sample status is no longer approved')
+    if request.review_status is not None and request.review_status is not DatasetStatus.APPROVED:
+        errors.append('requested review status is not exportable')
     if request.task_id is not None and sample.task_id != request.task_id:
         errors.append('sample task no longer matches the export filter')
     if request.sample_ids and sample.sample_id not in request.sample_ids:
         errors.append('sample is no longer selected by the sample_ids filter')
+    if request.sample_id_start is not None and sample.sample_id < request.sample_id_start:
+        errors.append('sample is below the requested sample_id_start filter')
+    if request.sample_id_end is not None and sample.sample_id > request.sample_id_end:
+        errors.append('sample is above the requested sample_id_end filter')
     requested_graph_scopes = set(request.graph_scopes)
     if requested_graph_scopes and sample.metadata.get('graph_scope') not in requested_graph_scopes:
         errors.append('sample graph scope no longer matches the export filter')
@@ -2703,7 +2724,12 @@ async def export_dataset(
         'format': request.format,
         'include_think': request.include_think,
         'status': DatasetStatus.APPROVED.value,
+        'review_status': (
+            request.review_status.value if request.review_status is not None else None
+        ),
         'sample_ids': request.sample_ids,
+        'sample_id_start': request.sample_id_start,
+        'sample_id_end': request.sample_id_end,
         'scenario_id': str(request.scenario_id) if request.scenario_id else None,
         'scenario_snapshot_version': request.scenario_snapshot_version,
         'coverage_units': request.coverage_units,
