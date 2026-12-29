@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, NoReturn
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Query
-from pydantic import BaseModel, Field, model_validator
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from graph_service.business.auth import (
     BusinessPrincipalDep,
@@ -107,8 +107,19 @@ class DecisionChainRestoreRequest(BaseModel):
         return self
 
 
+_DECISION_CHAIN_WRITE_FAILED = 'decision chain could not be persisted'
+
+
 def _chain_to_dict(chain: DecisionChain) -> dict[str, Any]:
     return chain.model_dump(mode='json')
+
+
+def _raise_decision_chain_write_error(error: Exception) -> NoReturn:
+    """Preserve intentional domain conflicts as 409s and sanitize all other failures."""
+
+    if isinstance(error, ValueError) and not isinstance(error, ValidationError):
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    raise HTTPException(status_code=500, detail=_DECISION_CHAIN_WRITE_FAILED) from error
 
 
 def _require_chain(repository, chain_id, graph_scope):
@@ -176,7 +187,7 @@ async def create_decision_chain_endpoint(
     try:
         chain = create_decision_chain(repository, request, actor=principal.subject)
     except Exception as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
+        _raise_decision_chain_write_error(error)
     return _chain_to_dict(chain)
 
 
@@ -273,7 +284,7 @@ async def create_decision_chain_version_endpoint(
             actor=principal.subject,
         )
     except Exception as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
+        _raise_decision_chain_write_error(error)
     return _chain_to_dict(new)
 
 
@@ -308,7 +319,7 @@ async def review_decision_chain_endpoint(
                 expected_version=request.expected_version,
             )
     except Exception as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
+        _raise_decision_chain_write_error(error)
     return _chain_to_dict(new)
 
 
@@ -332,7 +343,7 @@ async def invalidate_decision_chain_endpoint(
             expected_version=request.expected_version,
         )
     except Exception as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
+        _raise_decision_chain_write_error(error)
     return _chain_to_dict(new)
 
 
@@ -370,7 +381,7 @@ async def split_decision_chain_endpoint(
             expected_version=request.expected_version,
         )
     except Exception as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
+        _raise_decision_chain_write_error(error)
     visible = [c for c in chains if _chain_visible(c, document_store, principal, graph_scope)]
     return [_chain_to_dict(c) for c in visible]
 
@@ -404,7 +415,7 @@ async def merge_decision_chain_endpoint(
             other_expected_version=request.other_expected_version,
         )
     except Exception as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
+        _raise_decision_chain_write_error(error)
     return _chain_to_dict(new)
 
 
@@ -446,5 +457,5 @@ async def restore_decision_chain_endpoint(
             expected_version=request.expected_version,
         )
     except Exception as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
+        _raise_decision_chain_write_error(error)
     return _chain_to_dict(new)

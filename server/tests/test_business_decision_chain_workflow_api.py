@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import AsyncIterator
 
 import pytest
@@ -592,3 +593,33 @@ async def test_malformed_merge_donor_id_returns_422(client: AsyncClient, reposit
         params={'graph_scope': GRAPH_SCOPE},
     )
     assert resp.status_code == 422, resp.text
+
+
+@pytest.mark.asyncio
+async def test_unexpected_persistence_failure_returns_sanitized_500(
+    client: AsyncClient,
+    repository: BusinessRepository,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    document, _ = make_source_fixture('doc-1', f'{CORPUS_ID}:doc-1:0', 'text')
+    configure_api(edges=[], episodes=[], documents=[document], roles={BusinessRole.DATA_ADMIN})
+    marker = 'sqlite failure at /private/business.db'
+
+    def failing_record_audit(*_args, **_kwargs):
+        raise sqlite3.OperationalError(marker)
+
+    monkeypatch.setattr(repository, 'record_audit', failing_record_audit)
+    response = await client.post(
+        '/api/v1/decision-chains',
+        json=_decision_body_with_steps(),
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert response.status_code == 500
+    assert response.json() == {'detail': 'decision chain could not be persisted'}
+    assert marker not in response.text
+    assert (
+        repository._connection.execute('SELECT COUNT(*) AS total FROM decision_chains').fetchone()[
+            'total'
+        ]
+        == 0
+    )
