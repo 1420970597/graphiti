@@ -235,6 +235,24 @@ class QueueDepth:
 
 
 @dataclass(frozen=True)
+class JobListPage:
+    """One ordered page of visible jobs plus the total matching visible jobs."""
+
+    jobs: list[Job]
+    total: int
+
+
+@dataclass(frozen=True)
+class JobEventPage:
+    """One ordered event window plus continuation metadata for older events."""
+
+    events: list[JobEvent]
+    total: int
+    has_more: bool
+    next_before_event_id: int | None
+
+
+@dataclass(frozen=True)
 class CancellationOutcome:
     """Request-specific result of one cancellation attempt.
 
@@ -457,6 +475,10 @@ class SQLiteJobQueue:
                 self._connection.execute(
                     'CREATE INDEX IF NOT EXISTS business_jobs_unreconciled '
                     'ON business_jobs(status) WHERE domain_reconciled = 0'
+                )
+                self._connection.execute(
+                    'CREATE INDEX IF NOT EXISTS business_jobs_list_order '
+                    'ON business_jobs(updated_at DESC, job_id DESC)'
                 )
                 self._connection.commit()
             except BaseException:
@@ -1087,6 +1109,63 @@ class SQLiteJobQueue:
         corpus_ids: set[str] | None = None,
     ) -> list[Job]:
         """Return recent jobs for service-side recovery and operational views."""
+        jobs, _ = self._list_jobs(
+            statuses=statuses,
+            job_type=job_type,
+            limit=limit,
+            offset=offset,
+            scope_visibility=scope_visibility,
+            can_access_all_scopes=can_access_all_scopes,
+            graph_scopes=graph_scopes,
+            corpus_ids=corpus_ids,
+            count_total=False,
+        )
+        return jobs
+
+    def list_jobs_page(
+        self,
+        *,
+        statuses: set[JobStatus] | None = None,
+        job_type: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+        scope_visibility: bool = False,
+        can_access_all_scopes: bool = True,
+        graph_scopes: set[str] | None = None,
+        corpus_ids: set[str] | None = None,
+    ) -> JobListPage:
+        """Return one visible page and the matching visible total.
+
+        ``offset`` and ``total`` address only decodable rows matching the same
+        filters and scope visibility, so hidden or malformed rows affect neither
+        pagination nor totals.
+        """
+        jobs, total = self._list_jobs(
+            statuses=statuses,
+            job_type=job_type,
+            limit=limit,
+            offset=offset,
+            scope_visibility=scope_visibility,
+            can_access_all_scopes=can_access_all_scopes,
+            graph_scopes=graph_scopes,
+            corpus_ids=corpus_ids,
+            count_total=True,
+        )
+        return JobListPage(jobs=jobs, total=total if total is not None else 0)
+
+    def _list_jobs(
+        self,
+        *,
+        statuses: set[JobStatus] | None,
+        job_type: str | None,
+        limit: int,
+        offset: int,
+        scope_visibility: bool,
+        can_access_all_scopes: bool,
+        graph_scopes: set[str] | None,
+        corpus_ids: set[str] | None,
+        count_total: bool,
+    ) -> tuple[list[Job], int | None]:
         if not 1 <= limit <= 1000:
             raise ValueError('limit must be between 1 and 1000')
         if offset < 0:
@@ -1105,7 +1184,7 @@ class SQLiteJobQueue:
             parameters.append(job_type)
         if scope_visibility:
             if not can_access_all_scopes and not graph_scopes:
-                return []
+                return [], 0 if count_total else None
             visibility_clauses = ["json_type(payload, '$.graph_scope') = 'text'"]
             if not can_access_all_scopes:
                 visibility_clauses.append(
@@ -1151,6 +1230,7 @@ class SQLiteJobQueue:
         where = f' WHERE {" AND ".join(clauses)}' if clauses else ''
         filter_parameters = list(parameters)
         jobs: list[Job] = []
+        total = 0 if count_total else None
         malformed_count = 0
         malformed_errors: dict[str, int] = {}
         first_malformed_rowid: int | None = None
@@ -1159,7 +1239,9 @@ class SQLiteJobQueue:
         raw_offset = 0
         chunk_size = max(limit, 100)
         with self._lock:
-            while len(jobs) < limit:
+            while True:
+                if total is None and len(jobs) >= limit:
+                    break
                 rows = self._connection.execute(
                     'SELECT rowid AS list_rowid, * FROM business_jobs'
                     f'{where} ORDER BY updated_at DESC, job_id DESC LIMIT ? OFFSET ?',
@@ -1180,12 +1262,20 @@ class SQLiteJobQueue:
                             first_malformed_rowid = rowid
                         last_malformed_rowid = rowid
                         continue
+                    if total is not None:
+                        total += 1
                     if skipped_valid < offset:
                         skipped_valid += 1
                         continue
-                    jobs.append(job)
                     if len(jobs) >= limit:
+                        if total is None:
+                            break
+                        continue
+                    jobs.append(job)
+                    if total is None and len(jobs) >= limit:
                         break
+                if total is None and len(jobs) >= limit:
+                    break
                 if len(rows) < chunk_size:
                     break
         if malformed_count:
@@ -1195,7 +1285,7 @@ class SQLiteJobQueue:
                 first_malformed_rowid,
                 last_malformed_rowid,
             )
-        return jobs
+        return jobs, total
 
     def queue_depth(self, *, now: datetime | None = None) -> QueueDepth:
         """Return aggregate active-work counters without user or scope identifiers.
@@ -1835,15 +1925,59 @@ class SQLiteJobQueue:
         return self.get(job_id)
 
     def list_events(self, job_id: UUID | str, *, limit: int = 1000) -> list[JobEvent]:
+        return self.list_events_page(job_id, limit=limit).events
+
+    def list_events_page(
+        self,
+        job_id: UUID | str,
+        *,
+        limit: int = 1000,
+        before_event_id: int | None = None,
+    ) -> JobEventPage:
+        """Return one ascending event window with older-history continuation.
+
+        With no cursor the window contains the latest ``limit`` events. Passing
+        ``before_event_id`` continues with the ``limit`` events immediately
+        older than that event ID, preserving ascending order and excluding
+        already returned newer events.
+        """
         if not 1 <= limit <= 1000:
             raise ValueError('limit must be between 1 and 1000')
+        if before_event_id is not None and (
+            not isinstance(before_event_id, int)
+            or isinstance(before_event_id, bool)
+            or before_event_id < 1
+        ):
+            raise ValueError('before_event_id must be a positive integer')
         with self._lock:
             self._get_row(self._connection, job_id)
-            rows = self._connection.execute(
-                'SELECT * FROM business_job_events WHERE job_id = ? ORDER BY event_id DESC LIMIT ?',
-                (str(job_id), limit),
-            ).fetchall()
-        return [self._event_from_row(row) for row in reversed(rows)]
+            total = int(
+                self._connection.execute(
+                    'SELECT COUNT(*) FROM business_job_events WHERE job_id = ?',
+                    (str(job_id),),
+                ).fetchone()[0]
+            )
+            if before_event_id is None:
+                rows = self._connection.execute(
+                    'SELECT * FROM business_job_events WHERE job_id = ? '
+                    'ORDER BY event_id DESC LIMIT ?',
+                    (str(job_id), limit + 1),
+                ).fetchall()
+            else:
+                rows = self._connection.execute(
+                    'SELECT * FROM business_job_events '
+                    'WHERE job_id = ? AND event_id < ? ORDER BY event_id DESC LIMIT ?',
+                    (str(job_id), before_event_id, limit + 1),
+                ).fetchall()
+        has_more = len(rows) > limit
+        events = [self._event_from_row(row) for row in reversed(rows[:limit])]
+        next_before_event_id = events[0].event_id if has_more and events else None
+        return JobEventPage(
+            events=events,
+            total=total,
+            has_more=has_more,
+            next_before_event_id=next_before_event_id,
+        )
 
     def list_unreconciled_terminal_jobs(self, *, limit: int = 100) -> list[Job]:
         """Return decodable unreconciled terminal jobs, skipping malformed rows.

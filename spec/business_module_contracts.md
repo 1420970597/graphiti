@@ -87,12 +87,14 @@
 
 | 方法与路径 | 作用 | 认证与权限 |
 | --- | --- | --- |
-| `GET /api/v1/jobs` | 列出可见近期任务，支持重复 `status`、`job_type`(1–100 字符)、`limit`(1–1000，默认 100)。 | 任意已认证角色，按范围过滤。 |
+| `GET /api/v1/jobs` | 列出可见近期任务，支持重复 `status`、`job_type`(1–100 字符)、`limit`(1–1000，默认 100)、`offset`(≥0，默认 0)。响应仍为任务数组，并带 `X-Total-Count`/`X-Limit`/`X-Offset`/`X-Next-Offset` 分页头。 | 任意已认证角色，按范围过滤。 |
 | `GET /api/v1/jobs/queue-depth` | 返回聚合队列深度（queued/running/retry_wait/active）、最老可领取等待时长（秒，可空）、过期运行租约数、未对账终态数、调用者自己的活动任务数和配置上限；不按用户或范围拆分。 | `data_admin`、`system_admin`，否则 403。 |
 | `GET /api/v1/jobs/{job_id}` | 查询单个任务公开状态。 | 任意已认证角色，不可见返回 404。 |
-| `GET /api/v1/jobs/{job_id}/events` | 查询持久事件，`limit`(1–1000，默认 100)取最近窗口，按 `event_id` 升序。 | 任意已认证角色，不可见返回 404。 |
+| `GET /api/v1/jobs/{job_id}/events` | 查询持久事件，`limit`(1–1000，默认 100)取最近窗口或配合 `before_event_id`(≥1) 向更早历史延续，按 `event_id` 升序；响应带 `X-Total-Count`/`X-Limit`/`X-Has-More`/`X-Next-Before-Event-Id`。 | 任意已认证角色，不可见返回 404。 |
 | `POST /api/v1/jobs/{job_id}/cancel` | 请求取消或立即取消 queued/retry_wait 任务。 | `data_admin`、`data_preparer`、`system_admin`，否则 403。 |
 
+- **任务列表分页**：`GET /api/v1/jobs` 保持既有 `JobResponse[]` 响应体，新增可选 `offset` 与响应头，因此旧客户端仍可原样解析数组。服务端先应用状态/类型过滤、调用者图谱/语料范围可见性并排除无法解码的损坏行，再按 `updated_at DESC, job_id DESC` 稳定排序后按 `offset`/`limit` 切片；`X-Total-Count` 是同一可见且可解码集合的总数，`X-Limit`/`X-Offset` 回显生效参数，`X-Next-Offset` 仅在仍有更早可见任务时返回。不可见任务不进入条目、总数或偏移计数；`offset` 超过总数返回空数组且仍带总数和偏移头。负 `offset`/非法整数返回 422。
+- **任务事件延续**：`GET /api/v1/jobs/{job_id}/events` 保持既有按 `event_id` 升序的 `JobEvent[]` 响应体。默认返回最近最多 `limit` 条；传入 `before_event_id` 返回严格早于该事件 ID 的最近最多 `limit` 条，作为稳定的更早历史游标。响应头 `X-Total-Count` 为该可见任务的全部事件数，`X-Limit` 回显上限，`X-Has-More` 为 `true`/`false` 表示返回窗口之外是否仍有更早事件，`X-Next-Before-Event-Id` 仅在 `X-Has-More: true` 时给出下一次更早页的游标。游标早于最旧事件时返回空数组且 `X-Has-More: false`；不可见任务仍返回 404 且不返回任务或事件数据。非法 limit/游标返回 422。
 - **认证**：五条路由要求 `Authorization: Bearer <token>` 会话。缺失或非 bearer 返回 401 `business login required`，无效、过期或撤销会话返回 401 `business session is invalid or expired`，均带 `WWW-Authenticate: Bearer`。
 - **取消授权顺序**：先检查角色，再查找任务或检查可见性。无权限角色对任何合法 UUID（包括不存在或隐藏任务）返回 403 `insufficient business role`。
 - **可见性**：`_require_access` 要求 `payload.graph_scope` 为字符串，否则所有角色（含管理员）返回 404。非 `data_admin`/`system_admin` 须匹配 `graph_scopes`，`all_scopes=true` 对其隐藏。语料范围取 `payload.corpus_ids`，缺省时若 `payload.corpus_id` 为字符串则取 `[corpus_id]`，必须是字符串列表且为调用者 `corpus_ids` 子集，否则 404。管理员可跨图谱/语料，但仍需字符串 `graph_scope`。
@@ -157,7 +159,7 @@
 
 ### 4.6 HTTP 错误、OpenAPI 与版本演进
 
-- 4.1 说明 401、403、404 的触发条件与固定 detail。非法 UUID、越界 `limit`、未知 `status`、空或超长 `job_type` 等参数校验返回 422 `HTTPValidationError`。jobs 路由不返回 409，创建接口的幂等/资源冲突由各自创建路由处理。
+- 4.1 说明 401、403、404 的触发条件与固定 detail。非法 UUID、越界 `limit`、负或非整数 `offset`、非法 `before_event_id`、未知 `status`、空或超长 `job_type` 等参数校验返回 422 `HTTPValidationError`。jobs 路由不返回 409，创建接口的幂等/资源冲突由各自创建路由处理。
 - `business_app.py` 的请求审计中间件在已认证 `/api/v1` 请求的 handler 返回响应后写请求级审计（actor、method、path、status）。审计落库失败时按 HTTP 方法区分，属于应用级中间件语义，不在 jobs 路由 OpenAPI 响应声明内：
   - **安全方法**（`GET`、`HEAD`、`OPTIONS`、`TRACE`）保持既有 fail-closed 契约：返回 503 `business audit record could not be persisted`，不返回 handler 响应。安全请求重试不会重复副作用，敏感读取也不应在无审计记录时返回；该行为由 `server/tests/test_business_response_headers.py` 固定。
   - **非安全方法**（`POST`、`PATCH`、`PUT`、`DELETE` 等可能已产生副作用）：保留 handler 的原始状态码、响应体和既有响应头（含 `WWW-Authenticate` 等），并追加固定响应头 `X-Business-Audit: degraded`。该头只表示请求级审计未能持久化，不表示操作成功或失败，客户端不得仅因该头重试已完成的写操作，应按原状态码与响应体处理；运维通过固定脱敏日志 `business request audit could not be persisted (method=..., status=...)` 观察，不记录路径、用户标识、请求数据或原始审计异常。handler 返回的失败状态同样保留（例如 409 不被替换为 503）。
@@ -167,7 +169,7 @@
 - OpenAPI 在五条路由声明 401 响应和 `WWW-Authenticate` Bearer 响应头，取消与队列深度路由声明 403，单项、事件和取消声明 404，列表与队列深度不声明 404。401、403、404 共用 `ErrorResponse` 模型 `{"detail": str}`，声明只描述现有实际错误响应，不改变鉴权、返回字段或事件。
 - **请求体与 JSON 字段上限**：`business_app.py` 对 `/api/v1` 的请求体按应用实际读取的字节执行 16 MiB（16,777,216 字节）上限，不依赖声明的媒体类型：`application/json`、`application/*+json`、未声明 Content-Type 以及其他类型（含 multipart/form-data）都经过该门禁，缺失、谎报或不可信 Content-Length 都不能绕过。中间件不预先缓冲整个请求体，只包装 ASGI `receive` 并累计应用真正读取的字节，因此从不读取请求体的处理器（包括普通读接口）不受影响。唯一例外是文档登记路由 `POST /api/v1/documents` 且媒体类型为 `multipart/form-data` 时使用与 web 代理对齐的 513 MiB（537,919,488 字节）整请求上限；该路由仍按 512 MiB 单文件上限流式暂存。带尾斜杠的 `/api/v1/documents/` 不是登记路由（路由器会重定向），其他方法与媒体类型也不享受该例外。超限返回固定 413 `{"detail": "request body too large"}`，非法 Content-Length 返回固定 400 `{"detail": "invalid content length"}`。400/413 与业务响应一样带 `Cache-Control: no-store` 和 `X-Content-Type-Options: nosniff`，且在鉴权前判定，因此超限请求不区分凭据；正常大小请求的 401/403 顺序不变。
 - **DTO 单项与聚合上限**：覆盖目标每项 2,000 字符（30 项、总计 64 KiB UTF-8）；审核 `chosen`/`rejected` 各 50,000 字符；导出过滤项每项 500 字符、每个列表 1 MiB，`task_id` 200 字符；场景 `objectives`/`constraints` 每项 2,000 字符（各 100 项、64 KiB）；`forces`/`stages` 各 100 项（每项 256 KiB JSON，总计各 1 MiB），`forces` 内嵌单位合计最多 1,000 项（上述请求边界先于领域校验执行）；任意场景 JSON map（`initial_situation`、`parameters`、`units`、`source`、`input_parameters`、`overrides`）256 KiB、10 层嵌套、20,000 个 JSON 值；评分 rubric 64 KiB、6 层。字节按紧凑 JSON 的 UTF-8 长度（`ensure_ascii=False`）计算。限额只作用于请求模型：持久化读取、场景实例化和旧生成作业载荷仍使用宽松模型，已存模板、快照与样本保持可读；超限字段返回 422 `HTTPValidationError`，其中限额错误只保留 `type`/`loc`/`msg` 等有界元数据，不回显字段值或整个请求体，其他校验错误保持 FastAPI 默认形状。
-- **版本演进**：接口使用 `/api/v1` 前缀。公开字段名、类型、可空性、状态枚举值、事件类型字符串和取消/终态语义构成当前 v1 契约，现有客户端（`frontend/src/api.js` 的 `jobsApi`）和回归测试依赖这些字段与形状。新增可选响应字段属于增量变更。删除或重命名字段、改变 `status`/`event_type`/`stage` 语义或改变终态/取消行为会破坏兼容，需要新 API 版本或同步更新模型、OpenAPI、契约测试和客户端。当前没有独立弃用流程或跨版本协商机制，`stage` 是自由字符串，客户端应按未知值回退处理。`result` 在 OpenAPI 中是普通对象，但 `dataset_generation` 的失败诊断字段、停止原因和覆盖结构已被前端与回归依赖，变更需同步客户端、OpenAPI/模型和测试。可选请求字段 `coverage_iteration` 同样是增量变更：省略时不进入请求身份，旧哈希与幂等重放保持兼容；旧结果缺少迭代字段时按默认值读取。`relation_type_coverage`/`source_coverage` 为可选增量字段，旧结果缺省为空列表。
+- **版本演进**：接口使用 `/api/v1` 前缀。公开字段名、类型、可空性、状态枚举值、事件类型字符串和取消/终态语义构成当前 v1 契约，现有客户端（`frontend/src/api.js` 的 `jobsApi`）和回归测试依赖这些字段与形状。新增可选响应字段属于增量变更；任务列表 `offset`、事件 `before_event_id` 和分页响应头同样属于向后兼容的增量扩展，响应体仍为原数组，旧客户端可忽略新增查询参数/响应头。删除或重命名字段、改变 `status`/`event_type`/`stage` 语义或改变终态/取消行为会破坏兼容，需要新 API 版本或同步更新模型、OpenAPI、契约测试和客户端。当前没有独立弃用流程或跨版本协商机制，`stage` 是自由字符串，客户端应按未知值回退处理。`result` 在 OpenAPI 中是普通对象，但 `dataset_generation` 的失败诊断字段、停止原因和覆盖结构已被前端与回归依赖，变更需同步客户端、OpenAPI/模型和测试。可选请求字段 `coverage_iteration` 同样是增量变更：省略时不进入请求身份，旧哈希与幂等重放保持兼容；旧结果缺少迭代字段时按默认值读取。`relation_type_coverage`/`source_coverage` 为可选增量字段，旧结果缺省为空列表。
 
 ### 4.7 样本退回重生成（第一、二层后端，DRAFT）
 
@@ -192,8 +194,8 @@ POST 在一个 `BEGIN IMMEDIATE` 事务中重读并验证持久文档身份、�
 
 ## 6. 验证与仍缺边界
 
-- [test_business_module_contracts.py](../server/tests/test_business_module_contracts.py) 用 AST 校验依赖方向，覆盖函数内导入、相对导入和 `server.graph_service.business.*` 完整限定名，模块目录缺失或为空时失败。测试使用真实业务 ASGI 应用和临时 SQLite 队列，验证 `/api/v1/jobs` 的事件序列、认证、角色/范围隔离、进度、取消、终态、私有 payload 与租约标记不泄漏、错误响应，以及 OpenAPI v1 字段、约束、枚举集合和 401/403/404 `ErrorResponse` 声明。
-- [test_business_jobs.py](../server/tests/test_business_jobs.py) 覆盖队列持久化、事件窗口、筛选、迁移和并发初始化等基础行为。
+- [test_business_module_contracts.py](../server/tests/test_business_module_contracts.py) 用 AST 校验依赖方向，覆盖函数内导入、相对导入和 `server.graph_service.business.*` 完整限定名，模块目录缺失或为空时失败。测试使用真实业务 ASGI 应用和临时 SQLite 队列，验证 `/api/v1/jobs` 的事件序列、认证、角色/范围隔离、进度、取消、终态、私有 payload 与租约标记不泄漏、错误响应，以及 `/api/v1/jobs` offset 分页、`total`/`next` 响应头、隐藏任务不泄漏到总数或偏移、事件游标延续和 OpenAPI v1 字段、参数、响应头、约束、枚举集合及 401/403/404 `ErrorResponse` 声明。
+- [test_business_jobs.py](../server/tests/test_business_jobs.py) 覆盖队列持久化、事件窗口与游标延续、任务总数/偏移稳定分页、损坏行排除、筛选、迁移和并发初始化等基础行为。
 - [test_business_job_admission.py](../server/tests/test_business_job_admission.py) 覆盖活动资源精确重放与冲突、全局/账号配额在多连接下的原子性、旧活动行非破坏迁移、规范行终态后存活重复行的精确重放/冲突、显式幂等键主键与有界别名绑定及终态重放、历史页码顺序哈希兼容、队列深度聚合与运维信号（最老可领取等待时长边界、过期租约边界、未对账终态计数排除已对账历史并包含损坏行、部分索引）及拒绝时无钩子/事件副作用。
 - [test_business_document_queue_admission.py](../server/tests/test_business_document_queue_admission.py) 使用真实 ASGI 业务 API 与临时 SQLite 覆盖入图和页增强的相同请求重放、选项/provider 冲突、互不相交页批次、重叠守卫、旧带键页请求跨页码排序的授权重放与 provider/选项变化拒绝、409/429/503 固定脱敏映射及队列深度运维权限。
 - [test_business_model_admission.py](../server/tests/test_business_model_admission.py) 覆盖同步模型调用台账的全局/账号并发、滚动窗口、幂等重放与冲突、运行中拒绝、失败重试、重启后过期租约回收、丢失租约的旧响应不能完成、调用方事务回滚、行数上限与不持久化请求内容；[test_business_documents_api.py](../server/tests/test_business_documents_api.py) 与 [test_business_generation_api.py](../server/tests/test_business_generation_api.py) 以合成 enricher/teacher 模型覆盖两个同步端点的 429 固定脱敏拒绝、`Retry-After`、幂等重放、键冲突、陈旧重放与部分写入不产生重放。

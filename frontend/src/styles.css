@@ -113,6 +113,7 @@ button:disabled { cursor: not-allowed; opacity: .56; }
 .job-event-list time { display: grid; align-content: start; gap: 1px; color: #697576; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .job-event-list li > span { overflow-wrap: anywhere; }
 .job-event-state { margin-top: 6px; color: #697576; }
+.job-event-page { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; }
 .job-event-error { color: var(--red); overflow-wrap: anywhere; }
 .ingestion-diagnostic, .generation-diagnostic { display: grid; gap: 5px; margin-top: 6px; padding: 8px; border: 1px solid #efd9c8; border-radius: 5px; background: #fff9f3; color: #4a3728; font-size: 11px; line-height: 1.45; overflow-wrap: anywhere; }
 .ingestion-diagnostic.is-compact, .generation-diagnostic.is-compact { padding: 7px; }
@@ -157,6 +158,10 @@ button:disabled { cursor: not-allowed; opacity: .56; }
 .recent-job-list li > div { display: grid; min-width: 0; gap: 3px; }
 .recent-job-list li strong { overflow: hidden; font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
 .recent-job-list li span { color: var(--muted); font-size: 11px; }
+.job-history-modal { width: min(760px, calc(100vw - 28px)); }
+.job-history-list { max-height: min(56vh, 520px); overflow: auto; padding-right: 4px; }
+.job-history-list li { align-items: flex-start; }
+.job-history-footer { padding: 10px 0 0; margin-top: 4px; }
 .advanced-fields { min-width: 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
 .advanced-fields summary { width: fit-content; padding: 11px 0; color: #39545a; font-size: 12px; font-weight: 600; cursor: pointer; }
 .advanced-fields > .form-grid { padding: 0 0 12px; }
