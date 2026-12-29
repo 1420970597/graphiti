@@ -635,4 +635,8 @@ test('graph mutation identity requires a real relation uuid', () => {
   assert.match(mainSource, /if \(!graphRelationMutationId\(relation\)\)/)
   assert.match(mainSource, /const relationUuid = graphRelationMutationId\(graphReviewDialog\)/)
   assert.match(mainSource, /graphApi\.reviewRelation\(\s*relationUuid,/)
+  assert.match(
+    mainSource,
+    /expected_correction_revision:\s*relationCorrectionState\(graphReviewDialog\)\.revision/,
+  )
 })

@@ -624,6 +624,7 @@ def test_correction_clears_current_review_and_preserves_review_history_audit(
                 'reviewer': 'reviewer-1',
                 'note': 'review before correction',
                 'evidence_sha256': RAW_EVIDENCE_SHA256,
+                'correction_revision': 0,
                 'updated_at': history[EDGE_UUID][0]['updated_at'],
             }
         ]
@@ -674,6 +675,7 @@ def test_save_graph_relation_review_checks_expected_correction_revision(tmp_path
             evidence_sha256=RAW_EVIDENCE_SHA256,
         )
         assert old_review['status'] == 'supported'
+        assert old_review['correction_revision'] == 0
         _save(repository)
         assert repository.get_graph_relation_reviews(SCOPE, [EDGE_UUID]) == {}
 
@@ -701,10 +703,19 @@ def test_save_graph_relation_review_checks_expected_correction_revision(tmp_path
             expected_correction_revision=1,
         )
         assert matched['reviewer'] == 'reviewer-2'
+        assert matched['correction_revision'] == 1
         assert (
             repository.get_graph_relation_reviews(SCOPE, [EDGE_UUID])[EDGE_UUID]['reviewer']
             == 'reviewer-2'
         )
+        assert (
+            repository.get_graph_relation_reviews(SCOPE, [EDGE_UUID])[EDGE_UUID][
+                'correction_revision'
+            ]
+            == 1
+        )
+        matched_event = _audit_events(repository, 'graph_relation_reviewed')[-1]
+        assert json.loads(matched_event['details_json'])['correction_revision'] == 1
         assert len(_audit_events(repository, 'graph_relation_reviewed')) == 2
 
         _save(
@@ -745,6 +756,7 @@ def test_save_graph_relation_review_checks_expected_correction_revision(tmp_path
             evidence_sha256=RAW_EVIDENCE_SHA256,
         )
         assert legacy['reviewer'] == 'reviewer-1'
+        assert legacy['correction_revision'] == 2
         assert len(_audit_events(repository, 'graph_relation_reviewed')) == 4
 
         for invalid in (-1, True, '2'):
@@ -1850,5 +1862,177 @@ def test_corrupt_provenance_rows_are_rejected(tmp_path) -> None:
             ('edge-corrupt-partial',),
         )
         assert_rejected('edge-corrupt-partial')
+    finally:
+        repository.close()
+
+
+def test_legacy_review_table_defaults_missing_correction_revision(tmp_path) -> None:
+    database_path = tmp_path / 'legacy-reviews.db'
+    connection = sqlite3.connect(database_path)
+    try:
+        connection.executescript(
+            """
+            CREATE TABLE schema_migrations (
+                version INTEGER PRIMARY KEY,
+                applied_at TEXT NOT NULL
+            );
+            CREATE TABLE graph_relation_reviews (
+                graph_scope TEXT NOT NULL,
+                edge_uuid TEXT NOT NULL,
+                status TEXT NOT NULL,
+                reviewer TEXT NOT NULL,
+                note TEXT NOT NULL,
+                evidence_sha256 TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (graph_scope, edge_uuid)
+            );
+            CREATE TABLE graph_relation_endpoint_corrections (
+                graph_scope TEXT NOT NULL,
+                edge_uuid TEXT NOT NULL,
+                revision INTEGER NOT NULL CHECK (revision >= 1),
+                action TEXT NOT NULL CHECK (action IN ('merge', 'split', 'restore')),
+                endpoint TEXT NOT NULL CHECK (endpoint IN ('source', 'target')),
+                original_source_node_uuid TEXT NOT NULL,
+                original_target_node_uuid TEXT NOT NULL,
+                source_node_uuid TEXT NOT NULL,
+                target_node_uuid TEXT NOT NULL,
+                raw_evidence_sha256 TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (graph_scope, edge_uuid, revision)
+            );
+            """
+        )
+        connection.execute(
+            'INSERT INTO graph_relation_reviews VALUES (?, ?, ?, ?, ?, ?, ?)',
+            (
+                SCOPE,
+                'edge-legacy-review',
+                'supported',
+                'legacy-reviewer',
+                'legacy note',
+                RAW_EVIDENCE_SHA256,
+                '2026-01-01T00:00:00+00:00',
+            ),
+        )
+        connection.execute(
+            'INSERT INTO graph_relation_reviews VALUES (?, ?, ?, ?, ?, ?, ?)',
+            (
+                SCOPE,
+                'edge-legacy-review-zero',
+                'supported',
+                'legacy-reviewer',
+                'uncorrected legacy note',
+                RAW_EVIDENCE_SHA256,
+                '2026-01-01T00:00:00+00:00',
+            ),
+        )
+        for revision in (1, 2):
+            connection.execute(
+                'INSERT INTO graph_relation_endpoint_corrections VALUES '
+                '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                (
+                    SCOPE,
+                    'edge-legacy-review',
+                    revision,
+                    'split' if revision == 1 else 'restore',
+                    'source',
+                    SOURCE,
+                    TARGET,
+                    OTHER_NODE if revision == 1 else SOURCE,
+                    TARGET,
+                    RAW_EVIDENCE_SHA256,
+                    'legacy-admin',
+                    f'revision {revision}',
+                    f'2026-01-0{revision + 1}T00:00:00+00:00',
+                ),
+            )
+        connection.commit()
+    finally:
+        connection.close()
+
+    repository = BusinessRepository(str(database_path))
+    try:
+        columns = {
+            row['name']
+            for row in repository._connection.execute('PRAGMA table_info(graph_relation_reviews)')
+        }
+        assert 'correction_revision' in columns
+        reviews = repository.get_graph_relation_reviews(
+            SCOPE, ['edge-legacy-review', 'edge-legacy-review-zero']
+        )
+        assert reviews['edge-legacy-review']['correction_revision'] == 0
+        assert reviews['edge-legacy-review-zero']['correction_revision'] == 0
+        with pytest.raises(CorrectionConflict):
+            repository.save_graph_relation_review(
+                graph_scope=SCOPE,
+                edge_uuid='edge-legacy-review',
+                status='supported',
+                reviewer='stale-reviewer',
+                note='legacy review cannot claim current revision',
+                evidence_sha256=RAW_EVIDENCE_SHA256,
+                expected_correction_revision=1,
+            )
+        updated = repository.save_graph_relation_review(
+            graph_scope=SCOPE,
+            edge_uuid='edge-legacy-review',
+            status='partially_supported',
+            reviewer='new-reviewer',
+            note='migrated review updated',
+            evidence_sha256=RAW_EVIDENCE_SHA256,
+            expected_correction_revision=2,
+        )
+        assert updated['correction_revision'] == 2
+    finally:
+        repository.close()
+
+
+def test_review_history_keeps_correction_revision_after_round_trip(tmp_path) -> None:
+    repository = BusinessRepository(str(tmp_path / 'business.db'))
+    try:
+        baseline = repository.save_graph_relation_review(
+            graph_scope=SCOPE,
+            edge_uuid=EDGE_UUID,
+            status='supported',
+            reviewer='reviewer-1',
+            note='review at original revision',
+            evidence_sha256=RAW_EVIDENCE_SHA256,
+            expected_correction_revision=0,
+        )
+        assert baseline['correction_revision'] == 0
+        _save(repository, action='split', target_uuid=None)
+        restored = _save(
+            repository,
+            expected_revision=1,
+            action='restore',
+            target_uuid=None,
+            reason='restore original endpoints',
+        )
+        assert restored.raw_evidence_sha256 == RAW_EVIDENCE_SHA256
+        assert (restored.source_node_uuid, restored.target_node_uuid) == (SOURCE, TARGET)
+        assert repository.get_graph_relation_reviews(SCOPE, [EDGE_UUID]) == {}
+
+        current = repository.save_graph_relation_review(
+            graph_scope=SCOPE,
+            edge_uuid=EDGE_UUID,
+            status='supported',
+            reviewer='reviewer-2',
+            note='review after restore',
+            evidence_sha256=RAW_EVIDENCE_SHA256,
+            expected_correction_revision=2,
+        )
+        assert current['correction_revision'] == 2
+        history = repository.get_graph_relation_review_history(SCOPE, [EDGE_UUID])[EDGE_UUID]
+        assert [(item['note'], item['correction_revision']) for item in history] == [
+            ('review after restore', 2),
+            ('review at original revision', 0),
+        ]
+        assert (
+            repository.get_graph_relation_reviews(SCOPE, [EDGE_UUID])[EDGE_UUID][
+                'correction_revision'
+            ]
+            == 2
+        )
     finally:
         repository.close()
