@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 from datetime import datetime
+from uuid import uuid4
 
 import pytest
 from business_core.documents import EvidenceRef, SourceLocator
@@ -14,9 +16,11 @@ from graph_service.business.decision_chains import (
     accept_decision_chain,
     create_decision_chain,
     create_decision_chain_version,
+    decision_chain_eligible_for_generation,
     decision_chain_evidence_fingerprint,
     decision_chain_review_is_valid,
     get_decision_chain,
+    get_decision_chain_versions,
     invalidate_decision_chain_review,
     list_decision_chains,
 )
@@ -203,7 +207,9 @@ def test_versions_are_immutable(tmp_path) -> None:
 def test_scope_isolation(tmp_path) -> None:
     repository = BusinessRepository(str(tmp_path / 'business.db'))
     try:
-        chain_a = create_decision_chain(repository, _chain_create(graph_scope=SCOPE), actor='tester')
+        chain_a = create_decision_chain(
+            repository, _chain_create(graph_scope=SCOPE), actor='tester'
+        )
         chain_b = create_decision_chain(
             repository,
             _chain_create(
@@ -225,7 +231,9 @@ def test_scope_isolation(tmp_path) -> None:
         assert len(other) == 1
         assert scoped[0].graph_scope == SCOPE
         assert other[0].graph_scope == OTHER_SCOPE
-        assert {c.graph_scope for c in list_decision_chains(repository, allow_cross_scope=True)} == {SCOPE, OTHER_SCOPE}
+        assert {
+            c.graph_scope for c in list_decision_chains(repository, allow_cross_scope=True)
+        } == {SCOPE, OTHER_SCOPE}
 
         # A graph-a caller cannot read graph-b chains.
         assert get_decision_chain(repository, chain_b.chain_id, graph_scope=SCOPE) is None
@@ -253,6 +261,7 @@ def test_evidence_and_correction_dependency_invalidation(tmp_path) -> None:
             actor='tester',
             expected_version=base.version,
         )
+        assert reviewed.reviewed_evidence_sha256 == fingerprint
         assert decision_chain_review_is_valid(reviewed)
 
         # Changed correction dependency invalidates the stored review.
@@ -289,7 +298,12 @@ def test_prerequisite_and_step_relation_fingerprint_invalidation() -> None:
     chain_values = _chain_create(
         steps=[
             {'step_id': 's1', 'order_index': 0, 'title': 'Step one', 'step_type': 'action'},
-            {'step_id': 's2', 'order_index': 1, 'title': 'Step two', 'prerequisite_step_ids': ['s1']},
+            {
+                'step_id': 's2',
+                'order_index': 1,
+                'title': 'Step two',
+                'prerequisite_step_ids': ['s1'],
+            },
         ],
         step_relations=[
             {'source_step_id': 's1', 'target_step_id': 's2', 'relation_type': 'prerequisite'},
@@ -321,9 +335,16 @@ def test_prerequisite_and_step_relation_fingerprint_invalidation() -> None:
     assert decision_chain_evidence_fingerprint(chain_c) != fp_a
 
     # step text/type edit
-    chain_d = chain_a.model_copy(update={
-        'steps': [step.model_copy(update={'title': 'renamed', 'step_type': 'decision'}) if step.step_id == 's1' else step for step in chain_a.steps]
-    })
+    chain_d = chain_a.model_copy(
+        update={
+            'steps': [
+                step.model_copy(update={'title': 'renamed', 'step_type': 'decision'})
+                if step.step_id == 's1'
+                else step
+                for step in chain_a.steps
+            ]
+        }
+    )
     assert decision_chain_evidence_fingerprint(chain_d) != fp_a
 
     # entity/edge id edit
@@ -398,33 +419,61 @@ def test_legacy_database_migration(tmp_path) -> None:
         repository.close()
 
 
+def _insert_legacy_chain_row(
+    repository: BusinessRepository,
+    *,
+    chain_id,
+    version: int,
+    status: str,
+    payload: dict,
+    graph_scope: str = SCOPE,
+) -> None:
+    repository._connection.execute(
+        'INSERT INTO decision_chains '
+        '(chain_id, version, graph_scope, status, payload, created_at, updated_at) '
+        'VALUES (?, ?, ?, ?, ?, ?, ?)',
+        (
+            str(chain_id),
+            version,
+            graph_scope,
+            status,
+            json.dumps(payload),
+            '2020-01-01T00:00:00+00:00',
+            '2020-01-01T00:00:00+00:00',
+        ),
+    )
+    repository._connection.commit()
+
+
 def test_legacy_payload_reload_is_compatible_and_not_eligible(tmp_path) -> None:
-    import json
-    import uuid as _uuid
-
-    database_path = tmp_path / 'legacy-payload.db'
-    repository = BusinessRepository(str(database_path))
+    repository = BusinessRepository(str(tmp_path / 'legacy-payload.db'))
     try:
-        chain_id = _uuid.uuid4()
+        chain_id = uuid4()
 
-        # Minimal historical payload missing later optional fields.
+        # Minimal historical payload with missing/null optional fields and stale
+        # review metadata must load without becoming generation-eligible.
         minimal_payload = {
             'title': 'Legacy minimal chain',
             'graph_scope': SCOPE,
+            'steps': None,
+            'step_relations': None,
+            'entity_uuids': None,
+            'edge_uuids': None,
+            'evidence': None,
+            'correction_dependencies': None,
+            'metadata': None,
+            'extraction_profile_version': None,
+            'extraction_profile_hash': 'a' * 64,
+            'reviewed_evidence_sha256': 'b' * 64,
+            'reviewer': '',
+            'reviewed_at': '2020-01-01T00:00:00+00:00',
         }
-        repository._connection.execute(
-            'INSERT INTO decision_chains '
-            '(chain_id, version, graph_scope, status, payload, created_at, updated_at) '
-            'VALUES (?, ?, ?, ?, ?, ?, ?)',
-            (
-                str(chain_id),
-                1,
-                SCOPE,
-                'draft',
-                json.dumps(minimal_payload),
-                '2020-01-01T00:00:00+00:00',
-                '2020-01-01T00:00:00+00:00',
-            ),
+        _insert_legacy_chain_row(
+            repository,
+            chain_id=chain_id,
+            version=1,
+            status='draft',
+            payload=minimal_payload,
         )
 
         # Historical accepted payload missing review metadata must not bypass review gate.
@@ -434,27 +483,28 @@ def test_legacy_payload_reload_is_compatible_and_not_eligible(tmp_path) -> None:
             'status': 'accepted',
             'reviewer': 'reviewer-1',
             'reviewed_at': '2020-01-01T00:00:00+00:00',
+            'steps': [
+                {
+                    'step_id': 'legacy-step',
+                    'order_index': 0,
+                    'title': 'Legacy step',
+                    'entity_uuids': None,
+                    'edge_uuids': None,
+                    'prerequisite_step_ids': None,
+                    'evidence': None,
+                    'correction_dependencies': None,
+                }
+            ],
             'entity_uuids': ['entity-1'],
             'edge_uuids': ['edge-1'],
-            'evidence': None,
-            'steps': None,
-            'entity_uuids': ['entity-1'],
         }
-        repository._connection.execute(
-            'INSERT INTO decision_chains '
-            '(chain_id, version, graph_scope, status, payload, created_at, updated_at) '
-            'VALUES (?, ?, ?, ?, ?, ?, ?)',
-            (
-                str(chain_id),
-                2,
-                SCOPE,
-                'accepted',
-                json.dumps(accepted_payload),
-                '2020-01-01T00:00:00+00:00',
-                '2020-01-01T00:00:00+00:00',
-            ),
+        _insert_legacy_chain_row(
+            repository,
+            chain_id=chain_id,
+            version=2,
+            status='accepted',
+            payload=accepted_payload,
         )
-        repository._connection.commit()
 
         v1 = get_decision_chain(repository, chain_id, 1, graph_scope=SCOPE)
         assert v1 is not None
@@ -463,17 +513,100 @@ def test_legacy_payload_reload_is_compatible_and_not_eligible(tmp_path) -> None:
         assert v1.steps == []
         assert v1.evidence == []
         assert v1.metadata == {}
+        assert v1.extraction_profile_hash is None
+        assert v1.reviewer is None
+        assert v1.reviewed_at is None
+        assert v1.reviewed_evidence_sha256 is None
+        assert not decision_chain_eligible_for_generation(v1)
 
         v2 = get_decision_chain(repository, chain_id, 2, graph_scope=SCOPE)
         assert v2 is not None
         # Review metadata incomplete => downgraded, never eligible.
         assert v2.status == DecisionChainStatus.NEEDS_REVIEW
+        assert v2.reviewer is None
+        assert v2.reviewed_at is None
         assert v2.reviewed_evidence_sha256 is None
         assert not decision_chain_review_is_valid(v2)
+        assert [step.step_id for step in v2.steps] == ['legacy-step']
+        assert v2.steps[0].entity_uuids == []
+        assert v2.steps[0].evidence == []
 
         latest = get_decision_chain(repository, chain_id, graph_scope=SCOPE)
         assert latest is not None
         assert latest.version == 2
+    finally:
+        repository.close()
+
+
+def test_legacy_valid_review_is_preserved_and_mismatched_fingerprint_is_downgraded(
+    tmp_path,
+) -> None:
+    repository = BusinessRepository(str(tmp_path / 'legacy-review.db'))
+    try:
+        base = create_decision_chain(
+            repository,
+            _chain_create(metadata={'source': 'legacy'}),
+            actor='tester',
+        )
+        reviewed = accept_decision_chain(
+            repository,
+            base,
+            reviewer='reviewer-1',
+            note='ok',
+            actor='tester',
+            expected_version=base.version,
+        )
+        assert reviewed.status == DecisionChainStatus.ACCEPTED
+        row = repository._connection.execute(
+            'SELECT payload FROM decision_chains WHERE chain_id = ? AND version = ?',
+            (str(reviewed.chain_id), reviewed.version),
+        ).fetchone()
+        assert row is not None
+        raw_payload = json.loads(row['payload'])
+
+        valid_chain_id = uuid4()
+        valid_payload = {
+            **raw_payload,
+            'chain_id': str(valid_chain_id),
+            'version': 1,
+            'status': ' Accepted ',
+        }
+        _insert_legacy_chain_row(
+            repository,
+            chain_id=valid_chain_id,
+            version=1,
+            status='accepted',
+            payload=valid_payload,
+        )
+        loaded = get_decision_chain(repository, valid_chain_id, 1, graph_scope=SCOPE)
+        assert loaded is not None
+        assert loaded.status == DecisionChainStatus.ACCEPTED
+        assert loaded.reviewer == 'reviewer-1'
+        assert loaded.metadata == {'source': 'legacy'}
+        assert loaded.reviewed_evidence_sha256 == reviewed.reviewed_evidence_sha256
+        assert decision_chain_review_is_valid(loaded)
+
+        stale_chain_id = uuid4()
+        stale_payload = {
+            **raw_payload,
+            'chain_id': str(stale_chain_id),
+            'version': 1,
+            'reviewed_evidence_sha256': 'f' * 64,
+        }
+        _insert_legacy_chain_row(
+            repository,
+            chain_id=stale_chain_id,
+            version=1,
+            status='accepted',
+            payload=stale_payload,
+        )
+        stale = get_decision_chain(repository, stale_chain_id, 1, graph_scope=SCOPE)
+        assert stale is not None
+        assert stale.status == DecisionChainStatus.NEEDS_REVIEW
+        assert stale.reviewer is None
+        assert stale.reviewed_at is None
+        assert stale.reviewed_evidence_sha256 is None
+        assert not decision_chain_review_is_valid(stale)
     finally:
         repository.close()
 
@@ -491,16 +624,27 @@ def test_immutable_history_read_and_fingerprint_stability(tmp_path) -> None:
             expected_version=base.version,
         )
 
-        first = get_decision_chain(repository, reviewed.chain_id, reviewed.version, graph_scope=SCOPE)
-        second = get_decision_chain(repository, reviewed.chain_id, reviewed.version, graph_scope=SCOPE)
+        first = get_decision_chain(
+            repository, reviewed.chain_id, reviewed.version, graph_scope=SCOPE
+        )
+        second = get_decision_chain(
+            repository, reviewed.chain_id, reviewed.version, graph_scope=SCOPE
+        )
         assert first is not None and second is not None
+        assert first.status == DecisionChainStatus.ACCEPTED
+        assert decision_chain_review_is_valid(first)
         assert first.model_dump(mode='json') == second.model_dump(mode='json')
-        assert decision_chain_evidence_fingerprint(first) == decision_chain_evidence_fingerprint(second)
-
-        from graph_service.business.decision_chains import get_decision_chain_versions
+        assert decision_chain_evidence_fingerprint(first) == decision_chain_evidence_fingerprint(
+            second
+        )
 
         versions_a = get_decision_chain_versions(repository, reviewed.chain_id, graph_scope=SCOPE)
         versions_b = get_decision_chain_versions(repository, reviewed.chain_id, graph_scope=SCOPE)
+        assert [v.version for v in versions_a] == [1, 2]
+        assert [v.status for v in versions_a] == [
+            DecisionChainStatus.DRAFT,
+            DecisionChainStatus.ACCEPTED,
+        ]
         assert [v.version for v in versions_a] == [v.version for v in versions_b]
         assert [decision_chain_evidence_fingerprint(v) for v in versions_a] == [
             decision_chain_evidence_fingerprint(v) for v in versions_b
