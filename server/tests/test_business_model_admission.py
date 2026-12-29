@@ -486,7 +486,7 @@ def test_legacy_model_admission_schema_migrates(tmp_path):
     repository = BusinessRepository(database_path)
     try:
         assert repository._connection.execute(
-            'SELECT 1 FROM schema_migrations WHERE version = 9'
+            'SELECT 1 FROM schema_migrations WHERE version = 12'
         ).fetchone() is not None
         # Legacy row preserved.
         row = repository._connection.execute(

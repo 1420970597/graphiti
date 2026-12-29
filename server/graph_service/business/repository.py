@@ -632,9 +632,11 @@ class BusinessRepository:
                     (utc_now().isoformat(),),
                 )
 
-                # Version 9: scope model-call idempotency keys to actor.
+                # Version 12: scope model-call idempotency keys to actor/operation.
+                # Versions 9-11 are reserved by the shared combination-planning
+                # schema migrations, so this migration uses the next free slot.
                 applied = self._connection.execute(
-                    'SELECT 1 FROM schema_migrations WHERE version = 9'
+                    'SELECT 1 FROM schema_migrations WHERE version = 12'
                 ).fetchone()
                 if applied is None:
                     self._connection.execute(
@@ -675,13 +677,13 @@ class BusinessRepository:
                         'WHERE idempotency_key IS NOT NULL'
                     )
                     self._connection.execute(
-                        'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (9, ?)',
+                        'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (12, ?)',
                         (utc_now().isoformat(),),
                     )
 
-                # Version 10: scope task idempotency keys to actor.
+                # Version 13: scope task idempotency keys to actor/operation.
                 applied = self._connection.execute(
-                    'SELECT 1 FROM schema_migrations WHERE version = 10'
+                    'SELECT 1 FROM schema_migrations WHERE version = 13'
                 ).fetchone()
                 if applied is None:
                     # Add actor column if missing (for partially migrated DBs).
@@ -726,14 +728,14 @@ class BusinessRepository:
                     self._connection.execute('DROP TABLE dataset_tasks_legacy_scope')
                     self._connection.execute('PRAGMA legacy_alter_table = OFF')
                     self._connection.execute(
-                        'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (10, ?)',
+                        'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (13, ?)',
                         (utc_now().isoformat(),),
                     )
 
                 # Both the model-call and task actor-scope migrations rebuild
                 # their tables, dropping every index attached to the old table.
                 # Recreate every required index after migration for fresh and
-                # upgraded databases, and repair databases already on v9/v10.
+                # upgraded databases.
                 self._connection.execute(
                     'DROP INDEX IF EXISTS dataset_tasks_idempotency_actor_scope'
                 )

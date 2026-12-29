@@ -514,7 +514,7 @@ def test_legacy_dataset_task_schema_migrates(tmp_path):
     repository = BusinessRepository(database_path)
     try:
         assert repository._connection.execute(
-            'SELECT 1 FROM schema_migrations WHERE version = 10'
+            'SELECT 1 FROM schema_migrations WHERE version = 13'
         ).fetchone() is not None
         row = repository._connection.execute(
             "SELECT task_id FROM dataset_tasks WHERE task_id='task-legacy'"
@@ -603,6 +603,144 @@ def test_existing_task_actor_key_index_is_expanded_to_operation_scope(tmp_path):
             ).task_id
             == second.task_id
         )
+    finally:
+        repository.close()
+
+
+def test_shared_migration_versions_9_to_11_do_not_skip_actor_operation_rebuilds(tmp_path):
+    import sqlite3
+
+    database_path = str(tmp_path / 'shared-version-migrations.db')
+    timestamp = '2026-01-01T00:00:00'
+    with sqlite3.connect(database_path) as legacy:
+        legacy.executescript(
+            f"""
+            CREATE TABLE schema_migrations (
+                version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL
+            );
+            INSERT INTO schema_migrations VALUES
+                (9, '{timestamp}'), (10, '{timestamp}'), (11, '{timestamp}');
+            CREATE TABLE business_model_call_admissions (
+                admission_id TEXT PRIMARY KEY,
+                idempotency_key TEXT UNIQUE,
+                actor_subject TEXT NOT NULL,
+                operation TEXT NOT NULL,
+                request_hash TEXT NOT NULL,
+                resource_ref TEXT NOT NULL,
+                status TEXT NOT NULL,
+                outcome TEXT,
+                lease_token TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL
+            );
+            INSERT INTO business_model_call_admissions VALUES
+                ('adm-legacy', 'legacy-key', 'legacy-actor',
+                 'document_page_enrichment', '{"a" * 64}', 'document:legacy:page:1',
+                 'completed', 'outcome', 'token', '{timestamp}', '{timestamp}',
+                 '2026-01-02T00:00:00');
+            CREATE TABLE dataset_tasks (
+                task_id TEXT PRIMARY KEY,
+                task_type TEXT NOT NULL,
+                scenario_id TEXT NOT NULL,
+                scenario_snapshot_version INTEGER NOT NULL,
+                graph_scope TEXT NOT NULL,
+                status TEXT NOT NULL,
+                progress INTEGER NOT NULL,
+                error TEXT,
+                idempotency_key TEXT UNIQUE,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            INSERT INTO dataset_tasks VALUES
+                ('task-legacy', 'dataset_generation', 'scenario-1', 1, 'scope-1',
+                 'queued', 0, NULL, 'legacy-key', '{timestamp}', '{timestamp}');
+            """
+        )
+        legacy.commit()
+
+    repository = BusinessRepository(database_path)
+    try:
+        versions = [
+            row['version']
+            for row in repository._connection.execute(
+                'SELECT version FROM schema_migrations ORDER BY version'
+            )
+        ]
+        assert {9, 10, 11, 12, 13} <= set(versions)
+        assert (
+            repository._connection.execute(
+                "SELECT COUNT(*) FROM business_model_call_admissions "
+                "WHERE admission_id = 'adm-legacy'"
+            ).fetchone()[0]
+            == 1
+        )
+        assert (
+            repository._connection.execute(
+                "SELECT COUNT(*) FROM dataset_tasks WHERE task_id = 'task-legacy'"
+            ).fetchone()[0]
+            == 1
+        )
+        admission_index_sql = repository._connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' "
+            "AND name = 'business_model_call_admissions_actor_key_scope'"
+        ).fetchone()['sql']
+        assert 'operation' in admission_index_sql.lower()
+        task_index_sql = repository._connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' "
+            "AND name = 'dataset_tasks_idempotency_actor_scope'"
+        ).fetchone()['sql']
+        assert 'task_type' in task_index_sql.lower()
+
+        for admission_id, operation, resource_ref in (
+            ('adm-op-1', 'document_page_enrichment', 'document:doc-1:page:1'),
+            ('adm-op-2', 'teacher_scoring', 'sample:sample-1'),
+        ):
+            repository._connection.execute(
+                'INSERT INTO business_model_call_admissions '
+                '(admission_id, idempotency_key, actor_subject, operation, request_hash, '
+                'resource_ref, status, outcome, lease_token, created_at, updated_at, expires_at) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                (
+                    admission_id,
+                    'shared-key',
+                    'alice',
+                    operation,
+                    'b' * 64,
+                    resource_ref,
+                    'completed',
+                    'outcome',
+                    'token',
+                    timestamp,
+                    timestamp,
+                    timestamp,
+                ),
+            )
+        for task_id, task_type in (
+            ('task-op-1', 'dataset_generation'),
+            ('task-op-2', 'answer_generation'),
+        ):
+            repository._connection.execute(
+                'INSERT INTO dataset_tasks '
+                '(task_id, task_type, scenario_id, scenario_snapshot_version, graph_scope, '
+                'status, progress, error, idempotency_key, idempotency_actor, created_at, updated_at) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                (
+                    task_id,
+                    task_type,
+                    'scenario-1',
+                    1,
+                    'scope-1',
+                    'queued',
+                    0,
+                    None,
+                    'shared-task-key',
+                    'alice',
+                    timestamp,
+                    timestamp,
+                ),
+            )
+        repository._connection.commit()
     finally:
         repository.close()
 
