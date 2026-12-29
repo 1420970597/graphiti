@@ -482,7 +482,10 @@ function formatUserFacingErrorCore(error, fallback) {
     if (!apiFallback && isLocalizedMessage(raw)) return raw
   }
   if (error?.name === 'TimeoutError' || /请求超时|timed out|timeout/i.test(raw)) {
-    return '请求超时，请稍后重试；如为提交操作，请刷新确认结果后再重试。'
+    return '请求超时，请稍后重试；如为提交操作，服务端可能已处理，请刷新确认结果后再重试。'
+  }
+  if (status === 504) {
+    return '网关超时，服务端可能已处理，请稍后重试；如为提交操作，请刷新确认结果后再重试。'
   }
   if (error?.name === 'AbortError') return '操作已取消。'
   if (
@@ -915,6 +918,11 @@ export function formatExportFailure(error, operation = 'export') {
   if (status === 501) {
     return '服务端缺少导出所需可选依赖，请改用兼容格式或联系管理员安装依赖后重试。'
   }
+  if (status === 504) {
+    return preview
+      ? '导出预检超时，请稍后重试。'
+      : '导出请求超时，服务端可能已生成导出，请刷新导出历史确认后再操作。'
+  }
   if (status !== null && status >= 500) {
     return `${service}暂时不可用，请稍后重试；如持续失败，请联系管理员。`
   }
@@ -973,6 +981,9 @@ export function formatIngestionSubmitFailure(error) {
   }
   if (status === 429) {
     return '图谱入库失败：入图请求过于频繁，请稍后重试。'
+  }
+  if (status === 504) {
+    return '图谱入库提交超时，服务端可能已受理，请刷新处理记录确认后再提交。'
   }
   if (status !== null && status >= 500) {
     return '图谱入库失败：入图服务暂时不可用，请稍后重试；如持续失败，请联系管理员。'
