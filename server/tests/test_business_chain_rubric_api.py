@@ -14,6 +14,7 @@ from test_business_graph_correction_api import (
     set_principal,
 )
 
+import graph_service.business.chain_rubrics as chain_rubrics_module
 from graph_service.business.auth import BusinessRole, get_business_principal
 from graph_service.business.documents_router import get_document_store
 from graph_service.business.repository import BusinessRepository
@@ -88,6 +89,56 @@ def _chain_body() -> dict:
         'entity_uuids': ['entity-1', 'entity-2'],
         'edge_uuids': ['edge-1', 'edge-2'],
         'evidence': [evidence_one, evidence_two],
+        'extraction_profile_version': 1,
+        'extraction_profile_hash': 'a' * 64,
+    }
+
+
+def _graph_edge_evidence(source_id: str) -> dict:
+    return {
+        'kind': 'graph_edge',
+        'source_id': source_id,
+        'document_id': 'doc-1',
+        'relation_name': 'relates_to',
+        'source_node_uuid': 'entity-1',
+        'target_node_uuid': 'entity-2',
+    }
+
+
+def _large_chain_body(refs_per_step: int = 140) -> dict:
+    evidence_one = [
+        _graph_edge_evidence(f'step-one-edge-{index}') for index in range(refs_per_step)
+    ]
+    evidence_two = [
+        _graph_edge_evidence(f'step-two-edge-{index}') for index in range(refs_per_step)
+    ]
+    return {
+        'graph_scope': GRAPH_SCOPE,
+        'title': 'Large chain',
+        'steps': [
+            {
+                'step_id': 's1',
+                'order_index': 0,
+                'title': 'Step one',
+                'evidence': evidence_one,
+            },
+            {
+                'step_id': 's2',
+                'order_index': 1,
+                'title': 'Step two',
+                'prerequisite_step_ids': ['s1'],
+                'evidence': evidence_two,
+            },
+        ],
+        'step_relations': [
+            {
+                'source_step_id': 's1',
+                'target_step_id': 's2',
+                'relation_type': 'prerequisite',
+                'required': True,
+            }
+        ],
+        'evidence': [*evidence_one, *evidence_two],
         'extraction_profile_version': 1,
         'extraction_profile_hash': 'a' * 64,
     }
@@ -359,3 +410,61 @@ async def test_chain_rubric_review_and_invalidate_sanitize_persistence_failures(
     )
     assert versions.status_code == 200
     assert [item['version'] for item in versions.json()] == [1]
+
+
+@pytest.mark.asyncio
+async def test_chain_rubric_derivation_accepts_valid_large_evidence_chain(
+    client: AsyncClient,
+    repository: BusinessRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    document, _ = make_source_fixture('doc-1', f'{CORPUS_ID}:doc-1:0', 'text')
+    configure_api(edges=[], episodes=[], documents=[document], roles={BusinessRole.DATA_ADMIN})
+    created = await client.post(
+        '/api/v1/decision-chains',
+        json=_large_chain_body(140),
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert created.status_code == 200, created.text
+    chain_id = created.json()['chain_id']
+    set_principal(
+        {BusinessRole.REVIEWER},
+        subject='reviewer-1',
+        graph_scopes={GRAPH_SCOPE},
+        corpus_ids={CORPUS_ID},
+    )
+    reviewed = await client.post(
+        f'/api/v1/decision-chains/{chain_id}/review',
+        json={'action': 'accept', 'note': 'ok', 'expected_version': 1},
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert reviewed.status_code == 200, reviewed.text
+    set_principal(
+        {BusinessRole.DATA_ADMIN},
+        subject='admin-1',
+        graph_scopes={GRAPH_SCOPE},
+        corpus_ids={CORPUS_ID},
+    )
+    derived = await client.post(
+        f'/api/v1/decision-chains/{chain_id}/rubrics',
+        json={},
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert derived.status_code == 200, derived.text
+    body = derived.json()
+    by_name = {dimension['name']: dimension for dimension in body['dimensions']}
+    assert len(by_name['step:s1']['evidence']) == 140
+    assert len(by_name['step:s2']['evidence']) == 140
+    assert len(by_name['dependency:s1->s2']['evidence']) == 280
+    assert len(by_name['evidence_support']['evidence']) == 280
+    assert all(len(dimension['evidence']) <= 512 for dimension in body['dimensions'])
+    assert body['decision_chain_evidence_sha256'] == reviewed.json()['reviewed_evidence_sha256']
+
+    monkeypatch.setattr(chain_rubrics_module, 'MAX_CHAIN_RUBRIC_DIMENSIONS', 1)
+    controlled = await client.post(
+        f'/api/v1/decision-chains/{chain_id}/rubrics',
+        json={},
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert controlled.status_code == 422
+    assert controlled.json() == {'detail': 'chain rubric derivation request is invalid'}

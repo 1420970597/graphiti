@@ -28,7 +28,16 @@ from graph_service.business.repository import BusinessRepository
 CHAIN_RUBRIC_CONFIG_VERSION_V1 = 'chain-rubric.v1'
 DEFAULT_CHAIN_RUBRIC_CONFIG_VERSION = CHAIN_RUBRIC_CONFIG_VERSION_V1
 CHAIN_RUBRIC_GENERATOR_VERSION = 'chain-rubric-generator.v1'
-MAX_CHAIN_RUBRIC_DIMENSIONS = 2048
+# DecisionChain allows 1,024 steps and 4,096 step relations; the rubric limit
+# leaves room for those mappings plus the baseline/task-goal dimensions while
+# rejecting pathological prerequisite graphs as controlled domain validation.
+MAX_CHAIN_RUBRIC_DIMENSIONS = 8192
+# Dependency dimensions combine the source and target step evidence (each step
+# permits up to 256 refs), so the per-dimension bound must allow 512 refs.
+MAX_CHAIN_RUBRIC_DIMENSION_EVIDENCE = 512
+# Corpus identifiers are derived from the chain's visible evidence documents;
+# keep a bounded contract limit above the chain's top-level evidence cap.
+MAX_CHAIN_RUBRIC_CORPUS_SCOPE = 4096
 MAX_CHAIN_RUBRIC_DIMENSION_NAME_LENGTH = 700
 MAX_CHAIN_RUBRIC_CRITERION_LENGTH = 8000
 MAX_CHAIN_RUBRIC_EVIDENCE_STEP_TEXT = 3000
@@ -258,6 +267,13 @@ def _dedup_evidence(refs: Sequence[EvidenceRef]) -> list[EvidenceRef]:
     return result
 
 
+def _bounded_evidence(
+    refs: Sequence[EvidenceRef], limit: int = MAX_CHAIN_RUBRIC_DIMENSION_EVIDENCE
+) -> list[EvidenceRef]:
+    """Select deterministic leading unique evidence refs for a bounded dimension."""
+    return _dedup_evidence(refs)[:limit]
+
+
 def chain_rubric_evidence_sha256(dimensions: Sequence[DerivedRubricDimension]) -> str:
     refs = sorted(
         {_canonical_evidence(ref) for dimension in dimensions for ref in dimension.evidence}
@@ -283,7 +299,9 @@ class DerivedRubricDimension(BusinessModel):
     required: bool = True
     prerequisite_step_ids: list[str] = Field(default_factory=list, max_length=256)
     task_goal: str | None = Field(default=None, max_length=2000)
-    evidence: list[EvidenceRef] = Field(default_factory=list, max_length=256)
+    evidence: list[EvidenceRef] = Field(
+        default_factory=list, max_length=MAX_CHAIN_RUBRIC_DIMENSION_EVIDENCE
+    )
 
     @field_validator('weight', 'scale_min', 'scale_max', 'minimum_score', mode='before')
     @classmethod
@@ -445,7 +463,7 @@ class ChainRubricProvenance(BusinessModel):
 
 class ChainRubricData(BusinessModel):
     graph_scope: str = Field(min_length=1, max_length=200)
-    corpus_scope: list[str] = Field(default_factory=list, max_length=256)
+    corpus_scope: list[str] = Field(default_factory=list, max_length=MAX_CHAIN_RUBRIC_CORPUS_SCOPE)
     decision_chain_id: UUID
     decision_chain_version: int = Field(ge=1)
     decision_chain_evidence_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
@@ -780,15 +798,21 @@ def _dependency_dimension_description(
     if target_title:
         target_label += f'「{_truncate_text(target_title, MAX_CHAIN_RUBRIC_STEP_TITLE_TEXT)}」'
     target_label += '）'
-    requirement = '必需' if required else '可选'
+    if required:
+        return (
+            f'回答必须体现必需链路依赖：{source_label} 须作为 {target_label} 的前置或关联依据'
+            f'（relation_type={relation_type}，要求级别=必需）；'
+            '若回答颠倒该依赖、遗漏前置步骤或未给出对应证据支持，本维度判为未满足。'
+        )
     return (
-        f'回答必须体现链路依赖：{source_label} 须作为 {target_label} 的前置或关联依据'
-        f'（relation_type={relation_type}，要求级别={requirement}）；'
-        '若回答颠倒该依赖、遗漏前置步骤或未给出对应证据支持，本维度判为未满足。'
+        f'可选链路依赖：若回答采用或引用 {source_label} 与 {target_label} 的关联'
+        f'（relation_type={relation_type}，要求级别=可选），须与给定证据一致并保持正确顺序；'
+        '不要求必须提及该可选依赖，遗漏该可选依赖或未单独引用其证据不视为未满足；'
+        '仅当回答主动引用该依赖却颠倒顺序、与证据矛盾或虚构支持时，本维度判为未满足。'
     )
 
 
-def derive_chain_rubric(
+def _derive_chain_rubric(
     chain: DecisionChain,
     *,
     corpus_scope: Sequence[str] = (),
@@ -810,6 +834,10 @@ def derive_chain_rubric(
     resolved_corpus_scope = sorted(corpus_scope)
     if len(set(resolved_corpus_scope)) != len(resolved_corpus_scope):
         raise ChainRubricValidationError('corpus_scope entries must be unique')
+    if len(resolved_corpus_scope) > MAX_CHAIN_RUBRIC_CORPUS_SCOPE:
+        raise ChainRubricValidationError(
+            'derived chain rubric corpus scope exceeds the rubric contract limit'
+        )
 
     if isinstance(task_goals, str):
         raise ChainRubricValidationError('task_goals must be a sequence of goal descriptions')
@@ -829,7 +857,7 @@ def derive_chain_rubric(
         raise ChainRubricValidationError(
             'decision chain has no steps to map into rubric dimensions'
         )
-    all_evidence = _dedup_evidence(
+    all_evidence = _bounded_evidence(
         [*chain.evidence, *(ref for step in ordered_steps for ref in step.evidence)]
     )
     if not all_evidence:
@@ -891,7 +919,7 @@ def derive_chain_rubric(
             raise ChainRubricValidationError(
                 f'decision chain dependency references unknown step: {source_id}->{target_id}'
             )
-        dependency_evidence = _dedup_evidence(
+        dependency_evidence = _bounded_evidence(
             [*target_step.evidence, *source_step.evidence]
         ) or list(all_evidence)
         name = f'dependency:{source_id}->{target_id}'
@@ -914,6 +942,11 @@ def derive_chain_rubric(
                 required=required,
                 evidence=dependency_evidence,
             )
+        )
+
+    if len(dimensions) > MAX_CHAIN_RUBRIC_DIMENSIONS:
+        raise ChainRubricValidationError(
+            'derived chain rubric exceeds the versioned rubric dimension limit'
         )
 
     chain_fingerprint = decision_chain_evidence_fingerprint(chain)
@@ -944,6 +977,30 @@ def derive_chain_rubric(
         created_by=normalized_created_by,
         metadata=dict(metadata or {}),
     )
+
+
+def derive_chain_rubric(
+    chain: DecisionChain,
+    *,
+    corpus_scope: Sequence[str] = (),
+    config_version: str = DEFAULT_CHAIN_RUBRIC_CONFIG_VERSION,
+    task_goals: Sequence[str] = (),
+    created_by: str | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> ChainRubricCreate:
+    try:
+        return _derive_chain_rubric(
+            chain,
+            corpus_scope=corpus_scope,
+            config_version=config_version,
+            task_goals=task_goals,
+            created_by=created_by,
+            metadata=metadata,
+        )
+    except ValidationError as error:
+        raise ChainRubricValidationError(
+            'derived chain rubric violates the versioned rubric contract limits'
+        ) from error
 
 
 def chain_rubric_validation_errors(

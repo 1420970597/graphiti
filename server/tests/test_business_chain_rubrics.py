@@ -7,10 +7,12 @@ import pytest
 from business_core.documents import EvidenceRef, SourceLocator
 from pydantic import ValidationError
 
+import graph_service.business.chain_rubrics as chain_rubrics_module
 from graph_service.business.chain_rubrics import (
     ChainRubricCreate,
     ChainRubricDimensionKind,
     ChainRubricStatus,
+    ChainRubricValidationError,
     ChainRubricVersionConflictError,
     accept_chain_rubric,
     chain_rubric_eligible_for_scoring,
@@ -177,9 +179,16 @@ def test_derive_maps_steps_and_dependencies_to_determinable_dimensions() -> None
     assert prerequisite.evidence
     assert 'step_id=s1' in prerequisite.description
     assert 'step_id=s2' in prerequisite.description
+    assert '回答必须体现必需链路依赖' in prerequisite.description
+    assert '遗漏前置步骤或未给出对应证据支持，本维度判为未满足' in prerequisite.description
     supports = by_name['dependency:s1->s2:supports']
     assert supports.relation_type == 'supports'
     assert supports.required is False
+    assert '要求级别=可选' in supports.description
+    assert '不要求必须提及该可选依赖' in supports.description
+    assert '遗漏该可选依赖或未单独引用其证据不视为未满足' in supports.description
+    assert '回答必须体现' not in supports.description
+    assert '遗漏前置步骤或未给出对应证据支持，本维度判为未满足' not in supports.description
     assert by_name['task_goal:1'].kind == ChainRubricDimensionKind.TASK_GOAL
     assert by_name['task_goal:1'].task_goal == '保持引用完整并给出结论'
     for dimension in derived.dimensions:
@@ -544,5 +553,87 @@ def test_rejects_malformed_rubrics_and_forged_review_state(tmp_path) -> None:
             'evidence must come from the decision chain' in error
             for error in chain_rubric_validation_errors(foreign_evidence, chain)
         )
+    finally:
+        repository.close()
+
+
+def _large_chain_payload(*, refs_per_step: int = 140, extra_top_level: int = 0) -> dict:
+    evidence_one = [_evidence('doc-1', f'step-one-ref-{index}') for index in range(refs_per_step)]
+    evidence_two = [_evidence('doc-1', f'step-two-ref-{index}') for index in range(refs_per_step)]
+    top_level = [
+        *evidence_one,
+        *evidence_two,
+        *[_evidence('doc-1', f'extra-top-ref-{index}') for index in range(extra_top_level)],
+    ]
+    return {
+        'graph_scope': SCOPE,
+        'title': 'Large chain',
+        'steps': [
+            {
+                'step_id': 's1',
+                'order_index': 0,
+                'title': 'Step one',
+                'evidence': evidence_one,
+            },
+            {
+                'step_id': 's2',
+                'order_index': 1,
+                'title': 'Step two',
+                'prerequisite_step_ids': ['s1'],
+                'evidence': evidence_two,
+            },
+        ],
+        'step_relations': [
+            {
+                'source_step_id': 's1',
+                'target_step_id': 's2',
+                'relation_type': 'prerequisite',
+                'required': True,
+            }
+        ],
+        'evidence': top_level,
+        'extraction_profile_version': 1,
+        'extraction_profile_hash': 'a' * 64,
+    }
+
+
+def test_derivation_bounds_large_evidence_without_losing_chain_provenance() -> None:
+    repository = BusinessRepository(':memory:')
+    try:
+        chain = create_decision_chain(
+            repository,
+            DecisionChainCreate.model_validate(
+                _large_chain_payload(refs_per_step=256, extra_top_level=1)
+            ),
+            actor='tester',
+        )
+        accepted = accept_decision_chain(
+            repository, chain, reviewer='reviewer-1', note='ok', actor='tester'
+        )
+        derived = derive_chain_rubric(accepted, corpus_scope=[CORPUS_A])
+    finally:
+        repository.close()
+
+    by_name = {dimension.name: dimension for dimension in derived.dimensions}
+    assert len(by_name['step:s1'].evidence) == 256
+    assert len(by_name['step:s2'].evidence) == 256
+    assert len(by_name['dependency:s1->s2'].evidence) == 512
+    assert len(by_name['evidence_support'].evidence) == 512
+    assert derived.decision_chain_evidence_sha256 == accepted.reviewed_evidence_sha256
+    assert derived.provenance.evidence_sha256 == chain_rubric_evidence_sha256(derived.dimensions)
+    validate_chain_rubric(derived, accepted)
+
+
+def test_derivation_reports_contract_overflow_as_domain_validation(monkeypatch) -> None:
+    repository = BusinessRepository(':memory:')
+    try:
+        chain = _accepted_chain(repository)
+        monkeypatch.setattr(chain_rubrics_module, 'MAX_CHAIN_RUBRIC_CORPUS_SCOPE', 0)
+        with pytest.raises(ChainRubricValidationError, match='corpus scope'):
+            derive_chain_rubric(chain, corpus_scope=[CORPUS_A])
+        monkeypatch.setattr(chain_rubrics_module, 'MAX_CHAIN_RUBRIC_CORPUS_SCOPE', 4096)
+        monkeypatch.setattr(chain_rubrics_module, 'MAX_CHAIN_RUBRIC_DIMENSIONS', 4)
+        with pytest.raises(ChainRubricValidationError, match='dimension limit'):
+            derive_chain_rubric(chain, corpus_scope=[CORPUS_A])
     finally:
         repository.close()
