@@ -101,8 +101,15 @@ def test_nginx_upload_route_admits_the_file_limit_plus_multipart_overhead():
         'X-Forwarded-For ""',
         'X-Forwarded-Proto ""',
     ]
-    assert _directive_values(parent_block, 'proxy_read_timeout') == ['300s']
-    assert _directive_values(parent_block, 'proxy_send_timeout') == ['300s']
+    # nginx timeouts stay strictly above the frontend long-request budget
+    # (10 minutes) and the bounded upload budget cap (30 minutes); see the
+    # frontend timeout policy tests and frontend/nginx.conf comments.
+    assert _directive_values(text, 'client_body_timeout') == ['630s', '1860s']
+    assert _directive_values(parent_block, 'proxy_read_timeout') == ['630s']
+    assert _directive_values(parent_block, 'proxy_send_timeout') == ['630s']
+    assert _directive_values(upload_block, 'client_body_timeout') == ['1860s']
+    assert _directive_values(upload_block, 'proxy_read_timeout') == ['1860s']
+    assert _directive_values(upload_block, 'proxy_send_timeout') == ['1860s']
 
 
 def test_business_api_tmpfs_holds_one_maximum_multipart_spool():
