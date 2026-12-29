@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
+from graph_service.business.evidence_packages import EvidencePackageSnapshot, EvidencePackageStore
 from graph_service.business.jobs import (
     GENERATION_JOB_TYPE,
     GENERATION_TASK_JOB_FILTER,
@@ -860,6 +861,57 @@ class BusinessRepository:
                 self._connection.execute(
                     'CREATE INDEX IF NOT EXISTS generation_templates_kind_status '
                     'ON generation_templates(template_kind, status, updated_at DESC)'
+                )
+
+                # Version 15: immutable evidence-package snapshots for generation
+                # inputs. Each generated sample's exact evidence, scenario
+                # snapshot binding and provenance are frozen under a canonical
+                # hash and may only be inserted, never updated or deleted.
+                applied = self._connection.execute(
+                    'SELECT 1 FROM schema_migrations WHERE version = 15'
+                ).fetchone()
+                if applied is None:
+                    self._connection.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS evidence_packages (
+                            package_id TEXT PRIMARY KEY,
+                            schema_version TEXT NOT NULL,
+                            task_id TEXT NOT NULL,
+                            sample_id TEXT NOT NULL,
+                            sha256 TEXT NOT NULL,
+                            payload TEXT NOT NULL,
+                            created_at TEXT NOT NULL
+                        )
+                        """
+                    )
+                    self._connection.execute(
+                        'CREATE UNIQUE INDEX IF NOT EXISTS evidence_packages_sample_id '
+                        'ON evidence_packages(sample_id)'
+                    )
+                    self._connection.execute(
+                        'CREATE INDEX IF NOT EXISTS evidence_packages_task_id '
+                        'ON evidence_packages(task_id, sample_id)'
+                    )
+                    self._connection.execute(
+                        'INSERT OR IGNORE INTO schema_migrations (version, applied_at) '
+                        'VALUES (15, ?)',
+                        (utc_now().isoformat(),),
+                    )
+                self._connection.execute(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS immutable_evidence_packages_update
+                    BEFORE UPDATE ON evidence_packages BEGIN
+                        SELECT RAISE(ABORT, 'evidence packages are immutable');
+                    END
+                    """
+                )
+                self._connection.execute(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS immutable_evidence_packages_delete
+                    BEFORE DELETE ON evidence_packages BEGIN
+                        SELECT RAISE(ABORT, 'evidence packages are immutable');
+                    END
+                    """
                 )
 
                 # Both the model-call and task actor-scope migrations rebuild
@@ -2317,6 +2369,25 @@ class BusinessRepository:
             (str(scenario_id), version),
         ).fetchone()
         return self._snapshot_from_row(row) if row else None
+
+    def get_evidence_package(self, package_id: str) -> EvidencePackageSnapshot | None:
+        """Reload one immutable evidence package with full hash validation."""
+        with self._lock:
+            return EvidencePackageStore(self._connection).get(package_id)
+
+    def get_evidence_package_for_sample(self, sample_id: str) -> EvidencePackageSnapshot | None:
+        """Reload the package bound to one sample, rejecting tampered rows."""
+        with self._lock:
+            return EvidencePackageStore(self._connection).get_for_sample(sample_id)
+
+    def get_evidence_package_snapshot_for_sample(
+        self, sample_id: str
+    ) -> EvidencePackageSnapshot | None:
+        return self.get_evidence_package_for_sample(sample_id)
+
+    def list_evidence_packages(self, task_id: str) -> list[EvidencePackageSnapshot]:
+        with self._lock:
+            return EvidencePackageStore(self._connection).list_for_task(task_id)
 
     @staticmethod
     def _snapshot_from_row(row: sqlite3.Row) -> ScenarioSnapshot:

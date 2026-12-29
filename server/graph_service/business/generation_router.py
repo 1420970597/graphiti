@@ -63,6 +63,14 @@ from graph_service.business.auth import (
 )
 from graph_service.business.document_store import DocumentStore, StoredDocument
 from graph_service.business.documents_router import DocumentStoreDep, ModelCallAdmissionDep
+from graph_service.business.evidence_packages import (
+    EVIDENCE_PACKAGE_BINDING_INVALID,
+    EVIDENCE_PACKAGE_MISSING,
+    EvidencePackageError,
+    EvidencePackageStore,
+    read_evidence_package_reference,
+    sample_evidence_package_errors,
+)
 from graph_service.business.export_limits import (
     EXPORT_HYDRATION_BATCH_BYTES,
     EXPORT_SELECTION_BATCH_SIZE,
@@ -147,7 +155,7 @@ from graph_service.business.model_admission import (
     content_digest,
     model_request_hash,
 )
-from graph_service.business.models import ScenarioSnapshot, utc_now
+from graph_service.business.models import DatasetTask, ScenarioSnapshot, utc_now
 from graph_service.business.provenance import (
     EVIDENCE_DECLARATION_FIELDS,
     verified_stored_episode_reference,
@@ -1280,6 +1288,47 @@ def _scenario_field_errors(sample: DatasetSample, snapshot: ScenarioSnapshot) ->
     return []
 
 
+def _evidence_package_errors(
+    sample: DatasetSample,
+    business_repository: BusinessRepository,
+    *,
+    task: DatasetTask | None = None,
+    snapshot: ScenarioSnapshot | None = None,
+) -> list[str]:
+    """Reload and verify the immutable package bound to one sample."""
+    try:
+        reference = read_evidence_package_reference(sample)
+        stored = EvidencePackageStore(business_repository._connection).get_for_sample(
+            sample.sample_id
+        )
+    except EvidencePackageError as error:
+        return [str(error)]
+    if stored is None and reference is None:
+        return []
+    if stored is None or reference is None:
+        return [EVIDENCE_PACKAGE_MISSING]
+    if task is None:
+        try:
+            task = business_repository.get_task(UUID(sample.task_id))
+        except (TypeError, ValueError):
+            task = None
+    if snapshot is None:
+        try:
+            snapshot = business_repository.get_snapshot(
+                UUID(sample.scenario_id), int(sample.scenario_version)
+            )
+        except (TypeError, ValueError):
+            snapshot = None
+    if task is None or snapshot is None:
+        return [EVIDENCE_PACKAGE_BINDING_INVALID]
+    return sample_evidence_package_errors(
+        business_repository._connection,
+        sample=sample,
+        task=task,
+        snapshot=snapshot,
+    )
+
+
 def _export_sample_binding_errors(
     sample: DatasetSample,
     business_repository: BusinessRepository,
@@ -1320,6 +1369,9 @@ def _export_sample_binding_errors(
         errors.append('sample scenario context does not match its snapshot')
 
     errors.extend(_scenario_field_errors(sample, snapshot))
+    errors.extend(
+        _evidence_package_errors(sample, business_repository, task=task, snapshot=snapshot)
+    )
     document_ids = {
         reference.document_id for reference in sample.evidence if reference.document_id is not None
     }
@@ -3502,6 +3554,9 @@ def _require_sample_scope(
         scenario_errors = _scenario_field_errors(sample, snapshot)
         if scenario_errors:
             raise HTTPException(status_code=403, detail=scenario_errors[0])
+    package_errors = _evidence_package_errors(sample, business_repository)
+    if package_errors:
+        raise HTTPException(status_code=403, detail=package_errors[0])
     source_references: dict[str, EvidenceRef] = {}
     graph_edges = []
     for evidence in sample.evidence:
