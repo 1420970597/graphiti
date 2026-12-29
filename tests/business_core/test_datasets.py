@@ -1874,7 +1874,7 @@ def test_grpo_parquet_keeps_rubric_rewards_and_evidence_as_typed_fields() -> Non
     assert pa.types.is_list(locator_type)
     assert pa.types.is_struct(locator_type.value_type)
     assert locator_type.value_type.field('kind').type == pa.string()
-    assert table.schema.metadata[b'schema_version'] == b'grpo.parquet.v8'
+    assert table.schema.metadata[b'schema_version'] == b'grpo.parquet.v9'
     assert table.column('review_reason')[0].as_py() == sample.review_reason
     provenance = table.column('provenance')[0].as_py()
     exported_stages = json.loads(provenance['generation_stages_json'])
@@ -2034,14 +2034,14 @@ def test_grpo_reader_binds_schema_version_to_physical_schema() -> None:
     v7_content = _historical_grpo_v7_artifact()
     v8_content = GrpoExporter.to_parquet_bytes([_grpo_sample()])
     assert parquet.read_table(BytesIO(v8_content)).schema.metadata[b'schema_version'] == (
-        b'grpo.parquet.v8'
+        b'grpo.parquet.v9'
     )
 
     # Neither a v8 artifact relabeled as v7 nor a genuine v7 artifact relabeled
     # as v8 may pass: the declared version must match the physical schema.
     for relabeled in (
         _relabel(v8_content, b'grpo.parquet.v7'),
-        _relabel(v7_content, b'grpo.parquet.v8'),
+        _relabel(v7_content, b'grpo.parquet.v9'),
     ):
         with pytest.raises(DatasetValidationError, match='schema'):
             read_grpo_parquet(relabeled)
@@ -6147,3 +6147,77 @@ def test_exporters_and_readers_preserve_valid_unicode_text() -> None:
     payloads = _llamafactory_payloads(zip_bytes)
     assert text in payloads['data.jsonl'].decode('utf-8')
     assert read_llamafactory_sft_zip(zip_bytes)[0]['output'] == text
+
+
+def test_grpo_v9_round_trips_mixed_valid_invalid_and_no_reward() -> None:
+    pytest.importorskip('pyarrow')
+
+    sample = _grpo_sample(
+        completions=[
+            CandidateCompletion(
+                completion_id='completion-a',
+                answer='candidate A',
+                reward=RewardScore(
+                    total=0.9,
+                    dimensions={'quality': 0.9},
+                    rationale='Strong source support',
+                    reward_model_version='teacher-v1',
+                ),
+            ),
+            CandidateCompletion(
+                completion_id='completion-b',
+                answer='candidate B',
+                reward=None,
+                reward_status='invalid',
+            ),
+            CandidateCompletion(
+                completion_id='completion-c',
+                answer='candidate C',
+                reward=None,
+            ),
+        ]
+    )
+    content = GrpoExporter.to_parquet_bytes([sample])
+    rows = read_grpo_parquet(content)
+    completions = rows[0]['completions']
+    assert completions[0]['reward']['total'] == 0.9
+    assert completions[0]['reward_status'] == 'valid'
+    assert completions[1]['reward'] is None
+    assert completions[1]['reward_status'] == 'invalid'
+    assert completions[2]['reward'] is None
+    assert completions[2]['reward_status'] == 'missing'
+    assert [item['completion_id'] for item in completions] == [
+        'completion-a',
+        'completion-b',
+        'completion-c',
+    ]
+    validate_export_content('grpo', content)
+
+
+def test_grpo_v9_rejects_mismatched_reward_prompt_or_rubric() -> None:
+    sample = _grpo_sample()
+    content = GrpoExporter.to_parquet_bytes([sample])
+
+    mutated = _rewrite_grpo_parquet(
+        content,
+        lambda rows: rows[0]['completions'][0]['reward'].__setitem__(
+            'rubric_version', 'wrong-rubric'
+        ),
+    )
+    with pytest.raises(DatasetValidationError, match='rubric_version'):
+        read_grpo_parquet(mutated)
+
+    mutated_prompt = _rewrite_grpo_parquet(
+        content,
+        lambda rows: rows[0]['completions'][0]['reward'].__setitem__('prompt', 'wrong prompt'),
+    )
+    with pytest.raises(DatasetValidationError, match='prompt'):
+        read_grpo_parquet(mutated_prompt)
+
+
+def test_grpo_v9_deterministic_round_trip() -> None:
+    sample = _grpo_sample()
+    first = GrpoExporter.to_parquet_bytes([sample])
+    second = GrpoExporter.to_parquet_bytes([sample])
+    assert first == second
+    assert read_grpo_parquet(first) == read_grpo_parquet(second)

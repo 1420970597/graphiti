@@ -5209,7 +5209,7 @@ async def test_review_and_exports_only_include_approved_samples(client, app_stat
     [
         ('alpaca', False, False, 'alpaca.single-turn.v4'),
         ('sharegpt', False, False, 'sharegpt.single-turn.v4'),
-        ('grpo', True, False, 'grpo.parquet.v8'),
+        ('grpo', True, False, 'grpo.parquet.v9'),
         ('dpo', False, True, 'dpo.preference.v5'),
         ('llamafactory_sft', False, False, 'llamafactory.sft.zip.v2'),
         ('llamafactory_dpo', False, True, 'llamafactory.dpo.zip.v2'),
@@ -5855,7 +5855,7 @@ async def test_grpo_and_dpo_exports_use_serializer_validation(client, app_state)
     )
 
     assert grpo_export.status_code == 200
-    assert grpo_export.headers['x-dataset-schema-version'] == 'grpo.parquet.v8'
+    assert grpo_export.headers['x-dataset-schema-version'] == 'grpo.parquet.v9'
     assert grpo_export.content[:4] == b'PAR1'
     assert dpo_export.status_code == 200
     assert '较好答案'.encode() in dpo_export.content

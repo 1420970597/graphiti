@@ -416,6 +416,23 @@ def _validate_rubric_mapping(payload: Any, *, context: str) -> tuple[set[str], d
     return set(dimensions), normalized_weights
 
 
+def _grpo_rubric_hash(payload: Any) -> str:
+    """Compute a stable hash for a GRPO rubric payload."""
+
+    base = {}
+    if isinstance(payload, Mapping):
+        for key in ('version', 'dimensions', 'weights', 'minimum_score'):
+            if key in payload:
+                base[key] = payload.get(key)
+    canonical = json.dumps(
+        base,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(',', ':'),
+    )
+    return hashlib.sha256(canonical.encode('utf-8')).hexdigest()
+
+
 def _validate_rubric_model(rubric: Rubric, *, sample_id: str) -> dict[str, float]:
     _, normalized_weights = _validate_rubric_mapping(
         rubric.model_dump(mode='json'), context=sample_id
@@ -1096,8 +1113,12 @@ def _validate_grpo_row(
     index: int,
     require_approved: bool,
     seen_sample_ids: set[str],
+    schema_version: str | None = None,
 ) -> None:
     context = f'GRPO record {index}'
+    if schema_version is None:
+        schema_version = GrpoExporter.schema_version
+    is_v9 = schema_version == 'grpo.parquet.v9'
     _validate_export_status(row.get('status'), require_approved=require_approved, context=context)
     review_reason = row.get('review_reason')
     if review_reason is not None and not _is_nonblank(review_reason):
@@ -1133,6 +1154,13 @@ def _validate_grpo_row(
         if not _is_nonblank(completion.get('text')):
             raise DatasetValidationError(f'{context} completion text must not be blank')
         reward_payload = completion.get('reward')
+        if reward_payload is None:
+            if not is_v9:
+                raise DatasetValidationError(f'{context} completion reward is required')
+            reward_status = completion.get('reward_status')
+            if reward_status is not None and not _is_nonblank(reward_status):
+                raise DatasetValidationError(f'{context}: reward_status must not be blank')
+            continue
         if not isinstance(reward_payload, Mapping):
             raise DatasetValidationError(f'{context} completion reward is required')
         _validate_reward_mapping(
@@ -1140,6 +1168,58 @@ def _validate_grpo_row(
             expected_weights=normalized_weights,
             context=f'{context} completion {completion_id}',
         )
+        # Per-completion reward association checks for the versioned schema.
+        if is_v9:
+            if (
+                reward_payload.get('completion_id') is not None
+                and reward_payload.get('completion_id') != completion_id
+            ):
+                raise DatasetValidationError(
+                    f'{context}: reward completion_id must match the completion'
+                )
+            if reward_payload.get('prompt') is not None and reward_payload.get('prompt') != row.get(
+                'prompt'
+            ):
+                raise DatasetValidationError(
+                    f'{context}: reward prompt must match the record prompt'
+                )
+            if reward_payload.get('prompt_id') is not None and reward_payload.get(
+                'prompt_id'
+            ) != row.get('sample_id'):
+                raise DatasetValidationError(
+                    f'{context}: reward prompt_id must match the record sample_id'
+                )
+            expected_rubric_id = rubric_payload.get('rubric_id')
+            if expected_rubric_id is None:
+                expected_rubric_id = rubric_payload.get('version')
+            if (
+                reward_payload.get('rubric_id') is not None
+                and reward_payload.get('rubric_id') != expected_rubric_id
+            ):
+                raise DatasetValidationError(
+                    f'{context}: reward rubric_id must match the record rubric'
+                )
+            if reward_payload.get('rubric_version') is not None and reward_payload.get(
+                'rubric_version'
+            ) != rubric_payload.get('version'):
+                raise DatasetValidationError(
+                    f'{context}: reward rubric_version must match the record rubric'
+                )
+            if reward_payload.get('rubric_hash') is not None:
+                expected_hash = _grpo_rubric_hash(rubric_payload)
+                if reward_payload.get('rubric_hash') != expected_hash:
+                    raise DatasetValidationError(
+                        f'{context}: reward rubric_hash must match the record rubric'
+                    )
+            teacher_scoring = reward_payload.get('teacher_scoring')
+            if (
+                isinstance(teacher_scoring, Mapping)
+                and teacher_scoring.get('rubric_version') is not None
+                and teacher_scoring.get('rubric_version') != rubric_payload.get('version')
+            ):
+                raise DatasetValidationError(
+                    f'{context}: reward teacher_scoring rubric_version must match the record rubric'
+                )
     _validate_evidence_refs(row.get('evidence_refs'), context=context)
     _validate_provenance_mapping(row.get('provenance'), context=context)
 
@@ -1223,6 +1303,7 @@ def read_grpo_parquet(content: bytes, *, require_approved: bool = True) -> list[
             index=index,
             require_approved=require_approved,
             seen_sample_ids=seen_sample_ids,
+            schema_version=schema_version,
         )
     return rows
 
@@ -1330,6 +1411,14 @@ class RewardScore(BaseModel):
     dimensions: dict[str, float] = Field(default_factory=dict)
     rationale: str = ''
     reward_model_version: str = Field(min_length=1)
+    completion_id: str | None = None
+    prompt: str | None = None
+    prompt_id: str | None = None
+    rubric_id: str | None = None
+    rubric_version: str | None = None
+    rubric_hash: str | None = None
+    teacher_scoring: dict[str, Any] | None = None
+    status: str | None = None
 
     @field_validator('total', mode='before')
     @classmethod
@@ -1374,7 +1463,8 @@ class CandidateCompletion(BaseModel):
     completion_id: str = Field(min_length=1)
     answer: str = Field(min_length=1)
     think: str | None = None
-    reward: RewardScore
+    reward: RewardScore | None = None
+    reward_status: str | None = None
 
     @field_validator('completion_id')
     @classmethod
@@ -1395,6 +1485,8 @@ class Rubric(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
     version: str = Field(min_length=1)
+    rubric_id: str | None = None
+    rubric_hash: str | None = None
     dimensions: dict[str, str] = Field(min_length=1)
     weights: dict[str, float] = Field(default_factory=dict)
     minimum_score: float | None = None
@@ -2168,10 +2260,10 @@ class _BoundedByteSink:
 
 
 class GrpoExporter:
-    schema_version = 'grpo.parquet.v8'
-    # Historical artifacts stay readable. v7 is the last schema written before
-    # the DOCX part descriptors became typed locator columns.
-    legacy_schema_versions = ('grpo.parquet.v7',)
+    schema_version = 'grpo.parquet.v9'
+    # Historical artifacts stay readable. v8 is the last schema written before
+    # per-completion reward association fields were added.
+    legacy_schema_versions = ('grpo.parquet.v8', 'grpo.parquet.v7')
     readable_schema_versions = (schema_version, *legacy_schema_versions)
 
     @classmethod
@@ -2179,29 +2271,52 @@ class GrpoExporter:
         version = cls.schema_version if schema_version is None else schema_version
         if version not in cls.readable_schema_versions:
             raise ValueError(f'unsupported GRPO Parquet schema version: {version}')
-        rubric_type = pa.struct(
-            [
-                ('version', pa.string()),
-                ('dimensions', pa.map_(pa.string(), pa.string())),
-                ('weights', pa.map_(pa.string(), pa.float64())),
-                ('minimum_score', pa.float64()),
-            ]
-        )
-        reward_type = pa.struct(
-            [
-                ('total', pa.float64()),
-                ('dimensions', pa.map_(pa.string(), pa.float64())),
-                ('rationale', pa.string()),
-                ('reward_model_version', pa.string()),
-            ]
-        )
-        completion_type = pa.struct(
-            [
-                ('completion_id', pa.string()),
-                ('text', pa.string()),
-                ('reward', reward_type),
-            ]
-        )
+        is_v9 = version == 'grpo.parquet.v9'
+        is_v7 = version == 'grpo.parquet.v7'
+
+        rubric_fields = [
+            ('version', pa.string()),
+            ('dimensions', pa.map_(pa.string(), pa.string())),
+            ('weights', pa.map_(pa.string(), pa.float64())),
+            ('minimum_score', pa.float64()),
+        ]
+        if is_v9:
+            rubric_fields = [
+                ('rubric_id', pa.string()),
+                ('rubric_hash', pa.string()),
+            ] + rubric_fields
+        rubric_type = pa.struct(rubric_fields)
+
+        reward_fields = [
+            ('total', pa.float64()),
+            ('dimensions', pa.map_(pa.string(), pa.float64())),
+            ('rationale', pa.string()),
+            ('reward_model_version', pa.string()),
+        ]
+        if is_v9:
+            reward_fields.extend(
+                [
+                    ('completion_id', pa.string()),
+                    ('prompt', pa.string()),
+                    ('prompt_id', pa.string()),
+                    ('rubric_id', pa.string()),
+                    ('rubric_version', pa.string()),
+                    ('rubric_hash', pa.string()),
+                    ('teacher_scoring', pa.map_(pa.string(), pa.string())),
+                    ('status', pa.string()),
+                ]
+            )
+        reward_type = pa.struct(reward_fields)
+
+        completion_fields = [
+            ('completion_id', pa.string()),
+            ('text', pa.string()),
+            ('reward', reward_type),
+        ]
+        if is_v9:
+            completion_fields.append(('reward_status', pa.string()))
+        completion_type = pa.struct(completion_fields)
+
         locator_fields = [
             ('kind', pa.string()),
             ('block_start', pa.int64()),
@@ -2215,7 +2330,7 @@ class GrpoExporter:
             ('row_index', pa.int64()),
             ('enrichment_model_ids', pa.list_(pa.string())),
         ]
-        if version not in cls.legacy_schema_versions:
+        if not is_v7:
             locator_fields.extend(
                 [
                     ('part_path', pa.string()),
@@ -2288,20 +2403,44 @@ class GrpoExporter:
         normalized_weights = _validate_rubric_model(sample.rubric, sample_id=sample.sample_id)
         _validate_completion_ids(sample.completions, sample_id=sample.sample_id)
         for completion in sample.completions:
-            _validate_completion_reward(
-                sample,
-                completion,
-                normalized_weights=normalized_weights,
-                context=f'{sample.sample_id} completion {completion.completion_id}',
+            if completion.reward is not None:
+                _validate_completion_reward(
+                    sample,
+                    completion,
+                    normalized_weights=normalized_weights,
+                    context=f'{sample.sample_id} completion {completion.completion_id}',
+                )
+        rubric_payload = sample.rubric.model_dump(mode='json')
+        rubric_payload.setdefault('rubric_id', sample.rubric.rubric_id or sample.rubric.version)
+        rubric_payload.setdefault('rubric_hash', _grpo_rubric_hash(sample.rubric))
+        prompt_text = _join_input(sample)
+        completions = []
+        for completion in sample.completions:
+            reward_payload = None
+            if completion.reward is not None:
+                reward_payload = completion.reward.model_dump(mode='json')
+                reward_payload.setdefault('completion_id', completion.completion_id)
+                reward_payload.setdefault('prompt', prompt_text)
+                reward_payload.setdefault('prompt_id', sample.sample_id)
+                reward_payload.setdefault('rubric_id', rubric_payload['rubric_id'])
+                reward_payload.setdefault('rubric_version', sample.rubric.version)
+                reward_payload.setdefault('rubric_hash', rubric_payload['rubric_hash'])
+                if (
+                    reward_payload.get('teacher_scoring') is None
+                    and completion.reward.teacher_scoring is not None
+                ):
+                    reward_payload['teacher_scoring'] = completion.reward.teacher_scoring
+                if reward_payload.get('status') is None:
+                    reward_payload['status'] = completion.reward.status or 'valid'
+            completions.append(
+                {
+                    'completion_id': completion.completion_id,
+                    'text': _render_candidate(completion, include_think, context=sample.sample_id),
+                    'reward': reward_payload,
+                    'reward_status': completion.reward_status
+                    or ('valid' if completion.reward is not None else 'missing'),
+                }
             )
-        completions = [
-            {
-                'completion_id': completion.completion_id,
-                'text': _render_candidate(completion, include_think, context=sample.sample_id),
-                'reward': completion.reward.model_dump(mode='json'),
-            }
-            for completion in sample.completions
-        ]
         provenance = _provenance_json_value(
             sample.provenance.model_dump(mode='python'),
             context=f'{sample.sample_id}: provenance generation_stages_json',
@@ -2319,7 +2458,7 @@ class GrpoExporter:
             'prompt': _join_input(sample),
             'scenario_id': sample.scenario_id,
             'scenario_version': sample.scenario_version,
-            'rubric': sample.rubric.model_dump(mode='json'),
+            'rubric': rubric_payload,
             'completions': completions,
             'evidence_refs': [
                 {

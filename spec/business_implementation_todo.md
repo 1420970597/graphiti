@@ -244,7 +244,7 @@ LLaMA-Factory 读取器夹具现以保留的生成阶段参数承载混合标量
 
 - [ ] 8.13 实现版本化 schema 扩展与向后兼容读取器：为 Alpaca/ShareGPT/GRPO Parquet/DPO 及 LLaMA-Factory SFT/DPO 包装增加多轮/工具/澄清 schema 的版本化扩展与历史产物读取器，保持既有 `alpaca.single-turn.v4`、`sharegpt.single-turn.v4`、`grpo.parquet.v8`、`dpo.preference.v5` 与 LLaMA-Factory v2 包的向后兼容（FR-17、AC-11、TODO 6.9-6.13）。
 - [ ] 8.14 实现多轮/工具/澄清导出校验：覆盖多轮消息顺序、角色、工具调用配对、响应来源、澄清开关关闭时无额外 user 回合，以及多轮 schema 的生成与导出 reader 校验（FR-17、AC-17、AC-18、规格 11.1）。
-- [ ] 8.15 在 GRPO 导出中增加 per-completion reward 字段：每个有效 reward 关联同一问题的候选 completion、rubric 版本与教师评分 provenance，无效评分不得默认为零 reward（FR-18、AC-19、TODO 7.9-7.11、规格 11.1）。
+- [x] 8.15 在 GRPO 导出中增加 per-completion reward 字段：每个有效 reward 关联同一问题的候选 completion、rubric 版本与教师评分 provenance，无效评分不得默认为零 reward（FR-18、AC-19、TODO 7.9-7.11、规格 11.1）。
 
 **阶段完成条件**：四种内置格式及 LLaMA-Factory SFT/DPO 包装通过指定工具的读取验证；首期样本为单轮；样本、证据和评分配对完整；manifest 可独立说明数据来源与处理版本。
 
