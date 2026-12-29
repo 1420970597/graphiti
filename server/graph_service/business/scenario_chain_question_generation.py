@@ -22,6 +22,12 @@ from graph_service.business.decision_chains import (
     decision_chain_evidence_fingerprint,
     get_decision_chain,
 )
+from graph_service.business.generation_diagnostics import (
+    GEN_QUESTION_GENERATION_FAILED,
+    STAGE_QUESTION_GENERATION,
+    classify_generation_failure,
+    make_generation_diagnostic,
+)
 from graph_service.business.models import (
     BusinessModel,
     ScenarioSnapshot,
@@ -293,7 +299,7 @@ def _content_sha256(value: Any) -> str:
     return hashlib.sha256(_canonical_json(value).encode('utf-8')).hexdigest()
 
 
-def _sanitize_reason(value: Any) -> str | None:
+def _normalize_review_reason(value: Any) -> str | None:
     if value is None:
         return None
     text = str(value).strip()
@@ -301,6 +307,16 @@ def _sanitize_reason(value: Any) -> str | None:
         return None
     text = ' '.join(text.split())
     return text[:500]
+
+
+def _provider_failure_reason(error: BaseException) -> str:
+    try:
+        diagnostic = classify_generation_failure(error, task_status='question_generation')
+        return diagnostic.public_message()
+    except Exception:
+        return make_generation_diagnostic(
+            GEN_QUESTION_GENERATION_FAILED, stage=STAGE_QUESTION_GENERATION
+        ).public_message()
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -1081,6 +1097,8 @@ def _store_failed_atomic(
     *,
     actor: str,
     force: bool = False,
+    principal: BusinessPrincipal | None = None,
+    document_store: Any = None,
 ) -> QuestionGenerationResult:
     with repository._lock:
         repository._connection.execute('BEGIN IMMEDIATE')
@@ -1088,6 +1106,23 @@ def _store_failed_atomic(
             row = _read_row_by_pair(repository, failed_skeleton.plan_id, failed_skeleton.pair_id)
             existing = _row_to_result(row)
             if existing is not None:
+                if existing.status is QuestionGenerationStatus.SUCCEEDED and not force:
+                    repository._connection.rollback()
+                    try:
+                        authorized = _result_visible(
+                            repository,
+                            existing,
+                            principal=principal,
+                            document_store=document_store,
+                        )
+                    except Exception:
+                        authorized = False
+                    if authorized:
+                        return existing
+                    # Current authorization cannot return the historical
+                    # payload: preserve the stored successful row and return
+                    # only an unpersisted, safe blocked diagnostic.
+                    return failed_skeleton
                 recovered_abandoned = False
                 if existing.status in (
                     QuestionGenerationStatus.PENDING,
@@ -1594,7 +1629,14 @@ async def generate_question_for_pair(
             provider_config_fingerprint=provider_config_fingerprint,
             generation_parameters=generation_parameters,
         )
-        return _store_failed_atomic(repository, failed, actor=actor, force=force)
+        return _store_failed_atomic(
+            repository,
+            failed,
+            actor=actor,
+            force=force,
+            principal=principal,
+            document_store=document_store,
+        )
 
     chain, scenario, template, blocked = _validate_scope_and_evidence(
         repository,
@@ -1614,7 +1656,14 @@ async def generate_question_for_pair(
             provider_config_fingerprint=provider_config_fingerprint,
             generation_parameters=generation_parameters,
         )
-        return _store_failed_atomic(repository, failed, actor=actor, force=force)
+        return _store_failed_atomic(
+            repository,
+            failed,
+            actor=actor,
+            force=force,
+            principal=principal,
+            document_store=document_store,
+        )
     assert chain is not None and scenario is not None
 
     evidence = _all_chain_evidence(chain)
@@ -1628,7 +1677,14 @@ async def generate_question_for_pair(
             provider_config_fingerprint=provider_config_fingerprint,
             generation_parameters=generation_parameters,
         )
-        return _store_failed_atomic(repository, failed, actor=actor, force=force)
+        return _store_failed_atomic(
+            repository,
+            failed,
+            actor=actor,
+            force=force,
+            principal=principal,
+            document_store=document_store,
+        )
 
     chain_snapshot = chain.model_dump(mode='json')
     scenario_snapshot = _frozen_scenario(scenario, template)
@@ -1748,7 +1804,7 @@ async def generate_question_for_pair(
             _persist_update(repository, cancelled, actor=actor)
         raise
     except Exception as exc:
-        reason = _sanitize_reason(exc) or 'question generation failed'
+        reason = _provider_failure_reason(exc)
         final = _failed_from_claimed(reason)
         return _persist_update(repository, final, actor=actor)
 
@@ -1924,7 +1980,7 @@ def review_question_generation(
     allowed_corpus_ids: set[str] | None = None,
 ) -> QuestionGenerationResult:
     resolved_decision = _normalize_review_decision(decision)
-    normalized_reason = _sanitize_reason(reason)
+    normalized_reason = _normalize_review_reason(reason)
     if resolved_decision is QuestionReviewStatus.REJECTED and not normalized_reason:
         raise ValueError('rejected questions require a reason')
     current = get_question_generation(

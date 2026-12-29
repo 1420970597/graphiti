@@ -1060,6 +1060,207 @@ def test_review_gating_edit_and_export_eligibility(tmp_path) -> None:
         repository.close()
 
 
+def test_blocked_validation_preserves_approved_successful_generation(tmp_path) -> None:
+    repository = BusinessRepository(str(tmp_path / 'business.db'))
+    try:
+        doc_store = _document_store()
+        broad = _principal(subject='broad', corpus_ids={CORPUS_ID})
+        chain = _make_accepted_chain(repository)
+        snapshot = _make_snapshot(repository)
+        plan = _plan(repository, [chain], [snapshot], principal=broad, document_store=doc_store)
+        pair = plan.entries[0]
+
+        async def llm_call(prompt: str) -> str:
+            return VALID_QUESTION
+
+        generated = asyncio.run(
+            generate_question_for_pair(
+                repository,
+                pair,
+                graph_scope=SCOPE,
+                principal=broad,
+                document_store=doc_store,
+                llm_call=llm_call,
+                model_id='test-model',
+                actor='broad',
+            )
+        )
+        approved = review_question_generation(
+            repository,
+            generated.generation_id,
+            decision='approved',
+            actor='reviewer-1',
+            reason='looks good',
+            expected_revision=generated.revision,
+            graph_scope=SCOPE,
+            principal=broad,
+            document_store=doc_store,
+        )
+        assert approved.review_status is QuestionReviewStatus.APPROVED
+        assert approved.export_eligible is True
+        before = repository._connection.execute(
+            'SELECT payload, updated_at, status, review_status '
+            'FROM chain_scenario_question_generations '
+            'WHERE plan_id = ? AND pair_id = ?',
+            (str(plan.plan_id), str(pair.pair_id)),
+        ).fetchone()
+        assert before is not None
+
+        # Taking the template version out of service blocks new generation
+        # validation without deleting the historical approved success.
+        repository.set_template_status(
+            snapshot.template_id,
+            snapshot.template_version,
+            TemplateStatus.INACTIVE,
+            actor='tester',
+        )
+        calls = {'n': 0}
+
+        async def blocked_llm(prompt: str) -> str:
+            calls['n'] += 1
+            return '不应被调用的生成问题？'
+
+        preserved = asyncio.run(
+            generate_question_for_pair(
+                repository,
+                pair,
+                graph_scope=SCOPE,
+                principal=broad,
+                document_store=doc_store,
+                llm_call=blocked_llm,
+                model_id='test-model',
+                actor='broad',
+            )
+        )
+        assert calls['n'] == 0
+        assert preserved.generation_id == approved.generation_id
+        assert preserved.status is QuestionGenerationStatus.SUCCEEDED
+        assert preserved.question == VALID_QUESTION
+        assert preserved.review_status is QuestionReviewStatus.APPROVED
+        assert preserved.review_history == approved.review_history
+
+        after = repository._connection.execute(
+            'SELECT payload, updated_at, status, review_status '
+            'FROM chain_scenario_question_generations '
+            'WHERE plan_id = ? AND pair_id = ?',
+            (str(plan.plan_id), str(pair.pair_id)),
+        ).fetchone()
+        assert after['payload'] == before['payload']
+        assert after['updated_at'] == before['updated_at']
+        assert after['status'] == 'succeeded'
+        assert after['review_status'] == 'approved'
+
+        # If current authorization cannot return the historical payload, return
+        # only an unpersisted safe diagnostic and leave the row untouched.
+        narrow = _principal(subject='narrow', corpus_ids=set())
+        safe_blocked = question_generation_module._failed_skeleton(
+            pair=pair,
+            scope=SCOPE,
+            reason='scenario template version is not published',
+        )
+        hidden_diagnostic = question_generation_module._store_failed_atomic(
+            repository,
+            safe_blocked,
+            actor='narrow',
+            force=False,
+            principal=narrow,
+            document_store=doc_store,
+        )
+        assert hidden_diagnostic.status is QuestionGenerationStatus.FAILED
+        assert hidden_diagnostic.question is None
+        assert hidden_diagnostic.review_status is QuestionReviewStatus.NOT_GENERATABLE
+        assert hidden_diagnostic.export_eligible is False
+        assert hidden_diagnostic.evidence == []
+        assert hidden_diagnostic.chain_snapshot is None
+        still_before = repository._connection.execute(
+            'SELECT payload, status FROM chain_scenario_question_generations '
+            'WHERE plan_id = ? AND pair_id = ?',
+            (str(plan.plan_id), str(pair.pair_id)),
+        ).fetchone()
+        assert still_before['payload'] == before['payload']
+        assert still_before['status'] == 'succeeded'
+
+        forced = asyncio.run(
+            generate_question_for_pair(
+                repository,
+                pair,
+                graph_scope=SCOPE,
+                principal=broad,
+                document_store=doc_store,
+                llm_call=blocked_llm,
+                model_id='test-model',
+                actor='broad',
+                force=True,
+            )
+        )
+        assert calls['n'] == 0
+        assert forced.status is QuestionGenerationStatus.FAILED
+        assert forced.question is None
+        assert forced.original_question == VALID_QUESTION
+        assert forced.review_history == approved.review_history
+        assert forced.review_status is QuestionReviewStatus.NOT_GENERATABLE
+    finally:
+        repository.close()
+
+
+def test_provider_error_reason_is_redacted_before_persist_and_return(tmp_path) -> None:
+    repository = BusinessRepository(str(tmp_path / 'business.db'))
+    try:
+        chain = _make_accepted_chain(repository)
+        snapshot = _make_snapshot(repository)
+        plan = _plan(repository, [chain], [snapshot])
+        pair = plan.entries[0]
+        secret = 'sk-live-SECRET-TOKEN-abc123'
+        sensitive_text = 'CONFIDENTIAL_SOURCE_DOCUMENT_SENTENCE_XYZ'
+
+        async def failing_llm(prompt: str) -> str:
+            raise RuntimeError(
+                f'provider failure Authorization: Bearer {secret}; request_source={sensitive_text}'
+            )
+
+        result = asyncio.run(
+            generate_question_for_pair(
+                repository,
+                pair,
+                graph_scope=SCOPE,
+                llm_call=failing_llm,
+                model_id='test-model',
+                actor='tester',
+            )
+        )
+        assert result.status is QuestionGenerationStatus.FAILED
+        assert result.reason is not None
+        assert result.reason.startswith(
+            'Graphiti generation failed [GEN_QUESTION_GENERATION_FAILED]'
+        )
+        result_json = result.model_dump_json()
+        assert secret not in result_json
+        assert sensitive_text not in result_json
+
+        stored_row = repository._connection.execute(
+            'SELECT payload FROM chain_scenario_question_generations '
+            'WHERE plan_id = ? AND pair_id = ?',
+            (str(plan.plan_id), str(pair.pair_id)),
+        ).fetchone()
+        assert stored_row is not None
+        assert secret not in stored_row['payload']
+        assert sensitive_text not in stored_row['payload']
+        audit_rows = repository._connection.execute(
+            'SELECT details_json FROM audit_events'
+        ).fetchall()
+        audit_text = '\n'.join(row['details_json'] for row in audit_rows)
+        assert secret not in audit_text
+        assert sensitive_text not in audit_text
+
+        reloaded = get_question_generation(repository, result.generation_id, graph_scope=SCOPE)
+        assert reloaded is not None
+        assert secret not in reloaded.model_dump_json()
+        assert sensitive_text not in reloaded.model_dump_json()
+        assert reloaded.reason == result.reason
+    finally:
+        repository.close()
+
+
 def test_review_rejects_failed_generation(tmp_path) -> None:
     repository = BusinessRepository(str(tmp_path / 'business.db'))
     try:
