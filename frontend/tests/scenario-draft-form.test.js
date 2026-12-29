@@ -42,13 +42,18 @@ after(async () => {
 const newScenarioDialog = {
   templateId: '',
   title: '新建场景模板',
+  schema_version: 'scenario.template.v1',
   name: '',
   description: '',
   initial_situation: '{}',
   forces: '[]',
   objectives: '[]',
   constraints: '[]',
+  stages: '[]',
   parameters: '{}',
+  units: '{}',
+  unit_system: '',
+  source: '{}',
   source_reference: '',
 }
 
@@ -78,6 +83,11 @@ test('scenario draft form keeps submit controls and remaining fields for a valid
   assert.match(markup, /name="forces"/)
   assert.match(markup, /name="objectives"/)
   assert.match(markup, /name="constraints"/)
+  assert.match(markup, /name="stages"/)
+  assert.match(markup, /name="units"/)
+  assert.match(markup, /name="unit_system"/)
+  assert.match(markup, /name="source"/)
+  assert.match(markup, /name="schema_version"/)
   const parametersField = markup.match(/<textarea\b[^>]*name="parameters"[^>]*>/)?.[0] ?? ''
   assert.ok(parametersField.includes('required=""'))
   assert.match(markup, /type="submit"/)

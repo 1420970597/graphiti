@@ -157,11 +157,88 @@ Here is who does what:
      # export DISABLE_RELATE=1
      ```
 
+## Branch and Version Policy
+
+This repository is developed on a versioned development line. The current business fork
+line is version `1.1.0` (see `pyproject.toml`), while `origin/main` still reports
+`1.0.0rc1`, which is a pre-release rather than a stable release. `main` must always
+represent the latest stable release; `1.1.0` is **not** released yet and must not be
+described as released.
+
+### Version source of truth
+
+- The project version is declared in `pyproject.toml` (`version = "1.1.0"`). Verify this
+  value before starting work and before opening a pull request.
+- `origin/main`'s version (`1.0.0rc1`) is the latest version reported on `main`, but it
+  is a pre-release, not a stable release. Do not change `main` to advance or advertise
+  `1.1.0`, and do not describe `1.0.0rc1` as stable.
+- Never edit `pyproject.toml` (or any other version source) to bump or claim a release as
+  part of routine work. Version changes happen only on an approved release branch.
+
+### Branch naming
+
+Branch names include a fixed project-version segment so work is traceable to the release
+it targets:
+
+- Feature work: `todo/<version>/todo-<id>-<slug>` (example:
+  `todo/1.1.0/todo-5-10-question-generation`)
+- Bug fixes: `fix/<version>/issue-<number>-<slug>` (example:
+  `fix/1.1.0/issue-365-upload-admission`)
+- Release candidates: `release/<version>` (example: `release/1.1.0`)
+- Documentation/process work: `process/<version>/<slug>` (example:
+  `process/1.1.0/versioned-branching-policy`)
+- Backports to a released line: `backport/<version>/<slug>`
+
+Use the version that matches the development line you are targeting. Do not create
+branches without a version segment, and do not reuse a version segment for a different
+release.
+
+### Targets and stacking
+
+- Feature, fix, documentation, and process branches target the **versioned development
+  line** (for `1.1.0`, currently `codex/business-container-guidance`), **not** `main`.
+- Stack dependent pull requests in dependency order: a PR that depends on another must
+  base on that PR's branch, not on the development line or `main`, until the dependency
+  merges.
+- Only a `release/<version>` branch that has passed the complete requirements, test,
+  security, and deployment acceptance review is proposed to `main` through a reviewed
+  pull request.
+- `main` must always represent the latest stable release. Direct pushes to `main` are
+  not permitted.
+
+### Rules
+
+- **No force pushes.** Never use `--force` or `--force-with-lease` on shared branches,
+  including `main`, the development line, or release branches. If history needs to
+  change, open a new branch and a new pull request.
+- **Version-source verification.** Before pushing, confirm the branch's version segment
+  matches the version declared in `pyproject.toml` on that branch, and confirm you have
+  not advanced or claimed a release on `main`.
+- **PR base rules.** Feature/fix/docs/process PRs use the versioned development line as
+  their base. Release PRs use `main` as their base. Backport PRs use the released tag's
+  maintenance branch as their base.
+- **Release tags.** Stable release tags use `v<version>` (for example, `v1.1.0` once
+  released) on `main` after the release PR merges; `main` represents the latest stable
+  code. Pre-release tags use the existing suffix form (for example, `v1.0.0rc1`) and
+  must not be placed on `main`. The observed `origin/main` currently reports
+  `1.0.0rc1`, which is a pre-release, not a stable release.
+
+### What not to do
+
+- Do not merge or push directly to `main`.
+- Do not claim that `1.1.0` (or any unreleased version) is released.
+- Do not change hosting branch protection or repository settings from a contribution.
+
 ## Making Changes
 
-1. Create a new branch for your changes:
+1. Create a new branch for your changes following the **Branch and Version Policy** above.
+   Pick a name with a fixed version segment, for example:
    ```
-   git checkout -b your-branch-name
+   git checkout -b todo/1.1.0/todo-5-10-question-generation
+   ```
+   or, for a bug fix:
+   ```
+   git checkout -b fix/1.1.0/issue-365-upload-admission
    ```
 2. Make your changes in the codebase.
 3. Write or update tests as necessary.
@@ -191,8 +268,9 @@ that a feature issue has `rfc-approved` if you are adding new functionality.
    ```
    git push origin your-branch-name
    ```
-3. Open a pull request against https://github.com/getzep/graphiti and link the issue with
-   `Fixes #<issue-number>`.
+3. Open a pull request against the correct base per the **Branch and Version Policy** (the
+   versioned development line for feature/fix/docs/process work, `main` only for a
+   reviewed release PR) and link the issue with `Fixes #<issue-number>`.
 
 ## Pull Request Guidelines
 

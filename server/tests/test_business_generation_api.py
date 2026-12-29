@@ -5631,6 +5631,167 @@ async def test_export_supports_sample_scenario_coverage_and_corpus_filters(clien
 
 
 @pytest.mark.asyncio
+async def test_export_api_composes_all_filters_and_records_manifest(client, app_state):
+    repository, samples, snapshot, task = app_state
+    approved = approved_sample(str(task.task_id), snapshot=snapshot).model_copy(
+        update={
+            'sample_id': 'api-filter-b',
+            'question': 'API 目标筛选问题。',
+            'answer': 'API 目标筛选答案。',
+            'coverage_units': ['unit-alpha', 'shared'],
+        }
+    )
+    draft = approved.model_copy(
+        update={
+            'sample_id': 'api-filter-a',
+            'question': 'API 草稿问题不可导出。',
+            'answer': 'API 草稿答案不可导出。',
+            'status': DatasetStatus.DRAFT,
+            'review_reason': None,
+        }
+    )
+    other_coverage = approved.model_copy(
+        update={
+            'sample_id': 'api-filter-c',
+            'question': 'API 覆盖不匹配问题。',
+            'answer': 'API 覆盖不匹配答案。',
+            'coverage_units': ['unit-beta'],
+        }
+    )
+    save_supported_reviews_for_sample(repository, approved)
+    save_supported_reviews_for_sample(repository, other_coverage)
+    samples.create_many([approved, draft, other_coverage])
+    payload = {
+        'format': 'alpaca',
+        'task_id': str(task.task_id),
+        'sample_ids': ['api-filter-c', 'api-filter-a', 'api-filter-b'],
+        'sample_id_start': 'api-filter-a',
+        'sample_id_end': 'api-filter-c',
+        'review_status': 'approved',
+        'scenario_id': str(snapshot.scenario_id),
+        'scenario_snapshot_version': snapshot.snapshot_version,
+        'coverage_units': ['shared', 'unit-alpha'],
+        'corpus_ids': ['books'],
+    }
+
+    preview = await client.post('/api/v1/datasets/export/preview', json=payload)
+    exported = await client.post('/api/v1/datasets/export', json=payload)
+
+    assert preview.status_code == 200, preview.text
+    assert preview.json()['matching_approved_sample_count'] == 1
+    assert preview.json()['eligible_sample_count'] == 1
+    assert exported.status_code == 200, exported.text
+    body = exported.content.decode()
+    assert 'API 目标筛选问题' in body
+    assert 'API 草稿问题不可导出' not in body
+    assert 'API 覆盖不匹配问题' not in body
+    manifest = (await client.get('/api/v1/datasets/exports')).json()[0]
+    assert manifest['sample_ids'] == [approved.sample_id]
+    assert manifest['filters']['task_id'] == str(task.task_id)
+    assert manifest['filters']['status'] == 'approved'
+    assert manifest['filters']['review_status'] == 'approved'
+    assert manifest['filters']['sample_ids'] == [
+        'api-filter-a',
+        'api-filter-b',
+        'api-filter-c',
+    ]
+    assert manifest['filters']['sample_id_start'] == 'api-filter-a'
+    assert manifest['filters']['sample_id_end'] == 'api-filter-c'
+    assert manifest['filters']['scenario_id'] == str(snapshot.scenario_id)
+    assert manifest['filters']['scenario_snapshot_version'] == snapshot.snapshot_version
+    assert manifest['filters']['coverage_units'] == ['shared', 'unit-alpha']
+    assert manifest['filters']['corpus_ids'] == ['books']
+    assert manifest['validation']['approved_only'] is True
+
+
+@pytest.mark.asyncio
+async def test_export_api_filter_intersection_no_match(client, app_state):
+    repository, samples, snapshot, task = app_state
+    sample = approved_sample(str(task.task_id), snapshot=snapshot).model_copy(
+        update={'sample_id': 'api-nomatch-b', 'coverage_units': ['alpha']}
+    )
+    save_supported_reviews_for_sample(repository, sample)
+    samples.create_many([sample])
+    payload = {
+        'format': 'alpaca',
+        'task_id': str(task.task_id),
+        'sample_ids': [sample.sample_id],
+        'sample_id_start': sample.sample_id,
+        'sample_id_end': sample.sample_id,
+        'review_status': 'approved',
+        'scenario_id': str(snapshot.scenario_id),
+        'scenario_snapshot_version': snapshot.snapshot_version,
+        'coverage_units': ['beta'],
+        'corpus_ids': ['books'],
+    }
+
+    preview = await client.post('/api/v1/datasets/export/preview', json=payload)
+    exported = await client.post('/api/v1/datasets/export', json=payload)
+
+    assert preview.status_code == 200, preview.text
+    assert preview.json()['matching_approved_sample_count'] == 0
+    assert preview.json()['eligible_sample_count'] == 0
+    assert preview.json()['sample_issues'] == []
+    assert exported.status_code == 422
+    assert exported.json()['detail'] == 'no approved samples match the export filter'
+    assert (await client.get('/api/v1/datasets/exports')).json() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'review_status',
+    ['draft', 'needs_review', 'rejected', 'not-a-status'],
+)
+async def test_export_api_rejects_non_approved_or_unknown_review_status(
+    client, app_state, review_status
+):
+    repository, samples, snapshot, task = app_state
+    approved = approved_sample(str(task.task_id), snapshot=snapshot).model_copy(
+        update={'sample_id': 'api-status-approved'}
+    )
+    draft = approved.model_copy(
+        update={
+            'sample_id': 'api-status-draft',
+            'status': DatasetStatus.DRAFT,
+            'review_reason': None,
+        }
+    )
+    save_supported_reviews_for_sample(repository, approved)
+    samples.create_many([approved, draft])
+    payload = {'format': 'alpaca', 'task_id': str(task.task_id), 'review_status': review_status}
+
+    preview = await client.post('/api/v1/datasets/export/preview', json=payload)
+    exported = await client.post('/api/v1/datasets/export', json=payload)
+
+    assert preview.status_code == 422
+    assert exported.status_code == 422
+    assert preview.json()['detail']
+    assert exported.json()['detail']
+    assert (await client.get('/api/v1/datasets/exports')).json() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('corpus_ids', [['other-corpus'], ['books', 'other-corpus']])
+async def test_export_api_denies_cross_corpus_filter(client, app_state, corpus_ids):
+    repository, samples, snapshot, task = app_state
+    sample = approved_sample(str(task.task_id), snapshot=snapshot).model_copy(
+        update={'sample_id': 'api-corpus-approved'}
+    )
+    save_supported_reviews_for_sample(repository, sample)
+    samples.create_many([sample])
+    payload = {'format': 'alpaca', 'task_id': str(task.task_id), 'corpus_ids': corpus_ids}
+
+    preview = await client.post('/api/v1/datasets/export/preview', json=payload)
+    exported = await client.post('/api/v1/datasets/export', json=payload)
+
+    assert preview.status_code == 403
+    assert exported.status_code == 403
+    assert preview.json()['detail'] == 'corpus scope is not assigned'
+    assert exported.json()['detail'] == 'corpus scope is not assigned'
+    assert (await client.get('/api/v1/datasets/exports')).json() == []
+
+
+@pytest.mark.asyncio
 async def test_export_alpaca_instruction_defaults_empty_and_accepts_explicit_override(
     client, app_state
 ):
@@ -6704,10 +6865,19 @@ def test_generation_request_identity_omits_default_policy_and_binds_configured_p
     request = generation_request(snapshot)
     legacy_payload = generation_request_identity_payload(request)
     assert 'coverage_iteration' not in legacy_payload
+    assert 'output_mode' not in legacy_payload
+    assert 'multi_turn_assistant_turns' not in legacy_payload
+    assert 'clarification_enabled' not in legacy_payload
     assert legacy_payload == {
         key: value
         for key, value in request.model_dump(mode='json').items()
-        if key != 'coverage_iteration'
+        if key
+        not in {
+            'coverage_iteration',
+            'output_mode',
+            'multi_turn_assistant_turns',
+            'clarification_enabled',
+        }
     }
 
     configured = request.model_copy(
@@ -7656,10 +7826,19 @@ async def test_generation_one_pass_keeps_historical_prompt_and_stage_metadata(ap
     request = generation_request(snapshot).model_copy(update={'question_count': 2})
     payload = generation_request_identity_payload(request)
     assert 'coverage_iteration' not in payload
+    assert 'output_mode' not in payload
+    assert 'multi_turn_assistant_turns' not in payload
+    assert 'clarification_enabled' not in payload
     assert payload == {
         key: value
         for key, value in request.model_dump(mode='json').items()
-        if key != 'coverage_iteration'
+        if key
+        not in {
+            'coverage_iteration',
+            'output_mode',
+            'multi_turn_assistant_turns',
+            'clarification_enabled',
+        }
     }
 
     result = await service.generate(str(task.task_id), request)
