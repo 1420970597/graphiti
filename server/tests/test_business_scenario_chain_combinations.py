@@ -403,10 +403,123 @@ def test_budget_change_after_prior_plan(tmp_path) -> None:
         # The stable combination identity is reused, but each plan keeps its
         # own immutable outcome and audit record.
         assert plan1.plan_id != plan2.plan_id
-        reloaded = get_scenario_chain_pair(repository, plan2.entries[0].pair_id, graph_scope=SCOPE)
-        assert reloaded is not None
+        rows = repository._connection.execute(
+            'SELECT plan_id FROM scenario_chain_pairs WHERE pair_id = ? ORDER BY plan_id',
+            (str(plan1.entries[0].pair_id),),
+        ).fetchall()
+        assert {row['plan_id'] for row in rows} == {
+            str(plan1.plan_id),
+            str(plan2.plan_id),
+        }
+        reloaded1 = get_scenario_chain_pair(
+            repository,
+            plan1.entries[0].pair_id,
+            plan_id=plan1.plan_id,
+            graph_scope=SCOPE,
+        )
+        assert reloaded1 is not None
+        assert reloaded1.plan_id == plan1.plan_id
+        reloaded2 = get_scenario_chain_pair(
+            repository,
+            plan2.entries[0].pair_id,
+            plan_id=plan2.plan_id,
+            graph_scope=SCOPE,
+        )
+        assert reloaded2 is not None
+        assert reloaded2.plan_id == plan2.plan_id
     finally:
         repository.close()
+
+
+def test_legacy_single_pair_schema_migrates_to_plan_scoped_identity(tmp_path) -> None:
+    database_path = str(tmp_path / 'business.db')
+    repository = BusinessRepository(database_path)
+    try:
+        chain = _make_accepted_chain(repository)
+        snapshot = _make_snapshot(repository)
+        request = CombinationPlanCreate(
+            graph_scope=SCOPE,
+            chains=[{'chain_id': chain.chain_id, 'version': chain.version}],
+            scenarios=[
+                {'scenario_id': snapshot.scenario_id, 'snapshot_version': snapshot.snapshot_version}
+            ],
+        )
+        plan = create_combination_plan(repository, request, actor='tester')
+        pair_id = plan.entries[0].pair_id
+    finally:
+        repository.close()
+
+    connection = sqlite3.connect(database_path)
+    try:
+        connection.execute('DROP TRIGGER IF EXISTS immutable_scenario_chain_pairs_update')
+        connection.execute('DROP TRIGGER IF EXISTS immutable_scenario_chain_pairs_delete')
+        connection.execute(
+            'ALTER TABLE scenario_chain_pairs RENAME TO scenario_chain_pairs_current'
+        )
+        connection.execute(
+            """
+            CREATE TABLE scenario_chain_pairs (
+                pair_id TEXT NOT NULL PRIMARY KEY,
+                plan_id TEXT NOT NULL,
+                graph_scope TEXT NOT NULL,
+                chain_id TEXT NOT NULL,
+                chain_version INTEGER NOT NULL,
+                scenario_id TEXT NOT NULL,
+                scenario_snapshot_version INTEGER NOT NULL,
+                payload TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (plan_id) REFERENCES combination_plans (plan_id)
+            )
+            """
+        )
+        connection.execute(
+            """
+            INSERT INTO scenario_chain_pairs
+                (pair_id, plan_id, graph_scope, chain_id, chain_version,
+                 scenario_id, scenario_snapshot_version, payload, created_at)
+            SELECT pair_id, plan_id, graph_scope, chain_id, chain_version,
+                   scenario_id, scenario_snapshot_version, payload, created_at
+            FROM scenario_chain_pairs_current
+            """
+        )
+        connection.execute('DROP TABLE scenario_chain_pairs_current')
+        connection.commit()
+    finally:
+        connection.close()
+
+    migrated = BusinessRepository(database_path)
+    try:
+        primary_key = [
+            row['name']
+            for row in sorted(
+                (
+                    row
+                    for row in migrated._connection.execute(
+                        'PRAGMA table_info(scenario_chain_pairs)'
+                    )
+                    if row['pk']
+                ),
+                key=lambda row: row['pk'],
+            )
+        ]
+        assert primary_key == ['plan_id', 'pair_id']
+        loaded = get_scenario_chain_pair(migrated, pair_id, graph_scope=SCOPE)
+        assert loaded is not None
+        assert loaded.plan_id == plan.plan_id
+
+        request2 = CombinationPlanCreate(
+            graph_scope=SCOPE,
+            chains=[{'chain_id': chain.chain_id, 'version': chain.version}],
+            scenarios=[
+                {'scenario_id': snapshot.scenario_id, 'snapshot_version': snapshot.snapshot_version}
+            ],
+            budget=1,
+        )
+        plan2 = create_combination_plan(migrated, request2, actor='tester')
+        assert plan2.plan_id != plan.plan_id
+        assert plan2.entries[0].pair_id == pair_id
+    finally:
+        migrated.close()
 
 
 def test_old_record_compatibility(tmp_path) -> None:

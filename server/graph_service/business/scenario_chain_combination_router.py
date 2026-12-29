@@ -104,10 +104,12 @@ async def get_scenario_chain_pair_endpoint(
     document_store: DocumentStoreDep,
     pair_id: Annotated[UUID, Path(...)],
     graph_scope: Annotated[str, Query(min_length=1, max_length=200)],
+    plan_id: Annotated[UUID | None, Query()] = None,
 ) -> dict[str, Any]:
     pair = get_scenario_chain_pair(
         repository,
         pair_id,
+        plan_id=plan_id,
         graph_scope=graph_scope,
         principal=principal,
         document_store=document_store,

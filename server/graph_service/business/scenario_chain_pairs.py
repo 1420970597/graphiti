@@ -24,6 +24,9 @@ from graph_service.business.models import BusinessModel, ScenarioSnapshot, utc_n
 from graph_service.business.repository import BusinessRepository
 
 NAMESPACE = uuid.UUID('6f9619ff-8b86-d011-b42d-00c04fc964ff')
+CORRECTION_DEPENDENCIES_NOT_VISIBLE_REASON = (
+    'decision chain correction dependencies are not visible'
+)
 
 
 class CombinationStatus(StrEnum):
@@ -152,6 +155,28 @@ def _chain_blocked_reason(chain: DecisionChain) -> str | None:
     return None
 
 
+def _scenario_snapshot_visible(
+    snapshot: ScenarioSnapshot | None,
+    *,
+    graph_scope: str,
+    expected_content_hash: str | None = None,
+    principal: BusinessPrincipal | None = None,
+) -> bool:
+    if snapshot is None or snapshot.graph_scope != graph_scope:
+        return False
+    if principal is not None and not principal.can_access_all_scopes:
+        if not principal.graph_scopes or graph_scope not in principal.graph_scopes:
+            return False
+    if (
+        expected_content_hash is not None
+        and scenario_snapshot_content_hash(snapshot) != expected_content_hash
+    ):
+        return False
+    # Scenario-field evidence is derived from this immutable snapshot, so the
+    # scope and content-hash check binds the evidence to the visible snapshot.
+    return True
+
+
 def _combination_plan_visible(
     plan: CombinationPlan,
     repository: BusinessRepository,
@@ -162,35 +187,50 @@ def _combination_plan_visible(
     # service callers that do not perform corpus checks.
     if principal is None:
         return True
-    # A caller may always read a plan it created, even when the plan records
-    # combinations that are ineligible for that caller's corpus grants.
-    if plan.created_by == principal.subject:
-        return True
-    if document_store is None:
-        return True
+    if not principal.can_access_all_scopes:
+        if not principal.graph_scopes or plan.graph_scope not in principal.graph_scopes:
+            return False
     allowed_corpus_ids = (
         None if principal.can_access_all_scopes else set(principal.corpus_ids or set())
     )
-    seen_chains: set[tuple[UUID, int, str]] = set()
+    chain_visibility: dict[tuple[UUID, int, str], bool] = {}
     for entry in plan.entries:
-        key = (entry.chain_id, entry.chain_version, entry.graph_scope)
-        if key in seen_chains:
-            continue
-        seen_chains.add(key)
-        chain = get_decision_chain(
-            repository,
-            entry.chain_id,
-            entry.chain_version,
-            graph_scope=entry.graph_scope,
-        )
-        if chain is None:
+        if entry.graph_scope != plan.graph_scope:
             return False
-        if not decision_chain_correction_dependencies_visible(
-            chain,
-            document_store=document_store,
-            graph_scope=entry.graph_scope,
-            allowed_corpus_ids=allowed_corpus_ids,
+        snapshot = repository.get_snapshot(entry.scenario_id, entry.scenario_snapshot_version)
+        if not _scenario_snapshot_visible(
+            snapshot,
+            graph_scope=plan.graph_scope,
+            expected_content_hash=entry.scenario_content_hash,
+            principal=principal,
         ):
+            return False
+        key = (entry.chain_id, entry.chain_version, entry.graph_scope)
+        if key not in chain_visibility:
+            chain = get_decision_chain(
+                repository,
+                entry.chain_id,
+                entry.chain_version,
+                graph_scope=entry.graph_scope,
+            )
+            if chain is None:
+                return False
+            chain_visibility[key] = decision_chain_correction_dependencies_visible(
+                chain,
+                document_store=document_store,
+                graph_scope=entry.graph_scope,
+                allowed_corpus_ids=allowed_corpus_ids,
+            )
+        if not chain_visibility[key]:
+            # Plans that explicitly record an unavailable chain do not claim
+            # access to hidden evidence and remain readable for their caller.
+            # Any other outcome (including a previously eligible plan after
+            # grant revocation) is hidden until current visibility returns.
+            if (
+                entry.status == CombinationStatus.INELIGIBLE
+                and entry.blocked_reason == CORRECTION_DEPENDENCIES_NOT_VISIBLE_REASON
+            ):
+                continue
             return False
     return True
 
@@ -273,16 +313,16 @@ def create_combination_plan(
             raise ValueError('decision chain graph scope mismatch')
         fingerprint = decision_chain_evidence_fingerprint(chain)
         blocked = _chain_blocked_reason(chain)
-        # correction dependency visibility
-        if blocked is None and document_store is not None:
-            visible = decision_chain_correction_dependencies_visible(
-                chain,
-                document_store=document_store,
-                graph_scope=graph_scope,
-                allowed_corpus_ids=allowed_corpus_ids,
-            )
-            if not visible:
-                blocked = 'decision chain correction dependencies are not visible'
+        # Correction dependency visibility must be checked even when the chain
+        # has another blocking reason so a hidden chain never exposes its
+        # acceptance/review state to a caller without corpus access.
+        if document_store is not None and not decision_chain_correction_dependencies_visible(
+            chain,
+            document_store=document_store,
+            graph_scope=graph_scope,
+            allowed_corpus_ids=allowed_corpus_ids,
+        ):
+            blocked = CORRECTION_DEPENDENCIES_NOT_VISIBLE_REASON
         resolved_chains.append((selection, chain, blocked or ''))
 
     resolved_scenarios: list[tuple[ScenarioSelection, ScenarioSnapshot, str | None]] = []
@@ -294,6 +334,12 @@ def create_combination_plan(
             raise ValueError('scenario snapshot graph scope mismatch')
         if snapshot.graph_scope is None:
             raise ValueError('scenario snapshot graph scope is missing')
+        if not _scenario_snapshot_visible(
+            snapshot,
+            graph_scope=graph_scope,
+            principal=principal,
+        ):
+            raise ValueError('scenario snapshot graph scope mismatch')
         resolved_scenarios.append((selection, snapshot, None))
 
     existing_plans = list_combination_plans(
@@ -302,11 +348,19 @@ def create_combination_plan(
         principal=principal,
         document_store=document_store,
     )
-    for existing in existing_plans:
-        if getattr(existing, 'request_hash', None) == request_hash and _combination_plan_visible(
-            existing, repository, document_store, principal
-        ):
+    matching_plans = [
+        existing
+        for existing in existing_plans
+        if getattr(existing, 'request_hash', None) == request_hash
+        and _combination_plan_visible(existing, repository, document_store, principal)
+    ]
+    # Preserve authorized idempotency: prefer the caller's own reusable plan
+    # before falling back to another currently visible equivalent plan.
+    for existing in matching_plans:
+        if existing.created_by == actor:
             return existing
+    if matching_plans:
+        return matching_plans[0]
 
     now = utc_now()
     plan_id = uuid.uuid4()
@@ -417,7 +471,7 @@ def create_combination_plan(
                     '(pair_id, plan_id, graph_scope, chain_id, chain_version, '
                     'scenario_id, scenario_snapshot_version, payload, created_at) '
                     'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) '
-                    'ON CONFLICT(pair_id) DO NOTHING',
+                    'ON CONFLICT(plan_id, pair_id) DO NOTHING',
                     (
                         str(entry.pair_id),
                         str(plan.plan_id),
@@ -560,6 +614,7 @@ def get_scenario_chain_pair(
     repository: BusinessRepository,
     pair_id: UUID | str,
     *,
+    plan_id: UUID | str | None = None,
     graph_scope: str | None = None,
     scope: str | None = None,
     principal: BusinessPrincipal | None = None,
@@ -572,6 +627,11 @@ def get_scenario_chain_pair(
     from graph_service.business.decision_chains import _read_scope_requested
 
     pid = pair_id if isinstance(pair_id, UUID) else UUID(str(pair_id))
+    plan_pid = (
+        None
+        if plan_id is None
+        else (plan_id if isinstance(plan_id, UUID) else UUID(str(plan_id)))
+    )
     if (
         principal is not None
         and not allow_all_scopes
@@ -590,30 +650,45 @@ def get_scenario_chain_pair(
     )
     if principal is not None and resolved_scope is not None:
         require_graph_scope(principal, resolved_scope)
+    clauses = ['pair_id = ?']
+    parameters: list[str] = [str(pid)]
+    if plan_pid is not None:
+        clauses.append('plan_id = ?')
+        parameters.append(str(plan_pid))
+    if resolved_scope is not None:
+        clauses.append('graph_scope = ?')
+        parameters.append(resolved_scope)
     with repository._lock:
-        if resolved_scope is None:
-            row = repository._connection.execute(
-                'SELECT payload FROM scenario_chain_pairs WHERE pair_id = ?',
-                (str(pid),),
-            ).fetchone()
+        rows = repository._connection.execute(
+            f'SELECT payload FROM scenario_chain_pairs WHERE {" AND ".join(clauses)} '
+            'ORDER BY created_at DESC, plan_id DESC',
+            parameters,
+        ).fetchall()
+    candidates: list[tuple[ScenarioChainPair, CombinationPlan | None]] = []
+    for row in rows:
+        pair = ScenarioChainPair.model_validate(json.loads(row['payload']))
+        if resolved_scope is not None and pair.graph_scope != resolved_scope:
+            continue
+        if principal is not None:
+            accessible_plan = get_combination_plan(
+                repository,
+                pair.plan_id,
+                graph_scope=pair.graph_scope,
+                principal=principal,
+                document_store=document_store,
+            )
+            if accessible_plan is None:
+                continue
+            candidates.append((pair, accessible_plan))
         else:
-            row = repository._connection.execute(
-                'SELECT payload FROM scenario_chain_pairs WHERE pair_id = ? AND graph_scope = ?',
-                (str(pid), resolved_scope),
-            ).fetchone()
-    if row is None:
-        return None
-    pair = ScenarioChainPair.model_validate(json.loads(row['payload']))
-    if resolved_scope is not None and pair.graph_scope != resolved_scope:
+            candidates.append((pair, None))
+    if not candidates:
         return None
     if principal is not None:
-        accessible_plan = get_combination_plan(
-            repository,
-            pair.plan_id,
-            graph_scope=pair.graph_scope,
-            principal=principal,
-            document_store=document_store,
-        )
-        if accessible_plan is None:
-            return None
-    return pair
+        for pair, accessible_plan in candidates:
+            if (
+                accessible_plan is not None
+                and accessible_plan.created_by == principal.subject
+            ):
+                return pair
+    return candidates[0][0]

@@ -654,7 +654,7 @@ class BusinessRepository:
                 self._connection.execute(
                     """
                     CREATE TABLE IF NOT EXISTS scenario_chain_pairs (
-                        pair_id TEXT NOT NULL PRIMARY KEY,
+                        pair_id TEXT NOT NULL,
                         plan_id TEXT NOT NULL,
                         graph_scope TEXT NOT NULL,
                         chain_id TEXT NOT NULL,
@@ -663,10 +663,66 @@ class BusinessRepository:
                         scenario_snapshot_version INTEGER NOT NULL,
                         payload TEXT NOT NULL,
                         created_at TEXT NOT NULL,
+                        PRIMARY KEY (plan_id, pair_id),
                         FOREIGN KEY (plan_id) REFERENCES combination_plans (plan_id)
                     )
                     """
                 )
+                pair_columns = [
+                    row['name']
+                    for row in sorted(
+                        (
+                            row
+                            for row in self._connection.execute(
+                                'PRAGMA table_info(scenario_chain_pairs)'
+                            )
+                            if row['pk']
+                        ),
+                        key=lambda row: row['pk'],
+                    )
+                ]
+                if pair_columns != ['plan_id', 'pair_id']:
+                    # Version 9 used pair_id alone as the primary key, so a
+                    # stable combination ID could only belong to one plan.
+                    # Rebuild the append-only ledger around (plan_id, pair_id)
+                    # so each immutable plan keeps its own pair outcome.
+                    self._connection.execute(
+                        'DROP TRIGGER IF EXISTS immutable_scenario_chain_pairs_update'
+                    )
+                    self._connection.execute(
+                        'DROP TRIGGER IF EXISTS immutable_scenario_chain_pairs_delete'
+                    )
+                    self._connection.execute(
+                        """
+                        CREATE TABLE scenario_chain_pairs_migrated (
+                            pair_id TEXT NOT NULL,
+                            plan_id TEXT NOT NULL,
+                            graph_scope TEXT NOT NULL,
+                            chain_id TEXT NOT NULL,
+                            chain_version INTEGER NOT NULL,
+                            scenario_id TEXT NOT NULL,
+                            scenario_snapshot_version INTEGER NOT NULL,
+                            payload TEXT NOT NULL,
+                            created_at TEXT NOT NULL,
+                            PRIMARY KEY (plan_id, pair_id),
+                            FOREIGN KEY (plan_id) REFERENCES combination_plans (plan_id)
+                        )
+                        """
+                    )
+                    self._connection.execute(
+                        """
+                        INSERT INTO scenario_chain_pairs_migrated
+                            (pair_id, plan_id, graph_scope, chain_id, chain_version,
+                             scenario_id, scenario_snapshot_version, payload, created_at)
+                        SELECT pair_id, plan_id, graph_scope, chain_id, chain_version,
+                               scenario_id, scenario_snapshot_version, payload, created_at
+                        FROM scenario_chain_pairs
+                        """
+                    )
+                    self._connection.execute('DROP TABLE scenario_chain_pairs')
+                    self._connection.execute(
+                        'ALTER TABLE scenario_chain_pairs_migrated RENAME TO scenario_chain_pairs'
+                    )
                 self._connection.execute(
                     """
                     CREATE TRIGGER IF NOT EXISTS immutable_scenario_chain_pairs_update
@@ -685,6 +741,10 @@ class BusinessRepository:
                 )
                 self._connection.execute(
                     'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (9, ?)',
+                    (utc_now().isoformat(),),
+                )
+                self._connection.execute(
+                    'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (10, ?)',
                     (utc_now().isoformat(),),
                 )
                 self._connection.commit()
