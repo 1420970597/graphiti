@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from datetime import datetime
 from enum import StrEnum
 from typing import Any, Literal
@@ -150,6 +151,11 @@ def _relation_accepted(relation: VerifiedGraphRelation, *, graph_scope: str) -> 
     return review.evidence_sha256 == expected
 
 
+def _candidate_step_id(index: int, edge_uuid: str) -> str:
+    digest = hashlib.sha256(edge_uuid.encode('utf-8')).hexdigest()[:16]
+    return f'step-{index + 1}-{digest}'
+
+
 def extract_decision_chain_candidate(
     *,
     graph_scope: str,
@@ -227,7 +233,7 @@ def extract_decision_chain_candidate(
             status = DecisionChainCandidateStepStatus.INFERRED
 
         step = DecisionChainCandidateStep(
-            step_id=f'step-{index + 1}-{relation.edge_uuid}',
+            step_id=_candidate_step_id(index, relation.edge_uuid),
             order_index=index,
             title=relation.name,
             description=relation.fact,

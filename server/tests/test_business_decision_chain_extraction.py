@@ -121,6 +121,35 @@ def test_provenance_and_source_order_preserved() -> None:
     assert candidate.steps[1].status == DecisionChainCandidateStepStatus.EXPLICIT
 
 
+def test_long_accepted_edge_id_uses_bounded_step_id() -> None:
+    long_edge_uuid = 'edge-' + 'x' * 495
+    assert len(long_edge_uuid) == 500
+    relation = _relation(edge_uuid=long_edge_uuid)
+    candidate = extract_decision_chain_candidate(
+        graph_scope=SCOPE,
+        title='Chain',
+        relations=[relation],
+        extraction_profile_version=1,
+        extraction_profile_hash='a' * 64,
+    )
+    step = candidate.steps[0]
+    assert step.status == DecisionChainCandidateStepStatus.EXPLICIT
+    assert len(step.step_id) <= 200
+    assert long_edge_uuid not in step.step_id
+    assert step.edge_uuids == [long_edge_uuid]
+    assert step.source_edge_uuids == [long_edge_uuid]
+    assert candidate.edge_uuids == [long_edge_uuid]
+
+    repeat = extract_decision_chain_candidate(
+        graph_scope=SCOPE,
+        title='Chain',
+        relations=[relation],
+        extraction_profile_version=1,
+        extraction_profile_hash='a' * 64,
+    )
+    assert repeat.steps[0].step_id == step.step_id
+
+
 def test_explicit_inferred_missing_conflict_statuses() -> None:
     # explicit
     rel_explicit = _relation(edge_uuid='edge-explicit')
