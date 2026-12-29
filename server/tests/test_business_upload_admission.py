@@ -330,6 +330,64 @@ async def test_saturated_admission_returns_429_with_retry_after_and_no_spool(
 
 
 @pytest.mark.asyncio
+async def test_default_single_permit_rejects_second_upload_before_body_read_or_spool(
+    document_store,
+    admin_principal: BusinessPrincipal,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert documents_router_module.MAX_CONCURRENT_DOCUMENT_REGISTRATIONS == 1
+    store, _repository = document_store
+    original_save = store.save
+    started = threading.Event()
+    release = threading.Event()
+
+    def blocking_save(document):
+        started.set()
+        assert release.wait(timeout=5)
+        return original_save(document)
+
+    monkeypatch.setattr(store, 'save', blocking_save)
+    with _dependency_overrides(
+        {
+            **_store_overrides(document_store),
+            get_business_principal: lambda: admin_principal,
+        }
+    ):
+        async with AsyncClient(
+            transport=ASGITransport(app=business_app), base_url='http://test'
+        ) as client:
+            first_task = asyncio.create_task(
+                client.post(
+                    '/api/v1/documents',
+                    params={'corpus_id': 'public-books', 'group_id': 'public-books-graph'},
+                    files={'file': ('first.txt', b'Synthetic first upload.', 'text/plain')},
+                )
+            )
+            try:
+                assert await asyncio.to_thread(started.wait, 2)
+                assert _registration_semaphore().locked()
+                receive, read_count = _unread_receive()
+                with _track_spools(monkeypatch) as spools:
+                    second_response, _ = await _raw_request(
+                        business_app,
+                        scope=_upload_scope(content_length=2 * 1024 * 1024),
+                        receive=receive,
+                    )
+            finally:
+                release.set()
+            first_response = await asyncio.wait_for(first_task, timeout=3)
+
+    assert first_response.status_code == 201, first_response.text
+    assert second_response.status == 429
+    assert second_response.detail == DOCUMENT_REGISTRATION_CAPACITY_DETAIL
+    assert second_response.headers['retry-after'] == str(DOCUMENT_REGISTRATION_RETRY_AFTER_SECONDS)
+    assert read_count() == 0
+    assert spools == []
+    assert len(store.list()) == 1
+    assert not _registration_semaphore().locked()
+
+
+@pytest.mark.asyncio
 async def test_declared_oversized_upload_is_413_before_saturated_admission(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

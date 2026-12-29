@@ -340,15 +340,15 @@ class DocumentRegistrationAdmissionMiddleware:
     """Admit document uploads before Starlette spools their multipart body.
 
     Starlette parses multipart uploads before the route handler runs, so the
-    per-process registration semaphore in ``documents_router`` is acquired too
-    late to prevent several large uploads from being spooled to ``/tmp`` at
-    once. This middleware acquires the same semaphore before calling the
-    downstream application and returns a bounded overload response when no slot
-    becomes available in time. It is registered inside the body-size limiter
-    and the authentication middleware so declared oversized requests are
-    rejected with 413 and unauthenticated requests with 401 before any permit is
-    acquired. The downstream handler observes the admission marker on
-    ``request.state`` and does not acquire the semaphore again.
+    per-process registration slot in ``documents_router`` is acquired too late
+    to prevent multiple large uploads from being spooled to ``/tmp`` at once.
+    This middleware acquires the same single process-local permit before
+    calling the downstream application and returns a bounded overload response
+    when no slot becomes available in time. It is registered inside the
+    body-size limiter and the authentication middleware so declared oversized
+    requests are rejected with 413 and unauthenticated requests with 401 before
+    any permit is acquired. The downstream handler observes the admission
+    marker on ``request.state`` and does not acquire the semaphore again.
     """
 
     def __init__(

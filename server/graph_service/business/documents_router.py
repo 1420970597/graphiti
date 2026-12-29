@@ -197,7 +197,9 @@ PAGE_ENRICHMENT_OVERLAP_DETAIL = (
     'requested pages overlap an active page enrichment job for this document'
 )
 UPLOAD_STAGING_CHUNK_BYTES = 1024 * 1024
-MAX_CONCURRENT_DOCUMENT_REGISTRATIONS = 2
+# One admitted registration at a time keeps the 513 MiB multipart body cap within
+# the per-process 600 MiB /tmp tmpfs contract.
+MAX_CONCURRENT_DOCUMENT_REGISTRATIONS = 1
 DOCUMENT_REGISTRATION_ROLES = ('data_admin', 'data_preparer', 'system_admin')
 PDF_PARSING_UNAVAILABLE_DETAIL = 'PDF parsing temporarily unavailable'
 PDF_PARSE_FAILED_DETAIL = 'PDF could not be parsed; the PDF may be corrupt or unsupported'
@@ -216,9 +218,11 @@ _SAFE_ERROR_TYPE_NAME = re.compile(r'^[A-Za-z_][A-Za-z0-9_]{0,80}$')
 # FastAPI/Starlette parses multipart requests before this route runs and spools uploads larger
 # than 1 MiB into the process temporary directory (the production API image mounts /tmp as a
 # 600 MiB tmpfs). The ASGI admission middleware authenticates the request and acquires this
-# module's process-local semaphore before FastAPI reads multipart, so bound uploads are
-# rejected before spooling. Direct handler callers (tests) do not carry the middleware marker
-# and acquire the same semaphore here. This module stages bounded chunks into the persistent
+# module's single process-local permit before FastAPI reads multipart, so at most one admitted
+# registration can spool its 513 MiB request body in this process at a time. That is only a
+# per-process contract for that 600 MiB /tmp mount, not a guarantee across API processes or
+# other temporary files. Direct handler callers (tests) do not carry the middleware marker
+# and acquire the same permit here. This module stages bounded chunks into the persistent
 # document storage directory before atomically publishing the exact staged file.
 _registration_semaphores: WeakKeyDictionary[
     asyncio.AbstractEventLoop, tuple[int, asyncio.Semaphore]

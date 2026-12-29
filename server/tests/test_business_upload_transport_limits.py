@@ -6,9 +6,11 @@ from pathlib import Path
 import yaml
 
 from graph_service.business.documents_router import (
+    MAX_CONCURRENT_DOCUMENT_REGISTRATIONS,
     MAX_DOCUMENT_BYTES,
     DocumentRegistrationFields,
 )
+from graph_service.business.request_limits import MAX_BUSINESS_UPLOAD_BODY_BYTES
 
 ROOT = Path(__file__).resolve().parents[2]
 NGINX_CONF = ROOT / 'frontend' / 'nginx.conf'
@@ -113,6 +115,10 @@ def test_business_api_tmpfs_holds_one_maximum_multipart_spool():
             if option.startswith('size='):
                 sizes[path] = _nginx_size(option[len('size=') :])
 
-    # FastAPI/Starlette spools each multipart file into the process temporary
-    # directory before the route's per-process registration bound applies.
+    # FastAPI/Starlette spools multipart files into the process temporary
+    # directory before the route runs. One admitted registration per API
+    # process keeps the whole 513 MiB request cap within that process's 600 MiB
+    # /tmp tmpfs contract.
+    assert MAX_CONCURRENT_DOCUMENT_REGISTRATIONS == 1
+    assert sizes['/tmp'] >= MAX_BUSINESS_UPLOAD_BODY_BYTES
     assert sizes['/tmp'] >= MAX_DOCUMENT_BYTES + _multipart_metadata_budget_bytes()
