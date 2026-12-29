@@ -1067,17 +1067,16 @@ class BusinessRepository:
         with self._lock:
             connection = self._connection
             started = not connection.in_transaction
-            if started:
-                connection.execute('BEGIN IMMEDIATE')
             try:
+                if started:
+                    connection.execute('BEGIN IMMEDIATE')
                 yield connection
+                if started:
+                    connection.commit()
             except BaseException:
                 if started and connection.in_transaction:
                     connection.rollback()
                 raise
-            else:
-                if started:
-                    connection.commit()
 
     def close(self) -> None:
         self._connection.close()

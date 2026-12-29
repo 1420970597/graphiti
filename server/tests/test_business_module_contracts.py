@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import sqlite3
 from collections.abc import AsyncIterator, Iterable, Iterator
 from dataclasses import dataclass
 from datetime import datetime
@@ -469,6 +470,32 @@ def test_repository_transaction_boundary_commits_and_rolls_back(tmp_path: Path) 
             assert [
                 row['value'] for row in connection.execute('SELECT value FROM transaction_probe')
             ] == ['committed']
+    finally:
+        repository.close()
+
+
+def test_repository_write_transaction_rolls_back_when_commit_fails(tmp_path: Path) -> None:
+    repository = BusinessRepository(str(tmp_path / 'commit-failure.db'))
+    try:
+        with repository.write_transaction() as connection:
+            connection.execute('CREATE TABLE transaction_parent (id TEXT PRIMARY KEY)')
+            connection.execute(
+                'CREATE TABLE transaction_child ('
+                'id TEXT PRIMARY KEY, '
+                'parent_id TEXT NOT NULL REFERENCES transaction_parent(id) '
+                'DEFERRABLE INITIALLY DEFERRED)'
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            with repository.write_transaction() as connection:
+                connection.execute(
+                    'INSERT INTO transaction_child (id, parent_id) VALUES (?, ?)',
+                    ('child-1', 'missing-parent'),
+                )
+        with repository.locked_connection() as connection:
+            assert connection.in_transaction is False
+            assert (
+                connection.execute('SELECT COUNT(*) FROM transaction_child').fetchone()[0] == 0
+            )
     finally:
         repository.close()
 
