@@ -1482,36 +1482,36 @@ test('trainer-only export is opt-in and only offered for LLaMA-Factory formats',
   harness.unmount()
 })
 
-test('export page scopes samples by every source corpus and shows the server preflight count', async (t) => {
+test('export page uses server-aggregated options, truncation states, and the server preflight count', async (t) => {
   const harness = await renderApp(t)
-  const evidence = (documentId, kind = 'episode') => ({ kind, document_id: documentId })
-  const sample = (sampleId, overrides = {}) => ({
-    sample_id: sampleId, task_id: 'task-1', scenario_id: 'scenario-1',
-    scenario_version: '1', status: 'approved', coverage_units: [],
-    evidence: [evidence('document-a')],
-    ...overrides,
-  })
-  const samples = [
-    sample('sample-plain'),
-    sample('sample-mixed', {
-      evidence: [evidence('document-a'), evidence('document-b', 'graph_edge')],
-    }),
-    sample('sample-pinned', { metadata: { correction_document_ids: ['document-c'] } }),
-    sample('sample-correction-only', {
-      evidence: [{ kind: 'scenario_field', field_path: 'situation' }],
-      metadata: { correction_document_ids: ['document-c'] },
-    }),
-    sample('sample-scenario-only', {
-      evidence: [{ kind: 'scenario_field', field_path: 'situation' }],
-    }),
-    sample('sample-unknown', { evidence: [evidence('document-missing')] }),
-  ]
-  samplesApi.list = async () => samples
-  documentsApi.list = async () => [
-    { document_id: 'document-a', corpus_id: 'corpus-a', group_id: 'scope-a' },
-    { document_id: 'document-b', corpus_id: 'corpus-b', group_id: 'scope-a' },
-    { document_id: 'document-c', corpus_id: 'corpus-c', group_id: 'scope-a' },
-  ]
+  const optionCalls = []
+  datasetsApi.exportOptions = async (params, options) => {
+    optionCalls.push({ params, options })
+    return {
+      approved_total: 180,
+      tasks: ['task-1'],
+      tasks_total: 1,
+      sample_ids: ['sample-a', 'sample-b'],
+      sample_ids_total: 180,
+      sample_ids_truncated: true,
+      scenario_snapshots: [{ scenario_id: 'scenario-1', scenario_version: '1' }],
+      scenario_snapshots_total: 1,
+      coverage_units: ['shared'],
+      coverage_units_total: 1,
+      corpus_ids: ['corpus-a', 'corpus-b', 'corpus-c'],
+      corpus_ids_total: 3,
+      graph_scopes: ['scope-a'],
+      graph_scopes_total: 1,
+      limit: 100,
+      any_truncated: true,
+    }
+  }
+  samplesApi.list = async () => {
+    throw new Error('exports must not fetch the full sample list')
+  }
+  documentsApi.list = async () => {
+    throw new Error('exports must not fetch the full document list')
+  }
   datasetsApi.listExports = async () => []
   jobsApi.list = async () => []
   let previewCalls = 0
@@ -1549,18 +1549,19 @@ test('export page scopes samples by every source corpus and shows the server pre
   ))
   const chooseCorpora = (values) => corpusField().props.onValuesChange(values)
 
-  assert.match(summary(), /^6条本地已批准样本符合当前筛选（估算/)
-  assert.match(countBadge().props.text, /6 条已批准（估算）/)
+  assert.equal(optionCalls.length, 1)
+  assert.equal(optionCalls[0].params.limit, 100)
+  assert.equal(optionCalls[0].params.signal instanceof AbortSignal, true)
+  assert.match(summary(), /^180条已批准样本（服务端聚合总计）/)
+  assert.match(countBadge().props.text, /180 条已批准（服务端统计）/)
   assert.deepEqual(corpusField().props.options, ['corpus-a', 'corpus-b', 'corpus-c'])
+  const truncation = findInPage(harness, (element) => element.props?.title === '筛选选项已截断')
+  assert.ok(truncation)
+  assert.match(truncation.props.description, /样本 ID 2 \/ 共 180/)
+  assert.match(truncation.props.description, /每类最多返回 100 项/)
 
   chooseCorpora(['corpus-a'])
-  assert.match(summary(), /^1条本地已批准样本符合当前筛选（估算/)
-  chooseCorpora(['corpus-a', 'corpus-b'])
-  assert.match(summary(), /^2条本地已批准样本符合当前筛选（估算/)
-  chooseCorpora(['corpus-a', 'corpus-b', 'corpus-c'])
-  assert.match(summary(), /^4条本地已批准样本符合当前筛选（估算/)
-  chooseCorpora(['corpus-c'])
-  assert.match(summary(), /^1条本地已批准样本符合当前筛选（估算/)
+  assert.match(summary(), /^180条已批准样本（服务端聚合总计）/)
 
   findInPage(harness, (element) => element.props?.children === '运行预检').props.onClick()
   await flushPromises()
@@ -1574,8 +1575,8 @@ test('export page scopes samples by every source corpus and shows the server pre
   assert.ok(findInPage(harness, (element) => element.props?.title === '缺少已批准样本'))
 
   chooseCorpora(['corpus-a'])
-  assert.match(summary(), /^1条本地已批准样本符合当前筛选（估算/)
-  assert.match(countBadge().props.text, /1 条已批准（估算）/)
+  assert.match(summary(), /^180条已批准样本（服务端聚合总计）/)
+  assert.match(countBadge().props.text, /180 条已批准（服务端统计）/)
   harness.unmount()
 })
 
@@ -2151,8 +2152,23 @@ test('export preview and export abort on navigation and a completed export canno
 
   const harness = await renderApp(t)
   await settleReviewWorkspace(t, harness)
-  samplesApi.list = async () => []
-  documentsApi.list = async () => []
+  datasetsApi.exportOptions = async () => ({
+    approved_total: 0,
+    tasks: [],
+    tasks_total: 0,
+    sample_ids: [],
+    sample_ids_total: 0,
+    scenario_snapshots: [],
+    scenario_snapshots_total: 0,
+    coverage_units: [],
+    coverage_units_total: 0,
+    corpus_ids: [],
+    corpus_ids_total: 0,
+    graph_scopes: [],
+    graph_scopes_total: 0,
+    limit: 100,
+    any_truncated: false,
+  })
   datasetsApi.listExports = async () => []
   samplesApi.counts = async () => ({ total: 0, by_status: {}, by_task: {} })
 

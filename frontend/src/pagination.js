@@ -7,6 +7,59 @@
 
 export const DEFAULT_PAGE_SIZE = 25
 export const EXPORT_HISTORY_PAGE_SIZE = 20
+export const EXPORT_OPTION_LIMIT = 100
+export const TEMPLATE_LIBRARY_LIMIT = 100
+export const USERS_PAGE_SIZE = 25
+export const OVERVIEW_DOCUMENT_WINDOW_SIZE = 25
+
+const LIST_METADATA_KEY = 'listPageMetadata'
+
+function parseHeaderInteger(headers, name, { minimum = 0, maximum = Number.MAX_SAFE_INTEGER } = {}) {
+  if (!headers || typeof headers.get !== 'function') return null
+  const value = headers.get(name)
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  if (!/^\d+$/.test(trimmed)) return null
+  const parsed = Number(trimmed)
+  if (!Number.isSafeInteger(parsed) || parsed < minimum || parsed > maximum) return null
+  return parsed
+}
+
+// Generic array-list pagination metadata carried in response headers. List
+// response bodies stay arrays so existing clients keep their exact contract.
+export function listMetadataFromHeaders(headers, { limit = null, offset = 0 } = {}) {
+  const total = parseHeaderInteger(headers, 'X-Total-Count')
+  const responseLimit = parseHeaderInteger(headers, 'X-Limit', { minimum: 1, maximum: 1000 })
+  const responseOffset = parseHeaderInteger(headers, 'X-Offset')
+    ?? (Number.isInteger(offset) && offset >= 0 ? offset : 0)
+  const rawNextOffset = parseHeaderInteger(headers, 'X-Next-Offset')
+  const nextOffset = rawNextOffset !== null && rawNextOffset > responseOffset
+    ? rawNextOffset
+    : null
+  return {
+    total,
+    limit: responseLimit ?? (Number.isInteger(limit) && limit > 0 ? limit : null),
+    offset: responseOffset,
+    nextOffset,
+    hasMore: nextOffset !== null,
+  }
+}
+
+export function withListMetadata(items, metadata) {
+  if (!Array.isArray(items)) return items
+  Object.defineProperty(items, LIST_METADATA_KEY, {
+    value: metadata,
+    enumerable: false,
+    configurable: true,
+  })
+  return items
+}
+
+export function readListMetadata(items) {
+  if (!Array.isArray(items)) return null
+  const metadata = items[LIST_METADATA_KEY]
+  return metadata && typeof metadata === 'object' ? metadata : null
+}
 
 export function pageRequestKey({ filter = '', taskId = '', search = '', offset = 0 } = {}) {
   return JSON.stringify([filter, taskId, search, offset])

@@ -8,6 +8,9 @@ import {
   MAX_REQUEST_PATH_LENGTH,
   PASSWORD_MAX_LENGTH,
   PASSWORD_MIN_LENGTH,
+  SCENARIO_JSON_MAX_BYTES,
+  SCENARIO_JSON_MAX_DEPTH,
+  SCENARIO_JSON_MAX_NODES,
   USERNAME_MAX_LENGTH,
   coverageGoalsHint,
   coverageGoalsLimitError,
@@ -16,6 +19,7 @@ import {
   nativeMaxLength,
   requestPathLengthError,
   rubricLimitError,
+  scenarioJsonLimitError,
   scoringCandidatesLimitError,
   textLimitError,
   unicodeLength,
@@ -150,6 +154,21 @@ test('bounds the rubric JSON with the server byte, depth and node caps', () => {
     Array.from({ length: 5_000 }, (_, index) => [`k${index}`, []]),
   )
   assert.match(rubricLimitError({ version: 'rubric.v1', dimensions: manyDimensions }), /个值/)
+})
+
+test('bounds scenario JSON with early depth, node, and UTF-8 byte checks', () => {
+  assert.equal(scenarioJsonLimitError({ note: '中文' }), '')
+  assert.match(
+    scenarioJsonLimitError({ text: 'x'.repeat(SCENARIO_JSON_MAX_BYTES) }),
+    /超过 262144 字节/,
+  )
+  let deep = 'leaf'
+  for (let index = 0; index < 5_000; index += 1) deep = { nested: deep }
+  assert.match(scenarioJsonLimitError(deep), new RegExp(`嵌套超过 ${SCENARIO_JSON_MAX_DEPTH} 层`))
+  const hugeArray = Array(SCENARIO_JSON_MAX_NODES).fill(0)
+  assert.match(scenarioJsonLimitError(hugeArray), /个值/)
+  assert.match(scenarioJsonLimitError(Array(200_000).fill('x'), { maxBytes: 10 * 1024 * 1024 }), /个值/)
+  assert.match(scenarioJsonLimitError({ bad: Number.NaN }), /有限数字/)
 })
 
 test('bounds user scope assignments by entry count and entry length', () => {
