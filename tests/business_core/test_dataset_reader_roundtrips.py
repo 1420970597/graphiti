@@ -12,6 +12,7 @@ from __future__ import annotations
 import io
 import json
 import zipfile
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -174,6 +175,13 @@ def test_alpaca_roundtrip_actual_bytes_version_unicode_provenance() -> None:
     assert row['metadata']['schema_version'] == SftAlpacaExporter.schema_version
     assert row['metadata']['status'] == DatasetStatus.APPROVED.value
     assert row['metadata']['sample_id'] == sample.sample_id
+    # unicode survives the independent reader on actual training text fields
+    assert (
+        'café' in row['instruction']
+        or '日本語' in row['instruction']
+        or 'Привет' in row['instruction']
+    )
+    assert 'über' in row['output'] or 'straß' in row['output'] or 'naïve' in row['output']
     assert row['metadata']['provenance']['graph_version'] == 'graph-synthetic-9'
     assert row['metadata']['provenance']['scenario_snapshot_id'] == 'snapshot-synthetic-9'
     validate_export_content('alpaca', content)
@@ -228,6 +236,14 @@ def test_sharegpt_roundtrip_actual_bytes_version_unicode_provenance() -> None:
     assert row['metadata']['schema_version'] == SftShareGptExporter.schema_version
     assert row['metadata']['status'] == DatasetStatus.APPROVED.value
     assert row['metadata']['sample_id'] == sample.sample_id
+    # unicode survives the independent reader on actual training text fields
+    assert any(
+        'café' in m['value']
+        or '日本語' in m['value']
+        or 'Привет' in m['value']
+        or 'über' in m['value']
+        for m in row['conversations']
+    )
     assert row['metadata']['provenance']['graph_version'] == 'graph-synthetic-9'
     validate_export_content('sharegpt', content)
 
@@ -267,6 +283,13 @@ def test_grpo_roundtrip_actual_bytes_version_unicode_provenance() -> None:
     row = rows[0]
     assert row['sample_id'] == sample.sample_id
     assert row['status'] == DatasetStatus.APPROVED.value
+    # unicode survives the independent reader on actual training text fields
+    assert (
+        'café' in row['prompt']
+        or '日本語' in row['prompt']
+        or '😀' in row['prompt']
+        or 'Привет' in row['prompt']
+    )
     assert row['provenance']['graph_version'] == 'graph-synthetic-9'
     validate_export_content('grpo', content)
 
@@ -305,13 +328,6 @@ def test_grpo_pair_reward_linkage() -> None:
     assert row['rubric']['version'] == 'rubric-synthetic-v1'
 
 
-def test_grpo_historical_v7_compat() -> None:
-    sample = _grpo_sample()
-    content = GrpoExporter.to_parquet_bytes([sample])
-    rows = read_grpo_parquet(content)
-    assert rows[0]['sample_id'] == sample.sample_id
-
-
 # ---------------------------------------------------------------------------
 # DPO
 # ---------------------------------------------------------------------------
@@ -326,6 +342,14 @@ def test_dpo_roundtrip_actual_bytes_version_unicode_provenance() -> None:
     assert row['metadata']['schema_version'] == DpoExporter.schema_version
     assert row['metadata']['status'] == DatasetStatus.APPROVED.value
     assert row['metadata']['sample_id'] == sample.sample_id
+    # unicode survives the independent reader on actual training text fields
+    assert (
+        'café' in row['prompt']
+        or '日本語' in row['prompt']
+        or '😀' in row['prompt']
+        or 'über' in row['chosen']
+        or 'naïve' in row['chosen']
+    )
     assert row['metadata']['provenance']['graph_version'] == 'graph-synthetic-9'
     validate_export_content('dpo', content)
 
@@ -387,6 +411,13 @@ def test_llamafactory_sft_roundtrip_actual_zip_version_unicode_provenance() -> N
     row = rows[0]
     assert row['metadata']['schema_version'] == SftAlpacaExporter.schema_version
     assert row['metadata']['sample_id'] == sample.sample_id
+    # unicode survives the independent reader on actual training text fields
+    assert (
+        'café' in row['instruction']
+        or '日本語' in row['instruction']
+        or 'Привет' in row['instruction']
+        or 'über' in row['output']
+    )
     assert row['metadata']['provenance']['graph_version'] == 'graph-synthetic-9'
     validate_export_content('llamafactory_sft', content)
 
@@ -423,6 +454,14 @@ def test_llamafactory_dpo_roundtrip_actual_zip_version_unicode_provenance() -> N
     row = rows[0]
     assert row['metadata']['schema_version'] == DpoExporter.schema_version
     assert row['metadata']['sample_id'] == sample.sample_id
+    # unicode survives the independent reader on actual training text fields
+    assert (
+        'café' in row['prompt']
+        or '日本語' in row['prompt']
+        or '😀' in row['prompt']
+        or 'über' in row['chosen']
+        or 'naïve' in row['chosen']
+    )
     assert row['metadata']['provenance']['graph_version'] == 'graph-synthetic-9'
     validate_export_content('llamafactory_dpo', content)
 
@@ -510,7 +549,25 @@ def test_llamafactory_v1_dpo_zip_still_readable() -> None:
 
 
 def test_grpo_reader_accepts_historical_v7_fixture() -> None:
-    sample = _grpo_sample()
-    content = GrpoExporter.to_parquet_bytes([sample])
+    import base64 as _base64
+
+    fixture_path = Path(__file__).parent / 'fixtures' / 'grpo_v7_c95cabe8.parquet.b64'
+    content = _base64.b64decode(fixture_path.read_bytes())
+
+    _parquet = pytest.importorskip('pyarrow.parquet')
+    _pa = pytest.importorskip('pyarrow')
+    from io import BytesIO as _BytesIO
+
+    table = _parquet.read_table(_BytesIO(content))
+    assert table.schema.metadata[b'schema_version'] == b'grpo.parquet.v7'
+
     rows = read_grpo_parquet(content)
-    assert rows[0]['sample_id'] == sample.sample_id
+    assert len(rows) >= 1
+    row = rows[0]
+    assert 'sample_id' in row
+    locator = row['evidence_refs'][0]['source_locators'][0]
+    assert locator['kind'] == 'paragraph'
+    assert locator['section_path'] == ['Chapter 1']
+    assert 'part_path' not in locator
+    assert 'part_role' not in locator
+    validate_export_content('grpo', content)
