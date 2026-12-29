@@ -39,6 +39,13 @@ from graph_service.business.jobs_router import router as jobs_router
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.request_body_limit import BusinessRequestBodyLimitMiddleware
 from graph_service.business.request_limits import BUSINESS_REQUEST_LIMIT_ERROR_TYPE
+from graph_service.business.retention import (
+    BusinessRetention,
+    RetentionPolicy,
+    RetentionReport,
+    available_retention_kinds,
+    policy_from_settings,
+)
 from graph_service.business.router import get_business_repository
 from graph_service.business.router import router as business_router
 from graph_service.business.source_deletion import ensure_source_deletion_schema
@@ -63,26 +70,109 @@ _SAMPLEABLE_READ_AUDIT_PATHS = frozenset({'/api/v1/documents/formats'})
 logger = logging.getLogger(__name__)
 
 
-async def _export_expiry_cleanup_loop(
-    repository: BusinessRepository, *, interval_seconds: float | None = None
-) -> None:
-    """Periodically purge expired export payloads without stopping the API on failure."""
-
-    interval = (
-        float(EXPORT_CLEANUP_INTERVAL_SECONDS)
-        if interval_seconds is None
-        else float(interval_seconds)
-    )
+def _maintenance_sweep_interval(settings: object | None, interval_seconds: float | None) -> float:
+    if interval_seconds is not None:
+        interval = float(interval_seconds)
+    else:
+        configured = (
+            getattr(settings, 'business_retention_sweep_interval_seconds', None)
+            if settings is not None
+            else None
+        )
+        interval = (
+            float(EXPORT_CLEANUP_INTERVAL_SECONDS) if configured is None else float(configured)
+        )
     if interval <= 0:
-        raise ValueError('export cleanup interval must be positive')
+        raise ValueError('maintenance sweep interval must be positive')
+    return interval
+
+
+def _run_scheduled_retention(
+    repository: BusinessRepository,
+    *,
+    settings: object | None = None,
+    policy: RetentionPolicy | None = None,
+    archive_dir: str | None = None,
+) -> RetentionReport | None:
+    """Run one bounded retention pass for every table family present.
+
+    Missing tables are skipped because the API starts before lazily created
+    queue/identity stores may exist. Existing tables only ever clear rows via
+    the same verified archive transaction used by the CLI, so concurrent API
+    writers, worker restarts and multiple worker replicas stay serialized by
+    SQLite ``BEGIN IMMEDIATE`` and in-process locks.
+    """
+
+    kinds = available_retention_kinds(repository)
+    if not kinds:
+        return None
+    applied_policy = (
+        policy
+        if policy is not None
+        else (policy_from_settings(settings) if settings is not None else RetentionPolicy())
+    )
+    resolved_archive_dir = archive_dir
+    if resolved_archive_dir is None and settings is not None:
+        configured_archive = getattr(settings, 'business_retention_archive_path', None)
+        if isinstance(configured_archive, str) and configured_archive.strip():
+            resolved_archive_dir = configured_archive
+    return BusinessRetention(
+        repository, archive_dir=resolved_archive_dir, policy=applied_policy
+    ).run(kinds=kinds)
+
+
+def _run_scheduled_maintenance_once(
+    repository: BusinessRepository,
+    *,
+    settings: object | None = None,
+    policy: RetentionPolicy | None = None,
+    archive_dir: str | None = None,
+) -> None:
+    """Run export expiry cleanup and retention independently; failures are logged."""
+
+    try:
+        DatasetExportRepository(repository).purge_expired()
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.exception('scheduled dataset export expiry cleanup failed')
+    try:
+        _run_scheduled_retention(
+            repository,
+            settings=settings,
+            policy=policy,
+            archive_dir=archive_dir,
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.exception('scheduled business retention sweep failed')
+
+
+async def _export_expiry_cleanup_loop(
+    repository: BusinessRepository,
+    *,
+    interval_seconds: float | None = None,
+    settings: object | None = None,
+    policy: RetentionPolicy | None = None,
+    archive_dir: str | None = None,
+) -> None:
+    """Periodically purge export payloads and run bounded retention.
+
+    The business API is the single scheduled-maintenance owner. One iteration
+    runs export expiry cleanup and the verified retention sweep independently so
+    a transient failure in either does not stop the other or later retries.
+    """
+
+    interval = _maintenance_sweep_interval(settings, interval_seconds)
     while True:
         await asyncio.sleep(interval)
-        try:
-            DatasetExportRepository(repository).purge_expired()
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.exception('scheduled dataset export expiry cleanup failed')
+        _run_scheduled_maintenance_once(
+            repository,
+            settings=settings,
+            policy=policy,
+            archive_dir=archive_dir,
+        )
 
 
 @asynccontextmanager
@@ -104,9 +194,9 @@ async def lifespan(_: FastAPI):
     repository = get_business_repository()
     ensure_source_policy_schema(repository)
     ensure_source_deletion_schema(repository)
-    DatasetExportRepository(repository).purge_expired()
+    _run_scheduled_maintenance_once(repository, settings=settings)
     await initialize_graphiti(settings)
-    cleanup_task = asyncio.create_task(_export_expiry_cleanup_loop(repository))
+    cleanup_task = asyncio.create_task(_export_expiry_cleanup_loop(repository, settings=settings))
     try:
         yield
     finally:
