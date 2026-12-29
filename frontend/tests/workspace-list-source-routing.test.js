@@ -17,6 +17,7 @@ import {
 import { preserveReviewSampleSelection } from '../src/review-sample-selection.js'
 import { mergeReviewTokens, pruneBatchReviewSelection, upsertSampleRows } from '../src/batch-review.js'
 import { DOCUMENT_SEARCH_MAX_LENGTH, GRAPH_SCOPE_MAX_LENGTH, SAMPLE_SEARCH_MAX_LENGTH, textLimitError } from '../src/input-limits.js'
+import { formatUserFacingError } from '../src/user-facing-errors.js'
 
 const mainSource = readFileSync(new URL('../src/main.jsx', import.meta.url), 'utf8')
 
@@ -93,6 +94,7 @@ function createDocumentPageHarness() {
     'textLimitError',
     'GRAPH_SCOPE_MAX_LENGTH',
     'DOCUMENT_SEARCH_MAX_LENGTH',
+    'formatUserFacingError',
     `${body}\nreturn reloadDocuments`,
   )(
     state.documentPage,
@@ -115,6 +117,7 @@ function createDocumentPageHarness() {
     textLimitError,
     GRAPH_SCOPE_MAX_LENGTH,
     DOCUMENT_SEARCH_MAX_LENGTH,
+    formatUserFacingError,
   )
   return {
     reloadDocuments: (offset) => build()(offset),
@@ -159,6 +162,7 @@ function createAllDocumentsHarness() {
     'documentsApi',
     'setDocuments',
     'normalizeRecordList',
+    'formatUserFacingError',
     `${body}\nreturn reloadAllDocuments`,
   )(
     pageRef,
@@ -172,6 +176,7 @@ function createAllDocumentsHarness() {
     documentsApi,
     (value) => { state.documents = value },
     normalizeRecordList,
+    formatUserFacingError,
   )
   return {
     reloadAllDocuments,
@@ -238,6 +243,7 @@ function createSamplePageHarness() {
     'setReviewWindow',
     'textLimitError',
     'SAMPLE_SEARCH_MAX_LENGTH',
+    'formatUserFacingError',
     `${body}\nreturn loadSamplePage`,
   )(
     sessionEpoch,
@@ -270,6 +276,7 @@ function createSamplePageHarness() {
     () => {},
     textLimitError,
     SAMPLE_SEARCH_MAX_LENGTH,
+    formatUserFacingError,
   )
   return {
     loadSamplePage: (options) => build()(options),

@@ -292,6 +292,7 @@ def render_markdown(matrix: dict[str, Any]) -> str:
                 'jobs.py',
                 'generation.py',
                 'exports.py',
+                'audit_integrity.py',
                 'document_store.py',
                 'page_enrichment.py',
                 'provenance.py',

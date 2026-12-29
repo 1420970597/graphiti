@@ -8,6 +8,7 @@ import { TextArea } from '@openuidev/react-ui/TextArea'
 import { graphApi } from './api.js'
 import { formatDisplayDateTime } from './date-format.js'
 import { shortGraphId } from './graph-neighborhood-model.js'
+import { formatUserFacingError } from './user-facing-errors.js'
 import './GraphEndpointCorrection.css'
 
 export const GRAPH_CORRECTION_ADMIN_ROLES = ['data_admin', 'system_admin']
@@ -493,7 +494,7 @@ export function formatCorrectionError(error, operation = 'load') {
     || status === 422
     || raw.includes('请求失败 (400)')
     || raw.includes('请求失败 (422)')
-  ) return `修订请求无效：${raw || '请检查输入后重试。'}`
+  ) return '修订请求无效，请检查输入后重试。'
   if (
     status >= 500
     || normalized.includes('graph correction unavailable')
@@ -507,7 +508,10 @@ export function formatCorrectionError(error, operation = 'load') {
     ? '修订服务暂不可用，请稍后重试。'
     : '修订记录服务暂不可用，请稍后重试。'
   if (!raw) return isSave ? '修订提交失败，请重试。' : '修订记录读取失败，请稍后重试。'
-  return isSave ? `修订提交失败：${raw}（可重试）` : `修订记录读取失败：${raw}`
+  return formatUserFacingError(error, {
+    prefix: isSave ? '修订提交失败' : '修订记录读取失败',
+    fallback: '请稍后重试；如持续失败，请联系管理员。',
+  })
 }
 
 export function isCorrectionConflictError(error) {
@@ -1169,7 +1173,7 @@ export function GraphEndpointCorrection({
       setLocalError('')
       setSaveError('')
     } catch (error) {
-      setLocalError(error?.message || '请检查修订信息后重试。')
+      setLocalError(formatUserFacingError(error, { fallback: '请检查修订信息后重试。' }))
       setPendingPayload(null)
       setConfirming(false)
     }
