@@ -205,6 +205,34 @@ def validate_new_username(username: str) -> str:
     return display_name
 
 
+def validate_scope_identifier(value: object, *, field_name: str) -> str:
+    """Validate one scope/corpus/group identifier without rewriting it.
+
+    Scope identifiers are used in logs, audit object_ref values and graph
+    filters, so they share the username character-category standard: no
+    control or formatting characters and no leading or trailing whitespace.
+    Legitimate Unicode and the documented length bound remain accepted.
+    """
+
+    if not isinstance(value, str):
+        raise ValueError(f'{field_name} must be a string')
+    if not value:
+        raise ValueError(f'{field_name} must be non-empty')
+    if len(value) > MAX_USER_SCOPE_ENTRY_LENGTH:
+        raise ValueError(
+            f'{field_name} must be at most {MAX_USER_SCOPE_ENTRY_LENGTH} characters'
+        )
+    if _has_disallowed_username_characters(value):
+        raise ValueError(f'{field_name} must not contain control or formatting characters')
+    if value != value.strip():
+        raise ValueError(f'{field_name} must not have leading or trailing whitespace')
+    try:
+        value.encode('utf-8')
+    except UnicodeEncodeError as error:
+        raise ValueError(f'{field_name} must contain only valid Unicode text') from error
+    return value
+
+
 def validate_scope_assignment(values: Collection[object] | None, *, field_name: str) -> None:
     """Bound a new corpus/graph scope assignment without rewriting identifiers."""
 
@@ -220,6 +248,14 @@ def validate_scope_assignment(values: Collection[object] | None, *, field_name: 
         if len(value) > MAX_USER_SCOPE_ENTRY_LENGTH:
             raise ValueError(
                 f'{field_name} entries must be at most {MAX_USER_SCOPE_ENTRY_LENGTH} characters'
+            )
+        if _has_disallowed_username_characters(value):
+            raise ValueError(
+                f'{field_name} entries must not contain control or formatting characters'
+            )
+        if value != value.strip():
+            raise ValueError(
+                f'{field_name} entries must not have leading or trailing whitespace'
             )
         try:
             value.encode('utf-8')

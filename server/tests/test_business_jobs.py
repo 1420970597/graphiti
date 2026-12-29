@@ -13,6 +13,7 @@ from graph_service.business.jobs import (
     JobCancelledError,
     JobStatus,
     LeaseLostError,
+    MALFORMED_JOB_QUARANTINE_ERROR,
     SQLiteJobQueue,
 )
 
@@ -782,3 +783,410 @@ def test_cancel_request_is_ignored_after_final_stage_started(tmp_path):
     assert requested.status is JobStatus.RUNNING
     assert requested.cancellation_requested is False
     assert completed.status is JobStatus.SUCCEEDED
+
+
+def test_claim_next_rotates_fairly_among_actors_without_reordering_within_actor(tmp_path):
+    queue = SQLiteJobQueue(str(tmp_path / 'jobs.db'))
+    start = datetime(2026, 3, 1, tzinfo=UTC)
+    a1 = queue.enqueue('generation', {'task_id': 'a1'}, quota_actor='alice', now=start)
+    a2 = queue.enqueue('generation', {'task_id': 'a2'}, quota_actor='alice', now=start + timedelta(seconds=1))
+    b1 = queue.enqueue('generation', {'task_id': 'b1'}, quota_actor='bob', now=start + timedelta(seconds=2))
+    c1 = queue.enqueue('generation', {'task_id': 'c1'}, quota_actor='carol', now=start + timedelta(seconds=3))
+    b2 = queue.enqueue('generation', {'task_id': 'b2'}, quota_actor='bob', now=start + timedelta(seconds=4))
+    a3 = queue.enqueue('generation', {'task_id': 'a3'}, quota_actor='alice', now=start + timedelta(seconds=5))
+
+    claimed = []
+    while True:
+        job = queue.claim_next('fairness-worker')
+        if job is None:
+            break
+        claimed.append(job.job_id)
+
+    assert claimed == [a1.job_id, b1.job_id, c1.job_id, a2.job_id, b2.job_id, a3.job_id]
+    queue.close()
+
+
+def test_concurrent_claim_next_keeps_actor_counts_balanced_and_fifo(tmp_path):
+    database_path = str(tmp_path / 'jobs.db')
+    setup = SQLiteJobQueue(database_path)
+    start = datetime(2026, 3, 2, tzinfo=UTC)
+    alice_jobs = [
+        setup.enqueue('generation', {'task_id': f'alice-{index}'}, quota_actor='alice', now=start + timedelta(seconds=index))
+        for index in range(4)
+    ]
+    bob_jobs = [
+        setup.enqueue('generation', {'task_id': f'bob-{index}'}, quota_actor='bob', now=start + timedelta(seconds=10 + index))
+        for index in range(4)
+    ]
+    setup.close()
+
+    queue_a = SQLiteJobQueue(database_path)
+    queue_b = SQLiteJobQueue(database_path)
+    barrier = Barrier(2)
+
+    def worker(queue: SQLiteJobQueue, worker_id: str) -> None:
+        barrier.wait(timeout=10)
+        while queue.claim_next(worker_id) is not None:
+            pass
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futures = [
+                executor.submit(worker, queue_a, 'worker-a'),
+                executor.submit(worker, queue_b, 'worker-b'),
+            ]
+            for future in futures:
+                future.result(timeout=30)
+
+        rows = queue_a._connection.execute(
+            "SELECT job_id FROM business_job_events "
+            "WHERE event_type IN ('claimed', 'lease_reclaimed') ORDER BY event_id"
+        ).fetchall()
+        sequence = [row[0] for row in rows]
+        assert len(sequence) == 8
+        assert sequence == [
+            str(job.job_id)
+            for job in [alice_jobs[0], bob_jobs[0], alice_jobs[1], bob_jobs[1], alice_jobs[2], bob_jobs[2], alice_jobs[3], bob_jobs[3]]
+        ]
+
+        alice_positions = [sequence.index(str(job.job_id)) for job in alice_jobs]
+        bob_positions = [sequence.index(str(job.job_id)) for job in bob_jobs]
+        assert alice_positions == sorted(alice_positions)
+        assert bob_positions == sorted(bob_positions)
+        for prefix_length in range(1, len(sequence) + 1):
+            alice_count = sum(1 for job_id in sequence[:prefix_length] if job_id in {str(job.job_id) for job in alice_jobs})
+            bob_count = sum(1 for job_id in sequence[:prefix_length] if job_id in {str(job.job_id) for job in bob_jobs})
+            assert abs(alice_count - bob_count) <= 1
+    finally:
+        queue_a.close()
+        queue_b.close()
+
+
+def test_claim_next_bounds_validation_work_on_large_actor_backlog(tmp_path, monkeypatch):
+    queue = SQLiteJobQueue(str(tmp_path / 'jobs.db'))
+    start = datetime(2026, 3, 5, tzinfo=UTC)
+    _insert_stored_queued_job(
+        queue,
+        job_id='not-a-uuid-large-backlog',
+        payload='{"document_id": "malformed"}',
+        actor_subject='alice',
+    )
+    actors = ('alice', 'bob', 'carol')
+    enqueued: dict[str, list] = {actor: [] for actor in actors}
+    backlog_size = 1200
+    for index in range(backlog_size):
+        actor = actors[index % len(actors)]
+        job = queue.enqueue(
+            'generation',
+            {'task_id': f'{actor}-{index}'},
+            quota_actor=actor,
+            now=start + timedelta(milliseconds=index),
+        )
+        enqueued[actor].append(job.job_id)
+
+    original_job_from_row = SQLiteJobQueue._job_from_row
+    parse_count = 0
+
+    def counting_job_from_row(row):
+        nonlocal parse_count
+        parse_count += 1
+        return original_job_from_row(row)
+
+    monkeypatch.setattr(SQLiteJobQueue, '_job_from_row', staticmethod(counting_job_from_row))
+    claimed = []
+    for _ in range(9):
+        parse_count = 0
+        job = queue.claim_next('bounded-worker')
+        assert job is not None
+        claimed.append(job.job_id)
+        # One validation of the chosen actor's oldest row, one final projection
+        # (plus the malformed row quarantined on the first claim), never O(N).
+        assert parse_count <= 4
+
+    assert claimed == [
+        enqueued['alice'][0],
+        enqueued['bob'][0],
+        enqueued['carol'][0],
+        enqueued['alice'][1],
+        enqueued['bob'][1],
+        enqueued['carol'][1],
+        enqueued['alice'][2],
+        enqueued['bob'][2],
+        enqueued['carol'][2],
+    ]
+    malformed = queue._connection.execute(
+        'SELECT status, error FROM business_jobs WHERE job_id = ?',
+        ('not-a-uuid-large-backlog',),
+    ).fetchone()
+    assert malformed['status'] == 'failed'
+    assert malformed['error'] == MALFORMED_JOB_QUARANTINE_ERROR
+    assert queue.active_job_count() == backlog_size
+    queue.close()
+
+
+def test_cancel_before_complete_preserves_cancellation_and_complete_after_final_stage_succeeds(tmp_path):
+    queue = SQLiteJobQueue(str(tmp_path / 'jobs.db'))
+    start = datetime(2026, 3, 3, tzinfo=UTC)
+    job = queue.enqueue('document_ingest', {'document_id': 'doc-cancel-complete'}, now=start)
+    claimed = _claim(queue, 'worker-a', now=start)
+    assert claimed.job_id == job.job_id
+
+    # A cancellation accepted before the final stage is honored by complete.
+    requested = queue.request_cancel_with_outcome(job.job_id, now=start + timedelta(seconds=1))
+    assert requested.effective is True
+    assert requested.reason == 'cancellation_requested'
+    assert requested.job.cancellation_requested is True
+    completed = queue.complete(job.job_id, _token(claimed), result={'document_id': 'doc-cancel-complete'}, now=start + timedelta(seconds=2))
+    assert completed.status is JobStatus.CANCELLED
+    assert completed.cancellation_requested is True
+    assert [event.event_type for event in queue.list_events(job.job_id)][-1] == 'cancelled'
+
+    second_job = queue.enqueue('document_ingest', {'document_id': 'doc-final-complete'}, now=start + timedelta(seconds=3))
+    second_claimed = _claim(queue, 'worker-b', now=start + timedelta(seconds=3))
+    queue.update_progress(
+        second_job.job_id,
+        _token(second_claimed),
+        stage='review',
+        progress=95,
+        now=start + timedelta(seconds=4),
+    )
+    ignored = queue.request_cancel_with_outcome(second_job.job_id, now=start + timedelta(seconds=5))
+    assert ignored.effective is False
+    assert ignored.reason == 'final_stage'
+    assert ignored.job.status is JobStatus.RUNNING
+    assert ignored.job.cancellation_requested is False
+    final = queue.complete(
+        second_job.job_id,
+        _token(second_claimed),
+        result={'document_id': 'doc-final-complete'},
+        now=start + timedelta(seconds=6),
+    )
+    assert final.status is JobStatus.SUCCEEDED
+    assert final.cancellation_requested is False
+    event_types = [event.event_type for event in queue.list_events(second_job.job_id)]
+    assert event_types[-1] == 'succeeded'
+    assert 'cancelled' not in event_types
+    assert 'cancellation_ignored' in event_types
+    queue.close()
+
+
+def test_concurrent_cancel_and_complete_preserve_terminal_invariants(tmp_path):
+    database_path = str(tmp_path / 'jobs.db')
+    results: list[tuple[str, str]] = []
+    errors: list[BaseException] = []
+    barrier = Barrier(2)
+
+    def run_cancel(queue: SQLiteJobQueue, job_id, observed: list[str]) -> None:
+        barrier.wait(timeout=10)
+        try:
+            outcome = queue.request_cancel_with_outcome(job_id)
+            observed.append(('cancel', outcome.reason, outcome.job.status.value))
+        except BaseException as error:  # noqa: BLE001 - collected for assertion
+            errors.append(error)
+
+    def run_complete(queue: SQLiteJobQueue, job_id, token: str, observed: list[str]) -> None:
+        barrier.wait(timeout=10)
+        try:
+            completed = queue.complete(job_id, token, result={'document_id': 'doc-race'})
+            observed.append(('complete', completed.status.value))
+        except BaseException as error:  # noqa: BLE001 - collected for assertion
+            errors.append(error)
+
+    for _ in range(20):
+        setup = SQLiteJobQueue(database_path)
+        job = setup.enqueue('document_ingest', {'document_id': 'doc-race'}, now=datetime(2026, 3, 4, tzinfo=UTC))
+        claimed = setup.claim_next('race-worker', lease_seconds=60, now=datetime(2026, 3, 4, tzinfo=UTC))
+        assert claimed is not None and claimed.job_id == job.job_id
+        token = _token(claimed)
+        setup.close()
+
+        queue_cancel = SQLiteJobQueue(database_path)
+        queue_complete = SQLiteJobQueue(database_path)
+        observed: list[tuple[str, str]] = []
+        try:
+            thread_barrier = Barrier(2)
+
+            def cancel_worker() -> None:
+                thread_barrier.wait(timeout=10)
+                try:
+                    outcome = queue_cancel.request_cancel_with_outcome(job.job_id)
+                    observed.append(('cancel', outcome.reason, outcome.job.status.value))
+                except BaseException as error:  # noqa: BLE001 - collected for assertion
+                    errors.append(error)
+
+            def complete_worker() -> None:
+                thread_barrier.wait(timeout=10)
+                try:
+                    completed = queue_complete.complete(job.job_id, token, result={'document_id': 'doc-race'})
+                    observed.append(('complete', completed.status.value))
+                except LeaseLostError:
+                    observed.append(('complete', 'cancelled'))
+                except BaseException as error:  # noqa: BLE001 - collected for assertion
+                    errors.append(error)
+
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                futures = [executor.submit(cancel_worker), executor.submit(complete_worker)]
+                for future in futures:
+                    future.result(timeout=30)
+
+            assert not errors
+            final = SQLiteJobQueue(database_path).get(job.job_id)
+            assert final.status in {JobStatus.CANCELLED, JobStatus.SUCCEEDED}
+            event_types = [event.event_type for event in SQLiteJobQueue(database_path).list_events(job.job_id)]
+            if final.status is JobStatus.CANCELLED:
+                assert 'cancelled' in event_types
+                assert 'succeeded' not in event_types
+            else:
+                assert 'succeeded' in event_types
+                assert event_types[-1] == 'succeeded'
+        finally:
+            queue_cancel.close()
+            queue_complete.close()
+            # Clean database for next iteration.
+            cleanup = SQLiteJobQueue(database_path)
+            cleanup._connection.execute('DELETE FROM business_job_events')
+            cleanup._connection.execute('DELETE FROM business_jobs')
+            cleanup._connection.execute('DELETE FROM business_job_queue_rotation')
+            cleanup._connection.commit()
+            cleanup.close()
+    assert not errors
+
+def _insert_stored_queued_job(
+    queue: SQLiteJobQueue,
+    *,
+    job_id: str | None,
+    payload: str,
+    updated_at: str = '2000-01-01T00:00:00.000000+00:00',
+    created_at: str | None = None,
+    status: str = 'queued',
+    actor_subject: str | None = None,
+) -> None:
+    timestamp = created_at or updated_at
+    queue._connection.execute(
+        'INSERT INTO business_jobs '
+        '(job_id, job_type, payload, request_hash, status, attempt, max_attempts, '
+        'progress, stage, error, result, domain_reconciled, idempotency_key, resource_key, '
+        'actor_subject, lease_owner, lease_token, lease_expires_at, cancellation_requested, '
+        'available_at, created_at, updated_at) '
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        (
+            job_id,
+            'document_ingest',
+            payload,
+            'malformed-hash',
+            status,
+            0,
+            1,
+            0,
+            None,
+            None,
+            None,
+            0,
+            None,
+            None,
+            actor_subject,
+            None,
+            None,
+            None,
+            0,
+            timestamp,
+            timestamp,
+            updated_at,
+        ),
+    )
+    queue._connection.commit()
+
+
+def test_claim_next_quarantines_malformed_uuid_queued_row(tmp_path, caplog):
+    caplog.set_level('WARNING')
+    secret = 'malformed-uuid-secret'
+    queue = SQLiteJobQueue(str(tmp_path / 'jobs.db'))
+    try:
+        _insert_stored_queued_job(
+            queue,
+            job_id=f'not-a-uuid-{secret}',
+            payload='{"document_id": "doc-1"}',
+        )
+        valid = queue.enqueue('document_ingest', {'document_id': 'doc-valid'})
+        claimed = queue.claim_next('worker-a')
+        assert claimed is not None
+        assert claimed.job_id == valid.job_id
+
+        malformed_row = queue._connection.execute(
+            "SELECT status, error, domain_reconciled FROM business_jobs WHERE job_id = ?",
+            (f'not-a-uuid-{secret}',),
+        ).fetchone()
+        assert malformed_row['status'] == 'failed'
+        assert malformed_row['error'] == MALFORMED_JOB_QUARANTINE_ERROR
+        assert malformed_row['domain_reconciled'] == 0
+        assert secret not in caplog.text
+        assert 'quarantined malformed queued job rows during claim' in caplog.text
+
+        events = queue._connection.execute(
+            "SELECT event_type, detail FROM business_job_events WHERE job_id = ?",
+            (f'not-a-uuid-{secret}',),
+        ).fetchall()
+        assert len(events) == 1
+        assert events[0]['event_type'] == 'quarantined'
+        assert secret not in (events[0]['detail'] or '')
+    finally:
+        queue.close()
+
+
+def test_claim_next_quarantines_malformed_payload_queued_row(tmp_path, caplog):
+    caplog.set_level('WARNING')
+    secret = 'malformed-payload-secret'
+    queue = SQLiteJobQueue(str(tmp_path / 'jobs.db'))
+    try:
+        job_id = '11111111-1111-1111-1111-111111111111'
+        _insert_stored_queued_job(
+            queue,
+            job_id=job_id,
+            payload=f'{{"secret":"{secret}"',
+        )
+        valid = queue.enqueue('document_ingest', {'document_id': 'doc-valid'})
+        claimed = queue.claim_next('worker-a')
+        assert claimed is not None
+        assert claimed.job_id == valid.job_id
+
+        row = queue._connection.execute(
+            'SELECT status, error FROM business_jobs WHERE job_id = ?', (job_id,)
+        ).fetchone()
+        assert row['status'] == 'failed'
+        assert row['error'] == MALFORMED_JOB_QUARANTINE_ERROR
+        assert secret not in caplog.text
+
+        events = queue._connection.execute(
+            'SELECT event_type, detail FROM business_job_events WHERE job_id = ?', (job_id,)
+        ).fetchall()
+        assert len(events) == 1
+        assert events[0]['event_type'] == 'quarantined'
+        assert secret not in (events[0]['detail'] or '')
+        assert 'JSONDecodeError' in (events[0]['detail'] or '')
+    finally:
+        queue.close()
+
+
+def test_list_jobs_skips_malformed_uuid_and_payload_rows(tmp_path, caplog):
+    caplog.set_level('WARNING')
+    secret = 'list-malformed-secret'
+    queue = SQLiteJobQueue(str(tmp_path / 'jobs.db'))
+    try:
+        _insert_stored_queued_job(
+            queue,
+            job_id=f'not-a-uuid-{secret}',
+            payload='{"document_id": "doc-1"}',
+        )
+        _insert_stored_queued_job(
+            queue,
+            job_id='22222222-2222-2222-2222-222222222222',
+            payload=f'{{"secret":"{secret}"',
+        )
+        valid = queue.enqueue('document_ingest', {'document_id': 'doc-valid'})
+
+        jobs = queue.list_jobs()
+        assert [job.job_id for job in jobs] == [valid.job_id]
+        assert secret not in caplog.text
+        assert 'skipping malformed job rows during list_jobs' in caplog.text
+    finally:
+        queue.close()

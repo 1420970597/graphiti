@@ -34,6 +34,7 @@ PURE_BUSINESS_MODULES = (
     'repository',
     'models',
     'request_limits',
+    'scenario_schema',
     'identity',
     'exports',
     'export_limits',
@@ -80,6 +81,8 @@ JOB_RESPONSE_FIELDS = {
     'error',
     'result',
     'cancellation_requested',
+    'cancellation_effective',
+    'cancellation_reason',
     'page_numbers',
     'updated_at',
 }
@@ -751,6 +754,8 @@ async def test_jobs_events_progress_terminal_and_response_boundary(
         'error': None,
         'result': {'task_id': 'task-contract', 'sample_ids': ['sample-1']},
         'cancellation_requested': False,
+        'cancellation_effective': False,
+        'cancellation_reason': None,
         'page_numbers': None,
     }
     markers = (
@@ -818,10 +823,13 @@ async def test_jobs_events_progress_terminal_and_response_boundary(
     assert terminal_cancel.status_code == 200
     assert terminal_cancel.json()['status'] == 'succeeded'
     assert terminal_cancel.json()['cancellation_requested'] is False
-    # The cancel projection exposes the same record version as get.
-    assert terminal_cancel.json()['updated_at'] == updated_at
+    assert terminal_cancel.json()['cancellation_effective'] is False
+    assert terminal_cancel.json()['cancellation_reason'] == 'already_succeeded'
+    # The cancel projection exposes an audit event for the ignored request.
+    assert terminal_cancel.json()['updated_at'] != updated_at
     events_after = await jobs_api.client.get(f'/api/v1/jobs/{job.job_id}/events', headers=headers)
-    assert events_after.json() == events_before.json()
+    assert events_after.json()[-1]['event_type'] == 'cancellation_ignored'
+    assert events_after.json()[-1]['detail'] == {'reason': 'already_succeeded'}
 
 
 @pytest.mark.asyncio
@@ -840,6 +848,8 @@ async def test_jobs_cancel_states_and_final_stage_protection(jobs_api: JobsApiHa
     assert cancelled.status_code == 200
     assert cancelled.json()['status'] == 'cancelled'
     assert cancelled.json()['cancellation_requested'] is True
+    assert cancelled.json()['cancellation_effective'] is True
+    assert cancelled.json()['cancellation_reason'] == 'cancelled'
     queued_events = await jobs_api.client.get(
         f'/api/v1/jobs/{queued.job_id}/events', headers=headers
     )
@@ -847,6 +857,8 @@ async def test_jobs_cancel_states_and_final_stage_protection(jobs_api: JobsApiHa
     repeated = await jobs_api.client.post(f'/api/v1/jobs/{queued.job_id}/cancel', headers=headers)
     assert repeated.status_code == 200
     assert repeated.json()['status'] == 'cancelled'
+    assert repeated.json()['cancellation_effective'] is True
+    assert repeated.json()['cancellation_reason'] == 'already_cancelled'
     repeated_events = await jobs_api.client.get(
         f'/api/v1/jobs/{queued.job_id}/events', headers=headers
     )
@@ -869,6 +881,8 @@ async def test_jobs_cancel_states_and_final_stage_protection(jobs_api: JobsApiHa
     assert requested.status_code == 200
     assert requested.json()['status'] == 'running'
     assert requested.json()['cancellation_requested'] is True
+    assert requested.json()['cancellation_effective'] is True
+    assert requested.json()['cancellation_reason'] == 'cancellation_requested'
     requested_events = await jobs_api.client.get(
         f'/api/v1/jobs/{running.job_id}/events', headers=headers
     )
@@ -901,6 +915,8 @@ async def test_jobs_cancel_states_and_final_stage_protection(jobs_api: JobsApiHa
     assert ignored.status_code == 200
     assert ignored.json()['status'] == 'running'
     assert ignored.json()['cancellation_requested'] is False
+    assert ignored.json()['cancellation_effective'] is False
+    assert ignored.json()['cancellation_reason'] == 'final_stage'
     completed = queue.complete(
         final_claim.job_id,
         _token(final_claim),
@@ -929,6 +945,8 @@ async def test_jobs_cancel_states_and_final_stage_protection(jobs_api: JobsApiHa
     )
     assert failed_cancel.json()['status'] == 'failed'
     assert failed_cancel.json()['cancellation_requested'] is False
+    assert failed_cancel.json()['cancellation_effective'] is False
+    assert failed_cancel.json()['cancellation_reason'] == 'already_failed'
 
 
 @pytest.mark.asyncio
@@ -1048,6 +1066,8 @@ async def test_jobs_http_auth_roles_scope_isolation_and_errors(jobs_api: JobsApi
     assert cancelled.status_code == 200
     assert cancelled.json()['status'] == 'cancelled'
     assert cancelled.json()['cancellation_requested'] is True
+    assert cancelled.json()['cancellation_effective'] is True
+    assert cancelled.json()['cancellation_reason'] == 'cancelled'
     assert queue.get(visible.job_id).status.value == 'cancelled'
 
     invalid_uuid = await jobs_api.client.get('/api/v1/jobs/not-a-uuid', headers=preparer)

@@ -13,6 +13,8 @@ from graph_service.business.identity import BusinessUserStore
 from graph_service.business.repository import BusinessRepository
 from graph_service.config import get_settings
 
+_UNSAFE_HTTP_METHODS = frozenset({'POST', 'PUT', 'PATCH', 'DELETE'})
+
 bearer_scheme = HTTPBearer(auto_error=False)
 
 
@@ -89,18 +91,73 @@ def get_business_user_store() -> BusinessUserStore:
     )
 
 
+def _cookie_value(request: Request, name: str) -> str | None:
+    value = request.cookies.get(name)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    return value.strip()
+
+
 async def get_business_principal(
     request: Request,
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
     user_store: Annotated[BusinessUserStore, Depends(get_business_user_store)],
 ) -> BusinessPrincipal:
-    if credentials is None or credentials.scheme.lower() != 'bearer':
+    settings = get_settings()
+    cookie_token = _cookie_value(request, settings.business_session_cookie_name)
+    bearer_token = None
+    if credentials is not None and credentials.scheme.lower() == 'bearer':
+        bearer_token = credentials.credentials
+
+    # Prefer an explicitly presented bearer token so API/old clients keep
+    # working without CSRF even when a session cookie happens to be present.
+    if bearer_token is not None:
+        auth_source = 'bearer'
+        token = bearer_token
+    elif cookie_token is not None:
+        auth_source = 'cookie'
+        token = cookie_token
+    else:
+        auth_source = 'bearer'
+        token = None
+    if token is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail='business login required',
             headers={'WWW-Authenticate': 'Bearer'},
         )
-    token = credentials.credentials
+
+    # CSRF defense for cookie-authenticated requests: a browser-attached
+    # session cookie must be accompanied by a matching custom header that a
+    # cross-site attacker cannot set. Bearer-authenticated requests are not
+    # automatically attached by browsers and do not need this check.
+    if auth_source == 'cookie' and request.method.upper() in _UNSAFE_HTTP_METHODS:
+        csrf_cookie = _cookie_value(request, settings.business_csrf_cookie_name)
+        csrf_header = request.headers.get('x-csrf-token')
+        if (
+            csrf_cookie is None
+            or not isinstance(csrf_header, str)
+            or not csrf_header.strip()
+            or csrf_cookie != csrf_header.strip()
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail='business CSRF validation failed',
+            )
+        origin = request.headers.get('origin')
+        if origin:
+            try:
+                from urllib.parse import urlparse
+
+                origin_host = urlparse(origin).netloc
+            except Exception:
+                origin_host = ''
+            if not origin_host or origin_host != request.headers.get('host', ''):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail='business CSRF validation failed',
+                )
+
     user_data = user_store.get_session_user(token)
     if user_data is None:
         raise HTTPException(
@@ -122,6 +179,7 @@ async def get_business_principal(
         ) from error
     request.state.business_principal = principal
     request.state.business_session_token = token
+    request.state.business_auth_source = auth_source
     return principal
 
 
