@@ -33,6 +33,7 @@ from business_core.datasets import (
     LlamaFactorySftExporter,
     SftAlpacaExporter,
     SftShareGptExporter,
+    _has_non_finite_json_number,
     conversation_metadata_validation_errors,
     dataset_export_schema_version,
     duplicate_training_content_groups,
@@ -1112,12 +1113,21 @@ def _conversation_turn_validation_errors(sample: DatasetSample) -> list[str]:
             errors.append(
                 f'turn {turn.turn_id} for configured step {step.step_id} requires evidence'
             )
+    answer_stage = sample.provenance.generation_stages.get('answer')
+    answer_stage_parameters = answer_stage.parameters if answer_stage is not None else None
+    think_stage = sample.provenance.generation_stages.get('think')
+    think_stage_parameters = think_stage.parameters if think_stage is not None else None
     for turn in conversation.turns:
         if turn.role is ConversationTurnRole.ASSISTANT:
             answer_provenance = turn.answer_provenance
             if answer_provenance is None:
                 errors.append('assistant turn is missing answer provenance')
                 continue
+            answer_parameters_non_finite = _has_non_finite_json_number(answer_provenance.parameters)
+            if answer_parameters_non_finite:
+                errors.append(
+                    f'assistant turn {turn.turn_id} answer provenance parameters mismatch'
+                )
             step = step_by_id.get(turn.step_id or '')
             if step is not None and step.kind.value == 'tool_call':
                 if not turn.tool_calls:
@@ -1155,12 +1165,25 @@ def _conversation_turn_validation_errors(sample: DatasetSample) -> list[str]:
                             f'{TOOL_CALL_PROMPT_VERSION}.{MULTI_TURN_STEP_SCHEMA_VERSION}.'
                             f'{_content_digest(_tool_schema_signature(tool))}'
                         )
+                    expected_parameters = (
+                        {'step_id': step.step_id}
+                        if step.tool_arguments is not None
+                        else answer_stage_parameters
+                    )
                     if expected_prompt_version is not None and (
                         answer_provenance.model_id != expected_model_id
                         or answer_provenance.prompt_version != expected_prompt_version
                     ):
                         errors.append(
                             f'assistant turn {turn.turn_id} has invalid tool-call provenance'
+                        )
+                    elif (
+                        expected_parameters is not None
+                        and answer_provenance.parameters != expected_parameters
+                    ):
+                        errors.append(
+                            f'assistant turn {turn.turn_id} has invalid tool-call provenance '
+                            'parameters'
                         )
             else:
                 if answer_provenance.model_id != sample.provenance.model_id:
@@ -1174,10 +1197,28 @@ def _conversation_turn_validation_errors(sample: DatasetSample) -> list[str]:
                     errors.append(
                         f'assistant turn {turn.turn_id} answer provenance prompt mismatch'
                     )
+                if (
+                    not answer_parameters_non_finite
+                    and answer_stage_parameters is not None
+                    and answer_provenance.parameters != answer_stage_parameters
+                ):
+                    errors.append(
+                        f'assistant turn {turn.turn_id} answer provenance parameters mismatch'
+                    )
             if turn.think is not None:
                 if turn.think_provenance is None:
                     errors.append(f'assistant turn {turn.turn_id} is missing think provenance')
                 else:
+                    think_parameters_non_finite = _has_non_finite_json_number(
+                        turn.think_provenance.parameters
+                    )
+                    if think_parameters_non_finite or (
+                        think_stage_parameters is not None
+                        and turn.think_provenance.parameters != think_stage_parameters
+                    ):
+                        errors.append(
+                            f'assistant turn {turn.turn_id} think provenance parameters mismatch'
+                        )
                     if turn.think_provenance.model_id != sample.provenance.model_id:
                         errors.append(
                             f'assistant turn {turn.turn_id} think provenance model_id mismatch'

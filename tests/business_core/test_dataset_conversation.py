@@ -915,6 +915,16 @@ def test_synthetic_and_scenario_clarification_turns_validate_provenance() -> Non
     validate_sample(scenario_field, require_approved=False)
 
 
+def test_turn_provenance_parameters_must_be_finite() -> None:
+    values = _sample_values()
+    values['conversation']['turns'][1]['answer_provenance']['parameters'] = {
+        'temperature': float('nan')
+    }
+    sample = DatasetSample.model_validate(values)
+    with pytest.raises(DatasetValidationError, match='non-finite'):
+        validate_sample(sample, require_approved=False)
+
+
 def test_multi_turn_export_support_is_explicit_per_format() -> None:
     values = _sample_values()
     values['status'] = DatasetStatus.APPROVED

@@ -1112,6 +1112,32 @@ async def test_export_validation_rejects_multi_turn_metadata_drift(stage_state):
         for error in _stage_source_validation_errors(provenance_drift)
     )
 
+    tool_parameter_conversation = sample.conversation.model_copy(deep=True)
+    tool_call_turn = next(turn for turn in tool_parameter_conversation.turns if turn.tool_calls)
+    assert tool_call_turn.answer_provenance is not None
+    tool_call_turn.answer_provenance = tool_call_turn.answer_provenance.model_copy(
+        update={'parameters': {'step_id': 'other-step'}}
+    )
+    tool_parameter_drift = sample.model_copy(update={'conversation': tool_parameter_conversation})
+    assert any(
+        'invalid tool-call provenance parameters' in error
+        for error in _stage_source_validation_errors(tool_parameter_drift)
+    )
+
+    answer_parameter_conversation = sample.conversation.model_copy(deep=True)
+    final_turn = answer_parameter_conversation.turns[-1]
+    assert final_turn.answer_provenance is not None
+    final_turn.answer_provenance = final_turn.answer_provenance.model_copy(
+        update={'parameters': {'temperature': 0.9}}
+    )
+    answer_parameter_drift = sample.model_copy(
+        update={'conversation': answer_parameter_conversation}
+    )
+    assert any(
+        'answer provenance parameters mismatch' in error
+        for error in _stage_source_validation_errors(answer_parameter_drift)
+    )
+
 
 def test_single_turn_request_rejects_decision_chain_fields_and_bounds_config(stage_state):
     _, _, snapshot, _ = stage_state
