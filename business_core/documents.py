@@ -638,8 +638,17 @@ def source_blocks_from_pages(pages: list[PageContent]) -> list[DocumentSourceBlo
                 if value.strip()
             )
         )
+        following_pages_have_content = any(
+            page.text_blocks
+            or page.layout_regions
+            or page.layout_items
+            or page.text
+            or page.image_description
+            for page in ordered_pages[1:]
+        )
         is_cover_page = (
-            len(first_page_regions) >= 3
+            following_pages_have_content
+            and len(first_page_regions) >= 3
             and sum(len(region.strip()) for region in first_page_regions) <= 600
             and all(
                 len(region.strip()) <= 160 and not re.search(r'[。！？!?；;]$', region.strip())
