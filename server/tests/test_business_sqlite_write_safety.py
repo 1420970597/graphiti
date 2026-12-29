@@ -284,10 +284,31 @@ async def test_task_idempotency_validation_preserves_semantics_and_historical_re
     assert spaced.status_code == 201, spaced.text
     assert spaced.json()['idempotency_key'] == spaced_key
 
+    other_operation = await client.post(
+        '/api/v1/tasks',
+        json={**base_payload, 'idempotency_key': boundary_key, 'task_type': 'answer_generation'},
+    )
+    assert other_operation.status_code == 201, other_operation.text
+    assert other_operation.json()['task_id'] != first.json()['task_id']
+    assert other_operation.json()['idempotency_key'] == boundary_key
+    replay_other_operation = await client.post(
+        '/api/v1/tasks',
+        json={**base_payload, 'idempotency_key': boundary_key, 'task_type': 'answer_generation'},
+    )
+    assert replay_other_operation.status_code == 201, replay_other_operation.text
+    assert replay_other_operation.json()['task_id'] == other_operation.json()['task_id']
+
     marker = 'PRIVATE-TASK-INPUT-MARKER'
+    marker_snapshot = _published_snapshot(repository, graph_scope=marker)
     conflict = await client.post(
         '/api/v1/tasks',
-        json={**base_payload, 'idempotency_key': boundary_key, 'task_type': marker},
+        json={
+            **base_payload,
+            'scenario_id': str(marker_snapshot.scenario_id),
+            'scenario_snapshot_version': marker_snapshot.snapshot_version,
+            'graph_scope': marker,
+            'idempotency_key': boundary_key,
+        },
     )
     assert conflict.status_code == 409, conflict.text
     assert conflict.json() == {'detail': TASK_IDEMPOTENCY_CONFLICT_DETAIL}
@@ -396,6 +417,7 @@ def test_concurrent_same_and_different_task_replays_are_atomic(tmp_path):
     setup = BusinessRepository(database_path)
     try:
         snapshot = _published_snapshot(setup, graph_scope='scope-race')
+        conflicting_snapshot = _published_snapshot(setup, graph_scope='scope-race')
     finally:
         setup.close()
 
@@ -404,7 +426,12 @@ def test_concurrent_same_and_different_task_replays_are_atomic(tmp_path):
     try:
         barrier = threading.Barrier(worker_count)
         shared = _task_request(snapshot, idempotency_key='synthetic-race-key')
-        conflicting = shared.model_copy(update={'task_type': 'answer_generation'})
+        conflicting = shared.model_copy(
+            update={
+                'scenario_id': conflicting_snapshot.scenario_id,
+                'scenario_snapshot_version': conflicting_snapshot.snapshot_version,
+            }
+        )
 
         def create_task(index: int, repository: BusinessRepository) -> DatasetTask | Exception:
             barrier.wait(timeout=15)
@@ -493,7 +520,7 @@ def test_legacy_dataset_task_schema_migrates(tmp_path):
             "SELECT task_id FROM dataset_tasks WHERE task_id='task-legacy'"
         ).fetchone()
         assert row is not None
-        # Global unique gone: a second task with same key by a different actor inserts.
+        # Global unique gone: same key by another actor or operation inserts.
         repository._connection.execute(
             'INSERT INTO dataset_tasks '
             '(task_id, task_type, scenario_id, scenario_snapshot_version, graph_scope, '
@@ -503,7 +530,79 @@ def test_legacy_dataset_task_schema_migrates(tmp_path):
              'queued', 0, None, 'legacy-task-key', 'bob',
              '2026-01-01T00:00:00', '2026-01-01T00:00:00'),
         )
+        repository._connection.execute(
+            'INSERT INTO dataset_tasks '
+            '(task_id, task_type, scenario_id, scenario_snapshot_version, graph_scope, '
+            'status, progress, error, idempotency_key, idempotency_actor, created_at, updated_at) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            ('task-operation', 'answer_generation', 'scenario-1', 1, 'scope-1',
+             'queued', 0, None, 'legacy-task-key', 'bob',
+             '2026-01-01T00:00:00', '2026-01-01T00:00:00'),
+        )
         repository._connection.commit()
+        index_sql = repository._connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' "
+            "AND name = 'dataset_tasks_idempotency_actor_scope'"
+        ).fetchone()['sql']
+        assert 'task_type' in index_sql.lower()
+    finally:
+        repository.close()
+
+
+def test_existing_task_actor_key_index_is_expanded_to_operation_scope(tmp_path):
+    database_path = str(tmp_path / 'existing-task-index.db')
+    setup = BusinessRepository(database_path)
+    try:
+        snapshot = _published_snapshot(setup)
+    finally:
+        setup.close()
+    with sqlite3.connect(database_path) as legacy:
+        legacy.execute('DROP INDEX dataset_tasks_idempotency_actor_scope')
+        legacy.execute(
+            'CREATE UNIQUE INDEX dataset_tasks_idempotency_actor_scope '
+            "ON dataset_tasks(COALESCE(idempotency_actor, ''), idempotency_key) "
+            'WHERE idempotency_key IS NOT NULL'
+        )
+        legacy.commit()
+
+    repository = BusinessRepository(database_path)
+    try:
+        index_sql = repository._connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' "
+            "AND name = 'dataset_tasks_idempotency_actor_scope'"
+        ).fetchone()['sql']
+        assert 'task_type' in index_sql.lower()
+        first = repository.create_task(
+            _task_request(snapshot, idempotency_key='shared-operation-key'),
+            actor_subject='alice',
+        )
+        second = repository.create_task(
+            _task_request(
+                snapshot,
+                idempotency_key='shared-operation-key',
+                task_type='answer_generation',
+            ),
+            actor_subject='alice',
+        )
+        assert first.task_id != second.task_id
+        assert (
+            repository.create_task(
+                _task_request(snapshot, idempotency_key='shared-operation-key'),
+                actor_subject='alice',
+            ).task_id
+            == first.task_id
+        )
+        assert (
+            repository.create_task(
+                _task_request(
+                    snapshot,
+                    idempotency_key='shared-operation-key',
+                    task_type='answer_generation',
+                ),
+                actor_subject='alice',
+            ).task_id
+            == second.task_id
+        )
     finally:
         repository.close()
 
@@ -525,6 +624,53 @@ def test_task_idempotency_key_is_scoped_by_actor(repository):
         actor_subject='alice',
     )
     assert replay.task_id == first.task_id
+
+
+def test_task_idempotency_namespace_is_actor_plus_operation_and_key(repository):
+    snapshot = _published_snapshot(repository)
+    other_snapshot = _published_snapshot(repository)
+    first = repository.create_task(
+        _task_request(snapshot, idempotency_key='shared-operation-key'),
+        actor_subject='alice',
+    )
+    second = repository.create_task(
+        _task_request(
+            snapshot,
+            idempotency_key='shared-operation-key',
+            task_type='answer_generation',
+        ),
+        actor_subject='alice',
+    )
+    assert first.task_id != second.task_id
+
+    assert (
+        repository.create_task(
+            _task_request(snapshot, idempotency_key='shared-operation-key'),
+            actor_subject='alice',
+        ).task_id
+        == first.task_id
+    )
+    assert (
+        repository.create_task(
+            _task_request(
+                snapshot,
+                idempotency_key='shared-operation-key',
+                task_type='answer_generation',
+            ),
+            actor_subject='alice',
+        ).task_id
+        == second.task_id
+    )
+    with pytest.raises(IdempotencyConflictError):
+        repository.create_task(
+            _task_request(other_snapshot, idempotency_key='shared-operation-key'),
+            actor_subject='alice',
+        )
+    bob_task = repository.create_task(
+        _task_request(snapshot, idempotency_key='shared-operation-key'),
+        actor_subject='bob',
+    )
+    assert bob_task.task_id not in {first.task_id, second.task_id}
 
 
 def test_task_legacy_idempotency_key_fails_closed_for_authenticated_actors(repository):
@@ -573,8 +719,19 @@ def test_task_legacy_idempotency_key_fails_closed_for_authenticated_actors(repos
     ).fetchone()
     assert legacy_row['idempotency_actor'] is None
 
-    # Different operations or different task inputs also stay conflicts.
-    with pytest.raises(IdempotencyConflictError):
+    # A different operation is an independent actor namespace even when the
+    # legacy row uses the same key.
+    other_operation = repository.create_task(
+        _task_request(
+            snapshot,
+            idempotency_key='legacy-task-shared-key',
+            task_type='answer_generation',
+        ),
+        actor_subject='carol',
+    )
+    assert other_operation.task_id != legacy_task_id
+    assert other_operation.task_type == 'answer_generation'
+    assert (
         repository.create_task(
             _task_request(
                 snapshot,
@@ -582,7 +739,9 @@ def test_task_legacy_idempotency_key_fails_closed_for_authenticated_actors(repos
                 task_type='answer_generation',
             ),
             actor_subject='carol',
-        )
+        ).task_id
+        == other_operation.task_id
+    )
     with pytest.raises(IdempotencyConflictError):
         repository.create_task(
             _task_request(other_snapshot, idempotency_key='legacy-task-shared-key'),

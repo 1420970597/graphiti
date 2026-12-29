@@ -196,6 +196,12 @@ class ActiveResourceConflictError(JobQueueError):
     def __init__(self, job: Job):
         super().__init__('an active job already owns this resource')
         self.job_id = job.job_id
+        actor = job.actor_subject
+        if actor is None:
+            payload_actor = job.payload.get('actor') if isinstance(job.payload, dict) else None
+            if isinstance(payload_actor, str) and payload_actor:
+                actor = payload_actor
+        self.actor_subject = actor
 
 
 class ActiveResourceOverlapError(JobQueueError):
@@ -404,6 +410,7 @@ class SQLiteJobQueue:
             CREATE TABLE IF NOT EXISTS business_job_idempotency_aliases (
                 idempotency_key TEXT NOT NULL,
                 actor_subject TEXT,
+                job_type TEXT NOT NULL,
                 job_id TEXT NOT NULL REFERENCES business_jobs(job_id),
                 created_at TEXT NOT NULL
             )
@@ -429,6 +436,7 @@ class SQLiteJobQueue:
             self._connection.execute('ALTER TABLE business_jobs ADD COLUMN resource_identity TEXT')
 
         self._migrate_idempotency_actor_scope()
+        self._migrate_idempotency_actor_operation_scope()
         self._migrate_resource_keys()
         # The actor-scope migration rebuilds both tables and drops every index
         # attached to them, so every required index is ensured after migration.
@@ -467,9 +475,11 @@ class SQLiteJobQueue:
             'ON business_jobs(COALESCE(actor_subject, \'\'), job_type, idempotency_key) '
             'WHERE idempotency_key IS NOT NULL'
         )
+        self._connection.execute('DROP INDEX IF EXISTS business_job_idempotency_aliases_actor_scope')
         self._connection.execute(
             'CREATE UNIQUE INDEX IF NOT EXISTS business_job_idempotency_aliases_actor_scope '
-            'ON business_job_idempotency_aliases(COALESCE(actor_subject, \'\'), idempotency_key) '
+            'ON business_job_idempotency_aliases('
+            'COALESCE(actor_subject, \'\'), job_type, idempotency_key) '
             'WHERE idempotency_key IS NOT NULL'
         )
         # Partial over unreconciled rows only: the queue-depth terminal
@@ -542,7 +552,15 @@ class SQLiteJobQueue:
             'SELECT ' + ', '.join(select_columns) + ' FROM business_jobs_legacy_idempotency'
         )
         self._connection.execute('DROP TABLE business_jobs_legacy_idempotency')
-        # Rebuild aliases without the legacy PRIMARY KEY on idempotency_key.
+        alias_columns = {
+            row['name']
+            for row in self._connection.execute(
+                'PRAGMA table_info(business_job_idempotency_aliases)'
+            )
+        }
+        has_alias_job_type = 'job_type' in alias_columns
+        # Rebuild aliases without the legacy PRIMARY KEY on idempotency_key and
+        # include the operation (job_type) in the actor-scoped namespace.
         self._connection.execute(
             'ALTER TABLE business_job_idempotency_aliases RENAME TO business_job_idempotency_aliases_legacy'
         )
@@ -550,19 +568,70 @@ class SQLiteJobQueue:
             """CREATE TABLE business_job_idempotency_aliases (
                 idempotency_key TEXT NOT NULL,
                 actor_subject TEXT,
+                job_type TEXT NOT NULL,
                 job_id TEXT NOT NULL REFERENCES business_jobs(job_id),
                 created_at TEXT NOT NULL
             )"""
         )
+        alias_job_type = "COALESCE(a.job_type, j.job_type, '')" if has_alias_job_type else (
+            "COALESCE(j.job_type, '')"
+        )
         self._connection.execute(
             'INSERT INTO business_job_idempotency_aliases '
-            '(idempotency_key, actor_subject, job_id, created_at) '
-            'SELECT a.idempotency_key, j.actor_subject, a.job_id, a.created_at '
+            '(idempotency_key, actor_subject, job_type, job_id, created_at) '
+            f'SELECT a.idempotency_key, j.actor_subject, {alias_job_type}, '
+            'a.job_id, a.created_at '
             'FROM business_job_idempotency_aliases_legacy AS a '
             'LEFT JOIN business_jobs AS j ON j.job_id = a.job_id'
         )
         self._connection.execute('DROP TABLE business_job_idempotency_aliases_legacy')
         self._connection.execute('PRAGMA legacy_alter_table = OFF')
+        self._connection.execute(
+            'INSERT INTO business_job_queue_migrations (migration, applied_at) VALUES (?, ?)',
+            (migration, _iso(_utc_now())),
+        )
+
+    def _migrate_idempotency_actor_operation_scope(self) -> None:
+        migration = 'idempotency_actor_operation_scope_v2'
+        applied = self._connection.execute(
+            'SELECT 1 FROM business_job_queue_migrations WHERE migration = ?',
+            (migration,),
+        ).fetchone()
+        if applied is not None:
+            return
+        alias_columns = {
+            row['name']
+            for row in self._connection.execute(
+                'PRAGMA table_info(business_job_idempotency_aliases)'
+            )
+        }
+        if 'job_type' not in alias_columns:
+            self._connection.execute('PRAGMA legacy_alter_table = ON')
+            self._connection.execute(
+                'ALTER TABLE business_job_idempotency_aliases RENAME TO '
+                'business_job_idempotency_aliases_operation_legacy'
+            )
+            self._connection.execute(
+                """CREATE TABLE business_job_idempotency_aliases (
+                    idempotency_key TEXT NOT NULL,
+                    actor_subject TEXT,
+                    job_type TEXT NOT NULL,
+                    job_id TEXT NOT NULL REFERENCES business_jobs(job_id),
+                    created_at TEXT NOT NULL
+                )"""
+            )
+            self._connection.execute(
+                'INSERT INTO business_job_idempotency_aliases '
+                '(idempotency_key, actor_subject, job_type, job_id, created_at) '
+                "SELECT a.idempotency_key, j.actor_subject, COALESCE(j.job_type, ''), "
+                'a.job_id, a.created_at '
+                'FROM business_job_idempotency_aliases_operation_legacy AS a '
+                'LEFT JOIN business_jobs AS j ON j.job_id = a.job_id'
+            )
+            self._connection.execute(
+                'DROP TABLE business_job_idempotency_aliases_operation_legacy'
+            )
+            self._connection.execute('PRAGMA legacy_alter_table = OFF')
         self._connection.execute(
             'INSERT INTO business_job_queue_migrations (migration, applied_at) VALUES (?, ?)',
             (migration, _iso(_utc_now())),
@@ -919,6 +988,7 @@ class SQLiteJobQueue:
                 existing = self._find_idempotent_job(
                     connection,
                     idempotency_key,
+                    job_type=job_type,
                     actor_subject=quota_actor,
                 )
                 if existing is not None:
@@ -1040,27 +1110,31 @@ class SQLiteJobQueue:
         connection: sqlite3.Connection,
         idempotency_key: str,
         *,
+        job_type: str,
         actor_subject: str | None = None,
     ) -> sqlite3.Row | None:
-        """Return the job bound to a primary or aliased client key, if any.
+        """Return the job bound to an actor/operation/key namespace, if any.
 
-        Keys are scoped to the acting account. An authenticated caller can still
-        discover an unattributed legacy row so a pre-upgrade accepted key is not
-        silently lost; the caller must separately prove the stored operation and
-        request are same-compatible before replaying it.
+        Primary rows, durable aliases and legacy unattributed rows are all
+        partitioned by ``job_type``. An authenticated caller can still discover
+        an unattributed legacy row for the same operation, but must separately
+        prove the request is same-compatible and carries an exact actor binding
+        before replaying it; another operation namespace stays independent.
         """
         row = connection.execute(
-            'SELECT * FROM business_jobs WHERE idempotency_key = ? AND actor_subject IS ?',
-            (idempotency_key, actor_subject),
+            'SELECT * FROM business_jobs '
+            'WHERE idempotency_key = ? AND actor_subject IS ? AND job_type = ?',
+            (idempotency_key, actor_subject, job_type),
         ).fetchone()
         if row is not None:
             return row
         alias_row = connection.execute(
             'SELECT jobs.* FROM business_job_idempotency_aliases AS aliases '
             'JOIN business_jobs AS jobs ON jobs.job_id = aliases.job_id '
-            'WHERE aliases.idempotency_key = ? '
-            'AND aliases.actor_subject IS ? AND jobs.actor_subject IS ?',
-            (idempotency_key, actor_subject, actor_subject),
+            'WHERE aliases.idempotency_key = ? AND aliases.job_type = ? '
+            'AND aliases.actor_subject IS ? AND jobs.actor_subject IS ? '
+            'AND jobs.job_type = ?',
+            (idempotency_key, job_type, actor_subject, actor_subject, job_type),
         ).fetchone()
         if alias_row is not None:
             return alias_row
@@ -1068,17 +1142,18 @@ class SQLiteJobQueue:
             return None
         legacy_row = connection.execute(
             'SELECT * FROM business_jobs '
-            'WHERE idempotency_key = ? AND actor_subject IS NULL',
-            (idempotency_key,),
+            'WHERE idempotency_key = ? AND actor_subject IS NULL AND job_type = ?',
+            (idempotency_key, job_type),
         ).fetchone()
         if legacy_row is not None:
             return legacy_row
         return connection.execute(
             'SELECT jobs.* FROM business_job_idempotency_aliases AS aliases '
             'JOIN business_jobs AS jobs ON jobs.job_id = aliases.job_id '
-            'WHERE aliases.idempotency_key = ? '
-            'AND aliases.actor_subject IS NULL AND jobs.actor_subject IS NULL',
-            (idempotency_key,),
+            'WHERE aliases.idempotency_key = ? AND aliases.job_type = ? '
+            'AND aliases.actor_subject IS NULL AND jobs.actor_subject IS NULL '
+            'AND jobs.job_type = ?',
+            (idempotency_key, job_type, job_type),
         ).fetchone()
 
     @staticmethod
@@ -1134,8 +1209,9 @@ class SQLiteJobQueue:
             )
         connection.execute(
             'INSERT INTO business_job_idempotency_aliases '
-            '(idempotency_key, actor_subject, job_id, created_at) VALUES (?, ?, ?, ?)',
-            (idempotency_key, row['actor_subject'], row['job_id'], now),
+            '(idempotency_key, actor_subject, job_type, job_id, created_at) '
+            'VALUES (?, ?, ?, ?, ?)',
+            (idempotency_key, row['actor_subject'], row['job_type'], row['job_id'], now),
         )
         return row
 

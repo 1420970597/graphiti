@@ -435,6 +435,11 @@ def test_task_creation_is_idempotent_and_terminal_status_is_final(repository):
             template_id=template.template_id, template_version=1, graph_scope='public-books'
         )
     )
+    other_snapshot = repository.create_snapshot(
+        ScenarioInstanceCreate(
+            template_id=template.template_id, template_version=1, graph_scope='public-books'
+        )
+    )
     request = TaskCreate(
         task_type='dataset_generation',
         scenario_id=snapshot.scenario_id,
@@ -445,8 +450,13 @@ def test_task_creation_is_idempotent_and_terminal_status_is_final(repository):
 
     first = repository.create_task(request)
     duplicate = repository.create_task(request)
+    other_operation = repository.create_task(
+        request.model_copy(update={'task_type': 'different'})
+    )
+    assert other_operation.task_id != first.task_id
+    assert other_operation.task_type == 'different'
     with pytest.raises(IdempotencyConflictError, match='different task input'):
-        repository.create_task(request.model_copy(update={'task_type': 'different'}))
+        repository.create_task(request.model_copy(update={'scenario_id': other_snapshot.scenario_id}))
     completed = repository.update_task(first.task_id, TaskStatus.COMPLETED, 100)
 
     assert duplicate.task_id == first.task_id
@@ -1868,6 +1878,11 @@ async def test_task_api_freezes_scenario_reference(client):
         json={'template_id': template_id, 'template_version': 1, 'graph_scope': 'corpus-1'},
     )
     snapshot = snapshot_response.json()
+    other_snapshot_response = await client.post(
+        '/api/v1/scenarios/instances',
+        json={'template_id': template_id, 'template_version': 1, 'graph_scope': 'corpus-1'},
+    )
+    other_snapshot = other_snapshot_response.json()
     task_payload = {
         'task_type': 'question_generation',
         'scenario_id': snapshot['scenario_id'],
@@ -1877,7 +1892,7 @@ async def test_task_api_freezes_scenario_reference(client):
     }
     task_response = await client.post('/api/v1/tasks', json=task_payload)
     conflicting_response = await client.post(
-        '/api/v1/tasks', json={**task_payload, 'task_type': 'answer_generation'}
+        '/api/v1/tasks', json={**task_payload, 'scenario_id': other_snapshot['scenario_id']}
     )
     mismatched_scope_response = await client.post(
         '/api/v1/tasks', json={**task_payload, 'graph_scope': 'another-corpus'}

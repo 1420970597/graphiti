@@ -143,15 +143,45 @@ def test_key_bound_to_different_request_is_a_conflict(repository):
     cross_account = _admit(admission, actor='bob', key='key-1')
     assert isinstance(cross_account, ModelCallTicket)
     admission.fail(cross_account)
-    with pytest.raises(ModelCallConflictError) as rejected:
-        _admit(admission, operation='teacher_scoring', key='key-1')
-    assert str(rejected.value) == MODEL_CALL_CONFLICT_DETAIL
+    # A different operation is an independent namespace for the same actor.
+    other_operation = _admit(admission, operation='teacher_scoring', key='key-1')
+    assert isinstance(other_operation, ModelCallTicket)
+    admission.fail(other_operation)
     with pytest.raises(ModelCallConflictError) as rejected:
         _admit(admission, request_hash='b' * 64, key='key-1')
     assert str(rejected.value) == MODEL_CALL_CONFLICT_DETAIL
     with pytest.raises(ModelCallConflictError) as rejected:
         _admit(admission, resource='sample:s-1', key='key-1')
     assert str(rejected.value) == MODEL_CALL_CONFLICT_DETAIL
+
+
+def test_operation_namespaces_replay_exact_receipts_per_type(repository):
+    admission = _admission(repository)
+    document_ticket = _admit(
+        admission,
+        operation='document_page_enrichment',
+        key='shared-key',
+    )
+    assert isinstance(document_ticket, ModelCallTicket)
+    assert admission.complete(document_ticket, outcome='document-outcome')
+    teacher_ticket = _admit(
+        admission,
+        operation='teacher_scoring',
+        key='shared-key',
+    )
+    assert isinstance(teacher_ticket, ModelCallTicket)
+    assert admission.complete(teacher_ticket, outcome='teacher-outcome')
+
+    assert _admit(
+        admission,
+        operation='document_page_enrichment',
+        key='shared-key',
+    ) == ModelCallReplay(idempotency_key='shared-key', outcome='document-outcome')
+    assert _admit(
+        admission,
+        operation='teacher_scoring',
+        key='shared-key',
+    ) == ModelCallReplay(idempotency_key='shared-key', outcome='teacher-outcome')
 
 
 def test_identical_running_request_is_rejected_without_waiting(repository):
@@ -463,7 +493,7 @@ def test_legacy_model_admission_schema_migrates(tmp_path):
             "SELECT admission_id FROM business_model_call_admissions WHERE admission_id='adm-1'"
         ).fetchone()
         assert row is not None
-        # Global unique gone: a second admission with same key by another actor inserts.
+        # Global unique gone: same key by another actor or operation inserts.
         repository._connection.execute(
             'INSERT INTO business_model_call_admissions '
             '(admission_id, idempotency_key, actor_subject, operation, request_hash, '
@@ -473,7 +503,61 @@ def test_legacy_model_admission_schema_migrates(tmp_path):
              'document:doc-2:page:1', 'completed', 'outcome-2', 'token-2',
              '2026-01-01T00:00:00', '2026-01-01T00:00:00', '2026-01-02T00:00:00'),
         )
+        repository._connection.execute(
+            'INSERT INTO business_model_call_admissions '
+            '(admission_id, idempotency_key, actor_subject, operation, request_hash, '
+            'resource_ref, status, outcome, lease_token, created_at, updated_at, expires_at) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            ('adm-3', 'legacy-key', 'alice', 'teacher_scoring', 'c' * 64,
+             'sample:sample-1', 'completed', 'outcome-3', 'token-3',
+             '2026-01-01T00:00:00', '2026-01-01T00:00:00', '2026-01-02T00:00:00'),
+        )
         repository._connection.commit()
+    finally:
+        repository.close()
+
+
+def test_existing_actor_key_index_is_expanded_to_operation_scope(tmp_path):
+    import sqlite3
+
+    database_path = str(tmp_path / 'existing-admission-index.db')
+    setup = BusinessRepository(database_path)
+    setup.close()
+    with sqlite3.connect(database_path) as legacy:
+        legacy.execute('DROP INDEX business_model_call_admissions_actor_key_scope')
+        legacy.execute(
+            'CREATE UNIQUE INDEX business_model_call_admissions_actor_key_scope '
+            'ON business_model_call_admissions(actor_subject, idempotency_key) '
+            'WHERE idempotency_key IS NOT NULL'
+        )
+        legacy.commit()
+
+    repository = BusinessRepository(database_path)
+    try:
+        index_sql = repository._connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' "
+            "AND name = 'business_model_call_admissions_actor_key_scope'"
+        ).fetchone()['sql']
+        assert 'operation' in index_sql.lower()
+        admission = ModelCallAdmission(repository)
+        document_ticket = admission.admit(
+            actor_subject='alice',
+            operation='document_page_enrichment',
+            request_hash='a' * 64,
+            resource_ref='document:doc-1:page:1',
+            idempotency_key='shared-key',
+        )
+        assert isinstance(document_ticket, ModelCallTicket)
+        admission.complete(document_ticket, outcome='document-outcome')
+        teacher_ticket = admission.admit(
+            actor_subject='alice',
+            operation='teacher_scoring',
+            request_hash='b' * 64,
+            resource_ref='sample:sample-1',
+            idempotency_key='shared-key',
+        )
+        assert isinstance(teacher_ticket, ModelCallTicket)
+        admission.complete(teacher_ticket, outcome='teacher-outcome')
     finally:
         repository.close()
 
@@ -565,5 +649,16 @@ def test_legacy_model_admission_unique_index_survives_migration(tmp_path):
         )
         assert isinstance(other, ModelCallTicket)
         admission.fail(other)
+
+        # Same actor + same key + different operation is independent.
+        other_operation = admission.admit(
+            actor_subject='alice',
+            operation='teacher_scoring',
+            request_hash='c' * 64,
+            resource_ref='sample:sample-1',
+            idempotency_key='shared-key',
+        )
+        assert isinstance(other_operation, ModelCallTicket)
+        admission.fail(other_operation)
     finally:
         repository.close()

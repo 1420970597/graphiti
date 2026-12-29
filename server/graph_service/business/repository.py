@@ -371,7 +371,7 @@ class BusinessRepository:
                     """,
                     """
                     CREATE UNIQUE INDEX IF NOT EXISTS business_model_call_admissions_actor_key_scope
-                        ON business_model_call_admissions(actor_subject, idempotency_key)
+                        ON business_model_call_admissions(actor_subject, operation, idempotency_key)
                         WHERE idempotency_key IS NOT NULL
                     """,
                     """
@@ -671,7 +671,7 @@ class BusinessRepository:
                     self._connection.execute('PRAGMA legacy_alter_table = OFF')
                     self._connection.execute(
                         'CREATE UNIQUE INDEX IF NOT EXISTS business_model_call_admissions_actor_key_scope '
-                        'ON business_model_call_admissions(actor_subject, idempotency_key) '
+                        'ON business_model_call_admissions(actor_subject, operation, idempotency_key) '
                         'WHERE idempotency_key IS NOT NULL'
                     )
                     self._connection.execute(
@@ -735,8 +735,11 @@ class BusinessRepository:
                 # Recreate every required index after migration for fresh and
                 # upgraded databases, and repair databases already on v9/v10.
                 self._connection.execute(
+                    'DROP INDEX IF EXISTS dataset_tasks_idempotency_actor_scope'
+                )
+                self._connection.execute(
                     'CREATE UNIQUE INDEX IF NOT EXISTS dataset_tasks_idempotency_actor_scope '
-                    'ON dataset_tasks(COALESCE(idempotency_actor, \'\'), idempotency_key) '
+                    'ON dataset_tasks(COALESCE(idempotency_actor, \'\'), task_type, idempotency_key) '
                     'WHERE idempotency_key IS NOT NULL'
                 )
                 self._connection.execute(
@@ -752,8 +755,11 @@ class BusinessRepository:
                     'ON business_model_call_admissions(updated_at)'
                 )
                 self._connection.execute(
+                    'DROP INDEX IF EXISTS business_model_call_admissions_actor_key_scope'
+                )
+                self._connection.execute(
                     'CREATE UNIQUE INDEX IF NOT EXISTS business_model_call_admissions_actor_key_scope '
-                    'ON business_model_call_admissions(actor_subject, idempotency_key) '
+                    'ON business_model_call_admissions(actor_subject, operation, idempotency_key) '
                     'WHERE idempotency_key IS NOT NULL'
                 )
 
@@ -1733,25 +1739,30 @@ class BusinessRepository:
                 if idempotency_key is not None:
                     if actor_subject is None:
                         existing = self._connection.execute(
-                            'SELECT task_id FROM dataset_tasks WHERE idempotency_key = ? '
-                            'AND idempotency_actor IS NULL',
-                            (idempotency_key,),
+                            'SELECT task_id FROM dataset_tasks '
+                            'WHERE idempotency_key = ? AND idempotency_actor IS NULL '
+                            'AND task_type = ?',
+                            (idempotency_key, request.task_type),
                         ).fetchone()
                     else:
                         existing = self._connection.execute(
-                            'SELECT task_id FROM dataset_tasks WHERE idempotency_key = ? '
-                            'AND idempotency_actor = ?',
-                            (idempotency_key, actor_subject),
+                            'SELECT task_id FROM dataset_tasks '
+                            'WHERE idempotency_key = ? AND idempotency_actor = ? '
+                            'AND task_type = ?',
+                            (idempotency_key, actor_subject, request.task_type),
                         ).fetchone()
                         if existing is None:
-                            # Unattributed legacy task rows carry no persisted
+                            # Unattributed legacy task rows have no persisted
                             # actor binding to verify ownership, so an
-                            # authenticated caller fails closed instead of
-                            # replaying another account's historical receipt.
+                            # authenticated caller fails closed for that same
+                            # operation instead of replaying another account's
+                            # historical receipt. Other operations stay
+                            # independent namespaces.
                             legacy_task = self._connection.execute(
                                 'SELECT task_id FROM dataset_tasks '
-                                'WHERE idempotency_key = ? AND idempotency_actor IS NULL',
-                                (idempotency_key,),
+                                'WHERE idempotency_key = ? AND idempotency_actor IS NULL '
+                                'AND task_type = ?',
+                                (idempotency_key, request.task_type),
                             ).fetchone()
                             if legacy_task is not None:
                                 raise IdempotencyConflictError(

@@ -1557,13 +1557,12 @@ async def generate_task_samples(
             pre_insert_guard=validate_request_state,
         )
     except ActiveResourceConflictError as error:
-        raise HTTPException(
-            status_code=409,
-            detail={
-                'message': 'a different generation request is already active for this task',
-                'active_job_id': str(error.job_id),
-            },
-        ) from error
+        detail: dict[str, str] = {
+            'message': 'a different generation request is already active for this task'
+        }
+        if error.actor_subject == principal.subject:
+            detail['active_job_id'] = str(error.job_id)
+        raise HTTPException(status_code=409, detail=detail) from error
     except GenerationRequestConflictError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     except IdempotencyConflictError as error:

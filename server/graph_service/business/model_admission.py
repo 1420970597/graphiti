@@ -262,8 +262,8 @@ class ModelCallAdmission:
                         'SELECT admission_id, actor_subject, operation, request_hash, '
                         'resource_ref, status, outcome '
                         'FROM business_model_call_admissions '
-                        'WHERE idempotency_key = ? AND actor_subject = ?',
-                        (idempotency_key, actor_subject),
+                        'WHERE idempotency_key = ? AND actor_subject = ? AND operation = ?',
+                        (idempotency_key, actor_subject, operation),
                     ).fetchone()
                     if existing is not None:
                         if (

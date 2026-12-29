@@ -640,8 +640,117 @@ def test_idempotency_key_reuses_same_request_and_rejects_different_payload(tmp_p
         queue.enqueue(
             'generation', {'task_id': 'task-2', 'options': {'count': 2}}, idempotency_key='key-1'
         )
-    with pytest.raises(IdempotencyConflictError):
-        queue.enqueue('scoring', first.payload, idempotency_key='key-1')
+    other_operation = queue.enqueue('scoring', first.payload, idempotency_key='key-1')
+    assert other_operation.job_id != first.job_id
+    assert (
+        queue.enqueue('scoring', first.payload, idempotency_key='key-1').job_id
+        == other_operation.job_id
+    )
+
+
+def test_idempotency_namespace_is_actor_plus_operation_and_key(tmp_path):
+    queue = SQLiteJobQueue(str(tmp_path / 'jobs.db'))
+    try:
+        generation_payload = {'task_id': 'task-1'}
+        scoring_payload = {'score': 1}
+        alice_generation = queue.enqueue(
+            'generation',
+            generation_payload,
+            idempotency_key='shared-key',
+            quota_actor='alice',
+        )
+        alice_scoring = queue.enqueue(
+            'scoring',
+            scoring_payload,
+            idempotency_key='shared-key',
+            quota_actor='alice',
+        )
+        assert alice_generation.job_id != alice_scoring.job_id
+
+        assert (
+            queue.enqueue(
+                'generation',
+                generation_payload,
+                idempotency_key='shared-key',
+                quota_actor='alice',
+            ).job_id
+            == alice_generation.job_id
+        )
+        assert (
+            queue.enqueue(
+                'scoring',
+                scoring_payload,
+                idempotency_key='shared-key',
+                quota_actor='alice',
+            ).job_id
+            == alice_scoring.job_id
+        )
+        with pytest.raises(IdempotencyConflictError):
+            queue.enqueue(
+                'generation',
+                {'task_id': 'task-2'},
+                idempotency_key='shared-key',
+                quota_actor='alice',
+            )
+        bob_generation = queue.enqueue(
+            'generation',
+            generation_payload,
+            idempotency_key='shared-key',
+            quota_actor='bob',
+        )
+        assert bob_generation.job_id not in {alice_generation.job_id, alice_scoring.job_id}
+    finally:
+        queue.close()
+
+
+def test_alias_idempotency_namespace_is_actor_plus_operation_and_key(tmp_path):
+    queue = SQLiteJobQueue(str(tmp_path / 'jobs.db'))
+    try:
+        payload = {'document_id': 'doc-1', 'graph_scope': 'scope'}
+        resource_key = jobs_module.document_ingest_resource_key('doc-1')
+        primary = queue.enqueue(
+            'document_ingest',
+            payload,
+            idempotency_key='primary-key',
+            resource_key=resource_key,
+            quota_actor='alice',
+        )
+        aliased = queue.enqueue(
+            'document_ingest',
+            payload,
+            idempotency_key='alias-key',
+            resource_key=resource_key,
+            quota_actor='alice',
+        )
+        assert aliased.job_id == primary.job_id
+        alias_row = queue._connection.execute(
+            'SELECT actor_subject, job_type FROM business_job_idempotency_aliases '
+            'WHERE idempotency_key = ?',
+            ('alias-key',),
+        ).fetchone()
+        assert (alias_row['actor_subject'], alias_row['job_type']) == (
+            'alice',
+            'document_ingest',
+        )
+
+        other_operation = queue.enqueue(
+            'scoring',
+            {'score': 1},
+            idempotency_key='alias-key',
+            quota_actor='alice',
+        )
+        assert other_operation.job_id != primary.job_id
+        assert (
+            queue.enqueue(
+                'document_ingest',
+                payload,
+                idempotency_key='alias-key',
+                quota_actor='alice',
+            ).job_id
+            == primary.job_id
+        )
+    finally:
+        queue.close()
 
 
 def test_dataset_generation_defaults_resource_key_to_task_and_conflicts(tmp_path):
@@ -870,14 +979,26 @@ def test_idempotency_key_legacy_record_replays(tmp_path):
             'SELECT actor_subject FROM business_jobs WHERE job_id = ?', (legacy_job_id,)
         ).fetchone()
         assert legacy_row['actor_subject'] is None
-        # A different operation or a different request also remains a conflict.
-        with pytest.raises(IdempotencyConflictError):
+        # A different operation is an independent namespace even though the
+        # legacy row uses the same key, while the same operation stays closed
+        # to a different request.
+        other_operation = reopened.enqueue(
+            'scoring',
+            {'task_id': 'task-2'},
+            idempotency_key='legacy-shared-key',
+            quota_actor='carol',
+        )
+        assert str(other_operation.job_id) != legacy_job_id
+        assert other_operation.actor_subject == 'carol'
+        assert (
             reopened.enqueue(
                 'scoring',
                 {'task_id': 'task-2'},
                 idempotency_key='legacy-shared-key',
                 quota_actor='carol',
-            )
+            ).job_id
+            == other_operation.job_id
+        )
         with pytest.raises(IdempotencyConflictError):
             reopened.enqueue(
                 'generation',
@@ -919,6 +1040,15 @@ def test_authenticated_legacy_job_replays_only_for_exact_payload_actor(tmp_path)
                 idempotency_key='legacy-bound-key',
                 quota_actor='bob',
             )
+        # A different operation still gets an independent actor namespace.
+        other_operation = queue.enqueue(
+            'scoring',
+            {'task_id': 'bound-task', 'actor': 'bob'},
+            idempotency_key='legacy-bound-key',
+            quota_actor='bob',
+        )
+        assert other_operation.job_id != legacy.job_id
+        assert other_operation.actor_subject == 'bob'
     finally:
         queue.close()
 
@@ -1025,9 +1155,15 @@ def test_initialization_enforces_foreign_keys_and_keeps_required_indexes(tmp_pat
             with pytest.raises(sqlite3.IntegrityError):
                 queue._connection.execute(
                     'INSERT INTO business_job_idempotency_aliases '
-                    '(idempotency_key, actor_subject, job_id, created_at) '
-                    'VALUES (?, ?, ?, ?)',
-                    ('invalid-alias', 'alice', 'missing-job', '2099-01-01T00:00:00+00:00'),
+                    '(idempotency_key, actor_subject, job_type, job_id, created_at) '
+                    'VALUES (?, ?, ?, ?, ?)',
+                    (
+                        'invalid-alias',
+                        'alice',
+                        'document_ingest',
+                        'missing-job',
+                        '2099-01-01T00:00:00+00:00',
+                    ),
                 )
             with pytest.raises(sqlite3.IntegrityError):
                 queue._connection.execute(
@@ -1095,17 +1231,34 @@ def test_legacy_idempotency_schema_migrates_and_allows_actor_reuse(tmp_path):
                  '{{"task_id":"task-1"}}', 'legacy-hash', 'queued', 0, 3, 0, NULL, NULL,
                  NULL, 0, 'legacy-key', NULL, NULL, NULL, NULL, NULL, 0,
                  '{timestamp}', '{timestamp}', '{timestamp}');
+            INSERT INTO business_job_idempotency_aliases VALUES
+                ('legacy-alias-key', '55555555-5555-5555-5555-555555555555', '{timestamp}');
             """
         )
         legacy.commit()
 
     queue = SQLiteJobQueue(database_path)
     try:
-        # Migration applied.
+        # Migrations applied.
         assert queue._connection.execute(
             "SELECT 1 FROM business_job_queue_migrations WHERE migration='idempotency_actor_scope_v1'"
         ).fetchone() is not None
+        assert queue._connection.execute(
+            "SELECT 1 FROM business_job_queue_migrations "
+            "WHERE migration='idempotency_actor_operation_scope_v2'"
+        ).fetchone() is not None
         assert queue._connection.execute('PRAGMA foreign_keys').fetchone()[0] == 1
+        alias = queue._connection.execute(
+            'SELECT idempotency_key, actor_subject, job_type, job_id '
+            'FROM business_job_idempotency_aliases WHERE idempotency_key = ?',
+            ('legacy-alias-key',),
+        ).fetchone()
+        assert alias is not None
+        assert (
+            alias['actor_subject'],
+            alias['job_type'],
+            alias['job_id'],
+        ) == (None, 'generation', '55555555-5555-5555-5555-555555555555')
         indexes = {
             row['name']
             for row in queue._connection.execute(
@@ -1141,6 +1294,79 @@ def test_legacy_idempotency_schema_migrates_and_allows_actor_reuse(tmp_path):
         queue._connection.commit()
     finally:
         queue.close()
+
+
+def test_actor_scope_migration_adds_operation_to_existing_aliases(tmp_path):
+    database_path = str(tmp_path / 'operation-alias-jobs.db')
+    queue = SQLiteJobQueue(database_path)
+    job = queue.enqueue(
+        'generation',
+        {'task_id': 'legacy-op'},
+        idempotency_key='primary-key',
+        quota_actor='alice',
+    )
+    queue.close()
+
+    timestamp = '2099-01-01T00:00:00.000000+00:00'
+    with sqlite3.connect(database_path) as legacy:
+        legacy.execute('DROP TABLE business_job_idempotency_aliases')
+        legacy.execute(
+            'CREATE TABLE business_job_idempotency_aliases ('
+            'idempotency_key TEXT NOT NULL, actor_subject TEXT, '
+            'job_id TEXT NOT NULL REFERENCES business_jobs(job_id), '
+            'created_at TEXT NOT NULL)'
+        )
+        legacy.execute(
+            'INSERT INTO business_job_idempotency_aliases '
+            '(idempotency_key, actor_subject, job_id, created_at) VALUES (?, ?, ?, ?)',
+            ('legacy-alias-key', 'alice', str(job.job_id), timestamp),
+        )
+        legacy.execute(
+            "DELETE FROM business_job_queue_migrations "
+            "WHERE migration = 'idempotency_actor_operation_scope_v2'"
+        )
+        legacy.commit()
+
+    reopened = SQLiteJobQueue(database_path)
+    try:
+        alias = reopened._connection.execute(
+            'SELECT actor_subject, job_type, job_id FROM business_job_idempotency_aliases '
+            'WHERE idempotency_key = ?',
+            ('legacy-alias-key',),
+        ).fetchone()
+        assert alias is not None
+        assert (alias['actor_subject'], alias['job_type'], alias['job_id']) == (
+            'alice',
+            'generation',
+            str(job.job_id),
+        )
+
+        replay = reopened.enqueue(
+            'generation',
+            {'task_id': 'legacy-op'},
+            idempotency_key='legacy-alias-key',
+            quota_actor='alice',
+        )
+        assert replay.job_id == job.job_id
+        other_operation = reopened.enqueue(
+            'scoring',
+            {'task_id': 'scoring-task'},
+            idempotency_key='legacy-alias-key',
+            quota_actor='alice',
+        )
+        assert other_operation.job_id != job.job_id
+        assert (
+            reopened.enqueue(
+                'scoring',
+                {'task_id': 'scoring-task'},
+                idempotency_key='legacy-alias-key',
+                quota_actor='alice',
+            ).job_id
+            == other_operation.job_id
+        )
+    finally:
+        reopened.close()
+
 
 def test_claim_next_rotates_fairly_among_actors_without_reordering_within_actor(tmp_path):
     queue = SQLiteJobQueue(str(tmp_path / 'jobs.db'))
