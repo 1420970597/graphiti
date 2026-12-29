@@ -36,6 +36,27 @@ MAX_CHAIN_RUBRIC_PREREQUISITE_TEXT = 1200
 MAX_CHAIN_RUBRIC_STEP_TITLE_TEXT = 400
 MIN_DETERMINABLE_CRITERION_LENGTH = 10
 
+
+class ChainRubricError(ValueError):
+    """Base class for expected chain rubric domain failures."""
+
+
+class ChainRubricValidationError(ChainRubricError):
+    """Raised when chain rubric derivation or lifecycle input is invalid."""
+
+
+class ChainRubricConflictError(ChainRubricError):
+    """Raised when chain rubric identity, scope or lifecycle state conflicts."""
+
+
+class ChainRubricVersionConflictError(ChainRubricConflictError):
+    """Raised when a chain rubric version changed since it was read."""
+
+
+class ChainRubricNotFoundError(KeyError):
+    """Raised when a chain rubric version does not exist."""
+
+
 _GENERIC_CRITERIA = frozenset(
     {
         'quality',
@@ -165,28 +186,30 @@ SUPPORTED_CHAIN_RUBRIC_CONFIGS: dict[str, ChainRubricConfig] = {
 
 def get_chain_rubric_config(config_version: str) -> ChainRubricConfig:
     if not isinstance(config_version, str) or not config_version.strip():
-        raise ValueError('chain rubric config_version must be nonblank')
+        raise ChainRubricValidationError('chain rubric config_version must be nonblank')
     config = SUPPORTED_CHAIN_RUBRIC_CONFIGS.get(config_version)
     if config is None:
-        raise ValueError(f'unsupported chain rubric config_version: {config_version}')
+        raise ChainRubricValidationError(
+            f'unsupported chain rubric config_version: {config_version}'
+        )
     return config
 
 
 def _require_nonblank(value: str, field_name: str) -> str:
     if not isinstance(value, str) or not value.strip():
-        raise ValueError(f'{field_name} must be nonblank')
+        raise ChainRubricValidationError(f'{field_name} must be nonblank')
     return value
 
 
 def _reject_bool(value: Any, field_name: str) -> Any:
     if isinstance(value, bool):
-        raise ValueError(f'{field_name} must be a finite number')
+        raise ChainRubricValidationError(f'{field_name} must be a finite number')
     return value
 
 
 def _validate_finite_number(value: float, field_name: str) -> float:
     if not math.isfinite(value):
-        raise ValueError(f'{field_name} must be a finite number')
+        raise ChainRubricValidationError(f'{field_name} must be a finite number')
     return value
 
 
@@ -372,7 +395,7 @@ class DerivedRubricDimension(BusinessModel):
             if prerequisite_ids:
                 errors.append('baseline rubric dimensions cannot set prerequisite_step_ids')
         if errors:
-            raise ValueError('; '.join(errors))
+            raise ChainRubricValidationError('; '.join(errors))
         return self
 
 
@@ -397,20 +420,24 @@ class ChainRubricProvenance(BusinessModel):
     def validate_task_goals(cls, value: list[str]) -> list[str]:
         for goal in value:
             if not isinstance(goal, str) or not goal.strip():
-                raise ValueError('task_goals entries must be nonblank strings')
+                raise ChainRubricValidationError('task_goals entries must be nonblank strings')
             if len(goal) > 2000:
-                raise ValueError('task_goals entries must be at most 2000 characters')
+                raise ChainRubricValidationError(
+                    'task_goals entries must be at most 2000 characters'
+                )
         if len(set(value)) != len(value):
-            raise ValueError('task_goals entries must be unique')
+            raise ChainRubricValidationError('task_goals entries must be unique')
         return value
 
     @model_validator(mode='after')
     def validate_provenance(self) -> ChainRubricProvenance:
         if self.extraction_profile_hash is not None and self.extraction_profile_version is None:
-            raise ValueError('extraction_profile_hash requires extraction_profile_version')
+            raise ChainRubricValidationError(
+                'extraction_profile_hash requires extraction_profile_version'
+            )
         config = get_chain_rubric_config(self.config_version)
         if self.generator_version != config.generator_version:
-            raise ValueError(
+            raise ChainRubricValidationError(
                 'provenance generator_version must match the configured rubric generator version'
             )
         return self
@@ -455,11 +482,13 @@ class ChainRubricData(BusinessModel):
     def validate_corpus_scope(cls, value: list[str]) -> list[str]:
         for item in value:
             if not isinstance(item, str) or not item.strip():
-                raise ValueError('corpus_scope entries must be nonblank strings')
+                raise ChainRubricValidationError('corpus_scope entries must be nonblank strings')
             if len(item) > 200:
-                raise ValueError('corpus_scope entries must be at most 200 characters')
+                raise ChainRubricValidationError(
+                    'corpus_scope entries must be at most 200 characters'
+                )
         if len(set(value)) != len(value):
-            raise ValueError('corpus_scope entries must be unique')
+            raise ChainRubricValidationError('corpus_scope entries must be unique')
         return value
 
     @field_validator('scale_min', 'scale_max', 'minimum_score', mode='before')
@@ -629,7 +658,7 @@ class ChainRubricData(BusinessModel):
                     'reviewed_content_sha256 must match the chain rubric content fingerprint'
                 )
         if errors:
-            raise ValueError('; '.join(errors))
+            raise ChainRubricValidationError('; '.join(errors))
         return self
 
 
@@ -653,10 +682,6 @@ class ChainRubric(ChainRubricData):
 
 class ChainRubricCreate(ChainRubricData):
     rubric_id: UUID | None = None
-
-
-class ChainRubricVersionConflictError(ValueError):
-    """Raised when a chain rubric version changed since it was read."""
 
 
 def chain_rubric_fingerprint(rubric: ChainRubricData) -> str:
@@ -773,40 +798,42 @@ def derive_chain_rubric(
     metadata: dict[str, Any] | None = None,
 ) -> ChainRubricCreate:
     if chain.status != DecisionChainStatus.ACCEPTED:
-        raise ValueError('decision chain must be accepted before deriving a rubric')
+        raise ChainRubricValidationError('decision chain must be accepted before deriving a rubric')
     if not decision_chain_review_is_valid(chain):
-        raise ValueError('decision chain review is invalid or stale')
+        raise ChainRubricValidationError('decision chain review is invalid or stale')
     if not decision_chain_eligible_for_generation(chain):
-        raise ValueError('decision chain is not eligible for rubric derivation')
+        raise ChainRubricValidationError('decision chain is not eligible for rubric derivation')
     config = get_chain_rubric_config(config_version)
 
     if isinstance(corpus_scope, str):
-        raise ValueError('corpus_scope must be a sequence of corpus identifiers')
+        raise ChainRubricValidationError('corpus_scope must be a sequence of corpus identifiers')
     resolved_corpus_scope = sorted(corpus_scope)
     if len(set(resolved_corpus_scope)) != len(resolved_corpus_scope):
-        raise ValueError('corpus_scope entries must be unique')
+        raise ChainRubricValidationError('corpus_scope entries must be unique')
 
     if isinstance(task_goals, str):
-        raise ValueError('task_goals must be a sequence of goal descriptions')
+        raise ChainRubricValidationError('task_goals must be a sequence of goal descriptions')
     resolved_task_goals: list[str] = []
     for goal in task_goals:
         if not isinstance(goal, str) or not goal.strip():
-            raise ValueError('task_goals entries must be nonblank strings')
+            raise ChainRubricValidationError('task_goals entries must be nonblank strings')
         normalized_goal = goal.strip()
         if len(normalized_goal) > 2000:
-            raise ValueError('task_goals entries must be at most 2000 characters')
+            raise ChainRubricValidationError('task_goals entries must be at most 2000 characters')
         if normalized_goal in resolved_task_goals:
-            raise ValueError('task_goals entries must be unique')
+            raise ChainRubricValidationError('task_goals entries must be unique')
         resolved_task_goals.append(normalized_goal)
 
     ordered_steps = sorted(chain.steps, key=lambda item: (item.order_index, item.step_id))
     if not ordered_steps:
-        raise ValueError('decision chain has no steps to map into rubric dimensions')
+        raise ChainRubricValidationError(
+            'decision chain has no steps to map into rubric dimensions'
+        )
     all_evidence = _dedup_evidence(
         [*chain.evidence, *(ref for step in ordered_steps for ref in step.evidence)]
     )
     if not all_evidence:
-        raise ValueError('decision chain has no evidence for rubric dimensions')
+        raise ChainRubricValidationError('decision chain has no evidence for rubric dimensions')
 
     step_by_id = {step.step_id: step for step in ordered_steps}
     dimensions: list[DerivedRubricDimension] = []
@@ -861,7 +888,7 @@ def derive_chain_rubric(
         source_step = step_by_id.get(source_id)
         target_step = step_by_id.get(target_id)
         if source_step is None or target_step is None:
-            raise ValueError(
+            raise ChainRubricValidationError(
                 f'decision chain dependency references unknown step: {source_id}->{target_id}'
             )
         dependency_evidence = _dedup_evidence(
@@ -1034,7 +1061,7 @@ def validate_chain_rubric(
 ) -> None:
     errors = chain_rubric_validation_errors(rubric, chain)
     if errors:
-        raise ValueError('; '.join(errors))
+        raise ChainRubricValidationError('; '.join(errors))
 
 
 def chain_rubric_review_is_valid(
@@ -1100,7 +1127,7 @@ def _normalize_chain_rubric_create_request(
 ) -> ChainRubricCreate:
     if request.status in (ChainRubricStatus.ACCEPTED, ChainRubricStatus.REJECTED):
         if not allow_review_state:
-            raise ValueError('chain rubric review state cannot be created directly')
+            raise ChainRubricConflictError('chain rubric review state cannot be created directly')
         return request
     if (
         request.reviewer is not None
@@ -1201,18 +1228,24 @@ def create_chain_rubric_version(
 ) -> ChainRubric:
     normalized_id = rubric_id if isinstance(rubric_id, UUID) else UUID(str(rubric_id))
     if request.rubric_id is not None and request.rubric_id != normalized_id:
-        raise ValueError('rubric_id cannot be changed when creating a chain rubric version')
+        raise ChainRubricConflictError(
+            'rubric_id cannot be changed when creating a chain rubric version'
+        )
     request = _normalize_chain_rubric_create_request(request, allow_review_state=allow_review_state)
     with repository._lock:
         repository._connection.execute('BEGIN IMMEDIATE')
         try:
             current = _latest_chain_rubric_locked(repository, normalized_id)
             if current is None:
-                raise KeyError('chain rubric not found')
+                raise ChainRubricNotFoundError('chain rubric not found')
             if current.graph_scope != request.graph_scope:
-                raise ValueError('chain rubric graph scope cannot change across versions')
+                raise ChainRubricConflictError(
+                    'chain rubric graph scope cannot change across versions'
+                )
             if current.decision_chain_id != request.decision_chain_id:
-                raise ValueError('chain rubric decision chain cannot change across versions')
+                raise ChainRubricConflictError(
+                    'chain rubric decision chain cannot change across versions'
+                )
             if expected_version is not None and current.version != expected_version:
                 raise ChainRubricVersionConflictError(
                     f'chain rubric changed from version {expected_version} '
@@ -1276,7 +1309,7 @@ def _resolve_read_scope(
     allow_cross_scope: bool = False,
 ) -> str | None:
     if graph_scope is None and not allow_cross_scope:
-        raise ValueError('graph_scope is required for chain rubric reads')
+        raise ChainRubricValidationError('graph_scope is required for chain rubric reads')
     if graph_scope is not None:
         from graph_service.business.graph_corrections import _require_scope
 
@@ -1455,10 +1488,10 @@ def _chain_rubric_review_request(
     reviewed_at: datetime,
 ) -> ChainRubricCreate:
     if reviewer is None or not str(reviewer).strip():
-        raise ValueError('reviewer must be nonblank')
+        raise ChainRubricValidationError('reviewer must be nonblank')
     normalized_note = str(note or '').strip()
     if status == ChainRubricStatus.REJECTED and not normalized_note:
-        raise ValueError('a review note is required for rejected chain rubrics')
+        raise ChainRubricValidationError('a review note is required for rejected chain rubrics')
     fingerprint = chain_rubric_fingerprint(rubric)
     return ChainRubricCreate(
         **rubric.model_dump(
@@ -1496,7 +1529,7 @@ def review_chain_rubric(
     if isinstance(status, str):
         status = ChainRubricStatus(status)
     if status not in (ChainRubricStatus.ACCEPTED, ChainRubricStatus.REJECTED):
-        raise ValueError('chain rubric review status must be accepted or rejected')
+        raise ChainRubricValidationError('chain rubric review status must be accepted or rejected')
     request = _chain_rubric_review_request(
         rubric,
         status=status,
@@ -1564,7 +1597,7 @@ def invalidate_chain_rubric_review(
     expected_version: int | None = None,
 ) -> ChainRubric:
     if not isinstance(reason, str) or not reason.strip():
-        raise ValueError('invalidation reason must be nonblank')
+        raise ChainRubricValidationError('invalidation reason must be nonblank')
     request = ChainRubricCreate(
         **rubric.model_dump(
             exclude={

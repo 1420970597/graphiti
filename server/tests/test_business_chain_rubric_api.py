@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import AsyncIterator, Iterator
 
 import pytest
@@ -204,6 +205,13 @@ async def test_chain_rubric_api_generation_review_scope_and_invalidation(
         graph_scopes={GRAPH_SCOPE},
         corpus_ids={CORPUS_ID},
     )
+    stale_review = await client.post(
+        f'/api/v1/chain-rubrics/{rubric_id}/review',
+        json={'action': 'accept', 'note': 'ok', 'expected_version': 99},
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert stale_review.status_code == 409
+    assert stale_review.json() == {'detail': 'chain rubric changed; reload before reviewing'}
     accepted = await client.post(
         f'/api/v1/chain-rubrics/{rubric_id}/review',
         json={'action': 'accept', 'note': 'ok', 'expected_version': 1},
@@ -225,6 +233,13 @@ async def test_chain_rubric_api_generation_review_scope_and_invalidation(
         graph_scopes={GRAPH_SCOPE},
         corpus_ids={CORPUS_ID},
     )
+    stale_invalidate = await client.post(
+        f'/api/v1/chain-rubrics/{rubric_id}/invalidate',
+        json={'reason': 'chain revised', 'expected_version': 99},
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert stale_invalidate.status_code == 409
+    assert stale_invalidate.json() == {'detail': 'chain rubric changed; reload before invalidating'}
     invalidated = await client.post(
         f'/api/v1/chain-rubrics/{rubric_id}/invalidate',
         json={'reason': 'chain revised', 'expected_version': 2},
@@ -261,3 +276,86 @@ async def test_chain_rubric_api_generation_review_scope_and_invalidation(
         )
         == 4
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('endpoint', 'payload'),
+    [
+        ('review', {'action': 'accept', 'note': 'ok', 'expected_version': 1}),
+        ('invalidate', {'reason': 'chain revised', 'expected_version': 1}),
+    ],
+)
+async def test_chain_rubric_review_and_invalidate_sanitize_persistence_failures(
+    client: AsyncClient,
+    repository: BusinessRepository,
+    monkeypatch: pytest.MonkeyPatch,
+    endpoint: str,
+    payload: dict,
+) -> None:
+    doc_one, _ = make_source_fixture('doc-1', f'{CORPUS_ID}:doc-1:0', 'first text')
+    doc_two, _ = make_source_fixture('doc-2', f'{CORPUS_ID}:doc-2:0', 'second text')
+    configure_api(
+        edges=[],
+        episodes=[],
+        documents=[doc_one, doc_two],
+        roles={BusinessRole.DATA_ADMIN},
+    )
+    created = await client.post(
+        '/api/v1/decision-chains', json=_chain_body(), params={'graph_scope': GRAPH_SCOPE}
+    )
+    assert created.status_code == 200, created.text
+    chain_id = created.json()['chain_id']
+    set_principal(
+        {BusinessRole.REVIEWER},
+        subject='reviewer-1',
+        graph_scopes={GRAPH_SCOPE},
+        corpus_ids={CORPUS_ID},
+    )
+    reviewed = await client.post(
+        f'/api/v1/decision-chains/{chain_id}/review',
+        json={'action': 'accept', 'note': 'ok', 'expected_version': 1},
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert reviewed.status_code == 200, reviewed.text
+    set_principal(
+        {BusinessRole.DATA_ADMIN},
+        subject='admin-1',
+        graph_scopes={GRAPH_SCOPE},
+        corpus_ids={CORPUS_ID},
+    )
+    derived = await client.post(
+        f'/api/v1/decision-chains/{chain_id}/rubrics',
+        json={},
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert derived.status_code == 200, derived.text
+    rubric_id = derived.json()['rubric_id']
+
+    original_record_audit = repository.record_audit
+
+    def fail_rubric_audit(*args, **kwargs):
+        if kwargs.get('action') == 'decision_chain_rubric_version_created':
+            raise sqlite3.OperationalError('RAW_PERSISTENCE_MARKER')
+        return original_record_audit(*args, **kwargs)
+
+    monkeypatch.setattr(repository, 'record_audit', fail_rubric_audit)
+    async with AsyncClient(
+        transport=ASGITransport(app=app, raise_app_exceptions=False),
+        base_url='http://test',
+    ) as failure_client:
+        response = await failure_client.post(
+            f'/api/v1/chain-rubrics/{rubric_id}/{endpoint}',
+            json=payload,
+            params={'graph_scope': GRAPH_SCOPE},
+        )
+    assert response.status_code == 500
+    assert 'RAW_PERSISTENCE_MARKER' not in response.text
+    assert 'OperationalError' not in response.text
+    assert 'Traceback' not in response.text
+
+    versions = await client.get(
+        f'/api/v1/chain-rubrics/{rubric_id}/versions', params={'graph_scope': GRAPH_SCOPE}
+    )
+    assert versions.status_code == 200
+    assert [item['version'] for item in versions.json()] == [1]

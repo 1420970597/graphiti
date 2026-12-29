@@ -15,6 +15,9 @@ from graph_service.business.auth import (
 from graph_service.business.chain_rubrics import (
     DEFAULT_CHAIN_RUBRIC_CONFIG_VERSION,
     ChainRubric,
+    ChainRubricConflictError,
+    ChainRubricNotFoundError,
+    ChainRubricValidationError,
     ChainRubricVersionConflictError,
     accept_chain_rubric,
     create_chain_rubric,
@@ -38,6 +41,17 @@ from graph_service.business.router import BusinessRepositoryDep
 router = APIRouter(
     prefix='/api/v1', tags=['chain-rubrics'], dependencies=[Depends(get_business_principal)]
 )
+
+CHAIN_RUBRIC_DERIVATION_INVALID_DETAIL = 'chain rubric derivation request is invalid'
+CHAIN_RUBRIC_VERSION_CONFLICT_DERIVE_DETAIL = 'chain rubric changed; reload before retrying'
+CHAIN_RUBRIC_VERSION_CONFLICT_REVIEW_DETAIL = 'chain rubric changed; reload before reviewing'
+CHAIN_RUBRIC_VERSION_CONFLICT_INVALIDATE_DETAIL = 'chain rubric changed; reload before invalidating'
+CHAIN_RUBRIC_NOT_FOUND_DETAIL = 'chain rubric not found'
+CHAIN_RUBRIC_CONFLICT_DETAIL = 'chain rubric conflict'
+CHAIN_RUBRIC_REVIEW_CONFLICT_DETAIL = 'chain rubric review conflict'
+CHAIN_RUBRIC_INVALIDATION_CONFLICT_DETAIL = 'chain rubric invalidation conflict'
+CHAIN_RUBRIC_REVIEW_INVALID_DETAIL = 'chain rubric review request is invalid'
+CHAIN_RUBRIC_INVALIDATION_INVALID_DETAIL = 'chain rubric invalidation request is invalid'
 
 
 class ChainRubricDeriveRequest(BaseModel):
@@ -232,8 +246,10 @@ async def derive_decision_chain_rubric_endpoint(
             task_goals=request.task_goals,
             created_by=principal.subject,
         )
-    except ValueError as error:
-        raise HTTPException(status_code=422, detail=str(error)) from error
+    except ChainRubricValidationError as error:
+        raise HTTPException(
+            status_code=422, detail=CHAIN_RUBRIC_DERIVATION_INVALID_DETAIL
+        ) from error
     try:
         if request.rubric_id is None:
             rubric = create_chain_rubric(repository, create_request, actor=principal.subject)
@@ -259,11 +275,13 @@ async def derive_decision_chain_rubric_endpoint(
                 actor=principal.subject,
             )
     except ChainRubricVersionConflictError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
-    except KeyError as error:
-        raise HTTPException(status_code=404, detail=str(error)) from error
-    except ValueError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
+        raise HTTPException(
+            status_code=409, detail=CHAIN_RUBRIC_VERSION_CONFLICT_DERIVE_DETAIL
+        ) from error
+    except ChainRubricNotFoundError as error:
+        raise HTTPException(status_code=404, detail=CHAIN_RUBRIC_NOT_FOUND_DETAIL) from error
+    except ChainRubricConflictError as error:
+        raise HTTPException(status_code=409, detail=CHAIN_RUBRIC_CONFLICT_DETAIL) from error
     return _rubric_to_dict(rubric)
 
 
@@ -369,8 +387,16 @@ async def review_chain_rubric_endpoint(
                 actor=principal.subject,
                 expected_version=request.expected_version,
             )
-    except Exception as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
+    except ChainRubricVersionConflictError as error:
+        raise HTTPException(
+            status_code=409, detail=CHAIN_RUBRIC_VERSION_CONFLICT_REVIEW_DETAIL
+        ) from error
+    except ChainRubricNotFoundError as error:
+        raise HTTPException(status_code=404, detail=CHAIN_RUBRIC_NOT_FOUND_DETAIL) from error
+    except ChainRubricConflictError as error:
+        raise HTTPException(status_code=409, detail=CHAIN_RUBRIC_REVIEW_CONFLICT_DETAIL) from error
+    except ChainRubricValidationError as error:
+        raise HTTPException(status_code=422, detail=CHAIN_RUBRIC_REVIEW_INVALID_DETAIL) from error
     return _rubric_to_dict(new)
 
 
@@ -396,6 +422,18 @@ async def invalidate_chain_rubric_endpoint(
             actor=principal.subject,
             expected_version=request.expected_version,
         )
-    except Exception as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
+    except ChainRubricVersionConflictError as error:
+        raise HTTPException(
+            status_code=409, detail=CHAIN_RUBRIC_VERSION_CONFLICT_INVALIDATE_DETAIL
+        ) from error
+    except ChainRubricNotFoundError as error:
+        raise HTTPException(status_code=404, detail=CHAIN_RUBRIC_NOT_FOUND_DETAIL) from error
+    except ChainRubricConflictError as error:
+        raise HTTPException(
+            status_code=409, detail=CHAIN_RUBRIC_INVALIDATION_CONFLICT_DETAIL
+        ) from error
+    except ChainRubricValidationError as error:
+        raise HTTPException(
+            status_code=422, detail=CHAIN_RUBRIC_INVALIDATION_INVALID_DETAIL
+        ) from error
     return _rubric_to_dict(new)
