@@ -22,6 +22,7 @@ from graph_service.business.auth_router import (
 from graph_service.business.auth_router import (
     router as auth_router,
 )
+from graph_service.business.chain_rubric_router import router as chain_rubric_router
 from graph_service.business.credential_validation import (
     provider_placeholder_setting_names,
     raise_for_fatal_placeholder_settings,
@@ -224,6 +225,7 @@ app.include_router(auth_router)
 app.include_router(system_settings_router)
 app.include_router(business_router)
 app.include_router(documents_router)
+app.include_router(chain_rubric_router)
 app.include_router(generation_router)
 app.include_router(jobs_router)
 app.include_router(graph_router)

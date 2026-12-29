@@ -111,25 +111,25 @@ test('in-page scenario completion relies on refreshed row status and keeps failu
   assert.match(publishBody, /await scenariosApi\.list\(scenarioSearch\.trim\(\), '', \{/)
   assert.match(publishBody, /setScenarios\(result\.items \?\? \[\]\)/)
   assert.doesNotMatch(publishBody, /已发布`\)/)
-  assert.match(publishBody, /notify\('danger', `发布失败：\$\{error\.message\}`\)/)
+  assert.match(publishBody, /notify\('danger', formatUserFacingError\(error, \{ prefix: '发布失败' \}\)\)/)
 
   const submitBody = sourceBetween('async function submitScenarioForReview(', 'function openScenarioReview(')
   assert.match(submitBody, /await scenariosApi\.submitForReview\(templateId, version\)/)
   assert.match(submitBody, /await scenariosApi\.list\(scenarioSearch\.trim\(\), '', \{/)
   assert.doesNotMatch(submitBody, /已提交审核`\)/)
-  assert.match(submitBody, /notify\('danger', `提交审核失败：\$\{error\.message\}`\)/)
+  assert.match(submitBody, /notify\('danger', formatUserFacingError\(error, \{ prefix: '提交审核失败' \}\)\)/)
 
   const reviewBody = sourceBetween('async function decideScenarioReview(approved)', 'async function loadScenarioDiff(')
   assert.match(reviewBody, /await scenariosApi\.review\(/)
   assert.match(reviewBody, /setScenarioReviewDialog\(null\)/)
   assert.match(reviewBody, /await reloadScenarios\(\)/)
-  assert.match(reviewBody, /setScenarioReviewError\(error\.message\)/)
+  assert.match(reviewBody, /setScenarioReviewError\(formatUserFacingError\(error, \{ prefix: '场景审核提交失败' \}\)\)/)
   assert.doesNotMatch(reviewBody, /notify\(|场景审核通过|场景版本已退回/)
 
   const deactivateBody = sourceBetween('async function confirmDeactivateScenario()', 'async function openDocumentDialog()')
   assert.match(deactivateBody, /await scenariosApi\.deactivate\(target\.templateId, target\.version\)/)
   assert.match(deactivateBody, /setScenarioDeactivateTarget\(null\)/)
-  assert.match(deactivateBody, /notify\('danger', `停用失败：\$\{error\.message\}`\)/)
+  assert.match(deactivateBody, /notify\('danger', formatUserFacingError\(error, \{ prefix: '停用失败' \}\)\)/)
   assert.doesNotMatch(deactivateBody, /notify\('success'|已停用`\)/)
 
   const scenariosView = sourceBetween('function renderScenarios()', 'function renderDocuments()')
@@ -212,7 +212,7 @@ test('document upload, page enrichment, ingest, and generation queue progress st
   assert.doesNotMatch(uploadBody, /notify/)
   assert.match(uploadBody, /setDocumentDialogOpen\(false\)/)
   assert.match(uploadBody, /setDocuments\(\(current\) => \[created, \.\.\.current\.filter\(\(item\) => item\.document_id !== created\.document_id\)\]\)/)
-  assert.match(uploadBody, /catch \(error\) \{\s*if \(!isCurrentUpload\(\)\) return\s*if \(!isAbortError\(error\)\) setDocumentError\(error\.message\)/)
+  assert.match(uploadBody, /catch \(error\) \{\s*if \(!isCurrentUpload\(\)\) return\s*if \(!isAbortError\(error\)\) setDocumentError\(formatUserFacingError\(error, \{ prefix: '文档登记失败' \}\)\)/)
 
   const uploadedMarkup = renderDocumentRow({
     document_id: 'synthetic-doc-new',
@@ -234,7 +234,7 @@ test('document upload, page enrichment, ingest, and generation queue progress st
 
   const enrichBody = sourceBetween('async function enrichPages(', 'async function ingestDocument(')
   assert.doesNotMatch(enrichBody, /notify\('success'/)
-  assert.ok(enrichBody.includes("notify('danger', `页面视觉识别任务提交失败：${error.message}`)"))
+  assert.ok(enrichBody.includes("notify('danger', formatUserFacingError(error, { prefix: '页面视觉识别任务提交失败' }))"))
   assert.match(enrichBody, /trackJob\(accepted, \{ page_numbers: batch \}, requestSeq\)/)
   assert.match(mainSource, /activeJobs\.map\(\(job\) => <div className="page-enrichment-job"/)
   assert.match(mainSource, /<strong>页面视觉识别任务<\/strong>/)
@@ -288,7 +288,7 @@ test('background terminal completions and actionable permission or failure toast
     '文档内容已写入图谱',
     '文档图谱入库已取消',
     '视觉识别任务完成，本轮识别 ${processed} 页',
-    '页面视觉识别失败：${job.error || \'服务端未提供错误详情\'}',
+    "formatUserFacingError(job.error, { prefix: '页面视觉识别失败'",
     '页面视觉识别任务已取消',
   ]) {
     assert.ok(terminalBody.includes(message), `missing background completion message: ${message}`)

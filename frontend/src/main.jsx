@@ -38,8 +38,8 @@ import { resolveGenerationDiagnostic } from './generation-diagnostics.js'
 import { beginDialogOperation, createDialogOperationState, invalidateDialogOperation, isCurrentDialogOperation, settleDialogOperation } from './dialog-operation-state.js'
 import { beginRequest, createRequestState, invalidateRequest, isCurrentRequest, settleRequest } from './request-state.js'
 import { batchReviewTargets, classifyBatchReviewError, createEmptyBatchReviewState, mergeReviewTokens, pruneBatchReviewSelection, summarizeBatchReviewOutcomes, upsertSampleRows } from './batch-review.js'
-import { INGESTION_STAGE_LABELS, resolveIngestionDiagnostic } from './ingestion-diagnostics.js'
-import { formatExportFailure, formatExportPreparationFailure, formatExportPreviewWarnings, formatExportSampleIssue, formatIngestionFailureToast, formatIngestionSubmitFailure, formatLoginFailure, formatSessionVerificationFailure, isSessionCredentialRejection } from './user-facing-errors.js'
+import { resolveIngestionDiagnostic } from './ingestion-diagnostics.js'
+import { formatExportFailure, formatExportPreparationFailure, formatExportPreviewWarnings, formatExportSampleIssue, formatIngestionFailureToast, formatIngestionSubmitFailure, formatLoginFailure, formatSessionVerificationFailure, formatUserFacingError, formatUserFacingStage, formatUserFacingStatus, isSessionCredentialRejection } from './user-facing-errors.js'
 import { clearLegacyJobStorage, clearSessionBrowserData, createJobSession, isActiveJob, isCurrentSessionEpoch, isCurrentSessionRequest } from './job-session-state.js'
 import { bindExtractionProfileResponse, copyExtractionProfileHash, createEmptyExtractionProfileDraft, extractionProfileCopyContextKey, finishExtractionProfileSave, getExtractionProfileSave, isCurrentExtractionProfileRequest, isExtractionProfileMetaCurrent, parseExtractionProfileDraft, prepareExtractionProfileSubmit, resolveExtractionProfileSaveSettlement, shortenExtractionProfileHash, summarizeExtractionProfile, withExtractionProfileError } from './graph-extraction-profile.js'
 import { CHUNK_STRATEGY_OPTIONS, DEFAULT_CHUNK_STRATEGY_VERSION, buildChunkProfileApplyPayload, chunkProfileRequestKey, createChunkPreviewContext, isCurrentChunkProfileRequest, normalizeChunkStrategyVersion, parseChunkProfileForm, preserveChunkProfileWrite, resolveInitialChunkStrategyVersion } from './chunkProfileState.js'
@@ -49,8 +49,8 @@ import { usePageImagePreview } from './usePageImagePreview.js'
 import { DEFAULT_DOCUMENT_UPLOAD_MAX_BYTES, formatDocumentFileSize, isSupportedDocumentFileName, normalizeDocumentMaxBytes, normalizeSupportedExtensions } from './document-formats.js'
 import { preserveReviewSampleSelection } from './review-sample-selection.js'
 
-import { SCENARIO_NAME_MAX_LENGTH, SCENARIO_NAME_REQUIRED_ERROR, SCENARIO_NAME_TOO_LONG_ERROR, isJsonObject, jsonValueType, parseScenarioNumberDraft, parseScenarioEditorJson, removeArrayItem, removeObjectField, renameObjectField, replaceArrayItem, replaceObjectField, validateScenarioName } from './scenario-editor-state.js'
-import { DOCUMENT_SEARCH_MAX_LENGTH, EXTRACTION_INSTRUCTIONS_MAX_LENGTH, GRAPH_SEARCH_QUERY_MAX_LENGTH, GRAPH_SCOPE_MAX_LENGTH, PASSWORD_MAX_LENGTH, PASSWORD_MIN_LENGTH, SAMPLE_SEARCH_MAX_LENGTH, SCENARIO_SEARCH_MAX_LENGTH, USERNAME_MAX_LENGTH, USERNAME_MIN_LENGTH, USER_SCOPE_INPUT_MAX_LENGTH, extractionProfileJsonHints, extractionProfileLimitError, nativeMaxLength, rubricHint, rubricLimitError, scoringCandidatesLimitError, textLimitError, unicodeLength, userScopeHint, userScopeLimitError } from './input-limits.js'
+import { SCENARIO_NAME_MAX_LENGTH, SCENARIO_NAME_REQUIRED_ERROR, SCENARIO_NAME_TOO_LONG_ERROR, isJsonObject, jsonValueType, parseScenarioNumberDraft, parseScenarioEditorJson, removeArrayItem, removeObjectField, renameObjectField, replaceArrayItem, replaceObjectField, scenarioEditorStructuredView, validateScenarioName } from './scenario-editor-state.js'
+import { DOCUMENT_SEARCH_MAX_LENGTH, EXTRACTION_INSTRUCTIONS_MAX_LENGTH, GRAPH_SEARCH_QUERY_MAX_LENGTH, GRAPH_SCOPE_MAX_LENGTH, PASSWORD_MAX_LENGTH, PASSWORD_MIN_LENGTH, SAMPLE_SEARCH_MAX_LENGTH, SCENARIO_FORCES_MAX_BYTES, SCENARIO_JSON_MAX_BYTES, SCENARIO_JSON_MAX_DEPTH, SCENARIO_JSON_MAX_NODES, SCENARIO_SEARCH_MAX_LENGTH, SCENARIO_STAGES_MAX_BYTES, USERNAME_MAX_LENGTH, USERNAME_MIN_LENGTH, USER_SCOPE_INPUT_MAX_LENGTH, extractionProfileJsonHints, extractionProfileLimitError, nativeMaxLength, rubricHint, rubricLimitError, scenarioJsonLimitError, scoringCandidatesLimitError, textLimitError, unicodeLength, userScopeHint, userScopeLimitError } from './input-limits.js'
 
 import { WorkspacePageContent, WorkspacePageErrorBoundary, WorkspaceRootErrorBoundary } from './WorkspaceErrorBoundary.jsx'
 import { WorkspaceToast } from './WorkspaceToast.jsx'
@@ -90,6 +90,9 @@ export {
   formatIngestionSubmitFailure,
   formatLoginFailure,
   formatSessionVerificationFailure,
+  formatUserFacingError,
+  formatUserFacingStage,
+  formatUserFacingStatus,
   isSessionCredentialRejection,
 }
 
@@ -118,39 +121,39 @@ export function preloadWorkspacePage(route) {
   return lazyPageLoader.load(route)
 }
 
-const statusAppearance = {
-  draft: ['草稿', 'warning'],
-  in_review: ['待审核', 'warning'],
-  needs_review: ['待审核', 'warning'],
-  approved: ['已通过', 'success'],
-  rejected: ['已拒绝', 'danger'],
-  supported: ['证据支持', 'success'],
-  partially_supported: ['部分支持', 'warning'],
-  unsupported: ['证据不支持', 'danger'],
-  stale_review: ['证据已变化', 'warning'],
-  queued: ['排队中', 'neutral'],
-  retry_wait: ['等待重试', 'warning'],
-  running: ['处理中', 'info'],
-  succeeded: ['已完成', 'success'],
-  question_generation: ['生成问题', 'info'],
-  think_generation: ['生成思维过程', 'info'],
-  answer_generation: ['生成答案', 'info'],
-  scoring: ['教师评分', 'info'],
-  review: ['待审核', 'warning'],
-  parsing: ['解析文档', 'info'],
-  ingesting: ['写入图谱', 'info'],
-  cancelled: ['已取消', 'neutral'],
-  published: ['已发布', 'success'],
-  inactive: ['已停用', 'neutral'],
-  completed: ['已完成', 'success'],
-  processing: ['处理中', 'info'],
-  failed: ['处理失败', 'danger'],
-  parsed: ['待入图谱', 'neutral'],
-  not_started: ['待入图谱', 'neutral'],
-  not_required: ['无需 OCR', 'neutral'],
-  pending: ['待 OCR', 'warning'],
-  unresolved: ['待识别', 'warning'],
-  not_applicable: ['无图像内容', 'neutral'],
+const statusVariants = {
+  draft: 'warning',
+  in_review: 'warning',
+  needs_review: 'warning',
+  approved: 'success',
+  rejected: 'danger',
+  supported: 'success',
+  partially_supported: 'warning',
+  unsupported: 'danger',
+  stale_review: 'warning',
+  queued: 'neutral',
+  retry_wait: 'warning',
+  running: 'info',
+  succeeded: 'success',
+  question_generation: 'info',
+  think_generation: 'info',
+  answer_generation: 'info',
+  scoring: 'info',
+  review: 'warning',
+  parsing: 'info',
+  ingesting: 'info',
+  cancelled: 'neutral',
+  published: 'success',
+  inactive: 'neutral',
+  completed: 'success',
+  processing: 'info',
+  failed: 'danger',
+  parsed: 'neutral',
+  not_started: 'neutral',
+  not_required: 'neutral',
+  pending: 'warning',
+  unresolved: 'warning',
+  not_applicable: 'neutral',
 }
 
 const PAGE_ENRICHMENT_JOB_TYPE = 'page_enrichment'
@@ -167,15 +170,6 @@ const USER_ROLES = [
   ['read_only', '只读'],
   ['system_admin', '系统管理员'],
 ]
-const JOB_STAGE_LABELS = {
-  question_generation: '生成问题',
-  think_generation: '生成分析内容',
-  answer_generation: '生成答案',
-  document_ingestion: '写入图谱',
-  ingesting: '写入图谱',
-  parsing: '解析文档',
-  retry_wait: '等待自动重试',
-}
 const SESSION_TOKEN_KEY = 'graphitiBusinessToken'
 const DOCUMENT_WRITE_ROLES = ['data_admin', 'data_preparer', 'system_admin']
 const SAMPLE_REVIEW_ROLES = ['reviewer', 'data_admin', 'system_admin']
@@ -747,8 +741,8 @@ export function resolveDatasetExportAvailability(preview) {
 }
 
 function describeJobStage(job) {
-  if (JOB_STAGE_LABELS[job.stage]) return JOB_STAGE_LABELS[job.stage]
-  if (job.stage) return job.stage
+  const rawStage = typeof job.stage === 'string' ? job.stage.trim() : ''
+  if (rawStage) return formatUserFacingStage(rawStage)
   if (job.status === 'queued') return '等待工作进程领取'
   if (job.status === 'retry_wait') return '等待自动重试'
   if (job.status === 'running') return '正在处理'
@@ -767,46 +761,42 @@ function makeIdempotencyKey(prefix) {
 }
 
 function StatusTag({ status, label }) {
-  const [text, variant] = statusAppearance[status] ?? [status || '未知', 'neutral']
+  const key = typeof status === 'string' ? status.trim() : ''
+  const text = formatUserFacingStatus(key)
+  const variant = key && Object.prototype.hasOwnProperty.call(statusVariants, key)
+    ? statusVariants[key]
+    : 'neutral'
   return <Tag size="sm" variant={variant} text={label ?? text} />
 }
 
 function describeJobEvent(event) {
   const detail = event.detail ?? {}
-  const statusLabels = {
-    ingested: '已写入',
-    skipped_already_ingested: '已存在，跳过',
-    failed: '处理失败',
-    completed: '已完成',
-    claimed: '已领取',
-    enqueued: '已排队',
-    lease_reclaimed: '已恢复',
-    retry_scheduled: '等待重试',
-    succeeded: '已完成',
-    cancelled: '已取消',
-  }
   const pageRange = detail.page_start && detail.page_end
     ? `第 ${detail.page_start}-${detail.page_end} 页`
     : detail.page_number
       ? `第 ${detail.page_number} 页`
       : ''
   const failureLabel = detail.error_code
-    ? ` · ${detail.error_code} · ${INGESTION_STAGE_LABELS[detail.failure_stage] ?? detail.failure_stage ?? '入图处理'}`
+    ? ` · ${detail.error_code} · ${formatUserFacingStage(detail.failure_stage, '入图处理')}`
     : ''
 
   if (detail.chunk_status) {
     const counts = detail.chunk_entity_count !== undefined
       ? ` · ${detail.chunk_entity_count} 实体 / ${detail.chunk_relationship_count ?? 0} 关系`
       : ''
-    return `${statusLabels[detail.chunk_status] ?? detail.chunk_status}${pageRange ? ` · ${pageRange}` : ''}${counts}${detail.chunk_status === 'failed' ? failureLabel : ''}`
+    return `${formatUserFacingStatus(detail.chunk_status)}${pageRange ? ` · ${pageRange}` : ''}${counts}${detail.chunk_status === 'failed' ? failureLabel : ''}`
   }
   if (detail.page_status) {
-    return `${statusLabels[detail.page_status] ?? detail.page_status}${pageRange ? ` · ${pageRange}` : ''}`
+    return `${formatUserFacingStatus(detail.page_status)}${pageRange ? ` · ${pageRange}` : ''}`
   }
   if (detail.completed_chunks !== undefined) {
     return `${detail.completed_chunks}/${detail.total_chunks ?? '?'} 分块 · ${detail.entity_count ?? 0} 实体 / ${detail.relationship_count ?? 0} 关系（本次尝试）`
   }
-  return `${statusLabels[event.event_type] ?? event.stage ?? event.event_type}${failureLabel}`
+  const eventTypeKey = typeof event.event_type === 'string' ? event.event_type.trim() : ''
+  const eventTypeLabel = eventTypeKey ? formatUserFacingStatus(eventTypeKey, '') : ''
+  const stageKey = typeof event.stage === 'string' ? event.stage.trim() : ''
+  const eventLabel = eventTypeLabel || (stageKey ? formatUserFacingStage(stageKey) : '') || '处理记录'
+  return `${eventLabel}${failureLabel}`
 }
 
 export function JobEventDetails({ job }) {
@@ -853,7 +843,7 @@ export function JobEventDetails({ job }) {
           setError('')
         }
       } catch (requestError) {
-        if (active) setError(requestError.message)
+        if (active) setError(formatUserFacingError(requestError))
       } finally {
         requestPending = false
         if (active) {
@@ -894,7 +884,7 @@ export function JobEventDetails({ job }) {
       ))
       setError('')
     } catch (requestError) {
-      if (jobIdRef.current === jobId) setError(requestError.message)
+      if (jobIdRef.current === jobId) setError(formatUserFacingError(requestError))
     } finally {
       if (jobIdRef.current === jobId) setLoadingOlder(false)
     }
@@ -948,7 +938,7 @@ function JobProgress({ job, document = null, onCancel, canCancel = true }) {
       jobId={job.job_id}
       compact
     />}
-    {!ingestionDiagnostic && !generationDiagnostic && (job.error || job.pollError) && <div className="error-note">{job.error || job.pollError}</div>}
+    {!ingestionDiagnostic && !generationDiagnostic && (job.error || job.pollError) && <div className="error-note">{formatUserFacingError(job.error || job.pollError, { fallback: '后台任务处理失败，请刷新任务列表查看状态；如持续失败，请联系管理员。' })}</div>}
     {['document_ingest', PAGE_ENRICHMENT_JOB_TYPE].includes(job.job_type) && <JobEventDetails job={job} />}
     {isActiveJob(job) && canCancel && <div className="job-progress-actions"><Button variant="secondary" size="small" iconLeft={<X size={14} />} disabled={job.cancellationSaving || job.cancellation_requested} onClick={() => onCancel(job)}>{job.cancellation_requested ? '等待取消…' : job.cancellationSaving ? '正在取消…' : '取消任务'}</Button></div>}
   </div>
@@ -1076,7 +1066,7 @@ export function DocumentListRow({
     <TableCell>{document.chunk_count}</TableCell>
     <TableCell>{!activeIngestJob && <StatusTag status={status} />}{unresolved.length > 0 && <div className="secondary-text">{unresolved.length} 页待识别</div>}{activeIngestJob && <JobProgress job={activeIngestJob} document={document} onCancel={onCancelJob} canCancel={canWrite} />}{!activeIngestJob && terminalIngestJob && <JobEventDetails job={terminalIngestJob} />}{ingestionDiagnostic
       ? <IngestionFailureDiagnostics diagnostic={ingestionDiagnostic} documentId={document.document_id} jobId={ingestionDiagnosticJob?.job_id} />
-      : document.ingest_error && <div className="error-note">{document.ingest_error}</div>}</TableCell>
+      : document.ingest_error && <div className="error-note">{formatUserFacingError(document.ingest_error, { fallback: '图谱入库失败，请查看文档详情或处理记录中的诊断。' })}</div>}</TableCell>
     <TableCell className="row-actions">
       <Button variant="secondary" size="small" iconLeft={<FileText size={14} />} onClick={() => onOpenDetails(document.document_id)}>查看详情</Button>
       {canIngest && <Button variant="primary" size="small" disabled={submitting} onClick={() => onIngest(document)}>{submitting ? '正在提交…' : '写入图谱'}</Button>}
@@ -1682,7 +1672,7 @@ export function AppContent({ sessionEpoch }) {
             jobSession.applyPollResponse(tracked.job_id, latest, pollRequest.seq)
           } catch (error) {
             if (!isCurrent()) return
-            jobSession.applyPollError(pollRequest, error.message)
+            jobSession.applyPollError(pollRequest, formatUserFacingError(error))
           }
         }))
       } finally {
@@ -1774,7 +1764,7 @@ export function AppContent({ sessionEpoch }) {
       }
     }).catch((error) => {
       if (active && !controller.signal.aborted && !isAbortError(error)) {
-        setOverviewStats({ loading: false, error: error.message, pendingReviewCount: null })
+        setOverviewStats({ loading: false, error: formatUserFacingError(error), pendingReviewCount: null })
       }
     })
     return () => {
@@ -1919,7 +1909,7 @@ export function AppContent({ sessionEpoch }) {
       if (isCurrent()) {
         reviewWindowRef.current = { key: windowKey, ready: false }
         setReviewWindow({ key: windowKey, ready: false })
-        setSampleState({ loading: false, error: `读取样本失败：${error.message}` })
+        setSampleState({ loading: false, error: formatUserFacingError(error, { prefix: '读取样本失败' }) })
       }
       return null
     }
@@ -1984,7 +1974,7 @@ export function AppContent({ sessionEpoch }) {
       if (!active || sampleDetailRequest.current !== requestId) return
       if (isAbortError(error)) return
       setSelectedSample(null)
-      setSampleDetailState({ loading: false, error: `读取样本详情失败：${error.message}` })
+      setSampleDetailState({ loading: false, error: formatUserFacingError(error, { prefix: '读取样本详情失败' }) })
     })
     return () => {
       active = false
@@ -2019,7 +2009,10 @@ export function AppContent({ sessionEpoch }) {
       }
     }).catch((error) => {
       if (active && !optionsController.signal.aborted && !isAbortError(error)) {
-        setExportOptionsState({ loading: false, error: `读取导出筛选聚合失败：${error.message}` })
+        setExportOptionsState({
+          loading: false,
+          error: formatUserFacingError(error, { prefix: '读取导出筛选聚合失败' }),
+        })
       }
     })
     return () => {
@@ -2103,7 +2096,7 @@ export function AppContent({ sessionEpoch }) {
       }
     }).catch((error) => {
       if (isCurrent() && !isAbortError(error)) {
-        setUsersState({ loading: false, error: error.message })
+        setUsersState({ loading: false, error: formatUserFacingError(error) })
       }
     })
     return () => {
@@ -2140,7 +2133,7 @@ export function AppContent({ sessionEpoch }) {
       }
     }).catch((error) => {
       if (isCurrent() && !isAbortError(error)) {
-        setSystemSettingsState({ loading: false, error: error.message })
+        setSystemSettingsState({ loading: false, error: formatUserFacingError(error) })
       }
     })
     return () => {
@@ -2251,7 +2244,7 @@ export function AppContent({ sessionEpoch }) {
       setDocumentState({ loading: false, error: '' })
     }).catch((error) => {
       if (isCurrent()) {
-        setDocumentState({ loading: false, error: `文档服务不可用：${error.message}` })
+        setDocumentState({ loading: false, error: formatUserFacingError(error, { prefix: '文档服务不可用' }) })
       }
     })
   }
@@ -2279,7 +2272,7 @@ export function AppContent({ sessionEpoch }) {
       setDocumentState({ loading: false, error: '' })
     }).catch((error) => {
       if (isCurrent()) {
-        setDocumentState({ loading: false, error: `文档服务不可用：${error.message}` })
+        setDocumentState({ loading: false, error: formatUserFacingError(error, { prefix: '文档服务不可用' }) })
       }
     })
   }
@@ -2351,7 +2344,7 @@ export function AppContent({ sessionEpoch }) {
       setUsersState({ loading: false, error: '' })
     }).catch((error) => {
       if (isCurrent() && !isAbortError(error)) {
-        setUsersState({ loading: false, error: error.message })
+        setUsersState({ loading: false, error: formatUserFacingError(error) })
       }
     })
   }
@@ -2380,7 +2373,7 @@ export function AppContent({ sessionEpoch }) {
       setSystemSettingsState({ loading: false, error: '' })
     }).catch((error) => {
       if (isCurrent() && !isAbortError(error)) {
-        setSystemSettingsState({ loading: false, error: error.message })
+        setSystemSettingsState({ loading: false, error: formatUserFacingError(error) })
       }
     })
   }
@@ -2405,7 +2398,7 @@ export function AppContent({ sessionEpoch }) {
       )
     } catch (error) {
       if (sessionEpoch.current !== epoch) return
-      setSystemSettingsError(error.message)
+      setSystemSettingsError(formatUserFacingError(error, { prefix: '保存四眼原则设置失败' }))
     } finally {
       if (sessionEpoch.current === epoch) setSystemSettingsSaving(false)
     }
@@ -2435,7 +2428,7 @@ export function AppContent({ sessionEpoch }) {
       setSessionsState({ loading: false, error: '' })
     }).catch((error) => {
       if (!isCurrentRead()) return
-      setSessionsState({ loading: false, error: error.message })
+      setSessionsState({ loading: false, error: formatUserFacingError(error) })
     })
   }
 
@@ -2461,7 +2454,7 @@ export function AppContent({ sessionEpoch }) {
       }
       reloadSessions()
     } catch (error) {
-      if (isCurrentOperation()) notify('danger', `撤销会话失败：${error.message}`)
+      if (isCurrentOperation()) notify('danger', formatUserFacingError(error, { prefix: '撤销会话失败' }))
     } finally {
       if (settleDialogOperation(sessionActionOperation.current, operation, sessionEpoch.current)) {
         setSessionAction('')
@@ -2483,7 +2476,7 @@ export function AppContent({ sessionEpoch }) {
       if (!isCurrentOperation()) return
       reloadSessions()
     } catch (error) {
-      if (isCurrentOperation()) notify('danger', `撤销其他会话失败：${error.message}`)
+      if (isCurrentOperation()) notify('danger', formatUserFacingError(error, { prefix: '撤销其他会话失败' }))
     } finally {
       if (settleDialogOperation(sessionActionOperation.current, operation, sessionEpoch.current)) {
         setSessionAction('')
@@ -2526,7 +2519,7 @@ export function AppContent({ sessionEpoch }) {
       setPasswordState({ saving: false, error: '', success: '密码已更新，其他会话已撤销。' })
       reloadSessions()
     } catch (error) {
-      if (isCurrentOperation()) setPasswordState({ saving: false, error: error.message, success: '' })
+      if (isCurrentOperation()) setPasswordState({ saving: false, error: formatUserFacingError(error, { prefix: '修改密码失败' }), success: '' })
     } finally {
       settleDialogOperation(passwordOperation.current, operation, sessionEpoch.current)
     }
@@ -2563,7 +2556,12 @@ export function AppContent({ sessionEpoch }) {
       setTemplateState({ loading: false, error: '', total, truncated: total > items.length })
     } else {
       const error = scenarioResult.reason
-      setTemplateState({ loading: false, error: `读取已发布场景失败：${error.message}`, total: null, truncated: false })
+      setTemplateState({
+        loading: false,
+        error: formatUserFacingError(error, { prefix: '读取已发布场景失败' }),
+        total: null,
+        truncated: false,
+      })
     }
     if (generationTemplateResult.status === 'fulfilled') {
       const rawItems = Array.isArray(generationTemplateResult.value?.items)
@@ -2592,7 +2590,7 @@ export function AppContent({ sessionEpoch }) {
       const error = generationTemplateResult.reason
       setGenerationTemplateRegistryState({
         loading: false,
-        error: `读取生成模板失败：${error.message}`,
+        error: formatUserFacingError(error, { prefix: '读取生成模板失败' }),
         total: null,
         truncated: false,
       })
@@ -2678,7 +2676,7 @@ export function AppContent({ sessionEpoch }) {
       await reloadGenerationTemplates()
     } catch (error) {
       if (sessionEpoch.current !== epoch) return
-      setGenerationTemplateError(error.message)
+      setGenerationTemplateError(formatUserFacingError(error, { prefix: '生成模板操作失败' }))
     } finally {
       if (sessionEpoch.current === epoch) setGenerationTemplateSaving(false)
     }
@@ -2721,7 +2719,7 @@ export function AppContent({ sessionEpoch }) {
       await reloadGenerationTemplates()
     } catch (error) {
       if (sessionEpoch.current !== epoch) return
-      setGenerationTemplateError(error.message)
+      setGenerationTemplateError(formatUserFacingError(error, { prefix: '生成模板操作失败' }))
     } finally {
       if (sessionEpoch.current === epoch) setGenerationTemplateAction('')
     }
@@ -2751,7 +2749,7 @@ export function AppContent({ sessionEpoch }) {
       await reloadGenerationTemplates()
     } catch (error) {
       if (sessionEpoch.current !== epoch) return
-      setGenerationTemplateError(error.message)
+      setGenerationTemplateError(formatUserFacingError(error, { prefix: '生成模板操作失败' }))
     } finally {
       if (sessionEpoch.current === epoch) setGenerationTemplateSaving(false)
     }
@@ -2781,7 +2779,7 @@ export function AppContent({ sessionEpoch }) {
       setGenerationInstantiationState({ loading: false, error: '' })
     } catch (error) {
       if (generationInstantiationRequest.current !== requestId || sessionEpoch.current !== epoch) return
-      setGenerationInstantiationState({ loading: false, error: `读取实例差异失败：${error.message}` })
+      setGenerationInstantiationState({ loading: false, error: formatUserFacingError(error, { prefix: '读取实例差异失败' }) })
     }
   }
 
@@ -2810,7 +2808,7 @@ export function AppContent({ sessionEpoch }) {
       if (hasInstantiation) void loadGenerationInstantiation(result, task, snapshot)
     } catch (error) {
       if (generationSnapshotRequest.current !== requestId || sessionEpoch.current !== epoch) return
-      setGenerationSnapshotState({ loading: false, error: `读取场景快照失败：${error.message}` })
+      setGenerationSnapshotState({ loading: false, error: formatUserFacingError(error, { prefix: '读取场景快照失败' }) })
     }
   }
 
@@ -2878,7 +2876,7 @@ export function AppContent({ sessionEpoch }) {
         const countScope = job.result?.count_scope === 'current_attempt' ? '（当前尝试）' : ''
         notify('success', `视觉识别任务完成，本轮识别 ${processed} 页${skipped ? `，已有 ${skipped} 页跳过` : ''}${countScope}`)
       }
-      if (job.status === 'failed') notify('danger', `页面视觉识别失败：${job.error || '服务端未提供错误详情'}`)
+      if (job.status === 'failed') notify('danger', formatUserFacingError(job.error, { prefix: '页面视觉识别失败', fallback: '请刷新任务或联系管理员查看详情。' }))
       if (job.status === 'cancelled') notify('info', '页面视觉识别任务已取消')
       refreshDocumentsForCurrentView()
       refreshDocumentDetails(job.document_id)
@@ -2909,7 +2907,7 @@ export function AppContent({ sessionEpoch }) {
       setJobHistoryState({ loading: false, error: '' })
     } catch (error) {
       if (!settleRequest(jobHistoryRequest.current, request, { sessionEpoch: epoch, key })) return
-      setJobHistoryState({ loading: false, error: `读取任务历史失败：${error.message}` })
+      setJobHistoryState({ loading: false, error: formatUserFacingError(error, { prefix: '读取任务历史失败' }) })
     }
   }
 
@@ -2959,7 +2957,7 @@ export function AppContent({ sessionEpoch }) {
       setDocumentDetailState({ loading: false, error: '' })
     } catch (error) {
       if (documentDetailRequest.current === requestId) {
-        setDocumentDetailState({ loading: false, error: `读取文档详情失败：${error.message}` })
+        setDocumentDetailState({ loading: false, error: formatUserFacingError(error, { prefix: '读取文档详情失败' }) })
       }
     }
   }
@@ -3264,7 +3262,7 @@ export function AppContent({ sessionEpoch }) {
       )) return
       setExtractionProfileMeta(null)
       setExtractionProfileDraft(createEmptyExtractionProfileDraft(scope))
-      setExtractionProfileState({ scope, loading: false, error: error.message })
+      setExtractionProfileState({ scope, loading: false, error: formatUserFacingError(error) })
     }
   }
 
@@ -3338,7 +3336,7 @@ export function AppContent({ sessionEpoch }) {
     } catch (error) {
       const entry = getExtractionProfileSave(extractionProfileSavingRef.current, scope)
       if (entry?.requestId === requestId && entry.session === session && sessionEpoch.current === session) {
-        setExtractionProfileErrorForScope(scope, error.message)
+        setExtractionProfileErrorForScope(scope, formatUserFacingError(error, { prefix: '保存抽取配置失败' }))
       }
     } finally {
       if (finishExtractionProfileSave(extractionProfileSavingRef.current, { scope, session, requestId })) {
@@ -3380,7 +3378,7 @@ export function AppContent({ sessionEpoch }) {
       }
     } catch (error) {
       if (graphReviewRequest.current === requestId) {
-        setGraphReviewEvidenceState({ loading: false, error: error.message })
+        setGraphReviewEvidenceState({ loading: false, error: formatUserFacingError(error, { prefix: '读取完整来源失败' }) })
       }
     }
   }
@@ -3465,7 +3463,7 @@ export function AppContent({ sessionEpoch }) {
       } : current)
       closeGraphReview()
     } catch (error) {
-      if (isCurrent()) setGraphReviewError(error.message)
+      if (isCurrent()) setGraphReviewError(formatUserFacingError(error, { prefix: '保存图谱关系复核失败' }))
     } finally {
       if (isCurrent()) setGraphReviewSaving(false)
     }
@@ -3515,7 +3513,7 @@ export function AppContent({ sessionEpoch }) {
       return { ...result, items }
     } catch (error) {
       if (isCurrent()) {
-        setScenarioState({ loading: false, error: `${errorPrefix}：${error.message}` })
+        setScenarioState({ loading: false, error: formatUserFacingError(error, { prefix: errorPrefix }) })
       }
       return null
     }
@@ -3637,6 +3635,18 @@ export function AppContent({ sessionEpoch }) {
       if (!source || Array.isArray(source) || typeof source !== 'object') {
         throw new Error('结构化来源必须是 JSON 对象')
       }
+      const jsonFields = [
+        ['初始态势 JSON', initialSituation, SCENARIO_JSON_MAX_BYTES],
+        ['兵力配置 JSON', forces, SCENARIO_FORCES_MAX_BYTES],
+        ['阶段配置 JSON', stages, SCENARIO_STAGES_MAX_BYTES],
+        ['参数 JSON', parameters, SCENARIO_JSON_MAX_BYTES],
+        ['计量单位 JSON', units, SCENARIO_JSON_MAX_BYTES],
+        ['结构化来源 JSON', source, SCENARIO_JSON_MAX_BYTES],
+      ]
+      for (const [fieldLabel, fieldValue, maxBytes] of jsonFields) {
+        const limitError = scenarioJsonLimitError(fieldValue, { label: fieldLabel, maxBytes })
+        if (limitError) throw new Error(limitError)
+      }
       values = {
         schema_version: String(form.get('schema_version') ?? 'scenario.template.v1').trim() || 'scenario.template.v1',
         name: scenarioName.value,
@@ -3653,7 +3663,7 @@ export function AppContent({ sessionEpoch }) {
         source_reference: String(form.get('source_reference') ?? '').trim(),
       }
     } catch (error) {
-      setScenarioError(`字段格式无效：${error.message}`)
+      setScenarioError(formatUserFacingError(error, { prefix: '字段格式无效' }))
       return
     }
     const epoch = sessionEpoch.current
@@ -3682,7 +3692,7 @@ export function AppContent({ sessionEpoch }) {
       updateScenarioSearch('')
       saved = true
     } catch (error) {
-      if (isCurrentSave()) setScenarioError(error.message)
+      if (isCurrentSave()) setScenarioError(formatUserFacingError(error, { prefix: '保存场景模板失败' }))
     } finally {
       if (settleDialogOperation(scenarioSaveOperation.current, operation, sessionEpoch.current)) {
         setScenarioSaving(false)
@@ -3714,7 +3724,7 @@ export function AppContent({ sessionEpoch }) {
       }))
     } catch (error) {
       if (sessionEpoch.current !== epoch) return
-      notify('danger', `发布失败：${error.message}`)
+      notify('danger', formatUserFacingError(error, { prefix: '发布失败' }))
     } finally {
       if (sessionEpoch.current === epoch) setScenarioAction('')
     }
@@ -3742,7 +3752,7 @@ export function AppContent({ sessionEpoch }) {
       }))
     } catch (error) {
       if (sessionEpoch.current !== epoch) return
-      notify('danger', `提交审核失败：${error.message}`)
+      notify('danger', formatUserFacingError(error, { prefix: '提交审核失败' }))
     } finally {
       if (sessionEpoch.current === epoch) setScenarioAction('')
     }
@@ -3784,7 +3794,7 @@ export function AppContent({ sessionEpoch }) {
       await reloadScenarios()
     } catch (error) {
       if (sessionEpoch.current !== epoch) return
-      setScenarioReviewError(error.message)
+      setScenarioReviewError(formatUserFacingError(error, { prefix: '场景审核提交失败' }))
     } finally {
       if (sessionEpoch.current === epoch) setScenarioReviewSaving(false)
     }
@@ -3792,29 +3802,54 @@ export function AppContent({ sessionEpoch }) {
 
   async function loadScenarioDiff(templateId, name, fromVersion, toVersion) {
     const epoch = sessionEpoch.current
+    const parseVersion = (value) => {
+      if (typeof value === 'number') return Number.isSafeInteger(value) ? value : null
+      if (typeof value === 'string' && /^[1-9]\d*$/.test(value)) {
+        const parsed = Number(value)
+        return Number.isSafeInteger(parsed) ? parsed : null
+      }
+      return null
+    }
+    const from = parseVersion(fromVersion)
+    const to = parseVersion(toVersion)
+    if (from === null || to === null || to < 2 || from >= to) {
+      setScenarioDiff({
+        templateId,
+        name,
+        fromVersion,
+        toVersion,
+        changes: [],
+        loading: false,
+        error: '版本信息无效，无法读取版本差异。',
+      })
+      return
+    }
     setScenarioDiff({
       templateId,
       name,
-      fromVersion,
-      toVersion,
+      fromVersion: from,
+      toVersion: to,
       changes: [],
       loading: true,
       error: '',
     })
     try {
-      const result = await scenariosApi.diff(templateId, fromVersion, toVersion)
+      const result = await scenariosApi.diff(templateId, from, to)
       if (sessionEpoch.current !== epoch) return
+      const changes = Array.isArray(result?.changes)
+        ? result.changes.filter((change) => change && typeof change === 'object' && !Array.isArray(change))
+        : []
       setScenarioDiff((current) => current?.templateId === templateId
-        && current.toVersion === toVersion
-        && current.fromVersion === fromVersion
-        ? { ...current, changes: result.changes ?? [], loading: false }
+        && current.toVersion === to
+        && current.fromVersion === from
+        ? { ...current, changes, loading: false }
         : current)
     } catch (error) {
       if (sessionEpoch.current !== epoch) return
       setScenarioDiff((current) => current?.templateId === templateId
-        && current.toVersion === toVersion
-        && current.fromVersion === fromVersion
-        ? { ...current, loading: false, error: error.message }
+        && current.toVersion === to
+        && current.fromVersion === from
+        ? { ...current, loading: false, error: formatUserFacingError(error) }
         : current)
     }
   }
@@ -3864,12 +3899,12 @@ export function AppContent({ sessionEpoch }) {
         setScenarioState({ loading: false, error: '' })
       } catch (error) {
         if (sessionEpoch.current !== epoch) return
-        setScenarioState({ loading: false, error: `场景列表刷新失败：${error.message}` })
+        setScenarioState({ loading: false, error: formatUserFacingError(error, { prefix: '场景列表刷新失败' }) })
       }
     } catch (error) {
       if (sessionEpoch.current !== epoch) return
-      setScenarioDeactivateTarget((current) => current ? { ...current, error: error.message } : current)
-      notify('danger', `停用失败：${error.message}`)
+      setScenarioDeactivateTarget((current) => current ? { ...current, error: formatUserFacingError(error, { prefix: '停用失败' }) } : current)
+      notify('danger', formatUserFacingError(error, { prefix: '停用失败' }))
     } finally {
       if (sessionEpoch.current === epoch) {
         scenarioDeactivateInFlight.current = false
@@ -3925,7 +3960,7 @@ export function AppContent({ sessionEpoch }) {
     } catch (error) {
       setScenarioInstantiateTarget((current) => (
         current && current.templateKey === target.templateKey
-          ? { ...current, error: error.message }
+          ? { ...current, error: formatUserFacingError(error) }
           : current
       ))
       return
@@ -3956,7 +3991,7 @@ export function AppContent({ sessionEpoch }) {
       if (!settle()) return
       setScenarioInstantiateTarget((current) => (
         current && current.templateKey === ownerKey
-          ? { ...current, saving: false, error: `实例化失败：${error.message}` }
+          ? { ...current, saving: false, error: formatUserFacingError(error, { prefix: '实例化失败' }) }
           : current
       ))
     }
@@ -3983,7 +4018,7 @@ export function AppContent({ sessionEpoch }) {
     } catch (error) {
       if (sessionEpoch.current !== epoch) return
       setDocumentFormats([])
-      setDocumentFormatsError(error.message)
+      setDocumentFormatsError(formatUserFacingError(error, { prefix: '读取文档格式失败' }))
     } finally {
       if (sessionEpoch.current === epoch) setDocumentFormatsLoading(false)
     }
@@ -4093,7 +4128,7 @@ export function AppContent({ sessionEpoch }) {
       setDocumentPageItems((current) => [created, ...current.filter((item) => item.document_id !== created.document_id)])
     } catch (error) {
       if (!isCurrentUpload()) return
-      if (!isAbortError(error)) setDocumentError(error.message)
+      if (!isAbortError(error)) setDocumentError(formatUserFacingError(error, { prefix: '文档登记失败' }))
     } finally {
       if (isCurrentUpload()) {
         documentUploadController.current = null
@@ -4134,7 +4169,7 @@ export function AppContent({ sessionEpoch }) {
       return lastAccepted
     } catch (error) {
       if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return null
-      notify('danger', `页面视觉识别任务提交失败：${error.message}`)
+      notify('danger', formatUserFacingError(error, { prefix: '页面视觉识别任务提交失败' }))
       throw error
     }
   }
@@ -4219,7 +4254,7 @@ export function AppContent({ sessionEpoch }) {
       setGenerationTaskState({ loading: false, error: '' })
     } catch (error) {
       if (!isCurrent() || isAbortError(error)) return
-      setGenerationTaskState({ loading: false, error: `读取任务失败：${error.message}` })
+      setGenerationTaskState({ loading: false, error: formatUserFacingError(error, { prefix: '读取任务失败' }) })
     }
   }
 
@@ -4254,7 +4289,7 @@ export function AppContent({ sessionEpoch }) {
     } catch (error) {
       if (!settle() || isAbortError(error)) return
       setGenerationTaskDetail((current) => current.taskId === taskId
-        ? { ...current, loading: false, error: `读取任务详情失败：${error.message}` }
+        ? { ...current, loading: false, error: formatUserFacingError(error, { prefix: '读取任务详情失败' }) }
         : current)
     }
   }
@@ -4282,7 +4317,7 @@ export function AppContent({ sessionEpoch }) {
     } catch (error) {
       if (!settle() || isAbortError(error)) return
       setGenerationTaskDetail((current) => current.taskId === taskId
-        ? { ...current, loadingMore: false, error: `读取更多样本失败：${error.message}` }
+        ? { ...current, loadingMore: false, error: formatUserFacingError(error, { prefix: '读取更多样本失败' }) }
         : current)
     }
   }
@@ -4363,7 +4398,7 @@ export function AppContent({ sessionEpoch }) {
         overrides: scenarioInstanceRequest.overrides,
       })
     } catch (error) {
-      setGenerationError(`实例参数或覆盖无效：${error.message}`)
+      setGenerationError(formatUserFacingError(error, { prefix: '实例参数或覆盖无效' }))
       return
     }
     let generationRequest
@@ -4376,7 +4411,7 @@ export function AppContent({ sessionEpoch }) {
           maxCandidateAttempts: String(form.get('coverage_max_attempts') ?? '').trim(),
         })
       } catch (error) {
-        setGenerationError(error.message)
+        setGenerationError(formatUserFacingError(error))
         return
       }
     }
@@ -4402,7 +4437,7 @@ export function AppContent({ sessionEpoch }) {
           })
         }
       } catch (error) {
-        setGenerationError(error.message)
+        setGenerationError(formatUserFacingError(error))
         return
       }
     }
@@ -4430,7 +4465,7 @@ export function AppContent({ sessionEpoch }) {
         scenarioChainPairId,
       })
     } catch (error) {
-      setGenerationError(error.message)
+      setGenerationError(formatUserFacingError(error))
       return
     }
     const modeDescription = generationMultiTurn ? '多轮训练样本' : '单轮训练样本'
@@ -4473,8 +4508,8 @@ export function AppContent({ sessionEpoch }) {
     } catch (error) {
       if (!isCurrentSessionEpoch(epoch, sessionEpoch.current)) return
       setGenerationError(task
-        ? `任务 ${task.task_id} 已创建，但生成未完成：${error.message}。可刷新任务列表查看服务端状态。`
-        : `创建场景快照或任务失败：${error.message}`)
+        ? `任务 ${task.task_id} 已创建，但生成未完成：${formatUserFacingError(error)} 可刷新任务列表查看服务端状态。`
+        : formatUserFacingError(error, { prefix: '创建场景快照或任务失败' }))
       if (task) await refreshGenerationTasks()
     } finally {
       if (isCurrentSessionEpoch(epoch, sessionEpoch.current)) setGenerationSaving(false)
@@ -4526,7 +4561,10 @@ export function AppContent({ sessionEpoch }) {
       return result
     } catch (error) {
       if (isCurrent() && !isAbortError(error)) {
-        setExportOptionsState({ loading: false, error: `读取导出筛选聚合失败：${error.message}` })
+        setExportOptionsState({
+          loading: false,
+          error: formatUserFacingError(error, { prefix: '读取导出筛选聚合失败' }),
+        })
       }
       return null
     }
@@ -4560,7 +4598,7 @@ export function AppContent({ sessionEpoch }) {
       }
       if (!weights || Array.isArray(weights) || typeof weights !== 'object') throw new Error('权重应为 JSON 对象')
     } catch (error) {
-      setScoreError(`评分标准格式无效：${error.message}`)
+      setScoreError(formatUserFacingError(error, { prefix: '评分标准格式无效' }))
       return
     }
     const candidates = candidateInputs.map((candidate) => ({
@@ -4652,7 +4690,7 @@ export function AppContent({ sessionEpoch }) {
         setScoreSaving(false)
         return
       }
-      setScoreError(error.message)
+      setScoreError(formatUserFacingError(error, { prefix: '评分失败' }))
     } finally {
       if (sampleScoreRequest.current === requestId) {
         if (sampleScoreController.current === controller) {
@@ -4697,7 +4735,7 @@ export function AppContent({ sessionEpoch }) {
         completions: selectedSample.completions ?? [],
       })
     } catch (error) {
-      setReviewError(error.message)
+      setReviewError(formatUserFacingError(error, { prefix: '审核提交失败' }))
       return
     }
     const preferenceNote = values.chosen ? `（含 DPO 偏好对：${preferenceSelection.chosen} → ${preferenceSelection.rejected}）` : ''
@@ -4718,7 +4756,7 @@ export function AppContent({ sessionEpoch }) {
       }
     } catch (error) {
       if (sessionEpoch.current === epoch && sampleDetailRequest.current === detailToken) {
-        setReviewError(error.message)
+        setReviewError(formatUserFacingError(error, { prefix: '审核提交失败' }))
       }
     } finally {
       if (sessionEpoch.current === epoch) setReviewSaving(false)
@@ -4807,7 +4845,7 @@ export function AppContent({ sessionEpoch }) {
         run.outcomes.push({
           sampleId: target.sampleId,
           result: outcome,
-          message: error?.message ?? '',
+          message: formatUserFacingError(error, { prefix: '审核提交失败' }),
         })
         // A lost session stops the loop: no result may be published and no
         // further write may be sent. A 403 also stops the writes, but it only
@@ -5105,7 +5143,7 @@ export function AppContent({ sessionEpoch }) {
         setExportHistoryState((current) => ({
           ...current,
           loading: false,
-          refreshError: error.message,
+          refreshError: formatUserFacingError(error),
         }))
       }
       return null
@@ -5133,7 +5171,7 @@ export function AppContent({ sessionEpoch }) {
       window.setTimeout(() => URL.revokeObjectURL(url), 1000)
     } catch (error) {
       if (isCurrentExportHistoryAction(action)) {
-        setExportHistoryState((current) => ({ ...current, error: error.message }))
+        setExportHistoryState((current) => ({ ...current, error: formatUserFacingError(error, { prefix: '导出下载失败' }) }))
       }
     } finally {
       settleExportHistoryAction(action)
@@ -5179,7 +5217,7 @@ export function AppContent({ sessionEpoch }) {
       setExportRevokeReason('')
       revoked = true
     } catch (error) {
-      if (isCurrentRevoke()) setExportRevokeError(error.message)
+      if (isCurrentRevoke()) setExportRevokeError(formatUserFacingError(error, { prefix: '撤销导出失败' }))
     } finally {
       if (settleDialogOperation(exportRevokeOperation.current, operation, sessionEpoch.current)) {
         setExportRevokeSaving(false)
@@ -5308,7 +5346,7 @@ export function AppContent({ sessionEpoch }) {
       reloadUsers()
     } catch (error) {
       if (sessionEpoch.current !== epoch) return
-      setUserError(error.message)
+      setUserError(formatUserFacingError(error, { prefix: '保存用户失败' }))
     } finally {
       if (sessionEpoch.current === epoch) setUserSaving(false)
     }
@@ -5331,7 +5369,7 @@ export function AppContent({ sessionEpoch }) {
       reloadUsers()
     } catch (error) {
       if (sessionEpoch.current !== epoch) return
-      setUsersState({ loading: false, error: error.message })
+      setUsersState({ loading: false, error: formatUserFacingError(error) })
     } finally {
       if (sessionEpoch.current === epoch) setUserSaving(false)
     }
@@ -6781,16 +6819,31 @@ function MultiSelectField({ label, values, onValuesChange, options }) {
 }
 
 function ScenarioJsonField({ name, label, initialJson, shape }) {
-  const initial = parseScenarioEditorJson(initialJson, shape)
-  const [value, setValue] = useState(() => initial.valid ? initial.value : shape === 'object' ? {} : [])
-  const [raw, setRaw] = useState(initialJson)
+  const initialRaw = typeof initialJson === 'string'
+    ? initialJson
+    : initialJson == null
+      ? ''
+      : JSON.stringify(initialJson, null, 2) ?? ''
+  const initial = parseScenarioEditorJson(initialRaw, shape)
+  const initialView = initial.valid ? scenarioEditorStructuredView(initial.value) : null
+  const initialStructuredAvailable = Boolean(initialView?.available)
+  const initialNotice = initialStructuredAvailable
+    ? ''
+    : initial.valid
+      ? `当前 ${label} 包含超过 ${initialView.limit} 个 JSON 值，超过结构化编辑器展示上限；完整内容保留在高级 JSON 编辑中。`
+      : `当前 ${label} 无法安全展开为结构化字段；原始 JSON 内容保持不变，请展开高级 JSON 编辑检查或修正。`
+  const [value, setValue] = useState(() => initialStructuredAvailable ? initial.value : null)
+  const [raw, setRaw] = useState(initialRaw)
   const [jsonError, setJsonError] = useState(initial.error)
+  const [structuredNotice, setStructuredNotice] = useState(initialNotice)
   const [jsonRevision, setJsonRevision] = useState(0)
+  const maxJsonBytes = shape === 'forces' ? SCENARIO_FORCES_MAX_BYTES : SCENARIO_JSON_MAX_BYTES
 
   function updateStructuredValue(nextValue) {
     setValue(nextValue)
     setRaw(JSON.stringify(nextValue, null, 2))
     setJsonError('')
+    setStructuredNotice('')
   }
 
   function updateJson(event) {
@@ -6798,21 +6851,37 @@ function ScenarioJsonField({ name, label, initialJson, shape }) {
     const result = parseScenarioEditorJson(nextRaw, shape)
     setRaw(nextRaw)
     setJsonError(result.error)
-    if (result.valid) {
-      setValue(result.value)
-      setJsonRevision((revision) => revision + 1)
+    if (!result.valid) {
+      setValue(null)
+      setStructuredNotice(`当前 ${label} 无法安全展开为结构化字段；原始 JSON 内容保持不变，请展开高级 JSON 编辑检查或修正。`)
+      return
     }
+    const view = scenarioEditorStructuredView(result.value)
+    if (!view.available) {
+      setValue(null)
+      setStructuredNotice(`当前 ${label} 包含超过 ${view.limit} 个 JSON 值，超过结构化编辑器展示上限；完整内容保留在高级 JSON 编辑中。`)
+      return
+    }
+    setValue(result.value)
+    setStructuredNotice('')
+    setJsonRevision((revision) => revision + 1)
   }
 
   return <fieldset className="scenario-editor-group">
     <legend>{label}</legend>
     <input type="hidden" name={name} value={raw} readOnly />
-    {shape === 'object' && <ScenarioObjectFields key={jsonRevision} value={value} onChange={updateStructuredValue} label={label} />}
-    {shape === 'forces' && <ScenarioArrayFields key={jsonRevision} value={value} onChange={updateStructuredValue} label={label} forceItems />}
-    {shape === 'strings' && <ScenarioArrayFields key={jsonRevision} value={value} onChange={updateStructuredValue} label={label} stringItems />}
+    {value !== null && shape === 'object' && <ScenarioObjectFields key={jsonRevision} value={value} onChange={updateStructuredValue} label={label} />}
+    {value !== null && shape === 'forces' && <ScenarioArrayFields key={jsonRevision} value={value} onChange={updateStructuredValue} label={label} forceItems />}
+    {value !== null && shape === 'strings' && <ScenarioArrayFields key={jsonRevision} value={value} onChange={updateStructuredValue} label={label} stringItems />}
+    {structuredNotice && <Callout variant="warning" title="结构化编辑器不可用" description={structuredNotice} />}
     <details className="advanced-fields scenario-json-advanced">
       <summary>高级 JSON 编辑</summary>
-      <Field label={`${label} JSON`}><TextArea value={raw} onChange={updateJson} rows={5} spellCheck="false" aria-invalid={Boolean(jsonError)} /></Field>
+      <Field
+        label={`${label} JSON`}
+        hint={`最多 ${maxJsonBytes} 字节（UTF-8）、${SCENARIO_JSON_MAX_DEPTH} 层嵌套、${SCENARIO_JSON_MAX_NODES} 个 JSON 值；超限时仅保留原始文本，不在页面展开。`}
+      >
+        <TextArea value={raw} onChange={updateJson} rows={5} spellCheck="false" aria-invalid={Boolean(jsonError)} />
+      </Field>
       {jsonError && <Callout variant="danger" title="JSON 尚未应用" description={jsonError} />}
     </details>
   </fieldset>
@@ -7071,8 +7140,9 @@ export function GraphReviewSourcePreview({ evidence, onLoadPageImage, onStateCha
     }).catch((error) => {
       if (!active) return
       setPageImageUrl('')
-      setPageImageState({ loading: false, error: error.message })
-      onStateChangeRef.current?.({ loading: false, error: error.message })
+      const pageError = formatUserFacingError(error, { fallback: '原始页面读取失败，请稍后重试；如持续失败，请联系管理员。' })
+      setPageImageState({ loading: false, error: pageError })
+      onStateChangeRef.current?.({ loading: false, error: pageError })
     })
     return () => {
       active = false
@@ -7465,7 +7535,7 @@ export function DocumentDetailView({
         return
       }
       setChunkProfileCancelled('')
-      setChunkProfileState({ loading: false, operation: '', error: error.message })
+      setChunkProfileState({ loading: false, operation: '', error: formatUserFacingError(error, { prefix: '分块预览失败' }) })
     } finally {
       if (chunkProfileController.current === controller) {
         chunkProfileController.current = null
@@ -7539,10 +7609,10 @@ export function DocumentDetailView({
         setChunkPage(0)
         setChunkOnlyAnomalies(false)
         setChunkProfileCancelled('')
-        setChunkProfileState({ loading: false, operation: '', error: error.message })
+        setChunkProfileState({ loading: false, operation: '', error: formatUserFacingError(error, { prefix: '应用分块配置失败' }) })
       } else {
         setChunkProfileState((current) => current.operation === 'apply'
-          ? { loading: false, operation: '', error: error.message }
+          ? { loading: false, operation: '', error: formatUserFacingError(error, { prefix: '应用分块配置失败' }) }
           : current)
       }
     } finally {
@@ -7594,7 +7664,7 @@ export function DocumentDetailView({
       const accepted = await onEnrichPages(document.document_id, pageNumbers)
       if (accepted) setSelectedPageNumbers([])
     } catch (error) {
-      setEnrichmentError(error.message)
+      setEnrichmentError(formatUserFacingError(error, { prefix: '页面视觉识别提交失败' }))
     } finally {
       setEnrichmentSubmitting(false)
     }

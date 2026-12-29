@@ -7,6 +7,7 @@ import { Label } from '@openuidev/react-ui/Label'
 import { Tag } from '@openuidev/react-ui/Tag'
 import { documentsApi } from './api.js'
 import { formatDisplayDateTime } from './date-format.js'
+import { formatUserFacingError } from './user-facing-errors.js'
 
 export const EXPORT_POLICY_ADMIN_ROLES = ['data_admin', 'system_admin']
 export const EXPORT_POLICY_MAX_REASON_LENGTH = 2_000
@@ -124,7 +125,9 @@ export function DocumentExportPolicy({
         setPolicy(null)
         setLoadState({
           loading: false,
-          error: error?.message || '读取导出策略失败。',
+          error: formatUserFacingError(error, {
+            fallback: '读取导出策略失败，请稍后重试；如持续失败，请联系管理员。',
+          }),
         })
       })
     return () => {
@@ -143,7 +146,7 @@ export function DocumentExportPolicy({
         reason,
       })
     } catch (error) {
-      setSaveState({ saving: false, error: error.message })
+      setSaveState({ saving: false, error: formatUserFacingError(error) })
       return
     }
     if (
@@ -172,7 +175,9 @@ export function DocumentExportPolicy({
       if (!mountedRef.current || saveRequestRef.current !== requestId) return
       setSaveState({
         saving: false,
-        error: error?.message || '保存导出策略失败。',
+        error: formatUserFacingError(error, {
+          fallback: '保存导出策略失败，请稍后重试；如持续失败，请联系管理员。',
+        }),
       })
     }
   }

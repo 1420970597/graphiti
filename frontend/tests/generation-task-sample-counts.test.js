@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 import test from 'node:test'
 
 import { DEFAULT_PAGE_SIZE, pageRequestKey } from '../src/pagination.js'
+import { formatUserFacingError } from '../src/user-facing-errors.js'
 import {
   beginRequest,
   createRequestState,
@@ -99,6 +100,7 @@ test('reopening the same task ignores a page from the previous dialog', async ()
     samplesApi: { page: () => new Promise((resolve) => pages.push(resolve)) },
     normalizeSampleList: (items) => items,
     isAbortError: (error) => error?.name === 'AbortError',
+    formatUserFacingError,
   }
   const handlers = makeHandlers(context)
   const page = (sampleId, nextOffset) => ({ items: [{ sample_id: sampleId }], total: 2, next_offset: nextOffset })
@@ -169,6 +171,7 @@ test('opening another task or closing details aborts prior task detail and pagin
     },
     normalizeSampleList: (items) => items,
     isAbortError: (error) => error?.name === 'AbortError',
+    formatUserFacingError,
     generationApi: {
       getTask: (taskId, options) => {
         const req = deferred()
@@ -249,6 +252,7 @@ test('generation task refresh supersedes and aborts the previous refresh', async
     DEFAULT_PAGE_SIZE,
     get generationTaskPage() { return taskPage },
     setGenerationTaskPage(value) { taskPage = value },
+    formatUserFacingError,
     generationTasksRequest,
     mergeTaskSampleCounts: (items) => items.map((item) => ({ ...item, sampleCount: 0 })),
     setGenerationTaskState(value) { state = value },

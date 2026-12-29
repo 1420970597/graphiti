@@ -322,8 +322,8 @@ test('deactivate flow guards each session epoch settlement and closes confirmati
   const outerCatchEnd = body.indexOf('finally', outerCatchAt)
   const outerCatchBody = body.slice(outerCatchAt, outerCatchEnd)
   assert.match(outerCatchBody, /if \(sessionEpoch\.current !== epoch\) return/)
-  assert.match(outerCatchBody, /setScenarioDeactivateTarget\(\(current\) => current \? \{ \.\.\.current, error: error\.message \} : current\)/)
-  assert.match(outerCatchBody, /notify\('danger', `停用失败：\$\{error\.message\}`\)/)
+  assert.match(outerCatchBody, /setScenarioDeactivateTarget\(\(current\) => current \? \{ \.\.\.current, error: formatUserFacingError\(error, \{ prefix: '停用失败' \}\) \} : current\)/)
+  assert.match(outerCatchBody, /notify\('danger', formatUserFacingError\(error, \{ prefix: '停用失败' \}\)\)/)
 
   assert.match(
     body.slice(outerCatchEnd),

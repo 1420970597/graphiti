@@ -9,6 +9,7 @@ import { normalizeRoleList } from '../api-data.js'
 import { formatDisplayDateTime } from '../date-format.js'
 import { SCENARIO_SEARCH_MAX_LENGTH, nativeMaxLength } from '../input-limits.js'
 import { DEFAULT_PAGE_SIZE, pageRangeLabel, previousPageOffset } from '../pagination.js'
+import { scenarioDiffVersionOptions } from '../scenario-diff-state.js'
 import { canInstantiateScenario } from '../scenario-instance-state.js'
 import { ScenarioInstanceChangeList, ScenarioInstanceFields } from '../ScenarioInstanceFields.jsx'
 import { ScenarioRowActions, scenarioDeactivateConfirmation } from '../ScenarioRowActions.jsx'
@@ -89,6 +90,15 @@ export default function renderScenariosPage(app) {
       version: scenarioDeactivateTarget.version,
     })
     : null
+  const scenarioDiffVersions = scenarioDiff
+    ? scenarioDiffVersionOptions({
+      fromVersion: scenarioDiff.fromVersion,
+      toVersion: scenarioDiff.toVersion,
+    })
+    : null
+  const scenarioDiffChanges = Array.isArray(scenarioDiff?.changes)
+    ? scenarioDiff.changes.filter((change) => change && typeof change === 'object' && !Array.isArray(change))
+    : []
   return (
     <>
       <PageHeader eyebrow="场景配置" title="场景库" action={canManageScenarios && <Button variant="primary" iconLeft={<Plus size={16} />} onClick={() => openScenarioForm()}>新建场景</Button>} />
@@ -242,24 +252,23 @@ export default function renderScenariosPage(app) {
         className="export-manifest-modal"
       >
         <div className="form-grid">
-          <DropdownField
+          {scenarioDiffVersions?.status === 'unavailable' && <Callout variant="warning" title="版本选项不可用" description={scenarioDiffVersions.message} />}
+          {scenarioDiffVersions && scenarioDiffVersions.status !== 'unavailable' && <DropdownField
             label="基准版本"
-            value={String(scenarioDiff.fromVersion)}
+            value={String(scenarioDiffVersions.fromVersion)}
             onValueChange={(value) => loadScenarioDiff(
               scenarioDiff.templateId,
               scenarioDiff.name,
               Number(value),
-              scenarioDiff.toVersion,
+              scenarioDiffVersions.toVersion,
             )}
-            options={Array.from({ length: scenarioDiff.toVersion - 1 }, (_, index) => ({
-              value: String(index + 1),
-              label: `v${index + 1}`,
-            }))}
-          />
+            options={scenarioDiffVersions.options}
+          />}
+          {scenarioDiffVersions?.truncated && <Callout variant="info" title="版本选项已截断" description={scenarioDiffVersions.message} />}
           {scenarioDiff.loading && <div className="loading-state">正在读取版本差异…</div>}
           {scenarioDiff.error && <Callout variant="danger" title="版本差异读取失败" description={scenarioDiff.error} />}
-          {!scenarioDiff.loading && !scenarioDiff.error && !scenarioDiff.changes.length && <div className="empty-state">这两个版本没有字段差异。</div>}
-          {!scenarioDiff.loading && !scenarioDiff.error && scenarioDiff.changes.map((change) => <div className="detail-block" key={change.path}>
+          {!scenarioDiff.loading && !scenarioDiff.error && !scenarioDiffChanges.length && <div className="empty-state">这两个版本没有字段差异。</div>}
+          {!scenarioDiff.loading && !scenarioDiff.error && scenarioDiffChanges.map((change) => <div className="detail-block" key={change.path}>
             <h3>{change.path || '根对象'}</h3>
             <div className="form-two-col">
               <div><div className="muted-copy">v{scenarioDiff.fromVersion}</div><pre>{change.before_present ? JSON.stringify(change.before, null, 2) : '（未设置）'}</pre></div>

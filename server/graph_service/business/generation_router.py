@@ -2704,8 +2704,8 @@ async def review_sample(
         if updated.status is DatasetStatus.APPROVED and updated.chosen is not None:
             validate_dpo_preference(updated)
         database = business_repository._connection
-        database.execute('BEGIN IMMEDIATE')
-        try:
+        with business_repository._lock, database:
+            database.execute('BEGIN IMMEDIATE')
             if updated.status is DatasetStatus.APPROVED:
                 relation_errors = _relation_review_errors(
                     updated,
@@ -2752,10 +2752,6 @@ async def review_sample(
                 commit=False,
                 details=audit_details,
             )
-            database.commit()
-        except BaseException:
-            database.rollback()
-            raise
         return persisted
     except (ValidationError, DatasetValidationError) as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
