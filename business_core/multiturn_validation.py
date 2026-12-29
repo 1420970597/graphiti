@@ -1,38 +1,62 @@
 """Focused validation for multi-turn, tool, and clarification export payloads.
 
-This module is intentionally separate from ``business_core.datasets`` so the
-existing single-turn readers remain untouched. It exposes a small, explicit
-validation API plus a deterministic JSONL serializer/reader for the existing
-multi-turn format boundary. Later exporter wiring (TODO 8.13) can call
-``validate_multi_turn_conversation`` before serialising a multi-turn artifact.
+The canonical conversation contract is ``conversation.multi-turn.v1`` from
+``business_core.datasets`` (``DatasetConversation``/``DatasetConversationTurn``).
+This module adds export-boundary validation for tool calls/results, clarification
+sources, review approval state, and a deterministic strict-JSONL serializer and
+reader while keeping the existing single-turn readers untouched. Exporter wiring
+for TODO 8.13 is still separate and not claimed here.
+
+Supported JSON Schema subset for declared tool parameters/response:
+``type`` (string/integer/number/boolean/array/object/null), ``properties``,
+``required``, ``additionalProperties: false``, ``enum``, and ``items``.
 """
 
 from __future__ import annotations
 
-import contextlib
 import json
 from collections.abc import Iterable
-from typing import Any, Literal
+from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError, model_validator
 
-from business_core.datasets import DatasetStatus, DatasetValidationError
+from business_core.datasets import (
+    CONVERSATION_SCHEMA_VERSION,
+    MAX_CONVERSATION_TURNS,
+    ConversationMode,
+    ConversationTurnRole,
+    DatasetConversationTurn,
+    DatasetStatus,
+    DatasetValidationError,
+    GenerationStageProvenance,
+    _is_nonblank,
+    _read_jsonl,
+    _strict_json_dumps,
+    _strict_json_loads,
+)
+from business_core.documents import EvidenceRef
 
 _MISSING = object()
 
-# Strict set of supported multi-turn schema versions. Unknown values must fail
-# instead of matching loose substrings such as "turn" or "multi".
-SUPPORTED_SCHEMA_VERSIONS: tuple[str, ...] = (
-    'multiturn.v1',
-    'multi-turn.v1',
-    'multi_turn.v1',
-    'conversation.multi-turn.v1',
-    'conversation.multiturn.v1',
-    'sharegpt.multi-turn.v1',
-    'sharegpt.multiturn.v1',
-    'turns.v1',
-    'turn-export.v1',
-    'multi-turn-export.v1',
+# Strict supported multi-turn conversation schema versions. The current base
+# contract defines conversation.multi-turn.v1; unknown versions fail closed.
+SUPPORTED_SCHEMA_VERSIONS: tuple[str, ...] = (CONVERSATION_SCHEMA_VERSION,)
+
+CLARIFICATION_RESPONSE_SOURCES: tuple[str, ...] = (
+    'user',
+    'synthetic',
+    'synthetic_user',
+    'scenario_field',
+)
+
+TOOL_RESULT_PROVENANCE_ORIGINS: tuple[str, ...] = (
+    'user_provided',
+    'controlled_simulation',
+    'approved_read_only_source',
+)
+
+_JSON_SCHEMA_TYPES = frozenset(
+    {'string', 'integer', 'number', 'boolean', 'array', 'object', 'null'}
 )
 
 
@@ -52,73 +76,186 @@ class ToolSchema(BaseModel):
 
 
 class ToolCall(BaseModel):
-    """One assistant tool call."""
+    """One assistant tool call, normalized from flat or OpenAI/ShareGPT shapes."""
 
     model_config = ConfigDict(extra='forbid', populate_by_name=True)
 
     id: str = Field(min_length=1, alias='tool_call_id')
     name: str = Field(min_length=1)
-    arguments: Any = None
+    arguments: dict[str, Any] = Field(default_factory=dict)
 
 
 class Turn(BaseModel):
-    """One ordered message/turn in a multi-turn conversation."""
+    """One ordered turn aligned with DatasetConversationTurn plus export fields."""
 
     model_config = ConfigDict(extra='forbid', populate_by_name=True)
 
-    role: Literal['system', 'user', 'assistant', 'tool']
-    content: str | None = None
-    turn_index: int | None = Field(default=None, alias='index')
+    turn_index: int = Field(ge=0)
+    turn_id: str = Field(min_length=1, max_length=200)
+    role: ConversationTurnRole
+    question: str | None = None
     think: str | None = None
+    answer: str | None = None
+    content: str | None = None
+    evidence: list[EvidenceRef] = Field(default_factory=list)
+    depends_on: list[int] = Field(default_factory=list)
+    think_provenance: GenerationStageProvenance | None = None
+    answer_provenance: GenerationStageProvenance | None = None
     tool_calls: list[ToolCall] = Field(default_factory=list)
     tool_call_id: str | None = None
-    clarification: bool = False
     response_source: str | None = None
-    source: str | None = None
+    clarification: bool = False
     provenance: dict[str, Any] | None = None
-    scenario_snapshot_id: str | None = None
-    evidence: list[Any] = Field(default_factory=list)
-
-    @model_validator(mode='after')
-    def _turn_index_nonnegative(self) -> Turn:
-        if self.turn_index is not None and self.turn_index < 0:
-            raise ValueError('turn_index must be non-negative')
-        return self
 
 
 class MultiTurnConversation(BaseModel):
-    """Canonical multi-turn conversation payload used by validation."""
+    """Versioned conversation aligned with DatasetConversation.multi-turn.v1."""
 
     model_config = ConfigDict(extra='forbid', populate_by_name=True)
 
     schema_version: str = Field(min_length=1)
+    conversation_id: str = Field(min_length=1, max_length=200)
+    mode: ConversationMode = ConversationMode.MULTI_TURN
+    scenario_id: str = Field(min_length=1, max_length=200)
+    scenario_version: str = Field(min_length=1, max_length=100)
+    scenario_snapshot_id: str = Field(min_length=1, max_length=300)
+    graph_scope: str = Field(min_length=1, max_length=200)
+    include_think: bool
     clarification_enabled: bool = False
-    scenario_snapshot_id: str = Field(min_length=1)
-    scenario_version: str | None = None
-    provenance: dict[str, Any] | None = None
     status: DatasetStatus = DatasetStatus.DRAFT
     tools: list[ToolSchema] = Field(default_factory=list)
-    turns: list[Turn] = Field(default_factory=list, alias='messages')
-    turn_sequence: list[Turn] | None = Field(default=None, alias='conversations')
+    turns: list[Turn] = Field(default_factory=list)
+    _status_provided: bool = PrivateAttr(default=False)
+
+    @model_validator(mode='after')
+    def _turns_bounds(self) -> MultiTurnConversation:
+        if len(self.turns) < 2 or len(self.turns) > MAX_CONVERSATION_TURNS:
+            raise ValueError(
+                f'conversation must contain between 2 and {MAX_CONVERSATION_TURNS} turns'
+            )
+        return self
 
 
 def _take_alias(data: dict[str, Any], keys: tuple[str, ...]) -> Any:
-    """Consume the first present key and remove every alias spelling."""
+    """Consume aliases and reject conflicting values for the same canonical key."""
 
     found: Any = _MISSING
+    found_key: str | None = None
     for key in keys:
-        if key in data:
-            value = data.pop(key)
-            if found is _MISSING:
-                found = value
+        if key not in data:
+            continue
+        value = data.pop(key)
+        if found is _MISSING:
+            found = value
+            found_key = key
+        elif value != found:
+            raise MultiTurnValidationError(f'conflicting alias fields: {found_key} and {key}')
     return found
 
 
-def _first_metadata_value(metadata: dict[str, Any], keys: tuple[str, ...]) -> Any:
+def _merge_alias_pair(label: str, left: Any, right: Any) -> Any:
+    if left is _MISSING:
+        return right
+    if right is _MISSING:
+        return left
+    if left != right:
+        raise MultiTurnValidationError(f'conflicting alias fields for {label}')
+    return left
+
+
+def _metadata_value(metadata: dict[str, Any], keys: tuple[str, ...]) -> Any:
+    found: Any = _MISSING
+    found_key: str | None = None
     for key in keys:
-        if key in metadata:
-            return metadata[key]
-    return _MISSING
+        if key not in metadata:
+            continue
+        value = metadata[key]
+        if found is _MISSING:
+            found = value
+            found_key = key
+        elif value != found:
+            raise MultiTurnValidationError(
+                f'conflicting metadata alias fields: {found_key} and {key}'
+            )
+    return found
+
+
+def _keep_same_value(label: str, primary: Any, secondary: Any) -> Any:
+    if primary is _MISSING:
+        return secondary
+    if secondary is _MISSING:
+        return primary
+    if primary != secondary:
+        raise MultiTurnValidationError(f'conflicting alias fields for {label}')
+    return primary
+
+
+def _parse_json_value_strict(value: str, *, context: str) -> Any:
+    try:
+        return _strict_json_loads(value, context=context)
+    except MultiTurnValidationError:
+        raise
+    except json.JSONDecodeError as exc:
+        raise MultiTurnValidationError(f'{context} is not valid JSON') from exc
+    except DatasetValidationError as exc:
+        raise MultiTurnValidationError(str(exc)) from exc
+
+
+def _normalize_tool_calls(raw_calls: Any) -> list[Any]:
+    if raw_calls is _MISSING or raw_calls is None:
+        return []
+    if isinstance(raw_calls, dict):
+        raw_calls = [raw_calls]
+    if not isinstance(raw_calls, list):
+        return raw_calls
+    normalized: list[Any] = []
+    for raw_call in raw_calls:
+        if not isinstance(raw_call, dict):
+            normalized.append(raw_call)
+            continue
+        item = dict(raw_call)
+        call_id = _take_alias(item, ('id', 'tool_call_id'))
+        nested = _take_alias(item, ('function',))
+        nested_name: Any = _MISSING
+        nested_arguments: Any = _MISSING
+        if nested is not _MISSING:
+            if not isinstance(nested, dict):
+                raise MultiTurnValidationError('tool call function must be an object')
+            function = dict(nested)
+            nested_name = _take_alias(function, ('name',))
+            nested_arguments = _take_alias(function, ('arguments', 'parameters'))
+            function.pop('type', None)
+            if function:
+                raise MultiTurnValidationError(
+                    f'unknown tool call function fields: {sorted(function)}'
+                )
+        flat_name = _take_alias(item, ('name',))
+        flat_arguments = _take_alias(item, ('arguments', 'parameters'))
+        name = _merge_alias_pair('tool call name', flat_name, nested_name)
+        arguments = _merge_alias_pair('tool call arguments', flat_arguments, nested_arguments)
+        call_type = _take_alias(item, ('type',))
+        if call_type is not _MISSING and call_type != 'function':
+            raise MultiTurnValidationError('tool call type must be function')
+        if item:
+            raise MultiTurnValidationError(f'unknown tool call fields: {sorted(item)}')
+        if call_id is _MISSING or not isinstance(call_id, str) or not call_id.strip():
+            raise MultiTurnValidationError('tool call id must be a nonblank string')
+        if name is _MISSING or not isinstance(name, str) or not name.strip():
+            raise MultiTurnValidationError('tool call name must be a nonblank string')
+        if arguments is _MISSING or arguments is None:
+            parsed_arguments: Any = {}
+        elif isinstance(arguments, str):
+            parsed_arguments = _parse_json_value_strict(
+                arguments, context=f'tool call {name} arguments'
+            )
+            if parsed_arguments is None:
+                parsed_arguments = {}
+        else:
+            parsed_arguments = arguments
+        if not isinstance(parsed_arguments, dict):
+            raise MultiTurnValidationError('tool call arguments must be a JSON object')
+        normalized.append({'id': call_id, 'name': name, 'arguments': parsed_arguments})
+    return normalized
 
 
 def _normalize_tools(raw_tools: Any) -> list[Any]:
@@ -127,52 +264,98 @@ def _normalize_tools(raw_tools: Any) -> list[Any]:
     if not isinstance(raw_tools, list):
         raise MultiTurnValidationError('tools must be a list')
     normalized: list[Any] = []
-    for tool in raw_tools:
-        if not isinstance(tool, dict):
-            normalized.append(tool)
+    for raw_tool in raw_tools:
+        if not isinstance(raw_tool, dict):
+            normalized.append(raw_tool)
             continue
-        item = dict(tool)
-        if 'parameters' not in item and 'input_schema' in item:
-            item['parameters'] = item.pop('input_schema')
-        item.pop('input_schema', None)
-        if 'response' not in item and 'output_schema' in item:
-            item['response'] = item.pop('output_schema')
-        item.pop('output_schema', None)
-        if 'name' not in item and 'tool_name' in item:
-            item['name'] = item.pop('tool_name')
-        item.pop('tool_name', None)
+        item = dict(raw_tool)
+        name = _take_alias(item, ('name', 'tool_name'))
+        parameters = _take_alias(item, ('parameters', 'input_schema', 'inputSchema'))
+        response = _take_alias(item, ('response', 'output_schema', 'outputSchema'))
+        if name is not _MISSING:
+            item['name'] = name
+        if parameters is not _MISSING:
+            item['parameters'] = parameters
+        if response is not _MISSING:
+            item['response'] = response
         normalized.append(item)
     return normalized
 
 
-def _normalize_tool_calls(raw_calls: Any) -> Any:
-    if raw_calls is _MISSING or raw_calls is None:
-        return []
-    if isinstance(raw_calls, dict):
-        raw_calls = [raw_calls]
-    if not isinstance(raw_calls, list):
-        return raw_calls
-    normalized: list[Any] = []
-    for call in raw_calls:
-        if not isinstance(call, dict):
-            normalized.append(call)
-            continue
-        item = dict(call)
-        if 'id' not in item and 'tool_call_id' in item:
-            item['id'] = item.pop('tool_call_id')
-        item.pop('tool_call_id', None)
-        if 'function' in item:
-            function = item.pop('function')
-            if isinstance(function, dict):
-                if 'name' not in item and 'name' in function:
-                    item['name'] = function['name']
-                if 'arguments' not in item and 'arguments' in function:
-                    item['arguments'] = function['arguments']
-        if 'arguments' not in item and 'parameters' in item:
-            item['arguments'] = item.pop('parameters')
-        item.pop('parameters', None)
-        normalized.append(item)
-    return normalized
+def _normalize_role_and_fields(raw_turn: dict[str, Any]) -> Any:
+    item = dict(raw_turn)
+    role = _take_alias(item, ('role', 'from', 'speaker', 'author', 'role_name'))
+    if role is not _MISSING:
+        role_map = {'human': 'user', 'gpt': 'assistant'}
+        if role in role_map:
+            role = role_map[role]
+        item['role'] = role
+    role_value = item.get('role')
+    if 'turn_id' not in item:
+        turn_id = _take_alias(item, ('turnId',))
+        if turn_id is not _MISSING:
+            item['turn_id'] = turn_id
+    else:
+        _take_alias(item, ('turnId',))
+
+    if 'turn_index' not in item:
+        turn_index = _take_alias(item, ('index', 'order', 'sequence', 'turn', 'position'))
+        if turn_index is not _MISSING:
+            item['turn_index'] = turn_index
+    else:
+        _take_alias(item, ('index', 'order', 'sequence', 'turn', 'position'))
+
+    if role_value == 'user':
+        question = _take_alias(item, ('question', 'value', 'text', 'message', 'output'))
+        if question is not _MISSING:
+            item['question'] = question
+    elif role_value == 'assistant':
+        answer = _take_alias(item, ('answer', 'value', 'output', 'text', 'message'))
+        if answer is not _MISSING:
+            item['answer'] = answer
+    else:
+        content = _take_alias(item, ('content', 'value', 'text', 'message', 'output'))
+        if content is not _MISSING:
+            item['content'] = content
+
+    calls = _take_alias(item, ('tool_calls', 'toolCalls', 'function_call', 'functions', 'calls'))
+    if calls is not _MISSING:
+        item['tool_calls'] = _normalize_tool_calls(calls)
+
+    if role_value == 'tool':
+        call_id = _take_alias(item, ('tool_call_id', 'call_id', 'id'))
+        if call_id is not _MISSING:
+            item['tool_call_id'] = call_id
+        else:
+            item.pop('tool_call_id', None)
+    else:
+        call_id = _take_alias(item, ('tool_call_id', 'call_id'))
+        if call_id is not _MISSING:
+            item['tool_call_id'] = call_id
+
+    response_source = _take_alias(
+        item, ('response_source', 'source_type', 'origin', 'provenance_source')
+    )
+    if response_source is not _MISSING:
+        item['response_source'] = response_source
+
+    provenance = _take_alias(item, ('provenance',))
+    source = _take_alias(item, ('source',))
+    if isinstance(source, dict):
+        provenance = _keep_same_value('turn provenance', provenance, source)
+    elif isinstance(source, str):
+        if role_value == 'tool':
+            provenance = _keep_same_value('turn provenance', provenance, {'origin': source})
+        elif role_value == 'user' and response_source is _MISSING:
+            response_source = source
+            item['response_source'] = response_source
+        elif source != '':
+            raise MultiTurnValidationError('source alias is not applicable to this turn')
+    elif source is not _MISSING and source is not None:
+        raise MultiTurnValidationError('turn source must be a string or object')
+    if provenance is not _MISSING:
+        item['provenance'] = provenance
+    return item
 
 
 def _normalize_turns(raw_turns: Any) -> list[Any]:
@@ -180,169 +363,167 @@ def _normalize_turns(raw_turns: Any) -> list[Any]:
         raise MultiTurnValidationError('turns are required')
     if not isinstance(raw_turns, list):
         raise MultiTurnValidationError('turns must be a list')
-    role_map = {'human': 'user', 'gpt': 'assistant'}
     normalized: list[Any] = []
-    for index, raw_turn in enumerate(raw_turns):
+    for raw_turn in raw_turns:
         if not isinstance(raw_turn, dict):
             raise MultiTurnValidationError('each turn must be a mapping')
-        item = dict(raw_turn)
-        if 'role' not in item:
-            role = _take_alias(item, ('from', 'speaker', 'type', 'author', 'role_name'))
-            if role is not _MISSING:
-                item['role'] = role
-        else:
-            _take_alias(item, ('from', 'speaker', 'type', 'author', 'role_name'))
-        if item.get('role') in role_map:
-            item['role'] = role_map[item['role']]
-
-        if 'content' not in item:
-            content = _take_alias(item, ('value', 'text', 'message', 'output'))
-            if content is not _MISSING:
-                item['content'] = content
-        else:
-            _take_alias(item, ('value', 'text', 'message', 'output'))
-
-        if 'tool_calls' not in item:
-            calls = _take_alias(item, ('function_call', 'functions', 'calls'))
-            if calls is not _MISSING:
-                item['tool_calls'] = calls
-        else:
-            _take_alias(item, ('function_call', 'functions', 'calls'))
-        if 'tool_calls' in item:
-            item['tool_calls'] = _normalize_tool_calls(item['tool_calls'])
-
-        if 'turn_index' not in item:
-            turn_index = _take_alias(item, ('index', 'order', 'sequence', 'turn', 'position'))
-            if turn_index is not _MISSING:
-                item['turn_index'] = turn_index
-        else:
-            _take_alias(item, ('index', 'order', 'sequence', 'turn', 'position'))
-        if 'turn_index' not in item:
-            item['turn_index'] = index
-
-        if 'tool_call_id' not in item:
-            call_id = _take_alias(item, ('call_id', 'id'))
-            if call_id is not _MISSING and item.get('role') == 'tool':
-                item['tool_call_id'] = call_id
-        elif item.get('role') == 'tool':
-            _take_alias(item, ('call_id', 'id'))
-        if item.get('role') == 'tool':
-            item.pop('call_id', None)
-            item.pop('id', None)
-
-        if 'provenance' not in item:
-            source = item.get('source', _MISSING)
-            if isinstance(source, dict):
-                item['provenance'] = item.pop('source')
-        elif isinstance(item.get('source'), dict):
-            item.pop('source')
-        if (
-            'scenario_snapshot_id' not in item
-            and isinstance(item.get('provenance'), dict)
-            and 'scenario_snapshot_id' in item['provenance']
-        ):
-            item['scenario_snapshot_id'] = item['provenance']['scenario_snapshot_id']
-
-        if 'response_source' not in item:
-            response_source = _take_alias(item, ('source_type', 'origin', 'provenance_source'))
-            if response_source is not _MISSING:
-                item['response_source'] = response_source
-        else:
-            _take_alias(item, ('source_type', 'origin', 'provenance_source'))
+        item = _normalize_role_and_fields(raw_turn)
         normalized.append(item)
     return normalized
 
 
-def _normalize_payload(payload: Any) -> dict[str, Any]:
+def _normalize_payload(payload: Any) -> tuple[dict[str, Any], bool]:
+    if isinstance(payload, BaseModel):
+        payload = payload.model_dump(mode='json')
     if isinstance(payload, bytes | bytearray):
-        original = json.loads(bytes(payload).decode('utf-8'))
+        try:
+            text = bytes(payload).decode('utf-8')
+        except UnicodeDecodeError as exc:
+            raise MultiTurnValidationError('multi-turn payload must be valid UTF-8') from exc
+        original = _parse_json_value_strict(text, context='multi-turn payload')
     elif isinstance(payload, str):
-        original = json.loads(payload)
+        original = _parse_json_value_strict(payload, context='multi-turn payload')
     else:
         original = payload
     if not isinstance(original, dict):
         raise MultiTurnValidationError('multi-turn payload must be a mapping')
     data = dict(original)
 
-    metadata_raw = data.pop('metadata', _MISSING)
-    if metadata_raw is not _MISSING and not isinstance(metadata_raw, dict):
+    outer_metadata = data.pop('metadata', _MISSING)
+    if outer_metadata is not _MISSING and not isinstance(outer_metadata, dict):
         raise MultiTurnValidationError('metadata must be an object')
-    metadata: dict[str, Any] = metadata_raw if isinstance(metadata_raw, dict) else {}
+    metadata: dict[str, Any] = outer_metadata if isinstance(outer_metadata, dict) else {}
 
     config_raw = data.pop('config', _MISSING)
     if config_raw is not _MISSING and not isinstance(config_raw, dict):
         raise MultiTurnValidationError('config must be an object')
     config: dict[str, Any] = config_raw if isinstance(config_raw, dict) else {}
 
+    if 'conversation' in data:
+        conversation_raw = data.pop('conversation')
+        if not isinstance(conversation_raw, dict):
+            raise MultiTurnValidationError('conversation must be an object')
+        wrapper = dict(conversation_raw)
+        outer_status = _take_alias(data, ('status', 'review_status', 'approval_status'))
+        if outer_status is _MISSING:
+            outer_status = _metadata_value(metadata, ('status', 'review_status', 'approval_status'))
+        if outer_status is not _MISSING:
+            if 'status' not in wrapper:
+                wrapper['status'] = outer_status
+            elif wrapper['status'] != outer_status:
+                raise MultiTurnValidationError('conflicting alias fields for status')
+        outer_graph_scope = _take_alias(data, ('graph_scope',))
+        if outer_graph_scope is _MISSING:
+            outer_graph_scope = metadata.get('graph_scope', _MISSING)
+        if outer_graph_scope is not _MISSING:
+            if 'graph_scope' not in wrapper:
+                wrapper['graph_scope'] = outer_graph_scope
+            elif wrapper['graph_scope'] != outer_graph_scope:
+                raise MultiTurnValidationError('conflicting alias fields for graph_scope')
+        outer_include_think = _take_alias(data, ('include_think',))
+        if outer_include_think is _MISSING:
+            outer_include_think = metadata.get('include_think', _MISSING)
+        if outer_include_think is not _MISSING:
+            if 'include_think' not in wrapper:
+                wrapper['include_think'] = outer_include_think
+            elif wrapper['include_think'] != outer_include_think:
+                raise MultiTurnValidationError('conflicting alias fields for include_think')
+        data = wrapper
+        metadata = {}
+        config = {}
+
     # schema version
-    schema_version = _take_alias(data, ('schema_version', 'schemaVersion', 'version'))
-    if schema_version is _MISSING:
-        schema_version = metadata.get('schema_version', _MISSING)
+    schema_version = _keep_same_value(
+        'schema_version',
+        _take_alias(data, ('schema_version', 'schemaVersion', 'version')),
+        metadata.get('schema_version', _MISSING),
+    )
     if schema_version is _MISSING or schema_version is None:
         raise MultiTurnValidationError('schema_version is required')
     data['schema_version'] = schema_version
 
     # clarification switch
-    clarification = _take_alias(
-        data,
-        (
-            'clarification_enabled',
-            'clarification',
-            'allow_clarification',
-            'clarification_switch',
-            'clarificationSwitch',
+    clarification = _keep_same_value(
+        'clarification_enabled',
+        _take_alias(
+            data,
+            (
+                'clarification_enabled',
+                'clarification',
+                'allow_clarification',
+                'clarification_switch',
+                'clarificationSwitch',
+            ),
+        ),
+        _metadata_value(config, ('clarification_enabled', 'clarification', 'allow_clarification')),
+    )
+    clarification = _keep_same_value(
+        'clarification_enabled',
+        clarification,
+        _metadata_value(
+            metadata, ('clarification_enabled', 'clarification', 'allow_clarification')
         ),
     )
-    if clarification is _MISSING:
-        clarification = _first_metadata_value(
-            config, ('clarification_enabled', 'clarification', 'allow_clarification')
-        )
-    if clarification is _MISSING:
-        clarification = _first_metadata_value(
-            metadata, ('clarification_enabled', 'clarification', 'allow_clarification')
-        )
     data['clarification_enabled'] = False if clarification is _MISSING else clarification
 
     # review status
-    status = _take_alias(data, ('status', 'review_status', 'approval_status'))
-    if status is _MISSING:
-        status = _first_metadata_value(metadata, ('status', 'review_status', 'approval_status'))
-    if status is _MISSING:
+    status = _keep_same_value(
+        'status',
+        _take_alias(data, ('status', 'review_status', 'approval_status')),
+        _metadata_value(metadata, ('status', 'review_status', 'approval_status')),
+    )
+    status_provided = status is not _MISSING
+    if not status_provided:
         status = DatasetStatus.DRAFT.value
     data['status'] = status
 
-    # provenance and scenario snapshot
-    provenance = _take_alias(data, ('provenance',))
-    if provenance is _MISSING:
-        provenance = metadata.get('provenance', _MISSING)
-    if provenance is not _MISSING:
-        data['provenance'] = provenance
-
-    snapshot = _take_alias(
-        data,
-        (
-            'scenario_snapshot_id',
-            'scenario_snapshot',
-            'snapshot_id',
-            'scenarioSnapshotId',
-            'scenarioSnapshot',
+    # conversation metadata
+    conversation_id = _take_alias(data, ('conversation_id', 'conversationId'))
+    if conversation_id is not _MISSING:
+        data['conversation_id'] = conversation_id
+    mode = _take_alias(data, ('mode',))
+    if mode is not _MISSING:
+        data['mode'] = mode
+    scenario_id = _take_alias(data, ('scenario_id', 'scenarioId'))
+    if scenario_id is not _MISSING:
+        data['scenario_id'] = scenario_id
+    scenario_version = _take_alias(data, ('scenario_version', 'scenarioVersion'))
+    if scenario_version is not _MISSING:
+        data['scenario_version'] = scenario_version
+    snapshot = _keep_same_value(
+        'scenario_snapshot_id',
+        _take_alias(
+            data,
+            (
+                'scenario_snapshot_id',
+                'scenarioSnapshotId',
+                'scenario_snapshot',
+                'snapshot_id',
+            ),
         ),
+        metadata.get('scenario_snapshot_id', _MISSING),
     )
-    if (
-        snapshot is _MISSING
-        and isinstance(data.get('provenance'), dict)
-        and 'scenario_snapshot_id' in data['provenance']
-    ):
-        snapshot = data['provenance']['scenario_snapshot_id']
-    if snapshot is _MISSING:
-        snapshot = metadata.get('scenario_snapshot_id', _MISSING)
-    if snapshot is _MISSING or not snapshot:
-        raise MultiTurnValidationError('scenario_snapshot_id is required')
-    data['scenario_snapshot_id'] = snapshot
+    if snapshot is not _MISSING:
+        data['scenario_snapshot_id'] = snapshot
+    graph_scope = _keep_same_value(
+        'graph_scope',
+        _take_alias(data, ('graph_scope', 'graphScope')),
+        metadata.get('graph_scope', _MISSING),
+    )
+    if graph_scope is not _MISSING:
+        data['graph_scope'] = graph_scope
+    include_think = _keep_same_value(
+        'include_think',
+        _take_alias(data, ('include_think', 'includeThink')),
+        metadata.get('include_think', _MISSING),
+    )
+    if include_think is not _MISSING:
+        data['include_think'] = include_think
 
     # tools
     tools = _take_alias(
-        data, ('tools', 'tool_schemas', 'declared_tools', 'toolSchema', 'available_tools')
+        data,
+        ('tools', 'tool_schemas', 'declared_tools', 'toolSchema', 'available_tools'),
     )
     data['tools'] = _normalize_tools(tools)
 
@@ -363,10 +544,14 @@ def _normalize_payload(payload: Any) -> dict[str, Any]:
 
     allowed_top = {
         'schema_version',
-        'clarification_enabled',
-        'scenario_snapshot_id',
+        'conversation_id',
+        'mode',
+        'scenario_id',
         'scenario_version',
-        'provenance',
+        'scenario_snapshot_id',
+        'graph_scope',
+        'include_think',
+        'clarification_enabled',
         'status',
         'tools',
         'turns',
@@ -375,7 +560,35 @@ def _normalize_payload(payload: Any) -> dict[str, Any]:
         if key not in allowed_top:
             raise MultiTurnValidationError(f'unknown field: {key}')
 
-    return data
+    if isinstance(metadata, dict) and metadata and 'conversation' not in original:
+        # Direct conversation payloads may carry metadata.status/schema fields
+        # only; reject unrelated metadata fields instead of silently dropping.
+        allowed_metadata = {
+            'schema_version',
+            'status',
+            'review_status',
+            'approval_status',
+            'graph_scope',
+            'include_think',
+            'scenario_snapshot_id',
+        }
+        unknown_metadata = set(metadata) - allowed_metadata
+        if unknown_metadata:
+            raise MultiTurnValidationError(f'unknown field: {sorted(unknown_metadata)[0]}')
+    if config:
+        allowed_config = {'clarification_enabled', 'clarification', 'allow_clarification'}
+        unknown_config = set(config) - allowed_config
+        if unknown_config:
+            raise MultiTurnValidationError(f'unknown field: {sorted(unknown_config)[0]}')
+    return data, status_provided
+
+
+def _require_exact_int(value: Any, *, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise MultiTurnValidationError(f'{label} must be an integer')
+    if value < 0:
+        raise MultiTurnValidationError(f'{label} must be non-negative')
+    return value
 
 
 def _basic_type_ok(value: Any, schema_type: str | None) -> bool:
@@ -393,35 +606,341 @@ def _basic_type_ok(value: Any, schema_type: str | None) -> bool:
         return isinstance(value, list)
     if schema_type == 'object':
         return isinstance(value, dict)
-    return True
+    if schema_type == 'null':
+        return value is None
+    return False
+
+
+def _enum_contains(enum: list[Any], value: Any) -> bool:
+    for candidate in enum:
+        if isinstance(value, bool) != isinstance(candidate, bool):
+            continue
+        if value == candidate:
+            return True
+    return False
 
 
 def _validate_against_schema(value: Any, schema: dict[str, Any] | None, *, context: str) -> None:
-    if not schema or not isinstance(schema, dict):
+    if schema is None:
         return
+    if not isinstance(schema, dict):
+        raise MultiTurnValidationError(f'{context} schema must be an object')
+    if 'enum' in schema:
+        enum_values = schema['enum']
+        if not isinstance(enum_values, list):
+            raise MultiTurnValidationError(f'{context} schema enum must be a list')
+        if not _enum_contains(enum_values, value):
+            raise MultiTurnValidationError(f'{context} must be one of {enum_values}')
     schema_type = schema.get('type')
-    if not _basic_type_ok(value, schema_type):
-        raise MultiTurnValidationError(f'{context} type must be {schema_type}')
+    if schema_type is not None:
+        if not isinstance(schema_type, str) or schema_type not in _JSON_SCHEMA_TYPES:
+            raise MultiTurnValidationError(f'{context} schema has unsupported type {schema_type!r}')
+        if not _basic_type_ok(value, schema_type):
+            raise MultiTurnValidationError(f'{context} type must be {schema_type}')
     if isinstance(value, dict):
-        properties = schema.get('properties')
-        required = schema.get('required') or []
-        if isinstance(required, list):
-            for field in required:
-                if field not in value:
-                    raise MultiTurnValidationError(f'{context} missing required field {field}')
-        if isinstance(properties, dict):
-            for key, val in value.items():
-                if key in properties and isinstance(properties[key], dict):
-                    _validate_against_schema(val, properties[key], context=f'{context}.{key}')
-            if schema.get('additionalProperties') is False:
-                for key in value:
-                    if key not in properties:
-                        raise MultiTurnValidationError(f'{context} contains unknown field {key}')
+        properties = schema.get('properties', {})
+        if properties is None:
+            properties = {}
+        if not isinstance(properties, dict):
+            raise MultiTurnValidationError(f'{context} schema properties must be an object')
+        required = schema.get('required', [])
+        if required is None:
+            required = []
+        if not isinstance(required, list) or any(not isinstance(field, str) for field in required):
+            raise MultiTurnValidationError(f'{context} schema required must be a list of strings')
+        for field in required:
+            if field not in value:
+                raise MultiTurnValidationError(f'{context} missing required field {field}')
+        additional = schema.get('additionalProperties', True)
+        for key, item in value.items():
+            if key in properties:
+                property_schema = properties[key]
+                if not isinstance(property_schema, dict):
+                    raise MultiTurnValidationError(
+                        f'{context} schema property {key} must be an object schema'
+                    )
+                _validate_against_schema(item, property_schema, context=f'{context}.{key}')
+            elif additional is False:
+                raise MultiTurnValidationError(f'{context} contains unknown field {key}')
     if isinstance(value, list):
         item_schema = schema.get('items')
-        if isinstance(item_schema, dict):
+        if item_schema is not None:
+            if not isinstance(item_schema, dict):
+                raise MultiTurnValidationError(f'{context} schema items must be an object')
             for item in value:
                 _validate_against_schema(item, item_schema, context=context)
+
+
+def _validate_tool_schema_definition(tool: ToolSchema) -> None:
+    if not tool.name.strip():
+        raise MultiTurnValidationError('tool name must not be blank')
+    params = tool.parameters or {}
+    if not isinstance(params, dict):
+        raise MultiTurnValidationError(f'tool {tool.name}: parameters must be an object schema')
+    if params and params.get('type') not in (None, 'object'):
+        raise MultiTurnValidationError(f'tool {tool.name}: parameters type must be object')
+    if tool.response is not None and not isinstance(tool.response, dict):
+        raise MultiTurnValidationError(f'tool {tool.name}: response schema must be an object')
+
+
+def _validate_stage_provenance(stage: GenerationStageProvenance | None, *, label: str) -> None:
+    if stage is None:
+        return
+    if not stage.model_id.strip() or not stage.prompt_version.strip():
+        raise MultiTurnValidationError(f'{label} requires nonblank model_id and prompt_version')
+
+
+def _validate_tool_provenance(turn: Turn, *, require_provenance: bool) -> None:
+    provenance = turn.provenance
+    if provenance is None:
+        if require_provenance:
+            raise MultiTurnValidationError('tool response provenance is required')
+        return
+    if not isinstance(provenance, dict):
+        raise MultiTurnValidationError('tool response provenance must be an object')
+    origin = provenance.get('origin')
+    if not isinstance(origin, str) or not origin.strip():
+        raise MultiTurnValidationError('tool response provenance requires a nonblank origin')
+    if origin not in TOOL_RESULT_PROVENANCE_ORIGINS:
+        raise MultiTurnValidationError(
+            'tool response provenance origin must be one of '
+            f'{TOOL_RESULT_PROVENANCE_ORIGINS}, got {origin}'
+        )
+
+
+def _base_turn_payload(turn: Turn) -> dict[str, Any]:
+    return {
+        'turn_index': turn.turn_index,
+        'turn_id': turn.turn_id,
+        'role': turn.role,
+        'question': turn.question,
+        'think': turn.think,
+        'answer': turn.answer,
+        'content': turn.content,
+        'evidence': [ref.model_dump(mode='python') for ref in turn.evidence],
+        'depends_on': list(turn.depends_on),
+        'think_provenance': (
+            turn.think_provenance.model_dump(mode='python')
+            if turn.think_provenance is not None
+            else None
+        ),
+        'answer_provenance': (
+            turn.answer_provenance.model_dump(mode='python')
+            if turn.answer_provenance is not None
+            else None
+        ),
+    }
+
+
+def _validate_conversation(conv: MultiTurnConversation, *, require_provenance: bool) -> None:
+    if not conv.conversation_id.strip():
+        raise MultiTurnValidationError('conversation id must not be blank')
+    if conv.mode is not ConversationMode.MULTI_TURN:
+        raise MultiTurnValidationError('conversation mode must be multi_turn')
+    for label, value in (
+        ('scenario_id', conv.scenario_id),
+        ('scenario_version', conv.scenario_version),
+        ('scenario_snapshot_id', conv.scenario_snapshot_id),
+        ('graph_scope', conv.graph_scope),
+    ):
+        if not value.strip():
+            raise MultiTurnValidationError(f'conversation {label} must not be blank')
+    expected_snapshot = f'{conv.scenario_id}:{conv.scenario_version}'
+    if conv.scenario_snapshot_id != expected_snapshot:
+        raise MultiTurnValidationError(
+            'conversation scenario_snapshot_id must match scenario id and version'
+        )
+
+    tools_by_name: dict[str, ToolSchema] = {}
+    for tool in conv.tools:
+        if tool.name in tools_by_name:
+            raise MultiTurnValidationError(f'duplicate tool name: {tool.name}')
+        _validate_tool_schema_definition(tool)
+        tools_by_name[tool.name] = tool
+
+    seen_turn_ids: set[str] = set()
+    for position, turn in enumerate(conv.turns):
+        if not turn.turn_id.strip():
+            raise MultiTurnValidationError('conversation turn id must not be blank')
+        if turn.turn_index != position:
+            raise MultiTurnValidationError(
+                'conversation turns must be ordered with contiguous turn_index values from 0'
+            )
+        if turn.turn_id in seen_turn_ids:
+            raise MultiTurnValidationError('conversation turn ids must be unique')
+        seen_turn_ids.add(turn.turn_id)
+        if turn.turn_index == 0 and turn.depends_on:
+            raise MultiTurnValidationError(
+                'initial conversation turn must not depend on earlier turns'
+            )
+        if turn.turn_index > 0 and turn.turn_index - 1 not in turn.depends_on:
+            raise MultiTurnValidationError(
+                'conversation turn must depend on the immediately preceding turn'
+            )
+        try:
+            DatasetConversationTurn.model_validate(_base_turn_payload(turn))
+        except ValidationError as exc:
+            raise MultiTurnValidationError(str(exc)) from exc
+
+    roles = [turn.role for turn in conv.turns]
+    if roles.count(ConversationTurnRole.SYSTEM) > 1 or (
+        ConversationTurnRole.SYSTEM in roles and roles[0] is not ConversationTurnRole.SYSTEM
+    ):
+        raise MultiTurnValidationError(
+            'system turn is only allowed once at the start of a conversation'
+        )
+    non_system_positions = [
+        index for index, role in enumerate(roles) if role is not ConversationTurnRole.SYSTEM
+    ]
+    if not non_system_positions:
+        raise MultiTurnValidationError('conversation requires user and assistant turns')
+    first_dialogue_position = non_system_positions[0]
+    if roles[first_dialogue_position] is not ConversationTurnRole.USER:
+        raise MultiTurnValidationError('conversation must start with a user turn')
+    if roles[-1] is not ConversationTurnRole.ASSISTANT:
+        raise MultiTurnValidationError('conversation must end with an assistant turn')
+    if ConversationTurnRole.ASSISTANT not in roles:
+        raise MultiTurnValidationError('conversation requires at least one assistant turn')
+
+    user_positions = [
+        index for index, role in enumerate(roles) if role is ConversationTurnRole.USER
+    ]
+    extra_user_positions: set[int] = set()
+    if not conv.clarification_enabled:
+        if len(user_positions) != 1 or user_positions[0] != first_dialogue_position:
+            raise MultiTurnValidationError(
+                'extra user turns are not allowed when clarification_enabled is false'
+            )
+    else:
+        for position in user_positions:
+            if position == first_dialogue_position:
+                continue
+            if position == 0 or roles[position - 1] is not ConversationTurnRole.ASSISTANT:
+                raise MultiTurnValidationError(
+                    'clarification user turn must follow an assistant turn'
+                )
+            extra_user_positions.add(position)
+
+    for position, turn in enumerate(conv.turns):
+        if turn.role is not ConversationTurnRole.ASSISTANT and turn.tool_calls:
+            raise MultiTurnValidationError('tool_calls are only allowed on assistant turns')
+        if turn.role is not ConversationTurnRole.TOOL:
+            if turn.tool_call_id is not None:
+                raise MultiTurnValidationError('tool_call_id is only allowed on tool turns')
+            if turn.provenance is not None:
+                raise MultiTurnValidationError(
+                    'tool result provenance is only allowed on tool turns'
+                )
+        if position not in extra_user_positions:
+            if turn.response_source is not None:
+                raise MultiTurnValidationError(
+                    'response_source is only allowed on clarification user turns'
+                )
+            if turn.clarification:
+                raise MultiTurnValidationError(
+                    'clarification flag is only allowed on clarification user turns'
+                )
+        else:
+            if not _is_nonblank(turn.response_source):
+                raise MultiTurnValidationError(
+                    'clarification user turn requires a nonblank response_source'
+                )
+            if turn.response_source not in CLARIFICATION_RESPONSE_SOURCES:
+                raise MultiTurnValidationError(
+                    'clarification response_source must be one of '
+                    f'{CLARIFICATION_RESPONSE_SOURCES}, got {turn.response_source}'
+                )
+        if turn.role is ConversationTurnRole.TOOL:
+            if turn.response_source is not None:
+                raise MultiTurnValidationError(
+                    'response_source is only allowed on clarification user turns'
+                )
+            if turn.clarification:
+                raise MultiTurnValidationError(
+                    'clarification flag is only allowed on clarification user turns'
+                )
+
+    for turn in conv.turns:
+        if turn.role is not ConversationTurnRole.ASSISTANT:
+            continue
+        if conv.include_think:
+            if not _is_nonblank(turn.think):
+                raise MultiTurnValidationError(
+                    'assistant turn think is required when include_think is enabled'
+                )
+            if turn.think_provenance is None:
+                raise MultiTurnValidationError(
+                    'assistant turn think_provenance is required when include_think is enabled'
+                )
+        else:
+            if turn.think is not None or turn.think_provenance is not None:
+                raise MultiTurnValidationError(
+                    'assistant turn think must be omitted when include_think is disabled'
+                )
+
+    seen_call_ids: set[str] = set()
+    pending: list[str] = []
+    call_tool_names: dict[str, str] = {}
+    for turn in conv.turns:
+        if pending and turn.role is not ConversationTurnRole.TOOL:
+            raise MultiTurnValidationError(
+                'tool call must be immediately followed by matching tool response turns'
+            )
+        if turn.role is ConversationTurnRole.ASSISTANT:
+            for call in turn.tool_calls:
+                if not call.id.strip():
+                    raise MultiTurnValidationError('tool call id must not be blank')
+                if call.id in seen_call_ids:
+                    raise MultiTurnValidationError(f'duplicate tool call id: {call.id}')
+                if call.name not in tools_by_name:
+                    raise MultiTurnValidationError(f'unknown tool reference: {call.name}')
+                tool = tools_by_name[call.name]
+                _validate_against_schema(
+                    call.arguments,
+                    tool.parameters,
+                    context=f'tool call {call.name} arguments',
+                )
+                seen_call_ids.add(call.id)
+                call_tool_names[call.id] = call.name
+                pending.append(call.id)
+        elif turn.role is ConversationTurnRole.TOOL:
+            if not pending:
+                raise MultiTurnValidationError('tool response has no matching tool call')
+            if not _is_nonblank(turn.tool_call_id):
+                raise MultiTurnValidationError('tool response must reference a tool call id')
+            assert turn.tool_call_id is not None
+            if turn.tool_call_id not in pending:
+                raise MultiTurnValidationError('tool response has no matching tool call')
+            pending.remove(turn.tool_call_id)
+            if isinstance(turn.content, str):
+                try:
+                    parsed = _strict_json_loads(turn.content, context='tool response content')
+                except json.JSONDecodeError:
+                    parsed = turn.content
+                except DatasetValidationError as exc:
+                    raise MultiTurnValidationError(str(exc)) from exc
+            else:
+                parsed = turn.content
+            tool_name = call_tool_names.get(turn.tool_call_id)
+            if tool_name and tool_name in tools_by_name:
+                tool = tools_by_name[tool_name]
+                if tool.response is not None:
+                    _validate_against_schema(
+                        parsed,
+                        tool.response,
+                        context=f'tool response {tool_name}',
+                    )
+            _validate_tool_provenance(turn, require_provenance=require_provenance)
+    if pending:
+        raise MultiTurnValidationError('assistant tool call has no matching tool response')
+
+    for turn in conv.turns:
+        _validate_stage_provenance(
+            turn.think_provenance, label=f'turn {turn.turn_id} think_provenance'
+        )
+        _validate_stage_provenance(
+            turn.answer_provenance, label=f'turn {turn.turn_id} answer_provenance'
+        )
 
 
 def validate_multi_turn_conversation(
@@ -430,26 +949,38 @@ def validate_multi_turn_conversation(
     clarification_enabled: bool | None = None,
     allowed_schema_versions: Iterable[str] | None = None,
     require_provenance: bool = True,
-    require_approved: bool = False,
+    require_approved: bool = True,
 ) -> MultiTurnConversation:
-    """Validate a multi-turn conversation payload and return the parsed model."""
+    """Validate a multi-turn conversation payload and return the parsed model.
 
-    data = _normalize_payload(payload)
+    Export validation is approved-by-default; pass ``require_approved=False``
+    explicitly for preview or testing.
+    """
+
+    data, status_provided = _normalize_payload(payload)
     if clarification_enabled is not None:
-        data['clarification_enabled'] = bool(clarification_enabled)
+        if not isinstance(clarification_enabled, bool):
+            raise MultiTurnValidationError('clarification_enabled must be a boolean')
+        data['clarification_enabled'] = clarification_enabled
+    if not isinstance(data.get('include_think'), bool):
+        raise MultiTurnValidationError('include_think must be a boolean')
+    if not isinstance(data.get('clarification_enabled'), bool):
+        raise MultiTurnValidationError('clarification_enabled must be a boolean')
 
-    for tool in data.get('tools') or []:
-        if isinstance(tool, dict) and 'name' in tool and not str(tool['name']).strip():
-            raise MultiTurnValidationError('tool name must not be blank')
-
-    for turn in data.get('turns') or []:
-        if isinstance(turn, dict) and 'turn_index' in turn:
-            raw_index = turn['turn_index']
-            if isinstance(raw_index, bool):
-                raise MultiTurnValidationError('turn_index must be an integer')
-            if raw_index is not None:
-                with contextlib.suppress(TypeError, ValueError):
-                    turn['turn_index'] = int(raw_index)
+    turns = data.get('turns')
+    if not isinstance(turns, list):
+        raise MultiTurnValidationError('turns must be a list')
+    for position, turn in enumerate(turns):
+        if not isinstance(turn, dict):
+            raise MultiTurnValidationError('each turn must be a mapping')
+        if 'turn_index' not in turn:
+            raise MultiTurnValidationError(f'turn {position} turn_index is required')
+        _require_exact_int(turn.get('turn_index'), label=f'turn {position} turn_index')
+        depends_on = turn.get('depends_on', [])
+        if not isinstance(depends_on, list):
+            raise MultiTurnValidationError(f'turn {position} depends_on must be a list')
+        for dependency in depends_on:
+            _require_exact_int(dependency, label=f'turn {position} depends_on entry')
 
     supported = (
         tuple(allowed_schema_versions)
@@ -464,138 +995,29 @@ def validate_multi_turn_conversation(
         conv = MultiTurnConversation.model_validate(data)
     except ValidationError as exc:
         raise MultiTurnValidationError(str(exc)) from exc
-
-    tools_by_name = {t.name: t for t in conv.tools}
-    if len(tools_by_name) != len(conv.tools):
-        raise MultiTurnValidationError('duplicate tool names are not allowed')
-    for tool in conv.tools:
-        if not tool.name.strip():
-            raise MultiTurnValidationError('tool name must not be blank')
-        params = tool.parameters or {}
-        if not isinstance(params, dict):
-            raise MultiTurnValidationError(f'tool {tool.name}: parameters must be an object schema')
-        if params and params.get('type') not in (None, 'object'):
-            raise MultiTurnValidationError(f'tool {tool.name}: parameters type must be object')
-        if tool.response is not None and not isinstance(tool.response, dict):
-            raise MultiTurnValidationError(f'tool {tool.name}: response schema must be an object')
+    conv._status_provided = status_provided
 
     if require_approved and conv.status is not DatasetStatus.APPROVED:
         raise MultiTurnValidationError(f'status must be approved, got {conv.status.value}')
 
-    if not conv.scenario_snapshot_id.strip():
-        raise MultiTurnValidationError('scenario_snapshot_id must not be blank')
-    for turn in conv.turns:
-        if (
-            turn.scenario_snapshot_id is not None
-            and turn.scenario_snapshot_id != conv.scenario_snapshot_id
-        ):
-            raise MultiTurnValidationError('scenario snapshot must remain stable across turns')
-    if (
-        conv.provenance
-        and isinstance(conv.provenance, dict)
-        and conv.provenance.get('scenario_snapshot_id') not in (None, conv.scenario_snapshot_id)
-    ):
-        raise MultiTurnValidationError('scenario snapshot must remain stable across turns')
-
-    if not conv.turns:
-        raise MultiTurnValidationError('turn sequence must not be empty')
-    indices = [t.turn_index for t in conv.turns]
-    if any(index is None for index in indices):
-        raise MultiTurnValidationError('every turn must have a turn_index')
-    numeric_indices = [int(index) for index in indices if index is not None]
-    if len(numeric_indices) != len(set(numeric_indices)):
-        raise MultiTurnValidationError('turn sequence must have distinct turn_index values')
-    if numeric_indices != sorted(numeric_indices):
-        raise MultiTurnValidationError('turn sequence must be ordered by turn_index')
-
-    roles = [t.role for t in conv.turns]
-    first_non_system = next((r for r in roles if r != 'system'), None)
-    if first_non_system != 'user':
-        raise MultiTurnValidationError('turn sequence must start with a user turn')
-    if roles.count('system') > 1:
-        raise MultiTurnValidationError('only one system turn is allowed')
-    if 'system' in roles and roles.index('system') != 0:
-        raise MultiTurnValidationError('system turn must be first')
-
-    user_indices = [i for i, t in enumerate(conv.turns) if t.role == 'user']
-    extra_user_turns = user_indices[1:]
-    if not conv.clarification_enabled and extra_user_turns:
-        raise MultiTurnValidationError('clarification is disabled: no extra user turns are allowed')
-    if conv.clarification_enabled:
-        for i in extra_user_turns:
-            turn = conv.turns[i]
-            if not (turn.clarification or turn.response_source):
-                raise MultiTurnValidationError('clarification user turn must declare source')
-            if turn.response_source not in (
-                None,
-                'user',
-                'synthetic',
-                'scenario_field',
-                'simulated',
-                'provided',
-            ):
-                raise MultiTurnValidationError('clarification response source must be declared')
-
-    seen_call_ids: set[str] = set()
-    pending: list[str] = []
-    call_tool_names: dict[str, str] = {}
-    for turn in conv.turns:
-        if turn.role == 'assistant':
-            for tc in turn.tool_calls:
-                if not tc.id.strip():
-                    raise MultiTurnValidationError('tool call id must not be blank')
-                if tc.name not in tools_by_name:
-                    raise MultiTurnValidationError(f'unknown tool reference: {tc.name}')
-                if tc.id in seen_call_ids:
-                    raise MultiTurnValidationError(f'duplicate tool call id: {tc.id}')
-                tool = tools_by_name[tc.name]
-                args = tc.arguments
-                if isinstance(args, str):
-                    try:
-                        args = json.loads(args)
-                    except json.JSONDecodeError as exc:
-                        raise MultiTurnValidationError(
-                            'tool call arguments must be valid JSON'
-                        ) from exc
-                if args is None:
-                    args = {}
-                if not isinstance(args, dict):
-                    raise MultiTurnValidationError('tool call arguments must be an object')
-                _validate_against_schema(
-                    args, tool.parameters, context=f'tool call {tc.name} arguments'
-                )
-                seen_call_ids.add(tc.id)
-                call_tool_names[tc.id] = tc.name
-                pending.append(tc.id)
-        elif turn.role == 'tool':
-            if not turn.tool_call_id:
-                raise MultiTurnValidationError('tool response must reference a tool call id')
-            if turn.tool_call_id not in pending:
-                raise MultiTurnValidationError('tool response has no matching tool call')
-            pending.remove(turn.tool_call_id)
-            if isinstance(turn.content, str):
-                try:
-                    parsed = json.loads(turn.content)
-                except json.JSONDecodeError:
-                    parsed = turn.content
-            else:
-                parsed = turn.content
-            tool_name = call_tool_names.get(turn.tool_call_id)
-            if tool_name and tool_name in tools_by_name:
-                tool = tools_by_name[tool_name]
-                if tool.response is not None:
-                    _validate_against_schema(
-                        parsed, tool.response, context=f'tool response {tool_name}'
-                    )
-            if require_provenance and not (turn.provenance or turn.source or turn.response_source):
-                raise MultiTurnValidationError('tool response provenance is required')
-    if pending:
-        raise MultiTurnValidationError('assistant tool call has no matching tool response')
-
-    if conv.turns[-1].role != 'assistant':
-        raise MultiTurnValidationError('turn sequence must end with an assistant turn')
-
+    _validate_conversation(conv, require_provenance=require_provenance)
     return conv
+
+
+def _canonical_record(conv: MultiTurnConversation) -> dict[str, Any]:
+    payload = conv.model_dump(mode='json', by_alias=False, exclude_none=True)
+    if not conv._status_provided:
+        payload.pop('status', None)
+    if not payload.get('tools'):
+        payload.pop('tools', None)
+    for turn in payload.get('turns', []):
+        if not turn.get('tool_calls'):
+            turn.pop('tool_calls', None)
+        if turn.get('clarification') is False:
+            turn.pop('clarification', None)
+        if not turn.get('evidence'):
+            turn.pop('evidence', None)
+    return payload
 
 
 def validate_turn_sequence(payload: Any, **kwargs: Any) -> MultiTurnConversation:
@@ -642,20 +1064,36 @@ def validate_turns(payload: Any, **kwargs: Any) -> MultiTurnConversation:
     return validate_multi_turn_conversation(payload, **kwargs)
 
 
-def serialize_multi_turn_jsonl(records: Iterable[Any]) -> bytes:
-    """Validate and serialize multi-turn records as deterministic JSONL bytes."""
+def serialize_multi_turn_jsonl(
+    records: Iterable[Any],
+    *,
+    require_approved: bool = True,
+    **validate_kwargs: Any,
+) -> bytes:
+    """Validate and serialize approved multi-turn records as deterministic JSONL.
+
+    U+2028 and U+2029 are emitted literally and lines are delimited by ``\\n`` only.
+    """
 
     lines: list[str] = []
     for record in records:
-        if isinstance(record, MultiTurnConversation):
-            raw = record.model_dump(mode='json', by_alias=False, exclude_none=True)
-        else:
-            raw = record
-        conv = validate_multi_turn_conversation(raw)
-        payload = conv.model_dump(mode='json', by_alias=False, exclude_none=True)
-        lines.append(json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(',', ':')))
+        conv = validate_multi_turn_conversation(
+            record, require_approved=require_approved, **validate_kwargs
+        )
+        canonical = _canonical_record(conv)
+        try:
+            line = _strict_json_dumps(
+                canonical,
+                context='multi-turn export',
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(',', ':'),
+            )
+        except DatasetValidationError as exc:
+            raise MultiTurnValidationError(str(exc)) from exc
+        lines.append(line)
     if not lines:
-        return b''
+        raise MultiTurnValidationError('multi-turn export must contain at least one record')
     return ('\n'.join(lines) + '\n').encode('utf-8')
 
 
@@ -663,51 +1101,50 @@ def read_multi_turn_jsonl(
     content: bytes | str,
     *,
     require_approved: bool = True,
-    **kwargs: Any,
+    **validate_kwargs: Any,
 ) -> list[dict[str, Any]]:
-    """Read and validate deterministic multi-turn JSONL records.
+    """Read strict JSONL and return canonical normalized multi-turn records.
 
-    Production/default reads require an approved review status. Callers doing
-    preview or testing work may explicitly pass ``require_approved=False``.
+    Production/default reads require an approved review status. Pass
+    ``require_approved=False`` explicitly for preview or testing.
     """
 
-    if isinstance(content, bytes | bytearray):
-        text = bytes(content).decode('utf-8')
-    else:
-        text = str(content)
+    try:
+        raw_records = _read_jsonl(content, format_name='multi-turn export')
+    except MultiTurnValidationError:
+        raise
+    except DatasetValidationError as exc:
+        raise MultiTurnValidationError(str(exc)) from exc
     records: list[dict[str, Any]] = []
-    for line_no, line in enumerate(text.splitlines(), start=1):
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            obj = json.loads(line)
-        except Exception as exc:
-            raise MultiTurnValidationError(f'invalid JSON on line {line_no}') from exc
-        validate_multi_turn_conversation(obj, require_approved=require_approved, **kwargs)
-        records.append(obj)
+    for record in raw_records:
+        conv = validate_multi_turn_conversation(
+            record, require_approved=require_approved, **validate_kwargs
+        )
+        records.append(_canonical_record(conv))
     return records
 
 
 __all__ = [
+    'CLARIFICATION_RESPONSE_SOURCES',
     'MultiTurnConversation',
     'MultiTurnValidationError',
     'SUPPORTED_SCHEMA_VERSIONS',
+    'TOOL_RESULT_PROVENANCE_ORIGINS',
     'ToolSchema',
     'ToolCall',
     'Turn',
-    'validate_multi_turn_conversation',
-    'validate_turn_sequence',
-    'validate_tool_calls',
-    'validate_tool_pairing',
-    'validate_response_provenance',
-    'validate_scenario_snapshot',
+    'read_multi_turn_jsonl',
+    'serialize_multi_turn_jsonl',
     'validate_clarification_switch',
-    'validate_multi_turn_export',
-    'validate_turn_export',
     'validate_conversation',
     'validate_multi_turn',
+    'validate_multi_turn_conversation',
+    'validate_multi_turn_export',
+    'validate_response_provenance',
+    'validate_scenario_snapshot',
+    'validate_tool_calls',
+    'validate_tool_pairing',
+    'validate_turn_export',
+    'validate_turn_sequence',
     'validate_turns',
-    'serialize_multi_turn_jsonl',
-    'read_multi_turn_jsonl',
 ]
