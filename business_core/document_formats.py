@@ -541,6 +541,7 @@ class _StructuredHtmlParser(HTMLParser):
         {'applet', 'caption', 'html', 'marquee', 'object', 'table', 'td', 'th', 'template'}
     )
     _BUTTON_SCOPE_BARRIERS = _DEFAULT_SCOPE_BARRIERS | {'button'}
+    _LIST_ITEM_SCOPE_BARRIERS = _DEFAULT_SCOPE_BARRIERS | {'ol', 'ul'}
     _VOID_TAGS = {
         'area',
         'base',
@@ -789,11 +790,7 @@ class _StructuredHtmlParser(HTMLParser):
         if target == 'p':
             return open_tag in self._BUTTON_SCOPE_BARRIERS
         if target == 'li':
-            return (
-                open_tag in self._BLOCK_TAGS
-                or open_tag in self._CONTAINER_TAGS
-                or open_tag in self._IGNORED_TAGS
-            ) and open_tag not in {'address', 'div', 'p'}
+            return open_tag in self._LIST_ITEM_SCOPE_BARRIERS
         if target in {'dt', 'dd'}:
             return open_tag in self._DEFAULT_SCOPE_BARRIERS
         if target == 'option':

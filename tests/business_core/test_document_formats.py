@@ -1451,6 +1451,23 @@ def test_html_excludes_script_style_and_hidden_content() -> None:
             '<dl><dt hidden><span>Secret term<dd>Visible definition</dd></dl>',
             [('paragraph', 'Visible definition')],
         ),
+        (
+            '<ul><li hidden><section><span>Secret item<li>Visible item</ul>',
+            [('list_item', 'Visible item')],
+        ),
+        (
+            '<ul><li hidden><section><span>Secret item</ul><p>Visible after</p>',
+            [('paragraph', 'Visible after')],
+        ),
+        (
+            '<ol><li hidden><section><span>Secret item</ol><p>Visible after</p>',
+            [('paragraph', 'Visible after')],
+        ),
+        (
+            '<ul><li hidden><ul><span>Secret nested item<li>Hidden nested item</ul>'
+            '<li>Visible item</ul>',
+            [('list_item', 'Visible item')],
+        ),
     ],
 )
 def test_html_hidden_subtrees_closed_by_optional_end_tags_do_not_swallow_visible_text(
