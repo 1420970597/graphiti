@@ -135,9 +135,9 @@ docker build \
   --build-arg BUILD_DATE="${BUILD_DATE}" \
   --build-arg VCS_REF="${MCP_VERSION}" \
   -f Dockerfile \
-  -t "zepai/graphiti-mcp:${MCP_VERSION}" \
-  -t "zepai/graphiti-mcp:${MCP_VERSION}-graphiti-${GRAPHITI_CORE_VERSION}" \
-  -t "zepai/graphiti-mcp:latest" \
+  -t "zepai/knowledge-graph-mcp:${MCP_VERSION}" \
+  -t "zepai/knowledge-graph-mcp:${MCP_VERSION}-graphiti-${GRAPHITI_CORE_VERSION}" \
+  -t "zepai/knowledge-graph-mcp:latest" \
   ..
 
 echo ""
@@ -147,9 +147,9 @@ echo "  Graphiti Core Version: ${GRAPHITI_CORE_VERSION}"
 echo "  Build Date: ${BUILD_DATE}"
 echo ""
 echo "Image tags:"
-echo "  - zepai/graphiti-mcp:${MCP_VERSION}"
-echo "  - zepai/graphiti-mcp:${MCP_VERSION}-graphiti-${GRAPHITI_CORE_VERSION}"
-echo "  - zepai/graphiti-mcp:latest"
+echo "  - zepai/knowledge-graph-mcp:${MCP_VERSION}"
+echo "  - zepai/knowledge-graph-mcp:${MCP_VERSION}-graphiti-${GRAPHITI_CORE_VERSION}"
+echo "  - zepai/knowledge-graph-mcp:latest"
 echo ""
 echo "To inspect image metadata:"
-echo "  docker inspect zepai/graphiti-mcp:${MCP_VERSION} | jq '.[0].Config.Labels'"
+echo "  docker inspect zepai/knowledge-graph-mcp:${MCP_VERSION} | jq '.[0].Config.Labels'"

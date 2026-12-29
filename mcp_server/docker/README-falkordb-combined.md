@@ -47,8 +47,10 @@ docker run -d \
   -p 8000:8000 \
   -e OPENAI_API_KEY=your_key \
   -v falkordb_data:/var/lib/falkordb/data \
-  zepai/graphiti-falkordb:latest
+  zepai/knowledge-graph-mcp:latest
 ```
+
+The official MCP image repository is `zepai/knowledge-graph-mcp`. The combined image uses `latest` and versioned tags, while the standalone image uses `standalone` and versioned tags. `latest` and `standalone` are moving compatibility tags; prefer versioned tags for reproducible deployments.
 
 ## Building the Image
 
@@ -67,7 +69,7 @@ GRAPHITI_CORE_VERSION=0.32.0 docker compose -f docker/docker-compose.yml build
 ### Build Arguments
 
 - `GRAPHITI_CORE_VERSION`: Version of graphiti-core package (default: 0.32.0)
-- `MCP_SERVER_VERSION`: MCP server version tag (default: 1.0.0rc0)
+- `MCP_SERVER_VERSION`: MCP server version label (defaults to the version in `mcp_server/pyproject.toml`)
 - `BUILD_DATE`: Build timestamp
 - `VCS_REF`: Git commit hash
 
@@ -133,7 +135,7 @@ docker run -d \
   -p 8000:8000 \
   -e BROWSER=0 \
   -e OPENAI_API_KEY=your_key \
-  zepai/graphiti-falkordb:latest
+  zepai/knowledge-graph-mcp:latest
 
 # Using docker-compose
 # Add to your .env file:
