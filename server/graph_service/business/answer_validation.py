@@ -586,15 +586,57 @@ def _is_heading_line(line: str, contract: TemplateContract) -> bool:
     if _MARKDOWN_HEADING_PATTERN.match(stripped) is not None:
         return True
     normalized = _normalize_section_label(stripped)
-    if normalized and any(
-        normalized == _normalize_section_label(label) for label in contract.required_sections
-    ):
+    required_labels = {
+        _normalize_section_label(label)
+        for label in contract.required_sections
+        if _normalize_section_label(label)
+    }
+    if normalized and normalized in required_labels:
         return True
-    return (
-        len(stripped) <= 80
-        and stripped[-1] in {':', '：'}
-        and not _UNRESOLVED_PLACEHOLDER_PATTERN.search(stripped)
-    )
+    numbered = _NUMBERED_HEADING_PATTERN.match(stripped)
+    if numbered is not None:
+        numbered_label = _normalize_section_label(numbered.group('label'))
+        if numbered_label and numbered_label in required_labels:
+            return True
+    return False
+
+
+def _sentence_spans(line: str) -> list[tuple[int, int]]:
+    """Split one physical line into sentence spans with offsets for citation checks."""
+
+    terminators = frozenset('。！？!?；;')
+    spans: list[tuple[int, int]] = []
+    start = 0
+    index = 0
+    length = len(line)
+    while index < length:
+        char = line[index]
+        is_boundary = char in terminators or (
+            char == '.' and (index + 1 == length or line[index + 1].isspace())
+        )
+        if not is_boundary:
+            index += 1
+            continue
+        end = index + 1
+        while end < length:
+            next_char = line[end]
+            if next_char in terminators or (
+                next_char == '.' and (end + 1 == length or line[end + 1].isspace())
+            ):
+                end += 1
+                continue
+            break
+        if line[start:end].strip():
+            spans.append((start, end))
+        start = end
+        index = end
+    if start < length and line[start:].strip():
+        spans.append((start, length))
+    return [
+        (span_start, span_end)
+        for span_start, span_end in spans
+        if any(char.isalnum() for char in line[span_start:span_end])
+    ]
 
 
 def _validate_citations(
@@ -614,11 +656,14 @@ def _validate_citations(
     errors: list[str] = []
     source_keys: list[str] = []
     invalid_count = 0
-    line_citations: dict[int, list[dict[str, Any]]] = {}
+    line_citations: dict[int, list[tuple[int, int, bool]]] = {}
 
     seen_items: set[tuple[str, int, str | None]] = set()
     for candidate in candidates:
         line_index, line_text = _line_for_position(answer, candidate.start)
+        line_start = answer.rfind('\n', 0, candidate.start) + 1
+        relative_start = candidate.start - line_start
+        relative_end = candidate.end - line_start
         record, citation_errors = _resolve_citation(candidate, index, bibliography)
         record['line_index'] = line_index
         if not record['valid']:
@@ -630,7 +675,9 @@ def _validate_citations(
         claim = line_text.strip()
         record['claim'] = _bounded_marker(claim)
         dedupe_key = (record['marker'], line_index, source_key)
-        line_citations.setdefault(line_index, []).append(record)
+        line_citations.setdefault(line_index, []).append(
+            (relative_start, relative_end, bool(record['valid']))
+        )
         if dedupe_key in seen_items:
             continue
         seen_items.add(dedupe_key)
@@ -639,17 +686,28 @@ def _validate_citations(
 
     unique_errors = list(dict.fromkeys(errors))
     lines = answer.splitlines() or [answer]
-    unsupported_lines: list[int] = []
+    unsupported_claims: list[int] = []
+    claim_count = 0
     if contract.citations_required:
         for line_index, line in enumerate(lines):
             if line_index in definition_lines or _is_heading_line(line, contract):
                 continue
-            if not any(item['valid'] for item in line_citations.get(line_index, [])):
-                unsupported_lines.append(line_index)
+            sentence_spans = _sentence_spans(line)
+            claim_count += len(sentence_spans)
+            valid_citation_spans = [
+                (start, end) for start, end, valid in line_citations.get(line_index, []) if valid
+            ]
+            for sentence_start, sentence_end in sentence_spans:
+                if not any(
+                    citation_start < sentence_end and sentence_start < citation_end
+                    for citation_start, citation_end in valid_citation_spans
+                ):
+                    unsupported_claims.append(line_index)
     if contract.citations_required and not any(item['valid'] for item in items):
         unique_errors.append('answer requires at least one evidence citation')
-    for line_index in unsupported_lines[:_MAX_RECORDED_CITATIONS]:
-        unique_errors.append(f'answer claim {line_index + 1} has no supporting evidence citation')
+    unsupported_line_numbers = list(dict.fromkeys(index + 1 for index in unsupported_claims))
+    for line_number in unsupported_line_numbers[:_MAX_RECORDED_CITATIONS]:
+        unique_errors.append(f'answer claim {line_number} has no supporting evidence citation')
 
     citation_summary = {
         'required': contract.citations_required,
@@ -671,17 +729,9 @@ def _validate_citations(
     )
     evidence_support = {
         'status': support_status,
-        'claim_count': sum(
-            1
-            for line_index, line in enumerate(lines)
-            if line_index not in definition_lines and not _is_heading_line(line, contract)
-        )
-        if contract.citations_required
-        else 0,
-        'unsupported_claim_count': len(unsupported_lines),
-        'unsupported_claim_lines': [
-            index + 1 for index in unsupported_lines[:_MAX_RECORDED_CITATIONS]
-        ],
+        'claim_count': claim_count if contract.citations_required else 0,
+        'unsupported_claim_count': len(unsupported_claims),
+        'unsupported_claim_lines': unsupported_line_numbers[:_MAX_RECORDED_CITATIONS],
         'cited_source_keys': list(dict.fromkeys(source_keys)),
         'errors': unique_errors,
     }
