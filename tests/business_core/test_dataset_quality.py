@@ -6,18 +6,25 @@ from business_core.dataset_quality import (
     CATEGORY_METADATA_KEY_NOT_CONFIGURED,
     DATASET_QUALITY_SCHEMA_VERSION,
     DEFAULT_MAX_LEAKAGE_COMPARISONS,
+    DEFAULT_MAX_LEAKAGE_DETAIL_MATCHES,
+    DEFAULT_MAX_LEAKAGE_EXACT_SAMPLE_IDS,
     DEFAULT_NEAR_DUPLICATE_THRESHOLD,
     DEFAULT_SPLIT_METADATA_KEY,
     LEAKAGE_ALGORITHM_VERSION,
     LEAKAGE_NORMALIZATION,
     MAX_LEAKAGE_COMPARISONS_LIMIT,
+    MAX_LEAKAGE_DETAIL_MATCHES_LIMIT,
+    MAX_LEAKAGE_EXACT_SAMPLE_IDS_LIMIT,
     DatasetQualityMetricError,
     compute_dataset_quality_metrics,
 )
 from business_core.datasets import (
+    CandidateCompletion,
     DatasetSample,
     DatasetStatus,
     GenerationProvenance,
+    RewardScore,
+    Rubric,
 )
 from business_core.documents import EvidenceRef
 
@@ -88,6 +95,37 @@ def _split_sample(
     return _sample(sample_id, metadata=metadata, **kwargs)  # type: ignore[arg-type]
 
 
+def _grpo_split_sample(
+    sample_id: str,
+    split: str,
+    *,
+    question: str,
+    dimension_name: str,
+) -> DatasetSample:
+    base = _split_sample(
+        sample_id,
+        split,
+        question=question,
+        answer='Completion answer.',
+        instruction='Use rubric.',
+        scenario_context='Scenario context.',
+    )
+    rubric = Rubric(
+        version='rubric-v1',
+        dimensions={dimension_name: 'Correctness of the response.'},
+    )
+    completion = CandidateCompletion(
+        completion_id='completion-1',
+        answer='Completion answer.',
+        reward=RewardScore(
+            total=0.8,
+            dimensions={dimension_name: 0.8},
+            reward_model_version='teacher-v1',
+        ),
+    )
+    return base.model_copy(update={'rubric': rubric, 'completions': [completion]})
+
+
 def test_empty_scope_metrics_keep_rates_undefined_instead_of_zero() -> None:
     metrics = compute_dataset_quality_metrics([], duplicate_format='alpaca')
 
@@ -98,6 +136,10 @@ def test_empty_scope_metrics_keep_rates_undefined_instead_of_zero() -> None:
     assert metrics.configuration.split_metadata_key == DEFAULT_SPLIT_METADATA_KEY
     assert metrics.configuration.near_duplicate_threshold == DEFAULT_NEAR_DUPLICATE_THRESHOLD
     assert metrics.configuration.max_leakage_comparisons == DEFAULT_MAX_LEAKAGE_COMPARISONS
+    assert metrics.configuration.max_leakage_detail_matches == (DEFAULT_MAX_LEAKAGE_DETAIL_MATCHES)
+    assert metrics.configuration.max_leakage_exact_sample_ids == (
+        DEFAULT_MAX_LEAKAGE_EXACT_SAMPLE_IDS
+    )
 
     assert metrics.coverage.sample_coverage_rate.numerator == 0
     assert metrics.coverage.sample_coverage_rate.denominator == 0
@@ -117,6 +159,8 @@ def test_empty_scope_metrics_keep_rates_undefined_instead_of_zero() -> None:
     assert metrics.leakage.split_metadata_key == 'split'
     assert metrics.leakage.near_duplicate_threshold == 0.8
     assert metrics.leakage.comparison_limit == DEFAULT_MAX_LEAKAGE_COMPARISONS
+    assert metrics.leakage.detail_match_limit == DEFAULT_MAX_LEAKAGE_DETAIL_MATCHES
+    assert metrics.leakage.exact_sample_id_limit == DEFAULT_MAX_LEAKAGE_EXACT_SAMPLE_IDS
     assert metrics.leakage.total_candidate_comparisons == 0
     assert metrics.leakage.performed_comparisons == 0
     assert metrics.leakage.skipped_comparisons == 0
@@ -125,7 +169,13 @@ def test_empty_scope_metrics_keep_rates_undefined_instead_of_zero() -> None:
     assert metrics.leakage.assigned_sample_count == 0
     assert metrics.leakage.unassigned_sample_count == 0
     assert metrics.leakage.exact_match_count == 0
+    assert metrics.leakage.returned_exact_match_count == 0
     assert metrics.leakage.near_duplicate_match_count == 0
+    assert metrics.leakage.returned_near_duplicate_match_count == 0
+    assert metrics.leakage.exact_match_details_truncated is False
+    assert metrics.leakage.near_duplicate_match_details_truncated is False
+    assert metrics.leakage.exact_sample_ids_truncated is False
+    assert metrics.leakage.leakage_details_truncated is False
     assert metrics.leakage.exact_matches == []
     assert metrics.leakage.near_duplicate_matches == []
 
@@ -381,8 +431,16 @@ def test_cross_split_exact_duplicates_report_sample_ids_and_split_pairs_determin
     assert leakage.assigned_sample_count == 3
     assert leakage.unassigned_sample_count == 0
     assert leakage.exact_match_count == 3
+    assert leakage.returned_exact_match_count == 3
     assert leakage.near_duplicate_match_count == 0
+    assert leakage.returned_near_duplicate_match_count == 0
+    assert leakage.exact_match_details_truncated is False
+    assert leakage.exact_sample_ids_truncated is False
+    assert leakage.leakage_details_truncated is False
     digest = metrics.duplicates.duplicate_groups[0].content_sha256
+    assert [
+        (match.split_a_sample_count, match.split_b_sample_count) for match in leakage.exact_matches
+    ] == [(1, 1), (1, 1), (1, 1)]
     assert [
         (
             match.content_sha256,
@@ -582,6 +640,20 @@ def test_leakage_threshold_boundary_is_inclusive_and_configuration_is_validated(
                 duplicate_format='alpaca',
                 max_leakage_comparisons=invalid_limit,  # type: ignore[arg-type]
             )
+    for invalid_limit in (0, -1, MAX_LEAKAGE_DETAIL_MATCHES_LIMIT + 1, True):
+        with pytest.raises(DatasetQualityMetricError, match='max_leakage_detail_matches'):
+            compute_dataset_quality_metrics(
+                [],
+                duplicate_format='alpaca',
+                max_leakage_detail_matches=invalid_limit,  # type: ignore[arg-type]
+            )
+    for invalid_limit in (0, -1, MAX_LEAKAGE_EXACT_SAMPLE_IDS_LIMIT + 1, True):
+        with pytest.raises(DatasetQualityMetricError, match='max_leakage_exact_sample_ids'):
+            compute_dataset_quality_metrics(
+                [],
+                duplicate_format='alpaca',
+                max_leakage_exact_sample_ids=invalid_limit,  # type: ignore[arg-type]
+            )
     with pytest.raises(DatasetQualityMetricError, match='split_metadata_key'):
         compute_dataset_quality_metrics(
             [],
@@ -635,3 +707,197 @@ def test_bounded_leakage_comparisons_truncate_deterministically() -> None:
     assert complete.leakage.performed_comparisons == 8
     assert complete.leakage.skipped_comparisons == 0
     assert complete.leakage.comparison_limit_reached is False
+
+
+def test_near_duplicate_tokens_match_between_alpaca_and_sharegpt() -> None:
+    train = _split_sample(
+        'train-format',
+        'train',
+        question='What is the capital city of France?',
+    )
+    validation = _split_sample(
+        'validation-format',
+        'validation',
+        question='What is the capital of France?',
+    )
+
+    alpaca = compute_dataset_quality_metrics([train, validation], duplicate_format='alpaca')
+    sharegpt = compute_dataset_quality_metrics([train, validation], duplicate_format='sharegpt')
+
+    assert len(alpaca.leakage.near_duplicate_matches) == 1
+    assert len(sharegpt.leakage.near_duplicate_matches) == 1
+    assert sharegpt.leakage.near_duplicate_matches[0].similarity == pytest.approx(
+        alpaca.leakage.near_duplicate_matches[0].similarity
+    )
+
+
+def test_grpo_near_duplicate_tokens_include_rubric_dimension_labels() -> None:
+    train = _grpo_split_sample(
+        'train-grpo',
+        'train',
+        question='Question about evidence?',
+        dimension_name='accuracy',
+    )
+    same_validation = _grpo_split_sample(
+        'validation-grpo-same',
+        'validation',
+        question='question about evidence! ',
+        dimension_name='accuracy',
+    )
+    renamed_validation = _grpo_split_sample(
+        'validation-grpo-renamed',
+        'validation',
+        question='question about evidence! ',
+        dimension_name='safety',
+    )
+
+    same = compute_dataset_quality_metrics(
+        [train, same_validation],
+        duplicate_format='grpo',
+        near_duplicate_threshold=1.0,
+    )
+    assert same.leakage.exact_matches == []
+    assert len(same.leakage.near_duplicate_matches) == 1
+    assert same.leakage.near_duplicate_matches[0].similarity == 1.0
+
+    renamed = compute_dataset_quality_metrics(
+        [train, renamed_validation],
+        duplicate_format='grpo',
+        near_duplicate_threshold=1.0,
+    )
+    assert renamed.leakage.exact_matches == []
+    assert renamed.leakage.near_duplicate_matches == []
+
+    renamed_low_threshold = compute_dataset_quality_metrics(
+        [train, renamed_validation],
+        duplicate_format='grpo',
+        near_duplicate_threshold=0.01,
+    )
+    assert len(renamed_low_threshold.leakage.near_duplicate_matches) == 1
+    assert renamed_low_threshold.leakage.near_duplicate_matches[0].similarity < 1.0
+
+
+def test_cjk_hiragana_katakana_and_hangul_near_duplicates_are_detected() -> None:
+    japanese_train = _split_sample(
+        'ja-train',
+        'train',
+        question='これはテストです',
+        answer='',
+        instruction='',
+        scenario_context='',
+    )
+    japanese_validation = _split_sample(
+        'ja-validation',
+        'validation',
+        question='これはテストでず',
+        answer='',
+        instruction='',
+        scenario_context='',
+    )
+    japanese = compute_dataset_quality_metrics(
+        [japanese_train, japanese_validation],
+        duplicate_format='alpaca',
+        near_duplicate_threshold=0.7,
+    )
+    assert len(japanese.leakage.near_duplicate_matches) == 1
+    assert 0 < japanese.leakage.near_duplicate_matches[0].similarity < 1
+
+    korean_train = _split_sample(
+        'ko-train',
+        'train',
+        question='안녕하세요반갑습니다',
+        answer='',
+        instruction='',
+        scenario_context='',
+    )
+    korean_validation = _split_sample(
+        'ko-validation',
+        'validation',
+        question='안녕하세요반갑습니당',
+        answer='',
+        instruction='',
+        scenario_context='',
+    )
+    korean = compute_dataset_quality_metrics(
+        [korean_train, korean_validation],
+        duplicate_format='alpaca',
+        near_duplicate_threshold=0.7,
+    )
+    assert len(korean.leakage.near_duplicate_matches) == 1
+    assert 0 < korean.leakage.near_duplicate_matches[0].similarity < 1
+
+
+def test_leakage_detail_records_are_bounded_and_report_truncation() -> None:
+    samples = [
+        _split_sample('train-a', 'train', question='alpha train one'),
+        _split_sample('train-b', 'train', question='bravo train two'),
+        _split_sample('validation-a', 'validation', question='charlie validation one'),
+        _split_sample('validation-b', 'validation', question='delta validation two'),
+    ]
+
+    metrics = compute_dataset_quality_metrics(
+        samples,
+        duplicate_format='alpaca',
+        near_duplicate_threshold=0.01,
+        max_leakage_detail_matches=2,
+    )
+    leakage = metrics.leakage
+
+    assert leakage.near_duplicate_match_count == 4
+    assert leakage.returned_near_duplicate_match_count == 2
+    assert len(leakage.near_duplicate_matches) == 2
+    assert leakage.near_duplicate_match_details_truncated is True
+    assert leakage.exact_match_details_truncated is False
+    assert leakage.leakage_details_truncated is True
+    assert leakage.detail_match_limit == 2
+    assert [(match.sample_id_a, match.sample_id_b) for match in leakage.near_duplicate_matches] == [
+        ('train-a', 'validation-a'),
+        ('train-a', 'validation-b'),
+    ]
+
+
+def test_exact_sample_ids_and_exact_detail_records_are_bounded() -> None:
+    samples = [_split_sample(f'train-{index}', 'train') for index in range(4)] + [
+        _split_sample(f'validation-{index}', 'validation') for index in range(4)
+    ]
+    metrics = compute_dataset_quality_metrics(
+        samples,
+        duplicate_format='alpaca',
+        max_leakage_detail_matches=10,
+        max_leakage_exact_sample_ids=2,
+    )
+    leakage = metrics.leakage
+    assert leakage.exact_match_count == 1
+    assert leakage.returned_exact_match_count == 1
+    match = leakage.exact_matches[0]
+    assert (match.split_a_sample_count, match.split_b_sample_count) == (4, 4)
+    assert match.split_a_sample_ids == ['train-0', 'train-1']
+    assert match.split_b_sample_ids == ['validation-0', 'validation-1']
+    assert leakage.exact_match_details_truncated is False
+    assert leakage.exact_sample_ids_truncated is True
+    assert leakage.leakage_details_truncated is True
+    assert leakage.exact_sample_id_limit == 2
+
+    distinct_samples = [
+        _split_sample(f'train-distinct-{index}', 'train', question=f'Question alpha {index}?')
+        for index in range(3)
+    ] + [
+        _split_sample(
+            f'validation-distinct-{index}',
+            'validation',
+            question=f'Question alpha {index}?',
+        )
+        for index in range(3)
+    ]
+    truncated_records = compute_dataset_quality_metrics(
+        distinct_samples,
+        duplicate_format='alpaca',
+        max_leakage_detail_matches=2,
+    )
+    record_leakage = truncated_records.leakage
+    assert record_leakage.exact_match_count == 3
+    assert record_leakage.returned_exact_match_count == 2
+    assert len(record_leakage.exact_matches) == 2
+    assert record_leakage.exact_match_details_truncated is True
+    assert record_leakage.exact_sample_ids_truncated is False
+    assert record_leakage.leakage_details_truncated is True

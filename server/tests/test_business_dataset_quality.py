@@ -611,6 +611,16 @@ async def test_quality_metrics_api_enforces_auth_and_returns_metrics(quality_sta
             assert payload['leakage']['assigned_sample_count'] == 0
             assert payload['leakage']['unassigned_sample_count'] == 1
             assert payload['leakage']['near_duplicate_threshold'] == 0.8
+            assert payload['leakage']['detail_match_limit'] == 100
+            assert payload['leakage']['exact_sample_id_limit'] == 20
+            assert payload['leakage']['exact_match_count'] == 0
+            assert payload['leakage']['returned_exact_match_count'] == 0
+            assert payload['leakage']['near_duplicate_match_count'] == 0
+            assert payload['leakage']['returned_near_duplicate_match_count'] == 0
+            assert payload['leakage']['exact_match_details_truncated'] is False
+            assert payload['leakage']['near_duplicate_match_details_truncated'] is False
+            assert payload['leakage']['exact_sample_ids_truncated'] is False
+            assert payload['leakage']['leakage_details_truncated'] is False
             assert payload['leakage']['exact_matches'] == []
             assert payload['leakage']['near_duplicate_matches'] == []
             assert payload['policy']['thresholds_applied'] is False
@@ -646,6 +656,12 @@ async def test_quality_metrics_api_enforces_auth_and_returns_metrics(quality_sta
                 {'max_leakage_comparisons': 0},
                 {'max_leakage_comparisons': 100_001},
                 {'max_leakage_comparisons': True},
+                {'max_leakage_detail_matches': 0},
+                {'max_leakage_detail_matches': 501},
+                {'max_leakage_detail_matches': True},
+                {'max_leakage_exact_sample_ids': 0},
+                {'max_leakage_exact_sample_ids': 101},
+                {'max_leakage_exact_sample_ids': True},
                 {'split_metadata_key': '   '},
             ):
                 invalid_leakage = await client.post(

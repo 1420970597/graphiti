@@ -27,9 +27,13 @@ from uuid import UUID
 
 from business_core.dataset_quality import (
     DEFAULT_MAX_LEAKAGE_COMPARISONS,
+    DEFAULT_MAX_LEAKAGE_DETAIL_MATCHES,
+    DEFAULT_MAX_LEAKAGE_EXACT_SAMPLE_IDS,
     DEFAULT_NEAR_DUPLICATE_THRESHOLD,
     DEFAULT_SPLIT_METADATA_KEY,
     MAX_LEAKAGE_COMPARISONS_LIMIT,
+    MAX_LEAKAGE_DETAIL_MATCHES_LIMIT,
+    MAX_LEAKAGE_EXACT_SAMPLE_IDS_LIMIT,
     DatasetQualityMetrics,
     compute_dataset_quality_metrics,
 )
@@ -99,6 +103,16 @@ class DatasetQualityScopeRequest(BaseModel):
         ge=1,
         le=MAX_LEAKAGE_COMPARISONS_LIMIT,
     )
+    max_leakage_detail_matches: int = Field(
+        default=DEFAULT_MAX_LEAKAGE_DETAIL_MATCHES,
+        ge=1,
+        le=MAX_LEAKAGE_DETAIL_MATCHES_LIMIT,
+    )
+    max_leakage_exact_sample_ids: int = Field(
+        default=DEFAULT_MAX_LEAKAGE_EXACT_SAMPLE_IDS,
+        ge=1,
+        le=MAX_LEAKAGE_EXACT_SAMPLE_IDS_LIMIT,
+    )
 
     @field_validator('duplicate_format')
     @classmethod
@@ -148,6 +162,20 @@ class DatasetQualityScopeRequest(BaseModel):
     def validate_max_leakage_comparisons_type(cls, value: object) -> object:
         if isinstance(value, bool) or not isinstance(value, int):
             raise ValueError('max_leakage_comparisons must be an integer')
+        return value
+
+    @field_validator('max_leakage_detail_matches', mode='before')
+    @classmethod
+    def validate_max_leakage_detail_matches_type(cls, value: object) -> object:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError('max_leakage_detail_matches must be an integer')
+        return value
+
+    @field_validator('max_leakage_exact_sample_ids', mode='before')
+    @classmethod
+    def validate_max_leakage_exact_sample_ids_type(cls, value: object) -> object:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError('max_leakage_exact_sample_ids must be an integer')
         return value
 
     @field_validator('sample_ids', 'coverage_units', 'corpus_ids', 'graph_scopes')
@@ -337,5 +365,7 @@ def evaluate_dataset_quality(
         split_metadata_key=scope.split_metadata_key,
         near_duplicate_threshold=scope.near_duplicate_threshold,
         max_leakage_comparisons=scope.max_leakage_comparisons,
+        max_leakage_detail_matches=scope.max_leakage_detail_matches,
+        max_leakage_exact_sample_ids=scope.max_leakage_exact_sample_ids,
         evidence_validation_failed_sample_ids=evidence_validation_failed_sample_ids,
     )
