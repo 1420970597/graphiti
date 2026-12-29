@@ -61,12 +61,17 @@ def _validate_optional_graph_scope_query(
 OptionalGraphScopeQuery = Annotated[str | None, Depends(_validate_optional_graph_scope_query)]
 
 
+_INTERNAL_RESULT_FIELDS = frozenset({'attempt_token', 'lease_owner'})
+
+
 def _to_dict(result: QuestionGenerationResult) -> dict[str, Any]:
-    return result.model_dump(mode='json')
+    return result.model_dump(mode='json', exclude=_INTERNAL_RESULT_FIELDS)
 
 
 def _report_to_dict(report: QuestionGenerationPlanReport) -> dict[str, Any]:
-    return report.model_dump(mode='json')
+    payload = report.model_dump(mode='json', exclude={'results'})
+    payload['results'] = [_to_dict(result) for result in report.results]
+    return payload
 
 
 def _configured_generator(settings: Any) -> tuple[OpenAICompatibleGenerator, Any, dict[str, Any]]:
@@ -111,6 +116,10 @@ async def generate_questions_endpoint(
 ) -> Any:
     if plan_id is None and pair_id is None:
         raise HTTPException(status_code=400, detail='plan_id or pair_id is required')
+    if plan_id is not None and pair_id is not None:
+        raise HTTPException(
+            status_code=400, detail='plan_id and pair_id cannot be provided together'
+        )
     llm_call = None
     provider_config = None
     model_parameters: dict[str, Any] = {}
