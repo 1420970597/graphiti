@@ -46,6 +46,26 @@ GOVERNANCE_RESOURCE_TYPES: tuple[GovernanceResourceType, ...] = (
     'export',
 )
 GOVERNANCE_DOCUMENT_CONFLICT_ERROR = 'stored document is inconsistent'
+SCENARIO_SOURCE_SAFE_FIELDS: tuple[str, ...] = (
+    'url',
+    'license',
+    'usage_note',
+    'source_reference',
+)
+EXPORT_SOURCE_DOCUMENT_VERSION_SAFE_FIELDS: tuple[str, ...] = (
+    'document_id',
+    'corpus_id',
+    'graph_scope',
+    'title',
+    'author',
+    'source_url',
+    'authorization_note',
+    'usage_note',
+    'file_sha256',
+    'parser_version',
+    'chunking_strategy_version',
+)
+EXPORT_SCENARIO_SNAPSHOT_HASH_SAFE_FIELDS: tuple[str, ...] = ('snapshot', 'sha256')
 
 
 class GovernanceStatusConflictError(ValueError):
@@ -73,7 +93,7 @@ class SourceUsageDisclosure(BaseModel):
     authorization_note: str | None = None
     usage_note: str | None = None
     source_reference: str | None = None
-    source: dict[str, Any] | None = None
+    source: dict[str, str] | None = None
     source_document_ids: list[str] = Field(default_factory=list)
     source_document_versions: list[dict[str, str]] = Field(default_factory=list)
     scenario_snapshot_versions: list[str] = Field(default_factory=list)
@@ -168,21 +188,28 @@ def _document_deletion(
     )
 
 
+def _safe_string_fields(raw: object, fields: tuple[str, ...]) -> dict[str, str]:
+    """Keep only explicitly allowed string fields from a persisted mapping."""
+
+    if not isinstance(raw, Mapping):
+        return {}
+    safe: dict[str, str] = {}
+    for field in fields:
+        value = raw.get(field)
+        if isinstance(value, str):
+            safe[field] = value
+    return safe
+
+
 def _scenario_source(data: Mapping[str, Any]) -> tuple[SourceUsageDisclosure, str | None]:
-    raw_source = data.get('source')
-    source = dict(raw_source) if isinstance(raw_source, Mapping) else {}
+    source = _safe_string_fields(data.get('source'), SCENARIO_SOURCE_SAFE_FIELDS)
     source_reference = data.get('source_reference')
     if not isinstance(source_reference, str):
         source_reference = ''
-    source_url = source.get('url')
-    authorization_note = source.get('license')
-    usage_note = source.get('usage_note')
     declaration = SourceUsageDisclosure(
-        source_url=source_url if isinstance(source_url, str) else None,
-        authorization_note=(
-            authorization_note if isinstance(authorization_note, str) else None
-        ),
-        usage_note=usage_note if isinstance(usage_note, str) else None,
+        source_url=source.get('url'),
+        authorization_note=source.get('license'),
+        usage_note=source.get('usage_note'),
         source_reference=source_reference,
         source=source,
     )
@@ -286,6 +313,17 @@ def _export_deletion(
     )
 
 
+def _safe_mapping_entries(
+    entries: list[dict[str, str]], fields: tuple[str, ...]
+) -> list[dict[str, str]]:
+    safe_entries: list[dict[str, str]] = []
+    for entry in entries:
+        safe = _safe_string_fields(entry, fields)
+        if safe:
+            safe_entries.append(safe)
+    return safe_entries
+
+
 def _export_item(
     manifest: DatasetExportManifest,
     *,
@@ -304,9 +342,15 @@ def _export_item(
         graph_scopes=list(manifest.graph_scopes),
         declaration=SourceUsageDisclosure(
             source_document_ids=list(manifest.source_document_ids),
-            source_document_versions=list(manifest.source_document_versions),
+            source_document_versions=_safe_mapping_entries(
+                manifest.source_document_versions,
+                EXPORT_SOURCE_DOCUMENT_VERSION_SAFE_FIELDS,
+            ),
             scenario_snapshot_versions=list(manifest.scenario_snapshot_versions),
-            scenario_snapshot_hashes=list(manifest.scenario_snapshot_hashes),
+            scenario_snapshot_hashes=_safe_mapping_entries(
+                manifest.scenario_snapshot_hashes,
+                EXPORT_SCENARIO_SNAPSHOT_HASH_SAFE_FIELDS,
+            ),
             source_documents=source_documents,
         ),
         deletion=_export_deletion(manifest, now=now),

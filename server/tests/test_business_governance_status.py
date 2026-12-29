@@ -46,6 +46,8 @@ PRIVATE_POLICY_ACTOR = 'PRIVATE-POLICY-ACTOR-MARKER'
 PRIVATE_EXPORT_ACTOR = 'PRIVATE-EXPORT-ACTOR-MARKER'
 PRIVATE_REVOKER = 'PRIVATE-REVOKER-MARKER'
 PRIVATE_REVOCATION_REASON = 'PRIVATE-REVOCATION-REASON-MARKER'
+PRIVATE_NESTED_SOURCE_SECRET = 'PRIVATE-NESTED-SOURCE-SECRET-MARKER'
+PRIVATE_EXPORT_PROVENANCE_SECRET = 'PRIVATE-EXPORT-PROVENANCE-SECRET-MARKER'
 
 
 def _save_document(
@@ -149,9 +151,14 @@ def _create_export(
         corpus_ids=corpus_ids,
         source_document_ids=source_document_ids,
         source_document_versions=[
-            {'document_id': document_id, 'file_sha256': hashlib.sha256(
-                document_id.encode()
-            ).hexdigest()}
+            {
+                'document_id': document_id,
+                'file_sha256': hashlib.sha256(document_id.encode()).hexdigest(),
+                'title': f'Title for {document_id}',
+                'usage_note': 'Manifest version usage declaration.',
+                'api_token': PRIVATE_EXPORT_PROVENANCE_SECRET,
+                'nested': PRIVATE_EXPORT_PROVENANCE_SECRET,
+            }
             for document_id in sorted(source_document_ids)
         ],
         scenario_snapshot_versions=scenario_snapshot_versions or set(),
@@ -193,6 +200,11 @@ def _assert_no_private_fields(value: object) -> None:
         'review_note',
         'submitted_by_user_id',
         'reviewed_by',
+        'api_token',
+        'credential',
+        'nested',
+        'headers',
+        'password',
     }
     if isinstance(value, dict):
         assert not forbidden_keys.intersection(value), value.keys()
@@ -245,6 +257,12 @@ async def governance_harness(
             'url': 'https://example.test/scenario-source',
             'license': 'Synthetic scenario licence',
             'usage_note': 'Synthetic scenario usage declaration.',
+            'source_reference': 'Embedded scenario source reference.',
+            'api_token': PRIVATE_NESTED_SOURCE_SECRET,
+            'nested': {
+                'password': PRIVATE_NESTED_SOURCE_SECRET,
+                'headers': {'Authorization': f'Bearer {PRIVATE_NESTED_SOURCE_SECRET}'},
+            },
         },
         source_reference='Scenario source reference A.',
     )
@@ -338,12 +356,15 @@ async def governance_harness(
         graph_scopes={'graph-a'},
         corpus_ids={'corpus-a'},
         content=b'active export content',
-        scenario_snapshot_versions={str(snapshot_a.scenario_id)},
+        scenario_snapshot_versions={
+            f'{snapshot_a.scenario_id}:{snapshot_a.snapshot_version}'
+        },
         scenario_snapshot_hashes=[
             {
-                'scenario_id': str(snapshot_a.scenario_id),
-                'snapshot_version': str(snapshot_a.snapshot_version),
+                'snapshot': f'{snapshot_a.scenario_id}:{snapshot_a.snapshot_version}',
                 'sha256': 'a' * 64,
+                'credential': PRIVATE_EXPORT_PROVENANCE_SECRET,
+                'nested': PRIVATE_EXPORT_PROVENANCE_SECRET,
             }
         ],
     )
@@ -605,6 +626,8 @@ async def test_governance_status_projects_declarations_and_tracked_deletion_stat
         PRIVATE_EXPORT_ACTOR,
         PRIVATE_REVOKER,
         PRIVATE_REVOCATION_REASON,
+        PRIVATE_NESTED_SOURCE_SECRET,
+        PRIVATE_EXPORT_PROVENANCE_SECRET,
         'private-storage/',
         'Private full text for',
     ):
@@ -643,9 +666,12 @@ async def test_governance_status_projects_declarations_and_tracked_deletion_stat
     assert template_item['declaration']['source_url'] == 'https://example.test/scenario-source'
     assert template_item['declaration']['authorization_note'] == 'Synthetic scenario licence'
     assert template_item['declaration']['usage_note'] == 'Synthetic scenario usage declaration.'
-    assert template_item['declaration']['source']['usage_note'] == (
-        'Synthetic scenario usage declaration.'
-    )
+    assert template_item['declaration']['source'] == {
+        'url': 'https://example.test/scenario-source',
+        'license': 'Synthetic scenario licence',
+        'usage_note': 'Synthetic scenario usage declaration.',
+        'source_reference': 'Embedded scenario source reference.',
+    }
     assert template_item['deletion']['status'] == 'not_tracked'
 
     snapshot_item = next(
@@ -658,6 +684,12 @@ async def test_governance_status_projects_declarations_and_tracked_deletion_stat
     assert snapshot_item['template_version'] == 1
     assert snapshot_item['graph_scopes'] == ['graph-a']
     assert snapshot_item['declaration']['usage_note'] == 'Synthetic scenario usage declaration.'
+    assert snapshot_item['declaration']['source'] == {
+        'url': 'https://example.test/scenario-source',
+        'license': 'Synthetic scenario licence',
+        'usage_note': 'Synthetic scenario usage declaration.',
+        'source_reference': 'Embedded scenario source reference.',
+    }
     assert snapshot_item['deletion']['status'] == 'not_tracked'
 
     graph_scope = _items_by_type(body, 'graph_scope')[0]
@@ -679,15 +711,16 @@ async def test_governance_status_projects_declarations_and_tracked_deletion_stat
         {
             'document_id': 'document-a',
             'file_sha256': hashlib.sha256(b'document-a').hexdigest(),
+            'title': 'Title for document-a',
+            'usage_note': 'Manifest version usage declaration.',
         }
     ]
     assert active['declaration']['scenario_snapshot_versions'] == [
-        str(harness.snapshot_a.scenario_id)
+        f'{harness.snapshot_a.scenario_id}:1'
     ]
     assert active['declaration']['scenario_snapshot_hashes'] == [
         {
-            'scenario_id': str(harness.snapshot_a.scenario_id),
-            'snapshot_version': '1',
+            'snapshot': f'{harness.snapshot_a.scenario_id}:1',
             'sha256': 'a' * 64,
         }
     ]

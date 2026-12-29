@@ -199,7 +199,7 @@ POST 在一个 `BEGIN IMMEDIATE` 事务中重读并验证持久文档身份、�
 
 `GET /api/v1/governance/status` 需要有效 bearer 认证，支持 `resource_type`（`document`/`scenario`/`graph_scope`/`export`）、`corpus_id`、`graph_scope`、`limit`（1–500，默认 100）和 `offset` 查询；请求越权语料或图谱范围返回 403，参数越界或非法资源类型返回 422。结果在授权集合内确定性排序并分页，`total` 为过滤后的总数；文档遵循语料/图谱范围，场景模板沿用既有角色/审核状态可见性且无范围字段时仅在未指定语料/图谱过滤时出现，场景快照遵循图谱范围，导出要求 manifest 内全部语料与图谱范围均获授权。
 
-返回项包含 `resource_type`、`resource_id`（场景带 `scenario_kind`/版本与模板关系）、`corpus_ids`/`graph_scopes`、安全的来源/使用声明（文档声明、场景 `source`/`source_reference`、图谱范围与导出的授权来源文档声明、导出来源文档版本与场景快照版本/哈希）以及 `deletion`：文档返回 `none` 或 `pending_review`（仅请求 ID/时间、`source_matches_current`、`downstream_impact=unassessed`，不返回原因/请求人/来源摘要）；导出返回 `active`/`expired`/`revoked`、时间戳和 `payload_available`；场景与图谱范围明确返回 `not_tracked`。响应不包含原因、操作者、存储路径、文件内容/页面/分块、凭据或内部租约/错误信息。旧库缺失来源策略或删除请求表时按默认值只读返回，不建表。该接口只披露状态，不执行删除、保留期限或图谱退役；删除意向仍只登记待审核，见本文第 5 节与决策记录 0.10。
+返回项包含 `resource_type`、`resource_id`（场景带 `scenario_kind`/版本与模板关系）、`corpus_ids`/`graph_scopes`、安全的来源/使用声明（文档声明、场景 `source`/`source_reference`、图谱范围与导出的授权来源文档声明、导出来源文档版本与场景快照版本/哈希）以及 `deletion`：文档返回 `none` 或 `pending_review`（仅请求 ID/时间、`source_matches_current`、`downstream_impact=unassessed`，不返回原因/请求人/来源摘要）；导出返回 `active`/`expired`/`revoked`、时间戳和 `payload_available`；场景与图谱范围明确返回 `not_tracked`。响应不包含原因、操作者、存储路径、文件内容/页面/分块、凭据或内部租约/错误信息。场景 `source` 只投影白名单 `url`/`license`/`usage_note`/`source_reference` 字符串字段，导出来源文档版本和场景快照哈希只保留显式安全字段并丢弃未知/嵌套键。旧库缺失来源策略或删除请求表时按默认值只读返回，不建表。该接口只披露状态，不执行删除、保留期限或图谱退役；删除意向仍只登记待审核，见本文第 5 节与决策记录 0.10。
 
 ## 6. 验证与仍缺边界
 
