@@ -81,7 +81,7 @@ class DecisionChainSplitRequest(BaseModel):
 class DecisionChainMergeRequest(BaseModel):
     model_config = {'extra': 'forbid'}
 
-    other_chain_id: str = Field(min_length=1, max_length=200)
+    other_chain_id: UUID
     reason: str = Field(default='merge', min_length=1, max_length=4000)
     expected_version: int = Field(ge=1)
     other_expected_version: int = Field(ge=1)
@@ -112,7 +112,7 @@ def _chain_to_dict(chain: DecisionChain) -> dict[str, Any]:
 
 
 def _require_chain(repository, chain_id, graph_scope):
-    chain = get_decision_chain(repository, UUID(str(chain_id)), graph_scope=graph_scope)
+    chain = get_decision_chain(repository, chain_id, graph_scope=graph_scope)
     if chain is None:
         raise HTTPException(status_code=404, detail='decision chain not found')
     return chain
@@ -182,7 +182,7 @@ async def create_decision_chain_endpoint(
 
 @router.get('/decision-chains/{chain_id}')
 async def get_decision_chain_endpoint(
-    chain_id: Annotated[str, Path(min_length=1, max_length=200)],
+    chain_id: UUID,
     repository: BusinessRepositoryDep,
     principal: BusinessPrincipalDep,
     document_store: DocumentStoreDep,
@@ -191,7 +191,7 @@ async def get_decision_chain_endpoint(
 ) -> dict[str, Any]:
     require_graph_scope(principal, graph_scope)
     if version is not None:
-        v = get_decision_chain(repository, UUID(str(chain_id)), version, graph_scope=graph_scope)
+        v = get_decision_chain(repository, chain_id, version, graph_scope=graph_scope)
         if v is None or not _chain_visible(v, document_store, principal, graph_scope):
             raise HTTPException(status_code=404, detail='decision chain version not found')
         return _chain_to_dict(v)
@@ -201,14 +201,14 @@ async def get_decision_chain_endpoint(
 
 @router.get('/decision-chains/{chain_id}/versions')
 async def list_decision_chain_versions_endpoint(
-    chain_id: Annotated[str, Path(min_length=1, max_length=200)],
+    chain_id: UUID,
     repository: BusinessRepositoryDep,
     principal: BusinessPrincipalDep,
     document_store: DocumentStoreDep,
     graph_scope: Annotated[str, Query(min_length=1, max_length=200)],
 ) -> list[dict[str, Any]]:
     require_graph_scope(principal, graph_scope)
-    versions = get_decision_chain_versions(repository, UUID(str(chain_id)), graph_scope=graph_scope)
+    versions = get_decision_chain_versions(repository, chain_id, graph_scope=graph_scope)
     visible = [
         version
         for version in versions
@@ -219,7 +219,7 @@ async def list_decision_chain_versions_endpoint(
 
 @router.get('/decision-chains/{chain_id}/history', dependencies=[Depends(require_roles('reviewer', 'data_admin', 'system_admin'))])
 async def get_decision_chain_history_endpoint(
-    chain_id: Annotated[str, Path(min_length=1, max_length=200)],
+    chain_id: UUID,
     repository: BusinessRepositoryDep,
     principal: BusinessPrincipalDep,
     document_store: DocumentStoreDep,
@@ -229,7 +229,7 @@ async def get_decision_chain_history_endpoint(
     allowed = None if principal.can_access_all_scopes else (principal.corpus_ids or set())
     versions = get_decision_chain_review_history(
         repository,
-        UUID(str(chain_id)),
+        chain_id,
         graph_scope=graph_scope,
         document_store=document_store,
         allowed_corpus_ids=allowed,
@@ -244,7 +244,7 @@ async def get_decision_chain_history_endpoint(
 
 @router.post('/decision-chains/{chain_id}/versions')
 async def create_decision_chain_version_endpoint(
-    chain_id: Annotated[str, Path(min_length=1, max_length=200)],
+    chain_id: UUID,
     request: DecisionChainCreate,
     repository: BusinessRepositoryDep,
     principal: BusinessPrincipalDep,
@@ -267,7 +267,7 @@ async def create_decision_chain_version_endpoint(
     try:
         new = create_decision_chain_version(
             repository,
-            UUID(str(chain_id)),
+            chain_id,
             request,
             expected_version=expected_version,
             actor=principal.subject,
@@ -279,7 +279,7 @@ async def create_decision_chain_version_endpoint(
 
 @router.post('/decision-chains/{chain_id}/review', dependencies=[Depends(require_roles('reviewer', 'data_admin', 'system_admin'))])
 async def review_decision_chain_endpoint(
-    chain_id: Annotated[str, Path(min_length=1, max_length=200)],
+    chain_id: UUID,
     request: DecisionChainReviewRequest,
     repository: BusinessRepositoryDep,
     principal: BusinessPrincipalDep,
@@ -314,7 +314,7 @@ async def review_decision_chain_endpoint(
 
 @router.post('/decision-chains/{chain_id}/invalidate', dependencies=[Depends(require_roles('data_admin', 'system_admin'))])
 async def invalidate_decision_chain_endpoint(
-    chain_id: Annotated[str, Path(min_length=1, max_length=200)],
+    chain_id: UUID,
     request: DecisionChainInvalidateRequest,
     repository: BusinessRepositoryDep,
     principal: BusinessPrincipalDep,
@@ -338,7 +338,7 @@ async def invalidate_decision_chain_endpoint(
 
 @router.get('/decision-chains/{chain_id}/eligible')
 async def decision_chain_eligible_endpoint(
-    chain_id: Annotated[str, Path(min_length=1, max_length=200)],
+    chain_id: UUID,
     repository: BusinessRepositoryDep,
     principal: BusinessPrincipalDep,
     document_store: DocumentStoreDep,
@@ -351,7 +351,7 @@ async def decision_chain_eligible_endpoint(
 
 @router.post('/decision-chains/{chain_id}/split', dependencies=[Depends(require_roles('data_admin', 'system_admin'))])
 async def split_decision_chain_endpoint(
-    chain_id: Annotated[str, Path(min_length=1, max_length=200)],
+    chain_id: UUID,
     request: DecisionChainSplitRequest,
     repository: BusinessRepositoryDep,
     principal: BusinessPrincipalDep,
@@ -377,7 +377,7 @@ async def split_decision_chain_endpoint(
 
 @router.post('/decision-chains/{chain_id}/merge', dependencies=[Depends(require_roles('data_admin', 'system_admin'))])
 async def merge_decision_chain_endpoint(
-    chain_id: Annotated[str, Path(min_length=1, max_length=200)],
+    chain_id: UUID,
     request: DecisionChainMergeRequest,
     repository: BusinessRepositoryDep,
     principal: BusinessPrincipalDep,
@@ -388,7 +388,7 @@ async def merge_decision_chain_endpoint(
     chain = _require_visible_chain(repository, chain_id, graph_scope, document_store, principal)
     other = get_decision_chain(
         repository,
-        UUID(str(request.other_chain_id)),
+        request.other_chain_id,
         graph_scope=graph_scope,
     )
     if other is None or not _chain_visible(other, document_store, principal, graph_scope):
@@ -410,7 +410,7 @@ async def merge_decision_chain_endpoint(
 
 @router.post('/decision-chains/{chain_id}/restore')
 async def restore_decision_chain_endpoint(
-    chain_id: Annotated[str, Path(min_length=1, max_length=200)],
+    chain_id: UUID,
     request: DecisionChainRestoreRequest,
     repository: BusinessRepositoryDep,
     principal: BusinessPrincipalDep,

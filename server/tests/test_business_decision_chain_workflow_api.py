@@ -562,3 +562,33 @@ async def test_decision_chain_merge_requires_other_expected_version(client: Asyn
         params={'graph_scope': GRAPH_SCOPE},
     )
     assert missing_resp.status_code == 422, missing_resp.text
+
+
+@pytest.mark.asyncio
+async def test_malformed_chain_id_path_returns_422(client: AsyncClient, repository: BusinessRepository):
+    document, _ = make_source_fixture('doc-1', f'{CORPUS_ID}:doc-1:0', 'text')
+    configure_api(edges=[], episodes=[], documents=[document], roles={BusinessRole.DATA_ADMIN})
+    resp = await client.get('/api/v1/decision-chains/not-a-uuid', params={'graph_scope': GRAPH_SCOPE})
+    assert resp.status_code == 422, resp.text
+
+
+@pytest.mark.asyncio
+async def test_malformed_merge_donor_id_returns_422(client: AsyncClient, repository: BusinessRepository):
+    document, _ = make_source_fixture('doc-1', f'{CORPUS_ID}:doc-1:0', 'text')
+    configure_api(edges=[], episodes=[], documents=[document], roles={BusinessRole.DATA_ADMIN})
+    body = _decision_body_with_steps()
+    created = await client.post('/api/v1/decision-chains', json=body, params={'graph_scope': GRAPH_SCOPE})
+    assert created.status_code == 200, created.text
+    chain_id = created.json()['chain_id']
+    version = created.json()['version']
+    resp = await client.post(
+        f'/api/v1/decision-chains/{chain_id}/merge',
+        json={
+            'other_chain_id': 'not-a-uuid',
+            'reason': 'merge',
+            'expected_version': version,
+            'other_expected_version': 1,
+        },
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert resp.status_code == 422, resp.text
