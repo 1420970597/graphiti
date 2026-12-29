@@ -14,6 +14,7 @@ from business_core.clarification import (
     clarification_context_update_for,
 )
 from business_core.datasets import (
+    ALPACA_MULTI_TURN_SCHEMA_VERSION,
     CONVERSATION_SCHEMA_VERSION,
     MULTI_TURN_STEP_SCHEMA_VERSION,
     SHAREGPT_MULTI_TURN_SCHEMA_VERSION,
@@ -22,6 +23,7 @@ from business_core.datasets import (
     DatasetStatus,
     GenerationProvenance,
     GenerationStageProvenance,
+    read_alpaca_jsonl,
     read_sharegpt_jsonl,
 )
 from fastapi import HTTPException
@@ -425,7 +427,6 @@ async def test_multi_turn_sharegpt_export_think_opt_out_scrubs_every_turn(export
 @pytest.mark.parametrize(
     ('format_name', 'label'),
     [
-        ('alpaca', 'Alpaca JSONL'),
         ('grpo', 'GRPO Parquet'),
         ('dpo', 'DPO JSONL'),
         ('llamafactory_sft', 'LLaMA-Factory SFT ZIP'),
@@ -491,5 +492,138 @@ async def test_multi_turn_sharegpt_export_rejects_mixed_modes(
     response = await formal_export(export_state, request)
     assert response.status_code == 200
     assert response.headers['x-dataset-schema-version'] == SHAREGPT_MULTI_TURN_SCHEMA_VERSION
+    manifest = export_state.exports.list()[0]
+    assert manifest.sample_ids == [multi.sample_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['base', 'tool', 'clarification'])
+async def test_multi_turn_alpaca_preview_and_formal_export_roundtrip(
+    export_state, kind: str
+) -> None:
+    sample = _persist_multi_turn(export_state, kind=kind)
+    request = ExportRequest(format='alpaca', task_id=str(export_state.task.task_id))
+
+    preview_result = await preview(export_state, request)
+    assert preview_result.schema_version == ALPACA_MULTI_TURN_SCHEMA_VERSION
+    assert preview_result.matching_approved_sample_count == 1
+    assert preview_result.eligible_sample_count == 1
+    assert preview_result.invalid_sample_count == 0
+    assert preview_result.sample_issues == []
+
+    response = await formal_export(export_state, request)
+    assert response.status_code == 200
+    assert response.headers['x-dataset-schema-version'] == ALPACA_MULTI_TURN_SCHEMA_VERSION
+    content = bytes(response.body)
+    record = read_alpaca_jsonl(content)[0]
+    assert set(record) == {'instruction', 'input', 'output', 'metadata'}
+    assert record['metadata']['schema_version'] == ALPACA_MULTI_TURN_SCHEMA_VERSION
+    assert record['metadata']['output_mode'] == 'multi_turn'
+    assert record['metadata']['conversation_schema_version'] == CONVERSATION_SCHEMA_VERSION
+    assert record['metadata']['status'] == DatasetStatus.APPROVED.value
+    assert record['metadata']['sample_id'] == sample.sample_id
+    assert record['metadata']['instruction'] == record['instruction']
+    input_payload = json.loads(record['input'])
+    assert input_payload['scenario_context'] == sample.scenario_context
+    messages = input_payload['messages']
+    if kind == 'tool':
+        assert [message['from'] for message in messages] == ['system', 'human', 'gpt', 'tool']
+        assert messages[2]['tool_calls'][0]['id'] == 'call-0'
+        assert messages[3]['tool_result_source']['kind'] == 'controlled_simulation'
+        assert record['metadata']['conversation']['decision_chain_id'] == 'chain-1'
+    elif kind == 'clarification':
+        assert [message['from'] for message in messages] == ['system', 'human', 'gpt', 'human']
+        assert messages[3]['user_source']['kind'] == 'user_provided'
+        assert messages[3]['clarification_trigger_id'] == 'clarify-scope'
+        assert record['metadata']['clarification_enabled'] is True
+    else:
+        assert [message['from'] for message in messages] == ['system', 'human', 'gpt']
+    assert record['output'].endswith('多轮最终回答。')
+
+    manifest = export_state.exports.list()[0]
+    assert manifest.schema_version == ALPACA_MULTI_TURN_SCHEMA_VERSION
+    assert manifest.sample_ids == [sample.sample_id]
+    assert manifest.validation['approved_only'] is True
+
+
+@pytest.mark.asyncio
+async def test_multi_turn_alpaca_export_think_opt_out_scrubs_every_turn(export_state) -> None:
+    sample = _persist_multi_turn(export_state)
+    request = ExportRequest(
+        format='alpaca',
+        task_id=str(export_state.task.task_id),
+        include_think=False,
+    )
+    response = await formal_export(export_state, request)
+    assert response.status_code == 200
+    record = read_alpaca_jsonl(bytes(response.body))[0]
+    assert record['metadata']['sample_id'] == sample.sample_id
+    assert record['metadata']['include_think'] is False
+    assert 'think' not in record['metadata']
+    assert record['output'] == '多轮最终回答。'
+    serialized = json.dumps(record, ensure_ascii=False)
+    assert '中间推理。' not in serialized
+    assert '最终推理。' not in serialized
+    assert '<' + 'think' + '>' not in serialized
+
+
+@pytest.mark.asyncio
+async def test_multi_turn_alpaca_export_instruction_override(export_state) -> None:
+    sample = _persist_multi_turn(export_state)
+    override = 'Answer in English using only the supplied evidence.'
+    request = ExportRequest(
+        format='alpaca',
+        task_id=str(export_state.task.task_id),
+        instruction=override,
+    )
+
+    preview_result = await preview(export_state, request)
+    assert preview_result.eligible_sample_count == 1
+    response = await formal_export(export_state, request)
+    assert response.status_code == 200
+    record = read_alpaca_jsonl(bytes(response.body))[0]
+    assert record['instruction'] == override
+    assert record['metadata']['instruction'] == override
+    assert json.loads(record['input'])['messages'][0] == {
+        'from': 'system',
+        'value': override,
+    }
+    manifest = export_state.exports.list()[0]
+    assert manifest.schema_version == ALPACA_MULTI_TURN_SCHEMA_VERSION
+    assert manifest.filters['instruction'] == override
+
+
+@pytest.mark.asyncio
+async def test_multi_turn_alpaca_export_rejects_mixed_modes(export_state) -> None:
+    multi = _persist_multi_turn(export_state)
+    single = approved_sample(str(export_state.task.task_id), snapshot=export_state.snapshot)
+    save_supported_reviews_for_sample(export_state.repository, single)
+    export_state.samples.create_many([single])
+    request = ExportRequest(format='alpaca', task_id=str(export_state.task.task_id))
+
+    preview_result = await preview(export_state, request)
+    assert preview_result.matching_approved_sample_count == 2
+    assert preview_result.eligible_sample_count == 0
+    assert preview_result.invalid_sample_count == 2
+    assert all(
+        any(
+            'Alpaca export cannot mix single-turn and multi-turn' in error
+            for error in issue.errors
+        )
+        for issue in preview_result.sample_issues
+    )
+    with pytest.raises(HTTPException) as error:
+        await formal_export(export_state, request)
+    assert error.value.status_code == 422
+    assert 'Alpaca export cannot mix single-turn and multi-turn' in str(error.value.detail)
+    assert export_state.exports.list() == []
+
+    export_state.repository._connection.execute(
+        'DELETE FROM dataset_samples WHERE sample_id = ?', (single.sample_id,)
+    )
+    export_state.repository._connection.commit()
+    response = await formal_export(export_state, request)
+    assert response.status_code == 200
+    assert response.headers['x-dataset-schema-version'] == ALPACA_MULTI_TURN_SCHEMA_VERSION
     manifest = export_state.exports.list()[0]
     assert manifest.sample_ids == [multi.sample_id]

@@ -32,6 +32,7 @@ from business_core.datasets import (
     GenerationStageProvenance,
     MultiTurnStep,
     MultiTurnTool,
+    SftAlpacaExporter,
     SftShareGptExporter,
     conversation_metadata_validation_errors,
     training_content_projection,
@@ -919,10 +920,18 @@ def test_multi_turn_export_support_is_explicit_per_format() -> None:
     values['status'] = DatasetStatus.APPROVED
     sample = DatasetSample.model_validate(values)
 
-    records = SftShareGptExporter.to_records([sample])
-    assert records[0]['metadata']['schema_version'] == 'sharegpt.multi-turn.v1'
+    sharegpt_records = SftShareGptExporter.to_records([sample])
+    assert sharegpt_records[0]['metadata']['schema_version'] == 'sharegpt.multi-turn.v1'
+    alpaca_records = SftAlpacaExporter.to_records([sample])
+    assert alpaca_records[0]['metadata']['schema_version'] == 'alpaca.multi-turn.v1'
+    alpaca_projection = training_content_projection(
+        sample, format_name='alpaca', include_think=True
+    )
+    assert alpaca_projection == {
+        key: alpaca_records[0][key] for key in ('instruction', 'input', 'output')
+    }
     with pytest.raises(DatasetValidationError, match='multi-turn'):
-        training_content_projection(sample, format_name='alpaca', include_think=True)
+        training_content_projection(sample, format_name='grpo', include_think=True)
 
 
 def _tool_definition() -> dict[str, Any]:
