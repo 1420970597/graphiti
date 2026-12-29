@@ -1,6 +1,6 @@
 # 业务模块职责与模块契约
 
-本文是业务模块边界与 `/api/v1/jobs` v1 接口的中文手册，对应 [需求规格](llm_training_data_preparation_requirements.md) 3.3、FR-12、FR-14、AC-15 及 [实施 TODO](business_implementation_todo.md) 1.16/1.17。阶段决策见 [阶段 0 决策记录](business_decisions.md) 0.2、0.3、0.11，部署与验证口径见 [业务部署基线](business_deployment.md) 和 [文档与图谱验证记录](document_graph_validation.md)。本文不重复这些文档的细节或易过期统计。
+本文是业务模块边界与 `/api/v1/jobs` v1 接口的中文手册，对应 [需求规格](llm_training_data_preparation_requirements.md) 3.3、FR-12、FR-14、AC-15 及 [实施 TODO](business_implementation_todo.md) 1.16/1.17。阶段决策见 [阶段 0 决策记录](business_decisions.md) 0.2、0.3、0.11 与 [机器可校验记录](business_decision_records.json)（待签收），部署与验证口径见 [业务部署基线](business_deployment.md) 和 [文档与图谱验证记录](document_graph_validation.md)。本文不重复这些文档的细节或易过期统计。
 
 **状态边界**：TODO 1.16/1.17 尚未完成。下文区分当前实现与今后规则。[模块契约回归](../server/tests/test_business_module_contracts.py) 只校验关键依赖方向和 `/api/v1/jobs` 的 v1 契约，不代表模块已完全隔离、私有表规则已强制，也不代表已完成正式部署或覆盖全部模块契约。
 

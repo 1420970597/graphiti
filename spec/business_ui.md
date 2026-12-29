@@ -1,6 +1,6 @@
 # 业务工作台界面设计指引（TODO 1.13）
 
-依据 [需求 6.3](./llm_training_data_preparation_requirements.md)、[前端说明](../frontend/README.md)、`frontend/src` 实码与脱敏核验记录整理。本文只约束新增/改动业务页；已执行的只读核验与组件回放范围见第 5 节，不替代完整登录态、角色、辅助技术与真实视口验收。
+依据 [需求 6.3](./llm_training_data_preparation_requirements.md)、[前端说明](../frontend/README.md)、`frontend/src` 实码与脱敏核验记录整理。本文只约束新增/改动业务页；已执行的只读核验与组件回放范围见第 5 节，不替代完整登录态、角色、辅助技术与真实视口验收。OpenUI 接入、当前不挂载 Lang Renderer 与无障碍基线的待签收决策见 [阶段 0 决策记录](business_decisions.md) 0.7 及 [机器记录](business_decision_records.json) 的 `DEC-0.7-OPENUI`。
 
 ## 1. 已核实的接入事实
 
