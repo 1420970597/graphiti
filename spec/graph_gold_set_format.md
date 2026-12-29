@@ -180,10 +180,21 @@ ordered decision-chain evaluation. It reuses `GoldSourceDocument`,
 ordered `GoldChainStepAnnotation` steps, `prerequisite_step_ids`, and
 `GoldChainStepRelation` prerequisite relations. Chain and step evidence use source
 locators. `graph_scope`, `graph_snapshot_id`, `annotation_protocol_version`,
-review metadata, and `revision` are preserved.
+review metadata, and `revision` are preserved. Reviewed gold sets require a non-blank
+`graph_snapshot_id`, a non-blank `graph_scope`, and non-blank reviewer identifiers;
+draft gold sets may omit `graph_snapshot_id` but cannot be evaluated. Step IDs and
+order indexes are unique within a chain, each step's `prerequisite_step_ids` are
+unique, and an ordered step endpoint pair may be declared only once across the
+shorthand prerequisite list and explicit `step_relations`; duplicate or conflicting
+relation endpoint pairs are rejected.
 
-`evaluate_chain_gold_set` computes deterministic chain/step precision, recall, and
-F1; order correctness; prerequisite precision, recall, and F1; and evidence
+`evaluate_chain_gold_set` only accepts manually reviewed gold sets pinned to a
+`graph_snapshot_id`, rejects empty selection filters and mismatched prediction example
+keys, and requires predictions for exactly the selected examples. Predictions must
+also keep chain IDs unique per example, step IDs and order indexes unique per chain,
+and prerequisite/relation endpoint pairs unique within a chain; tied order indexes are
+not silently resolved by input order. It computes deterministic chain/step precision,
+recall, and F1; order correctness; prerequisite precision, recall, and F1; and evidence
 locator containment coverage plus source-completeness/exact-localization metrics.
 Locator coverage is provenance coverage only: it does not prove semantic
 correctness or entailment. Human-reviewed support/entailment labels are stored as

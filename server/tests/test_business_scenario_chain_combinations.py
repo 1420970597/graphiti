@@ -78,7 +78,7 @@ def _eligible_chain_create(**overrides) -> DecisionChainCreate:
         DecisionChainCorrectionDependency(
             graph_scope=gs,
             edge_uuid='edge-1',
-            revision=2,
+            revision=0,
         )
     ]
     values.update(overrides)
@@ -87,7 +87,7 @@ def _eligible_chain_create(**overrides) -> DecisionChainCreate:
             DecisionChainCorrectionDependency(
                 graph_scope=overrides['graph_scope'],
                 edge_uuid='edge-1',
-                revision=2,
+                revision=0,
             )
         ]
     return DecisionChainCreate.model_validate(values)
