@@ -154,7 +154,7 @@ def _eligible_chain_create(**overrides) -> DecisionChainCreate:
         DecisionChainCorrectionDependency(
             graph_scope=gs,
             edge_uuid='edge-1',
-            revision=2,
+            revision=0,
         )
     ]
     values.update(overrides)
@@ -1432,6 +1432,80 @@ def test_stale_pair_only_generation_schema_migrates_to_composite_key(tmp_path) -
             )
     finally:
         migrated.close()
+
+
+def test_question_generation_migration_uses_version_15_with_reserved_ledger(tmp_path) -> None:
+    reserved = {
+        12: '2026-01-01T00:00:12+00:00',
+        13: '2026-01-01T00:00:13+00:00',
+        14: '2026-01-01T00:00:14+00:00',
+    }
+    other_migrations_first = str(tmp_path / 'other-first.db')
+    connection = sqlite3.connect(other_migrations_first)
+    try:
+        connection.execute(
+            'CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)'
+        )
+        connection.executemany(
+            'INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)',
+            [(version, applied_at) for version, applied_at in reserved.items()],
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    repository = BusinessRepository(other_migrations_first)
+    try:
+        migrations = repository._connection.execute(
+            'SELECT version, applied_at FROM schema_migrations ORDER BY version'
+        ).fetchall()
+        assert [row['version'] for row in migrations] == list(range(1, 16))
+        applied = {row['version']: row['applied_at'] for row in migrations}
+        for version, applied_at in reserved.items():
+            assert applied[version] == applied_at
+        assert repository._connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+            "AND name = 'chain_scenario_question_generations'"
+        ).fetchone()
+    finally:
+        repository.close()
+
+    question_generation_first = str(tmp_path / 'question-generation-first.db')
+    repository = BusinessRepository(question_generation_first)
+    try:
+        versions = [
+            row['version']
+            for row in repository._connection.execute(
+                'SELECT version FROM schema_migrations ORDER BY version'
+            ).fetchall()
+        ]
+        assert versions == [*range(1, 12), 15]
+        assert 12 not in versions
+        assert 13 not in versions
+        assert 14 not in versions
+        applied_15 = repository._connection.execute(
+            'SELECT applied_at FROM schema_migrations WHERE version = 15'
+        ).fetchone()['applied_at']
+        repository._connection.executemany(
+            'INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)',
+            [(version, applied_at) for version, applied_at in reserved.items()],
+        )
+        repository._connection.commit()
+    finally:
+        repository.close()
+
+    reopened = BusinessRepository(question_generation_first)
+    try:
+        migrations = reopened._connection.execute(
+            'SELECT version, applied_at FROM schema_migrations ORDER BY version'
+        ).fetchall()
+        assert [row['version'] for row in migrations] == list(range(1, 16))
+        applied = {row['version']: row['applied_at'] for row in migrations}
+        assert applied[15] == applied_15
+        for version, applied_at in reserved.items():
+            assert applied[version] == applied_at
+    finally:
+        reopened.close()
 
 
 def test_legacy_pair_and_generation_tables_migrate_together(tmp_path) -> None:

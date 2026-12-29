@@ -1494,6 +1494,7 @@ def _validate_scope_and_evidence(
         derived_corpus_ids = _derive_allowed_corpus_ids(principal, allowed_corpus_ids)
         visible = decision_chain_correction_dependencies_visible(
             chain,
+            repository=repository,
             document_store=document_store,
             graph_scope=graph_scope,
             allowed_corpus_ids=derived_corpus_ids,

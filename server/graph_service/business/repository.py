@@ -980,8 +980,12 @@ class BusinessRepository:
                     END
                     """
                 )
+                # Global migration versions are allocated across open PRs:
+                # 9-11 combination planning, 12-13 actor-scoped idempotency,
+                # and 14 chain-derived rubric. Question generation owns 15
+                # and must leave 12-14 unapplied until those migrations land.
                 self._connection.execute(
-                    'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (12, ?)',
+                    'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (15, ?)',
                     (utc_now().isoformat(),),
                 )
                 self._connection.commit()
