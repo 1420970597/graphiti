@@ -21,6 +21,7 @@ from business_core.datasets import (
     GrpoExporter,
     RewardScore,
     Rubric,
+    read_grpo_parquet,
 )
 from business_core.documents import CHUNKING_STRATEGY_VERSION, EvidenceRef, SourceLocator
 from fastapi import FastAPI
@@ -3751,6 +3752,8 @@ async def test_job_list_endpoint_recovers_recent_scoped_jobs(client, api_app):
             'error': None,
             'result': None,
             'cancellation_requested': False,
+            'cancellation_effective': False,
+            'cancellation_reason': None,
             'page_numbers': [3, 8],
         }
     ]
@@ -3812,6 +3815,38 @@ async def test_generation_idempotency_and_active_task_conflict(client, app_state
     assert changed_same_key.status_code == 409
     assert 'idempotency key' in changed_same_key.json()['detail']
     assert len(api_app.state.job_queue.list_jobs()) == 1
+
+
+@pytest.mark.asyncio
+async def test_generation_active_conflict_omits_other_actors_job_id(
+    client, app_state, api_app
+):
+    _, _, snapshot, task = app_state
+    owner_body = generation_request(snapshot).model_dump(mode='json')
+    other_body = (
+        generation_request(snapshot)
+        .model_copy(update={'question_count': 2})
+        .model_dump(mode='json')
+    )
+    url = f'/api/v1/tasks/{task.task_id}/generate'
+
+    first = await client.post(url, json=owner_body)
+    assert first.status_code == 202, first.text
+    job_id = first.json()['job_id']
+
+    api_app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
+        subject='reviewer-2',
+        roles={BusinessRole.REVIEWER, BusinessRole.DATA_PREPARER},
+        graph_scopes={'books-graph'},
+        corpus_ids={'books'},
+    )
+    conflict = await client.post(url, json=other_body)
+
+    assert conflict.status_code == 409, conflict.text
+    assert conflict.json() == {
+        'detail': {'message': 'a different generation request is already active for this task'}
+    }
+    assert job_id not in conflict.text
 
 
 @pytest.mark.asyncio
@@ -4771,6 +4806,16 @@ async def test_teacher_scoring_uses_weighted_rubric_and_keeps_sample_in_review(
         'format': 0.6,
     }
     assert scored['completions'][0]['reward']['reward_model_version'] == 'test-model'
+    assert scored['completions'][0]['reward']['completion_id'] == 'candidate-a'
+    assert scored['completions'][1]['reward']['completion_id'] == 'candidate-b'
+    assert scored['completions'][0]['reward']['prompt_id'] == sample.sample_id
+    assert scored['completions'][0]['reward']['prompt'] == scored['completions'][1]['reward']['prompt']
+    assert scored['completions'][0]['reward']['rubric_id'] == 'rubric-v2'
+    assert scored['completions'][0]['reward']['rubric_version'] == 'rubric-v2'
+    assert len(scored['completions'][0]['reward']['rubric_hash']) == 64
+    assert scored['completions'][0]['reward']['teacher_scoring'] == scored['metadata']['teacher_scoring']
+    assert scored['completions'][0]['reward']['status'] == 'valid'
+    assert scored['completions'][0]['reward_status'] == 'valid'
     assert scored['metadata']['teacher_scoring']['actor'] == 'reviewer-1'
     assert scored['metadata']['teacher_scoring']['model_id'] == 'test-model'
     assert scored['metadata']['teacher_scoring']['rubric_version'] == 'rubric-v2'
@@ -4841,6 +4886,10 @@ async def test_teacher_scoring_uses_weighted_rubric_and_keeps_sample_in_review(
         'evidence': 0.9,
         'format': 0.8,
     }
+    assert approved_payload['completions'][0]['reward']['teacher_scoring'] == metadata['teacher_scoring']
+    exported_row = GrpoExporter.to_rows([DatasetSample.model_validate(approved_payload)])[0]
+    assert exported_row['completions'][0]['reward']['completion_id'] == 'candidate-a'
+    assert exported_row['completions'][0]['reward']['teacher_scoring'] == metadata['teacher_scoring']
 
 
 @pytest.mark.asyncio
@@ -5209,7 +5258,7 @@ async def test_review_and_exports_only_include_approved_samples(client, app_stat
     [
         ('alpaca', False, False, 'alpaca.single-turn.v4'),
         ('sharegpt', False, False, 'sharegpt.single-turn.v4'),
-        ('grpo', True, False, 'grpo.parquet.v8'),
+        ('grpo', True, False, 'grpo.parquet.v9'),
         ('dpo', False, True, 'dpo.preference.v5'),
         ('llamafactory_sft', False, False, 'llamafactory.sft.zip.v2'),
         ('llamafactory_dpo', False, True, 'llamafactory.dpo.zip.v2'),
@@ -5631,6 +5680,167 @@ async def test_export_supports_sample_scenario_coverage_and_corpus_filters(clien
 
 
 @pytest.mark.asyncio
+async def test_export_api_composes_all_filters_and_records_manifest(client, app_state):
+    repository, samples, snapshot, task = app_state
+    approved = approved_sample(str(task.task_id), snapshot=snapshot).model_copy(
+        update={
+            'sample_id': 'api-filter-b',
+            'question': 'API 目标筛选问题。',
+            'answer': 'API 目标筛选答案。',
+            'coverage_units': ['unit-alpha', 'shared'],
+        }
+    )
+    draft = approved.model_copy(
+        update={
+            'sample_id': 'api-filter-a',
+            'question': 'API 草稿问题不可导出。',
+            'answer': 'API 草稿答案不可导出。',
+            'status': DatasetStatus.DRAFT,
+            'review_reason': None,
+        }
+    )
+    other_coverage = approved.model_copy(
+        update={
+            'sample_id': 'api-filter-c',
+            'question': 'API 覆盖不匹配问题。',
+            'answer': 'API 覆盖不匹配答案。',
+            'coverage_units': ['unit-beta'],
+        }
+    )
+    save_supported_reviews_for_sample(repository, approved)
+    save_supported_reviews_for_sample(repository, other_coverage)
+    samples.create_many([approved, draft, other_coverage])
+    payload = {
+        'format': 'alpaca',
+        'task_id': str(task.task_id),
+        'sample_ids': ['api-filter-c', 'api-filter-a', 'api-filter-b'],
+        'sample_id_start': 'api-filter-a',
+        'sample_id_end': 'api-filter-c',
+        'review_status': 'approved',
+        'scenario_id': str(snapshot.scenario_id),
+        'scenario_snapshot_version': snapshot.snapshot_version,
+        'coverage_units': ['shared', 'unit-alpha'],
+        'corpus_ids': ['books'],
+    }
+
+    preview = await client.post('/api/v1/datasets/export/preview', json=payload)
+    exported = await client.post('/api/v1/datasets/export', json=payload)
+
+    assert preview.status_code == 200, preview.text
+    assert preview.json()['matching_approved_sample_count'] == 1
+    assert preview.json()['eligible_sample_count'] == 1
+    assert exported.status_code == 200, exported.text
+    body = exported.content.decode()
+    assert 'API 目标筛选问题' in body
+    assert 'API 草稿问题不可导出' not in body
+    assert 'API 覆盖不匹配问题' not in body
+    manifest = (await client.get('/api/v1/datasets/exports')).json()[0]
+    assert manifest['sample_ids'] == [approved.sample_id]
+    assert manifest['filters']['task_id'] == str(task.task_id)
+    assert manifest['filters']['status'] == 'approved'
+    assert manifest['filters']['review_status'] == 'approved'
+    assert manifest['filters']['sample_ids'] == [
+        'api-filter-a',
+        'api-filter-b',
+        'api-filter-c',
+    ]
+    assert manifest['filters']['sample_id_start'] == 'api-filter-a'
+    assert manifest['filters']['sample_id_end'] == 'api-filter-c'
+    assert manifest['filters']['scenario_id'] == str(snapshot.scenario_id)
+    assert manifest['filters']['scenario_snapshot_version'] == snapshot.snapshot_version
+    assert manifest['filters']['coverage_units'] == ['shared', 'unit-alpha']
+    assert manifest['filters']['corpus_ids'] == ['books']
+    assert manifest['validation']['approved_only'] is True
+
+
+@pytest.mark.asyncio
+async def test_export_api_filter_intersection_no_match(client, app_state):
+    repository, samples, snapshot, task = app_state
+    sample = approved_sample(str(task.task_id), snapshot=snapshot).model_copy(
+        update={'sample_id': 'api-nomatch-b', 'coverage_units': ['alpha']}
+    )
+    save_supported_reviews_for_sample(repository, sample)
+    samples.create_many([sample])
+    payload = {
+        'format': 'alpaca',
+        'task_id': str(task.task_id),
+        'sample_ids': [sample.sample_id],
+        'sample_id_start': sample.sample_id,
+        'sample_id_end': sample.sample_id,
+        'review_status': 'approved',
+        'scenario_id': str(snapshot.scenario_id),
+        'scenario_snapshot_version': snapshot.snapshot_version,
+        'coverage_units': ['beta'],
+        'corpus_ids': ['books'],
+    }
+
+    preview = await client.post('/api/v1/datasets/export/preview', json=payload)
+    exported = await client.post('/api/v1/datasets/export', json=payload)
+
+    assert preview.status_code == 200, preview.text
+    assert preview.json()['matching_approved_sample_count'] == 0
+    assert preview.json()['eligible_sample_count'] == 0
+    assert preview.json()['sample_issues'] == []
+    assert exported.status_code == 422
+    assert exported.json()['detail'] == 'no approved samples match the export filter'
+    assert (await client.get('/api/v1/datasets/exports')).json() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'review_status',
+    ['draft', 'needs_review', 'rejected', 'not-a-status'],
+)
+async def test_export_api_rejects_non_approved_or_unknown_review_status(
+    client, app_state, review_status
+):
+    repository, samples, snapshot, task = app_state
+    approved = approved_sample(str(task.task_id), snapshot=snapshot).model_copy(
+        update={'sample_id': 'api-status-approved'}
+    )
+    draft = approved.model_copy(
+        update={
+            'sample_id': 'api-status-draft',
+            'status': DatasetStatus.DRAFT,
+            'review_reason': None,
+        }
+    )
+    save_supported_reviews_for_sample(repository, approved)
+    samples.create_many([approved, draft])
+    payload = {'format': 'alpaca', 'task_id': str(task.task_id), 'review_status': review_status}
+
+    preview = await client.post('/api/v1/datasets/export/preview', json=payload)
+    exported = await client.post('/api/v1/datasets/export', json=payload)
+
+    assert preview.status_code == 422
+    assert exported.status_code == 422
+    assert preview.json()['detail']
+    assert exported.json()['detail']
+    assert (await client.get('/api/v1/datasets/exports')).json() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('corpus_ids', [['other-corpus'], ['books', 'other-corpus']])
+async def test_export_api_denies_cross_corpus_filter(client, app_state, corpus_ids):
+    repository, samples, snapshot, task = app_state
+    sample = approved_sample(str(task.task_id), snapshot=snapshot).model_copy(
+        update={'sample_id': 'api-corpus-approved'}
+    )
+    save_supported_reviews_for_sample(repository, sample)
+    samples.create_many([sample])
+    payload = {'format': 'alpaca', 'task_id': str(task.task_id), 'corpus_ids': corpus_ids}
+
+    preview = await client.post('/api/v1/datasets/export/preview', json=payload)
+    exported = await client.post('/api/v1/datasets/export', json=payload)
+
+    assert preview.status_code == 403
+    assert exported.status_code == 403
+    assert preview.json()['detail'] == 'corpus scope is not assigned'
+    assert exported.json()['detail'] == 'corpus scope is not assigned'
+    assert (await client.get('/api/v1/datasets/exports')).json() == []
+
+
+@pytest.mark.asyncio
 async def test_export_alpaca_instruction_defaults_empty_and_accepts_explicit_override(
     client, app_state
 ):
@@ -5846,6 +6056,17 @@ async def test_grpo_and_dpo_exports_use_serializer_validation(client, app_state)
         'evidence': 0.92,
         'format': 0.84,
     }
+    exported_prompt = parquet_row['prompt']
+    for completion in parquet_row['completions']:
+        reward = completion['reward']
+        assert completion['reward_status'] == 'valid'
+        assert reward['completion_id'] == completion['completion_id']
+        assert reward['prompt'] == exported_prompt
+        assert reward['prompt_id'] == sample.sample_id
+        assert reward['rubric_id'] == sample.rubric.version
+        assert reward['rubric_version'] == sample.rubric.version
+        assert reward['teacher_scoring'] == sample.metadata['teacher_scoring']
+        assert reward['status'] == 'valid'
 
     grpo_export = await client.post(
         '/api/v1/datasets/export', json={'format': 'grpo', 'task_id': str(task.task_id)}
@@ -5855,8 +6076,13 @@ async def test_grpo_and_dpo_exports_use_serializer_validation(client, app_state)
     )
 
     assert grpo_export.status_code == 200
-    assert grpo_export.headers['x-dataset-schema-version'] == 'grpo.parquet.v8'
+    assert grpo_export.headers['x-dataset-schema-version'] == 'grpo.parquet.v9'
     assert grpo_export.content[:4] == b'PAR1'
+    exported_rows = read_grpo_parquet(grpo_export.content)
+    exported_reward = exported_rows[0]['completions'][0]['reward']
+    assert exported_reward['completion_id'] == 'completion-1'
+    assert exported_reward['prompt_id'] == sample.sample_id
+    assert exported_reward['teacher_scoring'] == sample.metadata['teacher_scoring']
     assert dpo_export.status_code == 200
     assert '较好答案'.encode() in dpo_export.content
     dpo_metadata = json.loads(dpo_export.content)['metadata']
@@ -6704,10 +6930,19 @@ def test_generation_request_identity_omits_default_policy_and_binds_configured_p
     request = generation_request(snapshot)
     legacy_payload = generation_request_identity_payload(request)
     assert 'coverage_iteration' not in legacy_payload
+    assert 'output_mode' not in legacy_payload
+    assert 'multi_turn_assistant_turns' not in legacy_payload
+    assert 'clarification_enabled' not in legacy_payload
     assert legacy_payload == {
         key: value
         for key, value in request.model_dump(mode='json').items()
-        if key != 'coverage_iteration'
+        if key
+        not in {
+            'coverage_iteration',
+            'output_mode',
+            'multi_turn_assistant_turns',
+            'clarification_enabled',
+        }
     }
 
     configured = request.model_copy(
@@ -7656,10 +7891,19 @@ async def test_generation_one_pass_keeps_historical_prompt_and_stage_metadata(ap
     request = generation_request(snapshot).model_copy(update={'question_count': 2})
     payload = generation_request_identity_payload(request)
     assert 'coverage_iteration' not in payload
+    assert 'output_mode' not in payload
+    assert 'multi_turn_assistant_turns' not in payload
+    assert 'clarification_enabled' not in payload
     assert payload == {
         key: value
         for key, value in request.model_dump(mode='json').items()
-        if key != 'coverage_iteration'
+        if key
+        not in {
+            'coverage_iteration',
+            'output_mode',
+            'multi_turn_assistant_turns',
+            'clarification_enabled',
+        }
     }
 
     result = await service.generate(str(task.task_id), request)

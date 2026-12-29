@@ -45,6 +45,10 @@ class Settings(BaseSettings):
     business_auth_bootstrap_username: str | None = Field(None)
     business_auth_bootstrap_password: SecretStr | None = Field(None, repr=False, exclude=True)
     business_auth_token_ttl_seconds: int = Field(43200, ge=60, le=604800)
+    business_session_cookie_name: str = Field('graphiti_business_session')
+    business_csrf_cookie_name: str = Field('graphiti_business_csrf')
+    business_session_cookie_secure: bool = Field(default=True)
+    business_session_cookie_samesite: str = Field('lax')
     business_scenario_review_separation: bool = Field(default=False)
     business_trust_proxy_headers: bool = Field(default=False)
     business_worker_concurrency: int = Field(default=4, ge=1, le=16)
@@ -59,10 +63,12 @@ class Settings(BaseSettings):
     business_retention_archive_path: str | None = Field(None)
     business_session_retention_days: int = Field(default=30, ge=1)
     business_job_event_retention_days: int = Field(default=90, ge=1)
+    business_job_retention_days: int = Field(default=90, ge=1)
     business_export_manifest_retention_days: int = Field(default=365, ge=1)
     business_export_download_validity_days: int = Field(default=7, ge=1, le=3650)
     business_retention_batch_size: int = Field(default=200, ge=1, le=5000)
     business_retention_max_batches: int = Field(default=5, ge=1, le=100)
+    business_retention_sweep_interval_seconds: int = Field(default=3600, ge=1, le=86400)
     # 1.0 keeps the default full request audit; lower values may sample only
     # the exact non-sensitive successful metadata reads in business_app.
     business_audit_read_sample_rate: float = Field(default=1.0, ge=0.0, le=1.0)

@@ -2,12 +2,14 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
+from hashlib import sha256
 from types import SimpleNamespace
 from typing import Any
 
 import pymupdf as fitz
 import pytest
 import pytest_asyncio
+from graphiti_core.embedder.client import EMBEDDING_DIM
 from httpx import ASGITransport, AsyncClient
 
 from graph_service.business.auth import (
@@ -15,6 +17,7 @@ from graph_service.business.auth import (
     BusinessRole,
     get_business_principal,
 )
+from graph_service.business.document_integrity import validate_document_source
 from graph_service.business.document_store import DocumentStore
 from graph_service.business.documents_router import (
     INGEST_ACTIVE_CONFLICT_DETAIL,
@@ -25,11 +28,19 @@ from graph_service.business.documents_router import (
 from graph_service.business.jobs import (
     ACTOR_QUOTA_EXCEEDED_ERROR,
     QUEUE_CAPACITY_EXCEEDED_ERROR,
+    ActiveResourceConflictError,
+    IdempotencyConflictError,
     SQLiteJobQueue,
+    document_ingest_resource_key,
     page_enrichment_resource_key,
 )
 from graph_service.business.jobs_router import _get_document_store, get_job_queue
-from graph_service.business.provider_config import bind_provider_config
+from graph_service.business.provider_config import (
+    PROVIDER_CONFIG_FINGERPRINT_KEY,
+    PROVIDER_CONFIG_INVALID_ERROR,
+    bind_provider_config,
+    provider_config_fingerprint,
+)
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.router import get_business_repository
 from graph_service.business_app import app
@@ -46,9 +57,10 @@ def _settings(
     *,
     model_name: str = 'synthetic-vision-model',
     base_url: str = 'https://provider.invalid/v1',
+    api_key: str = 'synthetic-key',
 ) -> SimpleNamespace:
     return SimpleNamespace(
-        openai_api_key='synthetic-key',
+        openai_api_key=api_key,
         openai_base_url=base_url,
         model_name=model_name,
         embedding_model_id='synthetic-embedding',
@@ -170,6 +182,40 @@ async def _upload_pdf(harness: ApiHarness, page_count: int = 4) -> str:
     )
     assert response.status_code == 201, response.text
     return response.json()['document_id']
+
+
+def _legacy_ingest_payload(
+    harness: ApiHarness,
+    document_id: str,
+    *,
+    settings: SimpleNamespace | None = None,
+    actor: str = ADMIN.subject,
+    allow_unresolved_pages: bool = False,
+) -> dict[str, Any]:
+    document = harness.document_store.get(document_id)
+    assert document is not None
+    active_settings = settings or harness.state['settings']
+    source_snapshot_sha256 = validate_document_source(document, requested_document_id=document_id)
+    assert source_snapshot_sha256 is not None
+    embedding_profile_id = sha256(
+        (
+            f'{active_settings.embedding_base_url or "fastembed-local"}\n'
+            f'{active_settings.embedding_model_id or active_settings.graphiti_embedding_model}\n'
+            f'{EMBEDDING_DIM}'
+        ).encode()
+    ).hexdigest()
+    return {
+        'document_id': document.document_id,
+        'allow_unresolved_pages': allow_unresolved_pages,
+        'graph_scope': document.group_id,
+        'corpus_id': document.corpus_id,
+        'actor': actor,
+        'source_snapshot_sha256': source_snapshot_sha256,
+        'embedding_profile_id': embedding_profile_id,
+        'graph_extraction_profile': harness.document_store.get_graph_extraction_profile_snapshot(
+            document.group_id
+        ),
+    }
 
 
 @pytest.mark.asyncio
@@ -367,6 +413,7 @@ async def test_page_enrichment_legacy_key_replays_across_page_order_normalizatio
         'graph_scope': document.group_id,
         'corpus_id': document.corpus_id,
         'page_numbers': [2, 1],
+        'actor': ADMIN.subject,
     }
     legacy = harness.queue.enqueue(
         'page_enrichment',
@@ -399,3 +446,268 @@ async def test_page_enrichment_legacy_key_replays_across_page_order_normalizatio
     )
     assert selection_conflict.status_code == 409, selection_conflict.text
     assert len(harness.queue.list_jobs(job_type='page_enrichment')) == 1
+
+
+@pytest.mark.asyncio
+async def test_ingest_persists_effective_provider_binding(harness) -> None:
+    document_id = await _upload_pdf(harness)
+    response = await harness.client.post(f'/api/v1/documents/{document_id}/ingest')
+    assert response.status_code == 202, response.text
+    payload = harness.queue.get(response.json()['job_id']).payload
+    assert payload['base_url'] == 'https://provider.invalid/v1'
+    assert payload['model_id'] == 'synthetic-vision-model'
+    assert payload[PROVIDER_CONFIG_FINGERPRINT_KEY] == provider_config_fingerprint(
+        'https://provider.invalid/v1', 'synthetic-vision-model'
+    )
+
+
+@pytest.mark.asyncio
+async def test_ingest_maps_invalid_provider_config_to_sanitized_503(harness) -> None:
+    document_id = await _upload_pdf(harness)
+    harness.set_settings(
+        SimpleNamespace(
+            openai_api_key='synthetic-key',
+            openai_base_url='not-a-url',
+            model_name='synthetic-vision-model',
+            embedding_model_id='synthetic-embedding',
+            graphiti_embedding_model='synthetic-embedding',
+            embedding_base_url=None,
+        )
+    )
+    response = await harness.client.post(f'/api/v1/documents/{document_id}/ingest')
+    assert response.status_code == 503, response.text
+    assert response.json()['detail'] == PROVIDER_CONFIG_INVALID_ERROR
+    assert harness.queue.list_jobs(job_type='document_ingest') == []
+
+
+def _complete_job(harness: ApiHarness, job_id: Any) -> None:
+    claimed = harness.queue.claim_next('legacy-ingest-worker')
+    assert claimed is not None
+    assert claimed.job_id == job_id
+    assert claimed.lease_token is not None
+    completed = harness.queue.complete(job_id, claimed.lease_token, result={'legacy': True})
+    assert completed.status == 'succeeded'
+
+
+def _recorded_provider_legacy_payload(harness: ApiHarness, document_id: str) -> dict[str, Any]:
+    settings = harness.state['settings']
+    return {
+        **_legacy_ingest_payload(harness, document_id, settings=settings),
+        'model_id': settings.model_name,
+        'base_url': settings.openai_base_url,
+    }
+
+
+@pytest.mark.asyncio
+async def test_ingest_recorded_provider_legacy_key_replays_same_config_and_rejects_actor_scope(
+    harness,
+) -> None:
+    document_id = await _upload_pdf(harness)
+    legacy_payload = _recorded_provider_legacy_payload(harness, document_id)
+    resource_key = document_ingest_resource_key(document_id)
+    legacy = harness.queue.enqueue(
+        'document_ingest',
+        legacy_payload,
+        idempotency_key='legacy-ingest-key',
+        resource_key=resource_key,
+        request_identity_payload=legacy_payload,
+    )
+    _complete_job(harness, legacy.job_id)
+    harness.set_settings(
+        _settings(
+            model_name='synthetic-vision-model',
+            base_url='https://provider.invalid/v1',
+            api_key='rotated-key',
+        )
+    )
+    url = f'/api/v1/documents/{document_id}/ingest'
+
+    replay = await harness.client.post(url, headers={'Idempotency-Key': 'legacy-ingest-key'})
+    assert replay.status_code == 202, replay.text
+    assert replay.json()['job_id'] == str(legacy.job_id)
+    assert replay.json()['status'] == 'succeeded'
+    assert len(harness.queue.list_jobs(job_type='document_ingest')) == 1
+
+    harness.set_principal(
+        BusinessPrincipal(subject='different-admin', roles={BusinessRole.SYSTEM_ADMIN})
+    )
+    actor_conflict = await harness.client.post(
+        url, headers={'Idempotency-Key': 'legacy-ingest-key'}
+    )
+    assert actor_conflict.status_code == 409, actor_conflict.text
+    assert 'idempotency key' in str(actor_conflict.json()['detail'])
+
+    with pytest.raises(IdempotencyConflictError):
+        harness.queue.enqueue(
+            'document_ingest',
+            {**legacy_payload, 'graph_scope': 'other-graph', 'actor': ADMIN.subject},
+            idempotency_key='legacy-ingest-key',
+            resource_key=resource_key,
+            request_identity_payload={
+                **legacy_payload,
+                'graph_scope': 'other-graph',
+                'actor': ADMIN.subject,
+            },
+        )
+    assert len(harness.queue.list_jobs(job_type='document_ingest')) == 1
+
+
+@pytest.mark.asyncio
+async def test_ingest_recorded_provider_legacy_active_replays_same_config_and_rejects_actor_drift(
+    harness,
+) -> None:
+    document_id = await _upload_pdf(harness)
+    legacy_payload = _recorded_provider_legacy_payload(harness, document_id)
+    resource_key = document_ingest_resource_key(document_id)
+    legacy = harness.queue.enqueue(
+        'document_ingest',
+        legacy_payload,
+        resource_key=resource_key,
+        request_identity_payload=legacy_payload,
+    )
+    harness.set_settings(
+        _settings(
+            model_name='synthetic-vision-model',
+            base_url='https://provider.invalid/v1',
+            api_key='rotated-key',
+        )
+    )
+    url = f'/api/v1/documents/{document_id}/ingest'
+
+    replay = await harness.client.post(url)
+    assert replay.status_code == 202, replay.text
+    assert replay.json()['job_id'] == str(legacy.job_id)
+    assert replay.json()['status'] == 'queued'
+    assert len(harness.queue.list_jobs(job_type='document_ingest')) == 1
+
+    harness.set_principal(
+        BusinessPrincipal(subject='different-admin', roles={BusinessRole.SYSTEM_ADMIN})
+    )
+    actor_conflict = await harness.client.post(url)
+    assert actor_conflict.status_code == 409, actor_conflict.text
+    assert actor_conflict.json()['detail'] == INGEST_ACTIVE_CONFLICT_DETAIL
+
+    with pytest.raises(ActiveResourceConflictError):
+        harness.queue.enqueue(
+            'document_ingest',
+            {**legacy_payload, 'graph_scope': 'other-graph'},
+            resource_key=resource_key,
+            request_identity_payload={**legacy_payload, 'graph_scope': 'other-graph'},
+        )
+    assert len(harness.queue.list_jobs(job_type='document_ingest')) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'changed_settings',
+    [
+        None,
+        {'base_url': 'https://other-provider.invalid/v1'},
+        {'model_name': 'different-vision-model'},
+    ],
+    ids=['same-config', 'base-url-drift', 'model-drift'],
+)
+async def test_ingest_fully_unbound_legacy_key_rejects_replay_and_provider_drift(
+    harness, changed_settings: dict[str, str] | None
+) -> None:
+    document_id = await _upload_pdf(harness)
+    legacy_payload = _legacy_ingest_payload(harness, document_id)
+    resource_key = document_ingest_resource_key(document_id)
+    legacy = harness.queue.enqueue(
+        'document_ingest',
+        legacy_payload,
+        idempotency_key='unbound-ingest-key',
+        resource_key=resource_key,
+    )
+    _complete_job(harness, legacy.job_id)
+    if changed_settings is not None:
+        harness.set_settings(_settings(**changed_settings))
+    url = f'/api/v1/documents/{document_id}/ingest'
+
+    conflict = await harness.client.post(url, headers={'Idempotency-Key': 'unbound-ingest-key'})
+    assert conflict.status_code == 409, conflict.text
+    assert 'idempotency key' in str(conflict.json()['detail'])
+    assert len(harness.queue.list_jobs(job_type='document_ingest')) == 1
+    assert harness.queue.get(legacy.job_id).status == 'succeeded'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'changed_settings',
+    [
+        None,
+        {'base_url': 'https://other-provider.invalid/v1'},
+        {'model_name': 'different-vision-model'},
+    ],
+    ids=['same-config', 'base-url-drift', 'model-drift'],
+)
+async def test_ingest_fully_unbound_legacy_active_rejects_replay_and_provider_drift(
+    harness, changed_settings: dict[str, str] | None
+) -> None:
+    document_id = await _upload_pdf(harness)
+    legacy_payload = _legacy_ingest_payload(harness, document_id)
+    resource_key = document_ingest_resource_key(document_id)
+    legacy = harness.queue.enqueue('document_ingest', legacy_payload, resource_key=resource_key)
+    if changed_settings is not None:
+        harness.set_settings(_settings(**changed_settings))
+    url = f'/api/v1/documents/{document_id}/ingest'
+
+    conflict = await harness.client.post(url)
+    assert conflict.status_code == 409, conflict.text
+    assert conflict.json()['detail'] == INGEST_ACTIVE_CONFLICT_DETAIL
+    assert len(harness.queue.list_jobs(job_type='document_ingest')) == 1
+    assert harness.queue.get(legacy.job_id).status == 'queued'
+
+
+@pytest.mark.asyncio
+async def test_ingest_bound_job_rejects_provider_drift_before_replay(harness) -> None:
+    document_id = await _upload_pdf(harness)
+    url = f'/api/v1/documents/{document_id}/ingest'
+    first = await harness.client.post(url, headers={'Idempotency-Key': 'bound-ingest-key'})
+    assert first.status_code == 202, first.text
+
+    harness.set_settings(_settings(model_name='different-vision-model'))
+    keyed_conflict = await harness.client.post(url, headers={'Idempotency-Key': 'bound-ingest-key'})
+    assert keyed_conflict.status_code == 409, keyed_conflict.text
+    assert 'idempotency key' in str(keyed_conflict.json()['detail'])
+
+    active_conflict = await harness.client.post(url)
+    assert active_conflict.status_code == 409, active_conflict.text
+    assert active_conflict.json()['detail'] == INGEST_ACTIVE_CONFLICT_DETAIL
+    assert len(harness.queue.list_jobs(job_type='document_ingest')) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'changed_settings',
+    [
+        {'base_url': 'https://other-provider.invalid/v1'},
+        {'model_name': 'different-vision-model'},
+    ],
+)
+async def test_ingest_legacy_recorded_provider_payload_rejects_provider_drift(
+    harness, changed_settings: dict[str, str]
+) -> None:
+    document_id = await _upload_pdf(harness)
+    legacy_payload = _recorded_provider_legacy_payload(harness, document_id)
+    resource_key = document_ingest_resource_key(document_id)
+    legacy = harness.queue.enqueue(
+        'document_ingest',
+        legacy_payload,
+        idempotency_key='legacy-provider-key',
+        resource_key=resource_key,
+        request_identity_payload=legacy_payload,
+    )
+    url = f'/api/v1/documents/{document_id}/ingest'
+    replay = await harness.client.post(url, headers={'Idempotency-Key': 'legacy-provider-key'})
+    assert replay.status_code == 202, replay.text
+    assert replay.json()['job_id'] == str(legacy.job_id)
+    _complete_job(harness, legacy.job_id)
+    harness.set_settings(_settings(**changed_settings))
+
+    keyed_conflict = await harness.client.post(
+        url, headers={'Idempotency-Key': 'legacy-provider-key'}
+    )
+    assert keyed_conflict.status_code == 409, keyed_conflict.text
+    assert 'idempotency key' in str(keyed_conflict.json()['detail'])
+    assert len(harness.queue.list_jobs(job_type='document_ingest')) == 1

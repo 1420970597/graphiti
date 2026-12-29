@@ -10,7 +10,7 @@ set -euo pipefail
 #  - the shell and deep links stay revalidated, root static files get the short
 #    cache, and immutable assets keep their long cache;
 #  - the API keeps its own Cache-Control/WWW-Authenticate/Content-Disposition
-#    and does not gain duplicate X-Content-Type-Options copies;
+#    and does not gain duplicate security-header copies;
 #  - a scaled copy of the same configuration (2 MiB other routes, 3 MiB upload
 #    route) returns 413 with the same headers on the document upload route.
 # The synthetic upstream and client share the web container's loopback

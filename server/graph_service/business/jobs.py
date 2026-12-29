@@ -17,12 +17,19 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from graph_service.business.provider_config import provider_config_fingerprint
+from graph_service.business.provider_config import (
+    PROVIDER_CONFIG_FINGERPRINT_KEY,
+    provider_config_fingerprint,
+)
 
 logger = logging.getLogger(__name__)
 _FINAL_STAGES = frozenset({'review', 'completed'})
 _WAL_RETRY_INTERVAL_SECONDS = 0.01
 _MALFORMED_RECONCILIATION_LOG_INTERVAL_SECONDS = 60.0
+_MALFORMED_LIST_LOG_INTERVAL_SECONDS = 60.0
+# Fixed, sanitized error stored on a quarantined job record. It deliberately
+# carries no row content, payload, UUID, timestamp, or secret material.
+MALFORMED_JOB_QUARANTINE_ERROR = 'job record is malformed and was quarantined'
 MAX_IDEMPOTENCY_KEY_LENGTH = 200
 MAX_IDEMPOTENCY_ALIASES_PER_JOB = 8
 DOCUMENT_INGEST_JOB_TYPE = 'document_ingest'
@@ -50,6 +57,14 @@ def generation_resource_key(task_id: str) -> str:
 QUEUE_CAPACITY_EXCEEDED_ERROR = 'job queue is at capacity; retry later'
 ACTOR_QUOTA_EXCEEDED_ERROR = 'active job limit reached for this account; retry later'
 ACTIVE_RESOURCE_OVERLAP_ERROR = 'requested work overlaps an active job for the same resource'
+
+CANCELLATION_REASON_CANCELLED = 'cancelled'
+CANCELLATION_REASON_REQUESTED = 'cancellation_requested'
+CANCELLATION_REASON_ALREADY_REQUESTED = 'cancellation_already_requested'
+CANCELLATION_REASON_ALREADY_CANCELLED = 'already_cancelled'
+CANCELLATION_REASON_FINAL_STAGE = 'final_stage'
+CANCELLATION_REASON_ALREADY_SUCCEEDED = 'already_succeeded'
+CANCELLATION_REASON_ALREADY_FAILED = 'already_failed'
 
 
 def _active_status_values() -> tuple[str, str, str]:
@@ -184,6 +199,12 @@ class ActiveResourceConflictError(JobQueueError):
     def __init__(self, job: Job):
         super().__init__('an active job already owns this resource')
         self.job_id = job.job_id
+        actor = job.actor_subject
+        if actor is None:
+            payload_actor = job.payload.get('actor') if isinstance(job.payload, dict) else None
+            if isinstance(payload_actor, str) and payload_actor:
+                actor = payload_actor
+        self.actor_subject = actor
 
 
 class ActiveResourceOverlapError(JobQueueError):
@@ -220,6 +241,40 @@ class QueueDepth:
     oldest_claimable_waiting_age_seconds: float | None
     expired_running_leases: int
     unreconciled_terminal: int
+
+
+@dataclass(frozen=True)
+class JobListPage:
+    """One ordered page of visible jobs plus the total matching visible jobs."""
+
+    jobs: list[Job]
+    total: int
+
+
+@dataclass(frozen=True)
+class JobEventPage:
+    """One ordered event window plus continuation metadata for older events."""
+
+    events: list[JobEvent]
+    total: int
+    has_more: bool
+    next_before_event_id: int | None
+
+
+@dataclass(frozen=True)
+class CancellationOutcome:
+    """Request-specific result of one cancellation attempt.
+
+    ``effective`` is true when the job is cancelled or its cancellation is
+    already pending at the next worker boundary. It is false when the request
+    was ignored because the job is terminal or is protected in a final stage.
+    ``reason`` is a fixed machine code that can be returned by the API and
+    recorded in the job event audit trail without exposing payload data.
+    """
+
+    job: Job
+    effective: bool
+    reason: str
 
 
 class JobNotFoundError(JobQueueError):
@@ -263,6 +318,7 @@ class SQLiteJobQueue:
         self._lock = threading.RLock()
         self._busy_timeout_ms = busy_timeout_ms
         self._malformed_reconciliation_logged_at: float | None = None
+        self._malformed_list_logged_at: float | None = None
         self._connection = sqlite3.connect(
             database_path,
             timeout=busy_timeout_ms / 1000,
@@ -296,137 +352,315 @@ class SQLiteJobQueue:
 
     def _initialize(self) -> None:
         with self._lock:
-            self._connection.execute('BEGIN IMMEDIATE')
+            self._connection.execute('PRAGMA foreign_keys = OFF')
             try:
-                for statement in (
-                    """
-                    CREATE TABLE IF NOT EXISTS business_jobs (
-                        job_id TEXT PRIMARY KEY,
-                        job_type TEXT NOT NULL,
-                        payload TEXT NOT NULL,
-                        request_hash TEXT NOT NULL,
-                        status TEXT NOT NULL,
-                        attempt INTEGER NOT NULL,
-                        max_attempts INTEGER NOT NULL,
-                        progress INTEGER NOT NULL,
-                        stage TEXT,
-                        error TEXT,
-                        result TEXT,
-                        domain_reconciled INTEGER NOT NULL DEFAULT 0,
-                        idempotency_key TEXT UNIQUE,
-                        resource_key TEXT,
-                        actor_subject TEXT,
-                        lease_owner TEXT,
-                        lease_token TEXT,
-                        lease_expires_at TEXT,
-                        cancellation_requested INTEGER NOT NULL,
-                        available_at TEXT NOT NULL,
-                        created_at TEXT NOT NULL,
-                        updated_at TEXT NOT NULL
-                    )
-                    """,
-                    """
-                    CREATE INDEX IF NOT EXISTS business_jobs_ready
-                    ON business_jobs(status, available_at, created_at)
-                    """,
-                    """
-                    CREATE INDEX IF NOT EXISTS business_jobs_expired_lease
-                    ON business_jobs(status, lease_expires_at)
-                    """,
-                    """
-                    CREATE TABLE IF NOT EXISTS business_job_events (
-                        event_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        job_id TEXT NOT NULL REFERENCES business_jobs(job_id),
-                        event_type TEXT NOT NULL,
-                        status TEXT NOT NULL,
-                        stage TEXT,
-                        progress INTEGER NOT NULL,
-                        attempt INTEGER NOT NULL,
-                        detail TEXT,
-                        occurred_at TEXT NOT NULL
-                    )
-                    """,
-                    """
-                    CREATE INDEX IF NOT EXISTS business_job_events_job
-                    ON business_job_events(job_id, event_id)
-                    """,
-                    """
-                    CREATE INDEX IF NOT EXISTS business_job_events_occurred_at
-                    ON business_job_events(occurred_at, event_id)
-                    """,
-                    """
-                    CREATE TABLE IF NOT EXISTS business_job_queue_migrations (
-                        migration TEXT PRIMARY KEY,
-                        applied_at TEXT NOT NULL
-                    )
-                    """,
-                    """
-                    CREATE TABLE IF NOT EXISTS business_job_idempotency_aliases (
-                        idempotency_key TEXT PRIMARY KEY,
-                        job_id TEXT NOT NULL REFERENCES business_jobs(job_id),
-                        created_at TEXT NOT NULL
-                    )
-                    """,
-                    """
-                    CREATE INDEX IF NOT EXISTS business_job_idempotency_aliases_job
-                    ON business_job_idempotency_aliases(job_id)
-                    """,
-                ):
-                    self._connection.execute(statement)
-                columns = {
-                    row['name']
-                    for row in self._connection.execute('PRAGMA table_info(business_jobs)')
-                }
-                if 'result' not in columns:
-                    self._connection.execute('ALTER TABLE business_jobs ADD COLUMN result TEXT')
-                if 'domain_reconciled' not in columns:
-                    self._connection.execute(
-                        'ALTER TABLE business_jobs ADD COLUMN domain_reconciled '
-                        'INTEGER NOT NULL DEFAULT 0'
-                    )
-                if 'resource_key' not in columns:
-                    self._connection.execute(
-                        'ALTER TABLE business_jobs ADD COLUMN resource_key TEXT'
-                    )
-                if 'actor_subject' not in columns:
-                    self._connection.execute(
-                        'ALTER TABLE business_jobs ADD COLUMN actor_subject TEXT'
-                    )
-                if 'resource_identity' not in columns:
-                    self._connection.execute(
-                        'ALTER TABLE business_jobs ADD COLUMN resource_identity TEXT'
-                    )
+                self._connection.execute('BEGIN IMMEDIATE')
+                try:
+                    self._initialize_schema()
+                    self._connection.commit()
+                except BaseException:
+                    self._connection.rollback()
+                    raise
+            finally:
+                # SQLite ignores PRAGMA foreign_keys changes inside a transaction,
+                # so it must be restored only after commit or rollback completes.
+                self._connection.execute('PRAGMA foreign_keys = ON')
 
-                self._migrate_resource_keys()
-                self._connection.execute(
-                    'CREATE UNIQUE INDEX IF NOT EXISTS business_jobs_active_resource '
-                    'ON business_jobs(resource_key) WHERE resource_key IS NOT NULL '
-                    "AND status IN ('queued', 'running', 'retry_wait')"
-                )
-                self._connection.execute(
-                    'CREATE INDEX IF NOT EXISTS business_jobs_resource '
-                    'ON business_jobs(resource_key, created_at, job_id)'
-                )
-                self._connection.execute(
-                    'CREATE INDEX IF NOT EXISTS business_jobs_resource_identity '
-                    'ON business_jobs(resource_identity, status) '
-                    'WHERE resource_identity IS NOT NULL'
-                )
-                self._connection.execute(
-                    'CREATE INDEX IF NOT EXISTS business_jobs_actor_active '
-                    'ON business_jobs(actor_subject, status) WHERE actor_subject IS NOT NULL'
-                )
-                # Partial over unreconciled rows only: the queue-depth terminal
-                # count seeks terminal statuses here instead of reading retained
-                # history or decoding payloads.
-                self._connection.execute(
-                    'CREATE INDEX IF NOT EXISTS business_jobs_unreconciled '
-                    'ON business_jobs(status) WHERE domain_reconciled = 0'
-                )
-                self._connection.commit()
-            except BaseException:
-                self._connection.rollback()
-                raise
+    def _initialize_schema(self) -> None:
+        for statement in (
+            """
+            CREATE TABLE IF NOT EXISTS business_jobs (
+                job_id TEXT PRIMARY KEY,
+                job_type TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                request_hash TEXT NOT NULL,
+                status TEXT NOT NULL,
+                attempt INTEGER NOT NULL,
+                max_attempts INTEGER NOT NULL,
+                progress INTEGER NOT NULL,
+                stage TEXT,
+                error TEXT,
+                result TEXT,
+                domain_reconciled INTEGER NOT NULL DEFAULT 0,
+                idempotency_key TEXT,
+                resource_key TEXT,
+                actor_subject TEXT,
+                lease_owner TEXT,
+                lease_token TEXT,
+                lease_expires_at TEXT,
+                cancellation_requested INTEGER NOT NULL,
+                available_at TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS business_job_events (
+                event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id TEXT NOT NULL REFERENCES business_jobs(job_id),
+                event_type TEXT NOT NULL,
+                status TEXT NOT NULL,
+                stage TEXT,
+                progress INTEGER NOT NULL,
+                attempt INTEGER NOT NULL,
+                detail TEXT,
+                occurred_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS business_job_events_job
+            ON business_job_events(job_id, event_id)
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS business_job_events_occurred_at
+            ON business_job_events(occurred_at, event_id)
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS business_job_queue_migrations (
+                migration TEXT PRIMARY KEY,
+                applied_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS business_job_queue_rotation (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                last_actor_key TEXT
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS business_job_idempotency_aliases (
+                idempotency_key TEXT NOT NULL,
+                actor_subject TEXT,
+                job_type TEXT NOT NULL,
+                job_id TEXT NOT NULL REFERENCES business_jobs(job_id),
+                created_at TEXT NOT NULL
+            )
+            """,
+        ):
+            self._connection.execute(statement)
+        columns = {
+            row['name']
+            for row in self._connection.execute('PRAGMA table_info(business_jobs)')
+        }
+        if 'result' not in columns:
+            self._connection.execute('ALTER TABLE business_jobs ADD COLUMN result TEXT')
+        if 'domain_reconciled' not in columns:
+            self._connection.execute(
+                'ALTER TABLE business_jobs ADD COLUMN domain_reconciled '
+                'INTEGER NOT NULL DEFAULT 0'
+            )
+        if 'resource_key' not in columns:
+            self._connection.execute('ALTER TABLE business_jobs ADD COLUMN resource_key TEXT')
+        if 'actor_subject' not in columns:
+            self._connection.execute('ALTER TABLE business_jobs ADD COLUMN actor_subject TEXT')
+        if 'resource_identity' not in columns:
+            self._connection.execute('ALTER TABLE business_jobs ADD COLUMN resource_identity TEXT')
+
+        self._migrate_idempotency_actor_scope()
+        self._migrate_idempotency_actor_operation_scope()
+        self._migrate_resource_keys()
+        # The actor-scope migration rebuilds both tables and drops every index
+        # attached to them, so every required index is ensured after migration.
+        self._connection.execute(
+            'CREATE INDEX IF NOT EXISTS business_jobs_ready '
+            'ON business_jobs(status, available_at, created_at)'
+        )
+        self._connection.execute(
+            'CREATE INDEX IF NOT EXISTS business_jobs_expired_lease '
+            'ON business_jobs(status, lease_expires_at)'
+        )
+        self._connection.execute(
+            'CREATE INDEX IF NOT EXISTS business_job_idempotency_aliases_job '
+            'ON business_job_idempotency_aliases(job_id)'
+        )
+        self._connection.execute(
+            'CREATE UNIQUE INDEX IF NOT EXISTS business_jobs_active_resource '
+            'ON business_jobs(resource_key) WHERE resource_key IS NOT NULL '
+            "AND status IN ('queued', 'running', 'retry_wait')"
+        )
+        self._connection.execute(
+            'CREATE INDEX IF NOT EXISTS business_jobs_resource '
+            'ON business_jobs(resource_key, created_at, job_id)'
+        )
+        self._connection.execute(
+            'CREATE INDEX IF NOT EXISTS business_jobs_resource_identity '
+            'ON business_jobs(resource_identity, status) '
+            'WHERE resource_identity IS NOT NULL'
+        )
+        self._connection.execute(
+            'CREATE INDEX IF NOT EXISTS business_jobs_actor_active '
+            'ON business_jobs(actor_subject, status) WHERE actor_subject IS NOT NULL'
+        )
+        self._connection.execute(
+            'CREATE UNIQUE INDEX IF NOT EXISTS business_jobs_idempotency_actor_scope '
+            'ON business_jobs(COALESCE(actor_subject, \'\'), job_type, idempotency_key) '
+            'WHERE idempotency_key IS NOT NULL'
+        )
+        self._connection.execute('DROP INDEX IF EXISTS business_job_idempotency_aliases_actor_scope')
+        self._connection.execute(
+            'CREATE UNIQUE INDEX IF NOT EXISTS business_job_idempotency_aliases_actor_scope '
+            'ON business_job_idempotency_aliases('
+            'COALESCE(actor_subject, \'\'), job_type, idempotency_key) '
+            'WHERE idempotency_key IS NOT NULL'
+        )
+        # Partial over unreconciled rows only: the queue-depth terminal
+        # count seeks terminal statuses here instead of reading retained
+        # history or decoding payloads.
+        self._connection.execute(
+            'CREATE INDEX IF NOT EXISTS business_jobs_unreconciled '
+            'ON business_jobs(status) WHERE domain_reconciled = 0'
+        )
+        self._connection.execute(
+            'CREATE INDEX IF NOT EXISTS business_jobs_list_order '
+            'ON business_jobs(updated_at DESC, job_id DESC)'
+        )
+
+    def _migrate_idempotency_actor_scope(self) -> None:
+        migration = 'idempotency_actor_scope_v1'
+        applied = self._connection.execute(
+            'SELECT 1 FROM business_job_queue_migrations WHERE migration = ?',
+            (migration,),
+        ).fetchone()
+        if applied is not None:
+            return
+        self._connection.execute('PRAGMA legacy_alter_table = ON')
+        legacy_columns = {
+            row['name']
+            for row in self._connection.execute('PRAGMA table_info(business_jobs)')
+        }
+        has_resource_identity = 'resource_identity' in legacy_columns
+        # Rebuild business_jobs without the legacy global UNIQUE on idempotency_key.
+        self._connection.execute(
+            'ALTER TABLE business_jobs RENAME TO business_jobs_legacy_idempotency'
+        )
+        self._connection.execute(
+            """CREATE TABLE business_jobs (
+                job_id TEXT PRIMARY KEY,
+                job_type TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                request_hash TEXT NOT NULL,
+                status TEXT NOT NULL,
+                attempt INTEGER NOT NULL,
+                max_attempts INTEGER NOT NULL,
+                progress INTEGER NOT NULL,
+                stage TEXT,
+                error TEXT,
+                result TEXT,
+                domain_reconciled INTEGER NOT NULL DEFAULT 0,
+                idempotency_key TEXT,
+                resource_key TEXT,
+                actor_subject TEXT,
+                lease_owner TEXT,
+                lease_token TEXT,
+                lease_expires_at TEXT,
+                cancellation_requested INTEGER NOT NULL,
+                available_at TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                resource_identity TEXT
+            )"""
+        )
+        columns = [
+            'job_id', 'job_type', 'payload', 'request_hash', 'status', 'attempt',
+            'max_attempts', 'progress', 'stage', 'error', 'result',
+            'domain_reconciled', 'idempotency_key', 'resource_key', 'actor_subject',
+            'lease_owner', 'lease_token', 'lease_expires_at', 'cancellation_requested',
+            'available_at', 'created_at', 'updated_at',
+        ]
+        if has_resource_identity:
+            columns.append('resource_identity')
+        select_columns = list(columns)
+        if not has_resource_identity:
+            select_columns = [c if c != 'resource_identity' else 'NULL' for c in select_columns]
+        self._connection.execute(
+            'INSERT INTO business_jobs (' + ', '.join(columns) + ') '
+            'SELECT ' + ', '.join(select_columns) + ' FROM business_jobs_legacy_idempotency'
+        )
+        self._connection.execute('DROP TABLE business_jobs_legacy_idempotency')
+        alias_columns = {
+            row['name']
+            for row in self._connection.execute(
+                'PRAGMA table_info(business_job_idempotency_aliases)'
+            )
+        }
+        has_alias_job_type = 'job_type' in alias_columns
+        # Rebuild aliases without the legacy PRIMARY KEY on idempotency_key and
+        # include the operation (job_type) in the actor-scoped namespace.
+        self._connection.execute(
+            'ALTER TABLE business_job_idempotency_aliases RENAME TO business_job_idempotency_aliases_legacy'
+        )
+        self._connection.execute(
+            """CREATE TABLE business_job_idempotency_aliases (
+                idempotency_key TEXT NOT NULL,
+                actor_subject TEXT,
+                job_type TEXT NOT NULL,
+                job_id TEXT NOT NULL REFERENCES business_jobs(job_id),
+                created_at TEXT NOT NULL
+            )"""
+        )
+        alias_job_type = "COALESCE(a.job_type, j.job_type, '')" if has_alias_job_type else (
+            "COALESCE(j.job_type, '')"
+        )
+        self._connection.execute(
+            'INSERT INTO business_job_idempotency_aliases '
+            '(idempotency_key, actor_subject, job_type, job_id, created_at) '
+            f'SELECT a.idempotency_key, j.actor_subject, {alias_job_type}, '
+            'a.job_id, a.created_at '
+            'FROM business_job_idempotency_aliases_legacy AS a '
+            'LEFT JOIN business_jobs AS j ON j.job_id = a.job_id'
+        )
+        self._connection.execute('DROP TABLE business_job_idempotency_aliases_legacy')
+        self._connection.execute('PRAGMA legacy_alter_table = OFF')
+        self._connection.execute(
+            'INSERT INTO business_job_queue_migrations (migration, applied_at) VALUES (?, ?)',
+            (migration, _iso(_utc_now())),
+        )
+
+    def _migrate_idempotency_actor_operation_scope(self) -> None:
+        migration = 'idempotency_actor_operation_scope_v2'
+        applied = self._connection.execute(
+            'SELECT 1 FROM business_job_queue_migrations WHERE migration = ?',
+            (migration,),
+        ).fetchone()
+        if applied is not None:
+            return
+        alias_columns = {
+            row['name']
+            for row in self._connection.execute(
+                'PRAGMA table_info(business_job_idempotency_aliases)'
+            )
+        }
+        if 'job_type' not in alias_columns:
+            self._connection.execute('PRAGMA legacy_alter_table = ON')
+            self._connection.execute(
+                'ALTER TABLE business_job_idempotency_aliases RENAME TO '
+                'business_job_idempotency_aliases_operation_legacy'
+            )
+            self._connection.execute(
+                """CREATE TABLE business_job_idempotency_aliases (
+                    idempotency_key TEXT NOT NULL,
+                    actor_subject TEXT,
+                    job_type TEXT NOT NULL,
+                    job_id TEXT NOT NULL REFERENCES business_jobs(job_id),
+                    created_at TEXT NOT NULL
+                )"""
+            )
+            self._connection.execute(
+                'INSERT INTO business_job_idempotency_aliases '
+                '(idempotency_key, actor_subject, job_type, job_id, created_at) '
+                "SELECT a.idempotency_key, j.actor_subject, COALESCE(j.job_type, ''), "
+                'a.job_id, a.created_at '
+                'FROM business_job_idempotency_aliases_operation_legacy AS a '
+                'LEFT JOIN business_jobs AS j ON j.job_id = a.job_id'
+            )
+            self._connection.execute(
+                'DROP TABLE business_job_idempotency_aliases_operation_legacy'
+            )
+            self._connection.execute('PRAGMA legacy_alter_table = OFF')
+        self._connection.execute(
+            'INSERT INTO business_job_queue_migrations (migration, applied_at) VALUES (?, ?)',
+            (migration, _iso(_utc_now())),
+        )
 
     def _migrate_resource_keys(self) -> None:
         self._migrate_generation_resource_keys()
@@ -776,13 +1010,31 @@ class SQLiteJobQueue:
             # Exact idempotency and active-resource replays are resolved before admission
             # limits so a retried request never fails just because its own job is active.
             if idempotency_key is not None:
-                existing = self._find_idempotent_job(connection, idempotency_key)
-                if existing:
-                    if existing['request_hash'] != request_hash and not (
-                        self._matches_historical_page_request(
+                existing = self._find_idempotent_job(
+                    connection,
+                    idempotency_key,
+                    job_type=job_type,
+                    actor_subject=quota_actor,
+                )
+                if existing is not None:
+                    compatible = existing['request_hash'] == request_hash or (
+                        self._matches_historical_request(
                             existing, job_type, request_identity_payload
                         )
+                    )
+                    if not compatible:
+                        raise IdempotencyConflictError(
+                            'idempotency key is already bound to a different job request'
+                        )
+                    if (
+                        existing['actor_subject'] is None
+                        and quota_actor is not None
+                        and self._legacy_job_actor(existing) != quota_actor
                     ):
+                        # An unattributed legacy row cannot be replayed to an
+                        # authenticated caller unless its persisted payload
+                        # itself binds the exact same actor. Matching request
+                        # content alone does not prove account ownership.
                         raise IdempotencyConflictError(
                             'idempotency key is already bound to a different job request'
                         )
@@ -807,10 +1059,20 @@ class SQLiteJobQueue:
                     ).fetchone()
                 if active is not None:
                     if active['request_hash'] != request_hash and not (
-                        self._matches_historical_page_request(
-                            active, job_type, request_identity_payload
-                        )
+                        self._matches_historical_request(active, job_type, request_identity_payload)
                     ):
+                        raise ActiveResourceConflictError(self._job_from_row(active))
+                    # An active resource is owned by its exact actor namespace.
+                    # A legacy row without an actor column value can only be
+                    # replayed by an authenticated caller when its persisted
+                    # request payload proves the same actor; it is never rebound
+                    # or replayed across different actors.
+                    same_legacy_actor = (
+                        active['actor_subject'] is None
+                        and quota_actor is not None
+                        and self._legacy_job_actor(active) == quota_actor
+                    )
+                    if active['actor_subject'] != quota_actor and not same_legacy_actor:
                         raise ActiveResourceConflictError(self._job_from_row(active))
                     if idempotency_key is not None:
                         active = self._bind_idempotency_key(
@@ -868,24 +1130,70 @@ class SQLiteJobQueue:
 
     @staticmethod
     def _find_idempotent_job(
-        connection: sqlite3.Connection, idempotency_key: str
+        connection: sqlite3.Connection,
+        idempotency_key: str,
+        *,
+        job_type: str,
+        actor_subject: str | None = None,
     ) -> sqlite3.Row | None:
-        """Return the job bound to a primary or aliased client key, if any."""
+        """Return the job bound to an actor/operation/key namespace, if any.
+
+        Primary rows, durable aliases and legacy unattributed rows are all
+        partitioned by ``job_type``. An authenticated caller can still discover
+        an unattributed legacy row for the same operation, but must separately
+        prove the request is same-compatible and carries an exact actor binding
+        before replaying it; another operation namespace stays independent.
+        """
         row = connection.execute(
-            'SELECT * FROM business_jobs WHERE idempotency_key = ?',
-            (idempotency_key,),
+            'SELECT * FROM business_jobs '
+            'WHERE idempotency_key = ? AND actor_subject IS ? AND job_type = ?',
+            (idempotency_key, actor_subject, job_type),
         ).fetchone()
         if row is not None:
             return row
-        alias = connection.execute(
-            'SELECT job_id FROM business_job_idempotency_aliases WHERE idempotency_key = ?',
-            (idempotency_key,),
+        alias_row = connection.execute(
+            'SELECT jobs.* FROM business_job_idempotency_aliases AS aliases '
+            'JOIN business_jobs AS jobs ON jobs.job_id = aliases.job_id '
+            'WHERE aliases.idempotency_key = ? AND aliases.job_type = ? '
+            'AND aliases.actor_subject IS ? AND jobs.actor_subject IS ? '
+            'AND jobs.job_type = ?',
+            (idempotency_key, job_type, actor_subject, actor_subject, job_type),
         ).fetchone()
-        if alias is None:
+        if alias_row is not None:
+            return alias_row
+        if actor_subject is None:
             return None
-        return connection.execute(
-            'SELECT * FROM business_jobs WHERE job_id = ?', (alias['job_id'],)
+        legacy_row = connection.execute(
+            'SELECT * FROM business_jobs '
+            'WHERE idempotency_key = ? AND actor_subject IS NULL AND job_type = ?',
+            (idempotency_key, job_type),
         ).fetchone()
+        if legacy_row is not None:
+            return legacy_row
+        return connection.execute(
+            'SELECT jobs.* FROM business_job_idempotency_aliases AS aliases '
+            'JOIN business_jobs AS jobs ON jobs.job_id = aliases.job_id '
+            'WHERE aliases.idempotency_key = ? AND aliases.job_type = ? '
+            'AND aliases.actor_subject IS NULL AND jobs.actor_subject IS NULL '
+            'AND jobs.job_type = ?',
+            (idempotency_key, job_type, job_type),
+        ).fetchone()
+
+    @staticmethod
+    def _legacy_job_actor(row: sqlite3.Row) -> str | None:
+        """Return the exact persisted actor binding on a legacy job payload.
+
+        Only the stable actor identity stored in the payload is trusted; a
+        malformed payload or missing/blank value carries no owner proof.
+        """
+        try:
+            payload = json.loads(row['payload'])
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(payload, dict):
+            return None
+        actor = payload.get('actor')
+        return actor if isinstance(actor, str) and actor else None
 
     def _bind_idempotency_key(
         self,
@@ -924,10 +1232,103 @@ class SQLiteJobQueue:
             )
         connection.execute(
             'INSERT INTO business_job_idempotency_aliases '
-            '(idempotency_key, job_id, created_at) VALUES (?, ?, ?)',
-            (idempotency_key, row['job_id'], now),
+            '(idempotency_key, actor_subject, job_type, job_id, created_at) '
+            'VALUES (?, ?, ?, ?, ?)',
+            (idempotency_key, row['actor_subject'], row['job_type'], row['job_id'], now),
         )
         return row
+
+    @classmethod
+    def _matches_historical_request(
+        cls,
+        existing: sqlite3.Row,
+        job_type: str,
+        request_identity_payload: dict[str, Any] | None,
+    ) -> bool:
+        return cls._matches_historical_page_request(
+            existing, job_type, request_identity_payload
+        ) or cls._matches_historical_document_ingest_request(
+            existing, job_type, request_identity_payload
+        )
+
+    @staticmethod
+    def _matches_historical_document_ingest_request(
+        existing: sqlite3.Row,
+        job_type: str,
+        request_identity_payload: dict[str, Any] | None,
+    ) -> bool:
+        """Match a legacy document-ingest request with a recorded provider binding.
+
+        The provider binding added base URL, model ID and fingerprint fields to
+        the request identity of newly queued document-ingest jobs. Some legacy
+        payloads durably recorded the effective base URL and model ID (without a
+        fingerprint). Recompute the historical hash only after the stored payload
+        and the incoming request agree on actor, document and graph/corpus scope,
+        and only when the stored provider endpoint/model fingerprint validly
+        matches the incoming provider configuration. Payloads that do not record
+        both base URL and model ID are fully unbound: their original provider
+        configuration cannot be proven from durable data, so they always remain
+        a conflict even when the job is already completed. Stored hashes and
+        payloads are never rewritten.
+        """
+        if job_type != DOCUMENT_INGEST_JOB_TYPE or existing['job_type'] != job_type:
+            return False
+        if request_identity_payload is None:
+            return False
+        try:
+            stored_payload = json.loads(existing['payload'])
+        except (TypeError, ValueError):
+            return False
+        if not isinstance(stored_payload, dict):
+            return False
+        stored_actor = stored_payload.get('actor')
+        incoming_actor = request_identity_payload.get('actor')
+        if not isinstance(stored_actor, str) or not isinstance(incoming_actor, str):
+            return False
+        if stored_actor != incoming_actor:
+            return False
+        for field_name in ('document_id', 'graph_scope', 'corpus_id'):
+            stored_value = stored_payload.get(field_name)
+            incoming_value = request_identity_payload.get(field_name)
+            if not isinstance(stored_value, str) or stored_value != incoming_value:
+                return False
+
+        historical_identity = dict(request_identity_payload)
+        if 'base_url' not in stored_payload or 'model_id' not in stored_payload:
+            return False
+        stored_model_id = stored_payload.get('model_id')
+        incoming_model_id = request_identity_payload.get('model_id')
+        if (
+            not isinstance(stored_model_id, str)
+            or not isinstance(incoming_model_id, str)
+            or 'base_url' not in request_identity_payload
+        ):
+            return False
+        try:
+            stored_provider = provider_config_fingerprint(
+                stored_payload.get('base_url'), stored_model_id
+            )
+            incoming_provider = provider_config_fingerprint(
+                request_identity_payload.get('base_url'), incoming_model_id
+            )
+        except ValueError:
+            return False
+        if stored_provider != incoming_provider:
+            return False
+        if PROVIDER_CONFIG_FINGERPRINT_KEY in stored_payload:
+            stored_fingerprint = stored_payload.get(PROVIDER_CONFIG_FINGERPRINT_KEY)
+            if stored_fingerprint != stored_provider:
+                return False
+            historical_identity[PROVIDER_CONFIG_FINGERPRINT_KEY] = stored_fingerprint
+        else:
+            historical_identity.pop(PROVIDER_CONFIG_FINGERPRINT_KEY, None)
+        historical_identity['base_url'] = stored_payload.get('base_url')
+        historical_identity['model_id'] = stored_model_id
+
+        historical_hash = hashlib.sha256(
+            f'{job_type}\n{_canonical_json(historical_identity)}'.encode()
+        ).hexdigest()
+        return historical_hash == existing['request_hash']
 
     @staticmethod
     def _matches_historical_page_request(
@@ -963,6 +1364,8 @@ class SQLiteJobQueue:
         for field_name in ('document_id', 'graph_scope', 'corpus_id'):
             if stored_payload.get(field_name) != request_identity_payload.get(field_name):
                 return False
+        if 'actor' in stored_payload and stored_payload.get('actor') != request_identity_payload.get('actor'):
+            return False
         stored_model_id = stored_payload.get('model_id')
         incoming_model_id = request_identity_payload.get('model_id')
         if not isinstance(stored_model_id, str) or not isinstance(incoming_model_id, str):
@@ -979,6 +1382,8 @@ class SQLiteJobQueue:
         if stored_provider != incoming_provider:
             return False
         historical_identity = dict(request_identity_payload)
+        if 'actor' not in stored_payload:
+            historical_identity.pop('actor', None)
         historical_identity['page_numbers'] = stored_payload['page_numbers']
         historical_hash = hashlib.sha256(
             f'{job_type}\n{_canonical_json(historical_identity)}'.encode()
@@ -1052,6 +1457,63 @@ class SQLiteJobQueue:
         corpus_ids: set[str] | None = None,
     ) -> list[Job]:
         """Return recent jobs for service-side recovery and operational views."""
+        jobs, _ = self._list_jobs(
+            statuses=statuses,
+            job_type=job_type,
+            limit=limit,
+            offset=offset,
+            scope_visibility=scope_visibility,
+            can_access_all_scopes=can_access_all_scopes,
+            graph_scopes=graph_scopes,
+            corpus_ids=corpus_ids,
+            count_total=False,
+        )
+        return jobs
+
+    def list_jobs_page(
+        self,
+        *,
+        statuses: set[JobStatus] | None = None,
+        job_type: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+        scope_visibility: bool = False,
+        can_access_all_scopes: bool = True,
+        graph_scopes: set[str] | None = None,
+        corpus_ids: set[str] | None = None,
+    ) -> JobListPage:
+        """Return one visible page and the matching visible total.
+
+        ``offset`` and ``total`` address only decodable rows matching the same
+        filters and scope visibility, so hidden or malformed rows affect neither
+        pagination nor totals.
+        """
+        jobs, total = self._list_jobs(
+            statuses=statuses,
+            job_type=job_type,
+            limit=limit,
+            offset=offset,
+            scope_visibility=scope_visibility,
+            can_access_all_scopes=can_access_all_scopes,
+            graph_scopes=graph_scopes,
+            corpus_ids=corpus_ids,
+            count_total=True,
+        )
+        return JobListPage(jobs=jobs, total=total if total is not None else 0)
+
+    def _list_jobs(
+        self,
+        *,
+        statuses: set[JobStatus] | None,
+        job_type: str | None,
+        limit: int,
+        offset: int,
+        scope_visibility: bool,
+        can_access_all_scopes: bool,
+        graph_scopes: set[str] | None,
+        corpus_ids: set[str] | None,
+        count_total: bool,
+    ) -> tuple[list[Job], int | None]:
         if not 1 <= limit <= 1000:
             raise ValueError('limit must be between 1 and 1000')
         if offset < 0:
@@ -1070,7 +1532,7 @@ class SQLiteJobQueue:
             parameters.append(job_type)
         if scope_visibility:
             if not can_access_all_scopes and not graph_scopes:
-                return []
+                return [], 0 if count_total else None
             visibility_clauses = ["json_type(payload, '$.graph_scope') = 'text'"]
             if not can_access_all_scopes:
                 visibility_clauses.append(
@@ -1114,15 +1576,64 @@ class SQLiteJobQueue:
                 + ' THEN 1 ELSE 0 END ELSE 0 END = 1'
             )
         where = f' WHERE {" AND ".join(clauses)}' if clauses else ''
-        parameters.append(limit)
-        parameters.append(offset)
+        filter_parameters = list(parameters)
+        jobs: list[Job] = []
+        total = 0 if count_total else None
+        malformed_count = 0
+        malformed_errors: dict[str, int] = {}
+        first_malformed_rowid: int | None = None
+        last_malformed_rowid: int | None = None
+        skipped_valid = 0
+        raw_offset = 0
+        chunk_size = max(limit, 100)
         with self._lock:
-            rows = self._connection.execute(
-                'SELECT * FROM business_jobs'
-                f'{where} ORDER BY updated_at DESC, job_id DESC LIMIT ? OFFSET ?',
-                parameters,
-            ).fetchall()
-        return [self._job_from_row(row) for row in rows]
+            while True:
+                if total is None and len(jobs) >= limit:
+                    break
+                rows = self._connection.execute(
+                    'SELECT rowid AS list_rowid, * FROM business_jobs'
+                    f'{where} ORDER BY updated_at DESC, job_id DESC LIMIT ? OFFSET ?',
+                    (*filter_parameters, chunk_size, raw_offset),
+                ).fetchall()
+                if not rows:
+                    break
+                raw_offset += len(rows)
+                for row in rows:
+                    try:
+                        job = self._job_from_row(row)
+                    except (AttributeError, TypeError, ValueError) as error:
+                        malformed_count += 1
+                        error_name = type(error).__name__
+                        malformed_errors[error_name] = malformed_errors.get(error_name, 0) + 1
+                        rowid = row['list_rowid']
+                        if first_malformed_rowid is None:
+                            first_malformed_rowid = rowid
+                        last_malformed_rowid = rowid
+                        continue
+                    if total is not None:
+                        total += 1
+                    if skipped_valid < offset:
+                        skipped_valid += 1
+                        continue
+                    if len(jobs) >= limit:
+                        if total is None:
+                            break
+                        continue
+                    jobs.append(job)
+                    if total is None and len(jobs) >= limit:
+                        break
+                if total is None and len(jobs) >= limit:
+                    break
+                if len(rows) < chunk_size:
+                    break
+        if malformed_count:
+            self._log_malformed_list_summary(
+                malformed_count,
+                malformed_errors,
+                first_malformed_rowid,
+                last_malformed_rowid,
+            )
+        return jobs, total
 
     def queue_depth(self, *, now: datetime | None = None) -> QueueDepth:
         """Return aggregate active-work counters without user or scope identifiers.
@@ -1270,66 +1781,160 @@ class SQLiteJobQueue:
                 'SELECT * FROM business_jobs WHERE status = ? AND lease_expires_at <= ?',
                 (JobStatus.RUNNING.value, current),
             ).fetchall()
-            for row in expired:
-                if row['cancellation_requested']:
+            for expired_row in expired:
+                if expired_row['cancellation_requested']:
                     self._set_terminal(
-                        connection, row, JobStatus.CANCELLED, 'cancelled', now=current
+                        connection, expired_row, JobStatus.CANCELLED, 'cancelled', now=current
                     )
-                elif row['attempt'] >= row['max_attempts']:
+                elif expired_row['attempt'] >= expired_row['max_attempts']:
                     failure_error: str | None = None
-                    if row['job_type'] == 'dataset_generation' and row['result'] is not None:
-                        failure_error = self._generation_finalization_error(connection, row)
+                    if (
+                        expired_row['job_type'] == 'dataset_generation'
+                        and expired_row['result'] is not None
+                    ):
+                        failure_error = self._generation_finalization_error(connection, expired_row)
                         if failure_error is None:
                             continue
                     if failure_error is None:
                         failure_error = 'worker lease expired after the final attempt'
                     self._set_terminal(
                         connection,
-                        row,
+                        expired_row,
                         JobStatus.FAILED,
                         'failed',
                         error=failure_error,
                         now=current,
                     )
-                elif row['job_type'] == 'dataset_generation' and row['result'] is not None:
-                    shape_error = self._stored_result_shape_error(row['result'])
+                elif (
+                    expired_row['job_type'] == 'dataset_generation'
+                    and expired_row['result'] is not None
+                ):
+                    shape_error = self._stored_result_shape_error(expired_row['result'])
                     if shape_error is not None:
                         self._set_terminal(
                             connection,
-                            row,
+                            expired_row,
                             JobStatus.FAILED,
                             'failed',
                             error=shape_error,
                             now=current,
                         )
 
-            row = connection.execute(
-                'SELECT * FROM business_jobs WHERE cancellation_requested = 0 AND '
+            quarantined_count = 0
+            quarantined_errors: dict[str, int] = {}
+            first_quarantined_rowid: int | None = None
+            last_quarantined_rowid: int | None = None
+
+            eligible_sql = (
+                'cancellation_requested = 0 AND '
                 '((status IN (?, ?) AND available_at <= ?) OR '
                 '(status = ? AND lease_expires_at <= ? AND attempt < max_attempts) OR '
                 '(status = ? AND lease_expires_at <= ? AND job_type = ? '
-                'AND attempt >= max_attempts)) '
-                'ORDER BY created_at, job_id LIMIT 1',
-                (
-                    JobStatus.QUEUED.value,
-                    JobStatus.RETRY_WAIT.value,
-                    current,
-                    JobStatus.RUNNING.value,
-                    current,
-                    JobStatus.RUNNING.value,
-                    current,
-                    'dataset_generation',
-                ),
-            ).fetchone()
-            if row is None:
+                'AND attempt >= max_attempts))'
+            )
+            eligible_params = (
+                JobStatus.QUEUED.value,
+                JobStatus.RETRY_WAIT.value,
+                current,
+                JobStatus.RUNNING.value,
+                current,
+                JobStatus.RUNNING.value,
+                current,
+                'dataset_generation',
+            )
+            actor_key_sql = (
+                "CASE WHEN actor_subject IS NULL OR actor_subject = '' "
+                "THEN 'unattributed' ELSE 'actor:' || actor_subject END"
+            )
+            actor_key_rows = connection.execute(
+                f'SELECT DISTINCT {actor_key_sql} AS actor_key FROM business_jobs '
+                f'WHERE {eligible_sql}',
+                eligible_params,
+            ).fetchall()
+            actor_keys = sorted({row['actor_key'] for row in actor_key_rows})
+            ordered_actor_keys = actor_keys
+            if actor_keys:
+                rotation = connection.execute(
+                    'SELECT last_actor_key FROM business_job_queue_rotation WHERE singleton = 1'
+                ).fetchone()
+                last_actor_key = rotation['last_actor_key'] if rotation is not None else None
+                if last_actor_key is not None:
+                    ordered_actor_keys = [
+                        actor_key for actor_key in actor_keys if actor_key > last_actor_key
+                    ] + [actor_key for actor_key in actor_keys if actor_key <= last_actor_key]
+
+            def next_valid_row(actor_key: str) -> sqlite3.Row | None:
+                nonlocal quarantined_count
+                nonlocal first_quarantined_rowid
+                nonlocal last_quarantined_rowid
+                while True:
+                    candidate_row = connection.execute(
+                        f'SELECT rowid AS queue_rowid, * FROM business_jobs '
+                        f'WHERE {actor_key_sql} = ? AND {eligible_sql} '
+                        'ORDER BY created_at, job_id LIMIT 1',
+                        (actor_key, *eligible_params),
+                    ).fetchone()
+                    if candidate_row is None:
+                        return None
+                    try:
+                        self._job_from_row(candidate_row)
+                    except (AttributeError, TypeError, ValueError) as error:
+                        quarantined_count += 1
+                        error_name = type(error).__name__
+                        quarantined_errors[error_name] = quarantined_errors.get(error_name, 0) + 1
+                        rowid = candidate_row['queue_rowid']
+                        if first_quarantined_rowid is None:
+                            first_quarantined_rowid = rowid
+                        last_quarantined_rowid = rowid
+                        self._quarantine_malformed_row(
+                            connection, candidate_row, error, now=current
+                        )
+                        continue
+                    return candidate_row
+
+            selected_row: sqlite3.Row | None = None
+            chosen_actor_key: str | None = None
+            for actor_key in ordered_actor_keys:
+                candidate_row = next_valid_row(actor_key)
+                if candidate_row is not None:
+                    selected_row = candidate_row
+                    chosen_actor_key = actor_key
+                    break
+
+            if quarantined_count:
+                logger.warning(
+                    'quarantined malformed queued job rows during claim: '
+                    '%d row(s) transitioned to failed for operator repair '
+                    '(error classes: %s; rowid span: %s-%s)',
+                    quarantined_count,
+                    ', '.join(
+                        f'{name}={quarantined_errors[name]}' for name in sorted(quarantined_errors)
+                    ),
+                    first_quarantined_rowid,
+                    last_quarantined_rowid,
+                )
+
+            if selected_row is None or chosen_actor_key is None:
                 return None
 
-            previous_status = JobStatus(row['status'])
+            connection.execute(
+                'INSERT INTO business_job_queue_rotation (singleton, last_actor_key) '
+                'VALUES (1, ?) '
+                'ON CONFLICT(singleton) DO UPDATE SET last_actor_key = excluded.last_actor_key',
+                (chosen_actor_key,),
+            )
+
+            previous_status = JobStatus(selected_row['status'])
             final_recovery = (
-                previous_status is JobStatus.RUNNING and row['attempt'] >= row['max_attempts']
+                previous_status is JobStatus.RUNNING
+                and selected_row['attempt'] >= selected_row['max_attempts']
             )
             lease_token = str(uuid4())
-            next_attempt = row['attempt'] if final_recovery else row['attempt'] + 1
+            next_attempt = (
+                selected_row['attempt']
+                if final_recovery
+                else selected_row['attempt'] + 1
+            )
             connection.execute(
                 'UPDATE business_jobs SET status = ?, attempt = ?, lease_owner = ?, '
                 'lease_token = ?, lease_expires_at = ?, updated_at = ? WHERE job_id = ?',
@@ -1340,11 +1945,11 @@ class SQLiteJobQueue:
                     lease_token,
                     expiry,
                     current,
-                    row['job_id'],
+                    selected_row['job_id'],
                 ),
             )
             claimed = connection.execute(
-                'SELECT * FROM business_jobs WHERE job_id = ?', (row['job_id'],)
+                'SELECT * FROM business_jobs WHERE job_id = ?', (selected_row['job_id'],)
             ).fetchone()
             event_type = 'lease_reclaimed' if previous_status is JobStatus.RUNNING else 'claimed'
             self._append_event(connection, claimed, event_type, now=current)
@@ -1432,16 +2037,93 @@ class SQLiteJobQueue:
         if cancelled:
             raise JobCancelledError('job cancellation requested')
 
-    def request_cancel(self, job_id: UUID | str, *, now: datetime | None = None) -> Job:
+    def request_cancel_with_outcome(
+        self, job_id: UUID | str, *, now: datetime | None = None
+    ) -> CancellationOutcome:
         with self._transaction() as connection:
             current = _iso(now or _utc_now())
             row = self._get_row(connection, job_id)
             status = JobStatus(row['status'])
-            if status in {JobStatus.SUCCEEDED, JobStatus.FAILED, JobStatus.CANCELLED}:
-                return self._job_from_row(row)
+            if status is JobStatus.SUCCEEDED:
+                effective = False
+                reason = CANCELLATION_REASON_ALREADY_SUCCEEDED
+                connection.execute(
+                    'UPDATE business_jobs SET updated_at = ? WHERE job_id = ?',
+                    (current, row['job_id']),
+                )
+                updated = connection.execute(
+                    'SELECT * FROM business_jobs WHERE job_id = ?', (row['job_id'],)
+                ).fetchone()
+                self._append_event(
+                    connection,
+                    updated,
+                    'cancellation_ignored',
+                    detail_json=_canonical_json({'reason': reason}),
+                    now=current,
+                )
+                return CancellationOutcome(
+                    job=self._job_from_row(updated), effective=effective, reason=reason
+                )
+            if status is JobStatus.FAILED:
+                effective = False
+                reason = CANCELLATION_REASON_ALREADY_FAILED
+                connection.execute(
+                    'UPDATE business_jobs SET updated_at = ? WHERE job_id = ?',
+                    (current, row['job_id']),
+                )
+                updated = connection.execute(
+                    'SELECT * FROM business_jobs WHERE job_id = ?', (row['job_id'],)
+                ).fetchone()
+                self._append_event(
+                    connection,
+                    updated,
+                    'cancellation_ignored',
+                    detail_json=_canonical_json({'reason': reason}),
+                    now=current,
+                )
+                return CancellationOutcome(
+                    job=self._job_from_row(updated), effective=effective, reason=reason
+                )
+            if status is JobStatus.CANCELLED:
+                return CancellationOutcome(
+                    job=self._job_from_row(row),
+                    effective=True,
+                    reason=CANCELLATION_REASON_ALREADY_CANCELLED,
+                )
             if status is JobStatus.RUNNING:
                 if row['stage'] in _FINAL_STAGES:
-                    return self._job_from_row(row)
+                    effective = False
+                    reason = CANCELLATION_REASON_FINAL_STAGE
+                    connection.execute(
+                        'UPDATE business_jobs SET updated_at = ? WHERE job_id = ?',
+                        (current, row['job_id']),
+                    )
+                    updated = connection.execute(
+                        'SELECT * FROM business_jobs WHERE job_id = ?', (row['job_id'],)
+                    ).fetchone()
+                    self._append_event(
+                        connection,
+                        updated,
+                        'cancellation_ignored',
+                        detail_json=_canonical_json({'reason': reason}),
+                        now=current,
+                    )
+                    return CancellationOutcome(
+                        job=self._job_from_row(updated), effective=effective, reason=reason
+                    )
+                lease_expires_at = row['lease_expires_at']
+                if lease_expires_at is None or lease_expires_at <= current:
+                    self._set_terminal(
+                        connection, row, JobStatus.CANCELLED, 'cancelled', now=current
+                    )
+                    updated = connection.execute(
+                        'SELECT * FROM business_jobs WHERE job_id = ?', (row['job_id'],)
+                    ).fetchone()
+                    return CancellationOutcome(
+                        job=self._job_from_row(updated),
+                        effective=True,
+                        reason=CANCELLATION_REASON_CANCELLED,
+                    )
                 if not row['cancellation_requested']:
                     connection.execute(
                         'UPDATE business_jobs SET cancellation_requested = 1, updated_at = ? '
@@ -1452,9 +2134,29 @@ class SQLiteJobQueue:
                         'SELECT * FROM business_jobs WHERE job_id = ?', (row['job_id'],)
                     ).fetchone()
                     self._append_event(connection, updated, 'cancellation_requested', now=current)
-            else:
-                self._set_terminal(connection, row, JobStatus.CANCELLED, 'cancelled', now=current)
-        return self.get(job_id)
+                    return CancellationOutcome(
+                        job=self._job_from_row(updated),
+                        effective=True,
+                        reason=CANCELLATION_REASON_REQUESTED,
+                    )
+                return CancellationOutcome(
+                    job=self._job_from_row(row),
+                    effective=True,
+                    reason=CANCELLATION_REASON_ALREADY_REQUESTED,
+                )
+            # queued or retry_wait
+            self._set_terminal(connection, row, JobStatus.CANCELLED, 'cancelled', now=current)
+            updated = connection.execute(
+                'SELECT * FROM business_jobs WHERE job_id = ?', (row['job_id'],)
+            ).fetchone()
+            return CancellationOutcome(
+                job=self._job_from_row(updated),
+                effective=True,
+                reason=CANCELLATION_REASON_CANCELLED,
+            )
+
+    def request_cancel(self, job_id: UUID | str, *, now: datetime | None = None) -> Job:
+        return self.request_cancel_with_outcome(job_id, now=now).job
 
     def cancel_revoked_authorization(
         self,
@@ -1574,15 +2276,59 @@ class SQLiteJobQueue:
         return self.get(job_id)
 
     def list_events(self, job_id: UUID | str, *, limit: int = 1000) -> list[JobEvent]:
+        return self.list_events_page(job_id, limit=limit).events
+
+    def list_events_page(
+        self,
+        job_id: UUID | str,
+        *,
+        limit: int = 1000,
+        before_event_id: int | None = None,
+    ) -> JobEventPage:
+        """Return one ascending event window with older-history continuation.
+
+        With no cursor the window contains the latest ``limit`` events. Passing
+        ``before_event_id`` continues with the ``limit`` events immediately
+        older than that event ID, preserving ascending order and excluding
+        already returned newer events.
+        """
         if not 1 <= limit <= 1000:
             raise ValueError('limit must be between 1 and 1000')
+        if before_event_id is not None and (
+            not isinstance(before_event_id, int)
+            or isinstance(before_event_id, bool)
+            or before_event_id < 1
+        ):
+            raise ValueError('before_event_id must be a positive integer')
         with self._lock:
             self._get_row(self._connection, job_id)
-            rows = self._connection.execute(
-                'SELECT * FROM business_job_events WHERE job_id = ? ORDER BY event_id DESC LIMIT ?',
-                (str(job_id), limit),
-            ).fetchall()
-        return [self._event_from_row(row) for row in reversed(rows)]
+            total = int(
+                self._connection.execute(
+                    'SELECT COUNT(*) FROM business_job_events WHERE job_id = ?',
+                    (str(job_id),),
+                ).fetchone()[0]
+            )
+            if before_event_id is None:
+                rows = self._connection.execute(
+                    'SELECT * FROM business_job_events WHERE job_id = ? '
+                    'ORDER BY event_id DESC LIMIT ?',
+                    (str(job_id), limit + 1),
+                ).fetchall()
+            else:
+                rows = self._connection.execute(
+                    'SELECT * FROM business_job_events '
+                    'WHERE job_id = ? AND event_id < ? ORDER BY event_id DESC LIMIT ?',
+                    (str(job_id), before_event_id, limit + 1),
+                ).fetchall()
+        has_more = len(rows) > limit
+        events = [self._event_from_row(row) for row in reversed(rows[:limit])]
+        next_before_event_id = events[0].event_id if has_more and events else None
+        return JobEventPage(
+            events=events,
+            total=total,
+            has_more=has_more,
+            next_before_event_id=next_before_event_id,
+        )
 
     def list_unreconciled_terminal_jobs(self, *, limit: int = 100) -> list[Job]:
         """Return decodable unreconciled terminal jobs, skipping malformed rows.
@@ -1673,6 +2419,93 @@ class SQLiteJobQueue:
                 last_malformed_rowid,
             )
         return jobs
+
+    @staticmethod
+    def _quarantine_malformed_row(
+        connection: sqlite3.Connection,
+        row: sqlite3.Row,
+        error: BaseException,
+        *,
+        now: str,
+    ) -> None:
+        """Transition one malformed queued row to an explicit terminal failure.
+
+        The update and audit event are written in the caller's transaction. The
+        rowid is used for the update so a missing or non-UUID job identifier
+        cannot prevent the transition. No row content, payload, UUID, timestamp
+        or secret material is copied into the error text or audit detail.
+        """
+        rowid = row['queue_rowid']
+        connection.execute(
+            'UPDATE business_jobs SET status = ?, error = ?, domain_reconciled = 0, '
+            'lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL, '
+            'cancellation_requested = 0, updated_at = ? WHERE rowid = ?',
+            (JobStatus.FAILED.value, MALFORMED_JOB_QUARANTINE_ERROR, now, rowid),
+        )
+        updated = connection.execute(
+            'SELECT * FROM business_jobs WHERE rowid = ?', (rowid,)
+        ).fetchone()
+        if updated is None:
+            return
+        job_id = updated['job_id']
+        if not isinstance(job_id, str) or not job_id:
+            return
+        stage = updated['stage'] if isinstance(updated['stage'], str) else None
+        progress = updated['progress']
+        if (
+            not isinstance(progress, int)
+            or isinstance(progress, bool)
+            or progress < 0
+            or progress > 100
+        ):
+            progress = 0
+        attempt = updated['attempt']
+        if not isinstance(attempt, int) or isinstance(attempt, bool) or attempt < 0:
+            attempt = 0
+        detail_json = _canonical_json(
+            {'reason': 'malformed_job_record', 'error_class': type(error).__name__}
+        )
+        connection.execute(
+            'INSERT INTO business_job_events '
+            '(job_id, event_type, status, stage, progress, attempt, detail, occurred_at) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+            (
+                job_id,
+                'quarantined',
+                JobStatus.FAILED.value,
+                stage,
+                progress,
+                attempt,
+                detail_json,
+                now,
+            ),
+        )
+
+    def _log_malformed_list_summary(
+        self,
+        count: int,
+        error_counts: dict[str, int],
+        first_rowid: int | None,
+        last_rowid: int | None,
+    ) -> None:
+        now = _monotonic()
+        with self._lock:
+            if (
+                self._malformed_list_logged_at is not None
+                and now - self._malformed_list_logged_at < _MALFORMED_LIST_LOG_INTERVAL_SECONDS
+            ):
+                return
+            self._malformed_list_logged_at = now
+        error_summary = ', '.join(f'{name}={error_counts[name]}' for name in sorted(error_counts))
+        logger.warning(
+            'skipping malformed job rows during list_jobs: '
+            '%d row(s) omitted from results '
+            '(error classes: %s; rowid span: %s-%s)',
+            count,
+            error_summary,
+            first_rowid,
+            last_rowid,
+        )
 
     def _log_malformed_reconciliation_summary(
         self,

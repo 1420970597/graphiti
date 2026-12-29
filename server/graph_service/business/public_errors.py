@@ -117,6 +117,8 @@ _KNOWN_PUBLIC_JOB_MESSAGES = (
             'worker lease expired after the final attempt',
             'job payload is invalid',
             'job payload is missing task_id',
+            # Quarantined malformed queued job records (#369).
+            'job record is malformed and was quarantined',
             # BusinessJobWorker time limits (#307).
             'job timed out after exceeding its total time limit',
             'job timed out after exceeding its no-progress time limit',

@@ -41,6 +41,7 @@ from graph_service.business.repository import BusinessRepository
 from graph_service.business.router import get_business_repository
 from graph_service.business.worker import BusinessJobWorker
 from graph_service.business_app import app
+from graph_service.config import get_settings
 from graph_service.zep_graphiti import ZepGraphiti
 
 SCOPE = CorpusScope(
@@ -76,11 +77,13 @@ def job_queue(document_store):
 
 
 @pytest_asyncio.fixture
-async def client(document_store, repository, job_queue) -> AsyncIterator[AsyncClient]:
+async def client(document_store, repository, job_queue, monkeypatch) -> AsyncIterator[AsyncClient]:
+    monkeypatch.setattr(documents_router_module, 'get_settings', _settings)
     app.dependency_overrides[get_document_store] = lambda: document_store
     app.dependency_overrides[get_business_repository] = lambda: repository
     app.dependency_overrides[get_job_queue] = lambda: job_queue
     app.dependency_overrides[_get_document_store] = lambda: document_store
+    app.dependency_overrides[get_settings] = lambda: _settings()
     app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
         subject='test-admin', roles={BusinessRole.SYSTEM_ADMIN}
     )
@@ -90,6 +93,7 @@ async def client(document_store, repository, job_queue) -> AsyncIterator[AsyncCl
     app.dependency_overrides.pop(get_business_repository, None)
     app.dependency_overrides.pop(get_job_queue, None)
     app.dependency_overrides.pop(_get_document_store, None)
+    app.dependency_overrides.pop(get_settings, None)
     app.dependency_overrides.pop(get_business_principal, None)
 
 

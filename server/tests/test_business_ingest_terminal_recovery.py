@@ -31,6 +31,8 @@ SECRET = 'terminal-recovery-secret'
 def _settings() -> SimpleNamespace:
     return SimpleNamespace(
         openai_api_key=SECRET,
+        openai_base_url='https://synthetic.invalid/v1',
+        model_name='synthetic-model',
         business_worker_concurrency=1,
     )
 
@@ -81,6 +83,8 @@ def _ingest_payload(
         'corpus_id': corpus_id,
         'graph_scope': graph_scope,
         'allow_unresolved_pages': False,
+        'base_url': 'https://synthetic.invalid/v1',
+        'model_id': 'synthetic-model',
     }
 
 
