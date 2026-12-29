@@ -14,7 +14,7 @@ version, never mixed within one block snapshot:
 | --- | --- | --- |
 | TXT | `plain-text-structure-v1` | Document-relative offsets into the decoded source; `decoded_source[char_start:char_end] == block.text`. |
 | DOC (antiword) | `antiword-utf8-structure-v1` | Document-relative offsets into the antiword UTF-8 output; `decoded_source[char_start:char_end] == block.text`. |
-| HTML/HTM | `html-structure-v2` | Normalized block-local offsets; `char_start == 0` and `char_end == len(block.text)`. |
+| HTML/HTM | `html-structure-v3` | Normalized block-local offsets; `char_start == 0` and `char_end == len(block.text)`. |
 | DOCX | `docx-structure-v2` | Normalized block-local offsets; `char_start == 0` and `char_end == len(block.text)`. |
 | Markdown | `markdown-structure-v4` | Normalized block-local offsets; `char_start == 0` and `char_end == len(block.text)`. |
 
@@ -62,6 +62,21 @@ spans are not rewritten. These fidelity fixes also preserve the Markdown
 block-local offset contract. Stored manifests and source-block snapshots keep
 their recorded parser version and are not rewritten; newly parsed or
 re-parsed Markdown documents use the current `markdown-structure-v4`.
+
+HTML/HTM `html-structure-v3` keeps the block-local offset contract and changes
+only extraction semantics: `<title>` metadata, script/style/noscript/template
+content and elements marked hidden (`hidden`, `aria-hidden="true"`, or inline
+`display:none`/`visibility:hidden`) never enter body blocks; block boundaries
+split definition lists (`dt`/`dd`), figures, form controls (`textarea`,
+`button`) and disclosure widgets (`summary`); images without alt text leave an
+inline space placeholder so adjacent text remains separated; links keep their
+display text plus the normalized `href` as `label (href)`; and table cells
+preserve `colspan` as a visible `[colspan=N]` marker while column headers align
+to spanned columns. Nested tables receive their own global `table_index` and
+are emitted immediately after the row containing them, so nested cell text
+never belongs to the parent cell or row. Stored `html-structure-v2` manifests
+and source-block snapshots keep their recorded parser version and are not
+rewritten; newly parsed or re-parsed HTML documents use `html-structure-v3`.
 
 Document position for normalized formats remains explicit through `sequence`,
 `block_start`/`block_end`, `section_path`, `table_index` and `row_index`. No page

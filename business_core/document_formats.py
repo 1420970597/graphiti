@@ -295,6 +295,75 @@ def parse_text_document_file(
         ) from error
 
 
+class _HtmlTableCell:
+    """Mutable cell state collected while one HTML table cell is open."""
+
+    __slots__ = ('colspan', 'parts', 'scope', 'tag', 'text')
+
+    def __init__(self, *, tag: str, scope: str | None, colspan: int) -> None:
+        self.parts: list[str] = []
+        self.tag = tag
+        self.scope = scope
+        self.colspan = colspan
+        self.text = ''
+
+
+class _PendingHtmlBlock:
+    """Block data buffered until the containing table can emit it in order."""
+
+    __slots__ = ('block_type', 'row_index', 'section_path', 'table_index', 'text')
+
+    def __init__(
+        self,
+        *,
+        text: str,
+        block_type: Literal[
+            'paragraph', 'heading', 'list_item', 'table_row', 'code_block', 'text_block'
+        ],
+        section_path: tuple[str, ...],
+        table_index: int | None = None,
+        row_index: int | None = None,
+    ) -> None:
+        self.text = text
+        self.block_type = block_type
+        self.section_path = section_path
+        self.table_index = table_index
+        self.row_index = row_index
+
+
+class _HtmlTableFrame:
+    """State for one open HTML table, including nested-table row buffering."""
+
+    __slots__ = (
+        'cell_nested_blocks',
+        'current_cell',
+        'in_table_head',
+        'output',
+        'row_cells',
+        'row_in_table_head',
+        'row_index',
+        'row_nested_blocks',
+        'row_unattached_nested_blocks',
+        'table_has_data_rows',
+        'table_headers',
+        'table_index',
+    )
+
+    def __init__(self, table_index: int) -> None:
+        self.table_index = table_index
+        self.row_index = 0
+        self.table_headers: list[_HtmlTableCell] = []
+        self.in_table_head = False
+        self.table_has_data_rows = False
+        self.row_cells: list[_HtmlTableCell] | None = None
+        self.row_in_table_head = False
+        self.row_nested_blocks: list[list[_PendingHtmlBlock]] = []
+        self.row_unattached_nested_blocks: list[_PendingHtmlBlock] = []
+        self.current_cell: _HtmlTableCell | None = None
+        self.cell_nested_blocks: list[_PendingHtmlBlock] = []
+        self.output: list[_PendingHtmlBlock] = []
+
+
 class _StructuredHtmlParser(HTMLParser):
     """Extract normalized blocks with block-local, not raw-markup, character offsets.
 
@@ -303,9 +372,16 @@ class _StructuredHtmlParser(HTMLParser):
     Each block therefore records a 0-based, half-open Python ``str`` code-point range
     into its own normalized ``text`` (``char_start=0``, ``char_end=len(text)``).
     Document position is preserved separately by the block sequence/locator.
+
+    Tables use a frame stack so nested tables keep their own global ``table_index``
+    and row numbering. A nested table is emitted immediately after the row that
+    contains it, its cell text is never flattened into the parent cell, and rows
+    are buffered until enclosing tables finish so document order stays stable.
     """
 
-    _BLOCK_TAGS: dict[str, tuple[str, int | None]] = {
+    _BLOCK_TAGS: dict[
+        str, tuple[Literal['paragraph', 'heading', 'list_item', 'code_block'], int | None]
+    ] = {
         'p': ('paragraph', None),
         'h1': ('heading', 1),
         'h2': ('heading', 2),
@@ -318,17 +394,42 @@ class _StructuredHtmlParser(HTMLParser):
         'blockquote': ('paragraph', None),
         'figcaption': ('paragraph', None),
         'caption': ('paragraph', None),
+        'dt': ('paragraph', None),
+        'dd': ('paragraph', None),
+        'figure': ('paragraph', None),
+        'textarea': ('paragraph', None),
+        'button': ('paragraph', None),
+        'summary': ('paragraph', None),
     }
     _CONTAINER_TAGS = {
+        'address',
         'article',
         'aside',
         'body',
+        'center',
+        'details',
+        'dialog',
+        'dir',
         'div',
+        'dl',
+        'fieldset',
         'footer',
+        'form',
+        'head',
         'header',
+        'hgroup',
+        'hr',
+        'html',
+        'legend',
         'main',
+        'menu',
         'nav',
+        'ol',
+        'optgroup',
+        'option',
+        'search',
         'section',
+        'select',
         'table',
         'tbody',
         'td',
@@ -337,36 +438,78 @@ class _StructuredHtmlParser(HTMLParser):
         'thead',
         'tr',
         'ul',
-        'ol',
     }
-    _IGNORED_TAGS = {'script', 'style', 'noscript', 'template'}
+    _IGNORED_TAGS = {'noscript', 'script', 'style', 'template', 'title'}
+    _VOID_TAGS = {
+        'area',
+        'base',
+        'br',
+        'col',
+        'embed',
+        'hr',
+        'img',
+        'input',
+        'link',
+        'meta',
+        'param',
+        'source',
+        'track',
+        'wbr',
+    }
     _CELL_BLOCK_BOUNDARY_TAGS = {
         'address',
         'article',
         'aside',
         'blockquote',
+        'body',
+        'button',
         'caption',
+        'center',
         'dd',
+        'details',
+        'dialog',
+        'dir',
         'div',
         'dl',
         'dt',
+        'fieldset',
         'figcaption',
         'figure',
         'footer',
+        'form',
         'h1',
         'h2',
         'h3',
         'h4',
         'h5',
         'h6',
+        'head',
         'header',
+        'hgroup',
+        'hr',
+        'html',
+        'legend',
         'li',
         'main',
+        'menu',
         'nav',
         'ol',
+        'optgroup',
+        'option',
         'p',
         'pre',
+        'search',
         'section',
+        'select',
+        'summary',
+        'table',
+        'tbody',
+        'td',
+        'textarea',
+        'tfoot',
+        'th',
+        'thead',
+        'tr',
         'ul',
     }
 
@@ -381,19 +524,106 @@ class _StructuredHtmlParser(HTMLParser):
         ) = None
         self.active_heading_level: int | None = None
         self.active_parts: list[str] = []
-        self.ignored_depth = 0
-        self.table_index = -1
-        self.row_index = 0
-        self.table_headers: list[str] = []
-        self.in_table_head = False
-        self.row_in_table_head = False
-        self.table_has_data_rows = False
-        self.row_cells: list[str] | None = None
-        self.row_cell_tags: list[str] = []
-        self.row_cell_scopes: list[str | None] = []
-        self.cell_parts: list[str] | None = None
-        self.cell_tag: str | None = None
-        self.cell_scope: str | None = None
+        self.ignore_stack: list[str] = []
+        self.table_stack: list[_HtmlTableFrame] = []
+        self.next_table_index = 0
+        self.link_stack: list[tuple[str, list[str]]] = []
+
+    @staticmethod
+    def _style_hides_content(style: str) -> bool:
+        for declaration in style.split(';'):
+            if ':' not in declaration:
+                continue
+            property_name, raw_value = declaration.split(':', 1)
+            property_name = property_name.strip().lower()
+            value = raw_value.split('!', 1)[0].strip().lower()
+            if property_name in {'display', 'content-visibility'} and value == 'none':
+                return True
+            if property_name == 'visibility' and value in {'hidden', 'collapse'}:
+                return True
+        return False
+
+    def _starts_ignored_content(self, tag: str, attrs: list[tuple[str, str | None]]) -> bool:
+        if tag in self._IGNORED_TAGS:
+            return True
+        for name, value in attrs:
+            attribute_name = name.lower()
+            if attribute_name == 'hidden':
+                return True
+            if (
+                attribute_name == 'aria-hidden'
+                and value is not None
+                and value.strip().lower() == 'true'
+            ):
+                return True
+            if attribute_name == 'style' and value is not None and self._style_hides_content(value):
+                return True
+        return False
+
+    @staticmethod
+    def _scope_from_attrs(attrs: list[tuple[str, str | None]]) -> str | None:
+        return next(
+            (
+                value.strip().lower()
+                for name, value in attrs
+                if name.lower() == 'scope' and value and value.strip()
+            ),
+            None,
+        )
+
+    @staticmethod
+    def _parse_colspan(attrs: list[tuple[str, str | None]]) -> int:
+        for name, value in attrs:
+            if name.lower() != 'colspan' or not value:
+                continue
+            try:
+                colspan = int(value.strip())
+            except ValueError:
+                return 1
+            return colspan if colspan > 1 else 1
+        return 1
+
+    def _append_pending(self, pending: _PendingHtmlBlock) -> None:
+        self.blocks.append(
+            _block(
+                document_id=self.document_id,
+                source_format='html',
+                sequence=len(self.blocks),
+                text=pending.text,
+                block_type=pending.block_type,
+                char_start=0,
+                char_end=len(pending.text),
+                section_path=pending.section_path,
+                table_index=pending.table_index,
+                row_index=pending.row_index,
+            )
+        )
+
+    def _queue_block(self, pending: _PendingHtmlBlock) -> None:
+        if self.table_stack:
+            self.table_stack[-1].output.append(pending)
+        else:
+            self._append_pending(pending)
+
+    def _append_to_text_target(self, value: str, *, require_block: bool = True) -> bool:
+        top_frame = self.table_stack[-1] if self.table_stack else None
+        if top_frame is not None and top_frame.current_cell is not None:
+            top_frame.current_cell.parts.append(value)
+            return True
+        if self.active_type is None:
+            if not require_block:
+                return False
+            self.active_tag = None
+            self.active_type = 'text_block'
+            self.active_parts = []
+        self.active_parts.append(value)
+        return True
+
+    def _append_inline(self, value: str, *, require_block: bool = True) -> None:
+        if not self._append_to_text_target(value, require_block=require_block):
+            return
+        if self.link_stack:
+            self.link_stack[-1][1].append(value)
 
     def _flush_block(self) -> None:
         if self.active_type is None:
@@ -407,15 +637,10 @@ class _StructuredHtmlParser(HTMLParser):
         if value:
             if self.active_type == 'heading' and self.active_heading_level is not None:
                 self.heading_outline.push(self.active_heading_level, value)
-            self.blocks.append(
-                _block(
-                    document_id=self.document_id,
-                    source_format='html',
-                    sequence=len(self.blocks),
+            self._queue_block(
+                _PendingHtmlBlock(
                     text=value,
                     block_type=self.active_type,
-                    char_start=0,
-                    char_end=len(value),
                     section_path=self.heading_outline.section_path(),
                 )
             )
@@ -423,153 +648,235 @@ class _StructuredHtmlParser(HTMLParser):
         self.active_type = None
         self.active_heading_level = None
         self.active_parts.clear()
+        self.link_stack.clear()
 
-    def _finish_cell(self) -> None:
-        if self.cell_parts is None or self.row_cells is None:
-            self.cell_parts = None
-            self.cell_tag = None
-            self.cell_scope = None
+    def _finish_cell(self, frame: _HtmlTableFrame) -> None:
+        cell = frame.current_cell
+        if cell is None:
+            frame.cell_nested_blocks = []
             return
-        self.row_cells.append(' '.join(''.join(self.cell_parts).split()))
-        self.row_cell_tags.append(self.cell_tag or 'td')
-        self.row_cell_scopes.append(self.cell_scope)
-        self.cell_parts = None
-        self.cell_tag = None
-        self.cell_scope = None
+        frame.current_cell = None
+        cell.text = ' '.join(''.join(cell.parts).split())
+        if frame.row_cells is None:
+            frame.row_cells = []
+        frame.row_cells.append(cell)
+        frame.row_nested_blocks.append(list(frame.cell_nested_blocks))
+        frame.cell_nested_blocks = []
+        self.link_stack.clear()
 
-    def _flush_row(self) -> None:
-        self._finish_cell()
-        if self.row_cells is None:
+    @staticmethod
+    def _display_cell(cell: _HtmlTableCell) -> str:
+        if cell.colspan > 1:
+            return f'{cell.text} [colspan={cell.colspan}]'.strip()
+        return cell.text
+
+    @staticmethod
+    def _column_header_labels(
+        headers: list[_HtmlTableCell],
+        start_column: int,
+        colspan: int,
+    ) -> list[str]:
+        end_column = start_column + max(1, colspan)
+        labels: list[str] = []
+        column = 0
+        for header in headers:
+            header_span = max(1, header.colspan)
+            if column >= end_column:
+                break
+            if column + header_span > start_column and header.text and header.text not in labels:
+                labels.append(header.text)
+            column += header_span
+        return labels
+
+    def _flush_row(self, frame: _HtmlTableFrame) -> None:
+        self._finish_cell(frame)
+        nested_blocks = [block for cell_blocks in frame.row_nested_blocks for block in cell_blocks]
+        nested_blocks.extend(frame.row_unattached_nested_blocks)
+        if frame.row_cells is None:
+            if nested_blocks:
+                frame.output.extend(nested_blocks)
+            frame.row_cells = None
+            frame.row_nested_blocks = []
+            frame.row_unattached_nested_blocks = []
+            frame.current_cell = None
+            frame.cell_nested_blocks = []
             return
-        cells = self.row_cells
-        if any(cells):
-            has_row_scope = any(
-                scope in {'row', 'rowgroup'} for scope in self.row_cell_scopes if scope
-            )
-            all_header_cells = all(tag == 'th' for tag in self.row_cell_tags) and len(
-                self.row_cell_tags
-            ) == len(cells)
+        cells = frame.row_cells
+        if any(cell.text for cell in cells):
+            has_row_scope = any(cell.scope in {'row', 'rowgroup'} for cell in cells if cell.scope)
+            all_header_cells = bool(cells) and all(cell.tag == 'th' for cell in cells)
             column_header_row = (
                 not has_row_scope
                 and all_header_cells
                 and (
-                    self.row_in_table_head
-                    or (not self.table_headers and not self.table_has_data_rows)
+                    frame.row_in_table_head
+                    or (not frame.table_headers and not frame.table_has_data_rows)
                 )
             )
-            if column_header_row and not self.table_headers:
-                self.table_headers = list(cells)
-                value = ' | '.join(cells)
-            elif column_header_row:
-                value = ' | '.join(cells)
-            elif self.table_headers:
-                value = ' | '.join(
-                    (
-                        f'{self.table_headers[index]}: {cell}'
-                        if cell
-                        else f'{self.table_headers[index]}:'
-                    )
-                    if index < len(self.table_headers) and self.table_headers[index]
-                    else cell
-                    for index, cell in enumerate(cells)
-                )
-                self.table_has_data_rows = True
+            if column_header_row:
+                if not frame.table_headers:
+                    frame.table_headers = list(cells)
+                value = ' | '.join(self._display_cell(cell) for cell in cells)
+            elif frame.table_headers:
+                rendered: list[str] = []
+                column = 0
+                for cell in cells:
+                    labels = self._column_header_labels(frame.table_headers, column, cell.colspan)
+                    display = self._display_cell(cell)
+                    if labels:
+                        prefix = ' / '.join(labels)
+                        rendered.append(f'{prefix}: {display}' if display else f'{prefix}:')
+                    else:
+                        rendered.append(display)
+                    column += max(1, cell.colspan)
+                value = ' | '.join(rendered)
+                frame.table_has_data_rows = True
             else:
-                value = ' | '.join(cells)
-                self.table_has_data_rows = True
+                value = ' | '.join(self._display_cell(cell) for cell in cells)
+                frame.table_has_data_rows = True
             value = value.strip()
-            self.blocks.append(
-                _block(
-                    document_id=self.document_id,
-                    source_format='html',
-                    sequence=len(self.blocks),
-                    text=value,
-                    block_type='table_row',
-                    char_start=0,
-                    char_end=len(value),
-                    section_path=self.heading_outline.section_path(),
-                    table_index=self.table_index,
-                    row_index=self.row_index,
+            if value:
+                frame.output.append(
+                    _PendingHtmlBlock(
+                        text=value,
+                        block_type='table_row',
+                        section_path=self.heading_outline.section_path(),
+                        table_index=frame.table_index,
+                        row_index=frame.row_index,
+                    )
                 )
-            )
-        self.row_cells = None
-        self.row_cell_tags = []
-        self.row_cell_scopes = []
-        self.cell_parts = None
-        self.cell_tag = None
-        self.cell_scope = None
-        self.row_in_table_head = False
-        self.row_index += 1
+        frame.output.extend(nested_blocks)
+        frame.row_cells = None
+        frame.row_nested_blocks = []
+        frame.row_unattached_nested_blocks = []
+        frame.current_cell = None
+        frame.cell_nested_blocks = []
+        frame.row_in_table_head = False
+        frame.row_index += 1
+
+    def _close_table(self) -> None:
+        if not self.table_stack:
+            return
+        frame = self.table_stack[-1]
+        self._flush_block()
+        self._flush_row(frame)
+        self.table_stack.pop()
+        parent = self.table_stack[-1] if self.table_stack else None
+        if parent is None:
+            for pending in frame.output:
+                self._append_pending(pending)
+            return
+        if parent.current_cell is not None:
+            parent.current_cell.parts.append(' ')
+            parent.cell_nested_blocks.extend(frame.output)
+        elif parent.row_cells is not None:
+            parent.row_unattached_nested_blocks.extend(frame.output)
+        else:
+            parent.output.extend(frame.output)
+
+    def _open_table(self) -> None:
+        self._flush_block()
+        parent = self.table_stack[-1] if self.table_stack else None
+        if parent is not None and parent.current_cell is not None:
+            parent.current_cell.parts.append(' ')
+        self.table_stack.append(_HtmlTableFrame(self.next_table_index))
+        self.next_table_index += 1
+
+    def _start_cell(
+        self,
+        frame: _HtmlTableFrame,
+        tag: str,
+        attrs: list[tuple[str, str | None]],
+    ) -> None:
+        self._flush_block()
+        if frame.row_cells is None:
+            frame.row_cells = []
+            frame.row_nested_blocks = []
+            frame.row_unattached_nested_blocks = []
+            frame.row_in_table_head = frame.in_table_head
+        self._finish_cell(frame)
+        frame.current_cell = _HtmlTableCell(
+            tag=tag,
+            scope=self._scope_from_attrs(attrs),
+            colspan=self._parse_colspan(attrs),
+        )
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        # HTML ignores the self-closing slash on non-void elements, so a
+        # self-closing script/style/hidden element still owns following content
+        # until its matching end tag. Void elements are handled once here too.
+        self.handle_starttag(tag, attrs)
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag in self._IGNORED_TAGS:
-            self.ignored_depth += 1
+        if self.ignore_stack:
+            if tag not in self._VOID_TAGS:
+                self.ignore_stack.append(tag)
             return
-        if self.ignored_depth:
+        if self._starts_ignored_content(tag, attrs):
+            if tag not in self._VOID_TAGS:
+                self.ignore_stack.append(tag)
             return
         if tag == 'img':
             alt_text = next((value for name, value in attrs if name.lower() == 'alt' and value), '')
             normalized_alt_text = ' '.join(alt_text.split())
             if normalized_alt_text:
-                separated_alt_text = f' {normalized_alt_text} '
-                if self.cell_parts is not None:
-                    self.cell_parts.append(separated_alt_text)
-                else:
-                    if self.active_type is None:
-                        self.active_tag = None
-                        self.active_type = 'text_block'
-                        self.active_parts = []
-                    self.active_parts.append(separated_alt_text)
+                self._append_inline(f' {normalized_alt_text} ', require_block=True)
+            else:
+                # A no-alt image still separates adjacent inline text.
+                self._append_inline(' ', require_block=False)
             return
         if tag == 'br':
-            if self.cell_parts is not None:
-                self.cell_parts.append(' ')
+            cell = self.table_stack[-1].current_cell if self.table_stack else None
+            if cell is not None:
+                cell.parts.append(' ')
+                if self.link_stack:
+                    self.link_stack[-1][1].append(' ')
             elif self.active_type == 'code_block':
                 self.active_parts.append('\n')
             elif self.active_type is not None:
                 self.active_parts.append(' ')
+                if self.link_stack:
+                    self.link_stack[-1][1].append(' ')
+            return
+        if tag == 'a':
+            href = next(
+                (
+                    value.strip()
+                    for name, value in attrs
+                    if name.lower() == 'href' and value and value.strip()
+                ),
+                '',
+            )
+            self.link_stack.append((href, []))
             return
         if tag == 'table':
-            self._flush_block()
-            self._flush_row()
-            self.table_index += 1
-            self.row_index = 0
-            self.table_headers = []
-            self.in_table_head = False
-            self.row_in_table_head = False
-            self.table_has_data_rows = False
+            self._open_table()
             return
-        if tag == 'thead':
-            self.in_table_head = True
-            return
-        if tag in {'tbody', 'tfoot'}:
-            self.in_table_head = False
-            return
-        if tag == 'tr':
-            self._flush_block()
-            self._flush_row()
-            self.row_cells = []
-            self.row_cell_tags = []
-            self.row_cell_scopes = []
-            self.row_in_table_head = self.in_table_head
-            return
-        if tag in {'td', 'th'}:
-            if self.row_cells is not None:
-                self._finish_cell()
-                self.cell_parts = []
-                self.cell_tag = tag
-                self.cell_scope = next(
-                    (
-                        value.strip().lower()
-                        for name, value in attrs
-                        if name.lower() == 'scope' and value
-                    ),
-                    None,
-                )
-            return
-        if self.cell_parts is not None:
-            if tag in self._CELL_BLOCK_BOUNDARY_TAGS:
-                self.cell_parts.append(' ')
+        top_frame = self.table_stack[-1] if self.table_stack else None
+        if top_frame is not None:
+            if tag == 'thead':
+                if top_frame.current_cell is None:
+                    self._flush_block()
+                    top_frame.in_table_head = True
+                    return
+            elif tag in {'tbody', 'tfoot'}:
+                if top_frame.current_cell is None:
+                    top_frame.in_table_head = False
+                    return
+            elif tag == 'tr':
+                self._flush_block()
+                self._flush_row(top_frame)
+                top_frame.row_cells = []
+                top_frame.row_nested_blocks = []
+                top_frame.row_unattached_nested_blocks = []
+                top_frame.row_in_table_head = top_frame.in_table_head
+                return
+            elif tag in {'td', 'th'}:
+                self._start_cell(top_frame, tag, attrs)
+                return
+        if top_frame is not None and top_frame.current_cell is not None:
+            if tag in self._CELL_BLOCK_BOUNDARY_TAGS or tag in self._BLOCK_TAGS:
+                top_frame.current_cell.parts.append(' ')
             return
         block_type = self._BLOCK_TAGS.get(tag)
         if block_type is not None:
@@ -577,44 +884,59 @@ class _StructuredHtmlParser(HTMLParser):
                 return
             self._flush_block()
             self.active_tag = tag
-            self.active_type = block_type[0]  # type: ignore[assignment]
+            self.active_type = block_type[0]
             self.active_heading_level = block_type[1]
             return
         if tag in self._CONTAINER_TAGS:
             self._flush_block()
 
     def handle_endtag(self, tag: str) -> None:
-        if tag in self._IGNORED_TAGS and self.ignored_depth:
-            self.ignored_depth -= 1
+        if self.ignore_stack:
+            if tag in self.ignore_stack:
+                while self.ignore_stack:
+                    if self.ignore_stack.pop() == tag:
+                        break
             return
-        if self.ignored_depth:
+        if tag == 'a':
+            if self.link_stack:
+                href, anchor_parts = self.link_stack.pop()
+                anchor_text = ' '.join(''.join(anchor_parts).split())
+                if href and anchor_text != href:
+                    self._append_to_text_target(f' ({href})', require_block=True)
             return
-        if tag in {'td', 'th'}:
-            self._finish_cell()
+        top_frame = self.table_stack[-1] if self.table_stack else None
+        if tag == 'table' and top_frame is not None:
+            self._close_table()
             return
-        if tag == 'tr':
-            self._flush_row()
-            return
-        if tag == 'table':
-            self._flush_row()
-            self.in_table_head = False
-            self.row_in_table_head = False
-            return
-        if tag == 'thead':
-            self.in_table_head = False
-            return
-        if self.cell_parts is not None:
-            if tag in self._CELL_BLOCK_BOUNDARY_TAGS:
-                self.cell_parts.append(' ')
-            return
+        if top_frame is not None:
+            if tag == 'tr':
+                self._flush_block()
+                self._flush_row(top_frame)
+                return
+            if tag in {'td', 'th'}:
+                self._finish_cell(top_frame)
+                return
+            if tag == 'thead' and top_frame.current_cell is None:
+                top_frame.in_table_head = False
+                return
+            if tag in {'tbody', 'tfoot'} and top_frame.current_cell is None:
+                top_frame.in_table_head = False
+                return
+            if top_frame.current_cell is not None:
+                if tag in self._CELL_BLOCK_BOUNDARY_TAGS or tag in self._BLOCK_TAGS:
+                    top_frame.current_cell.parts.append(' ')
+                return
         if tag == self.active_tag or tag in self._CONTAINER_TAGS:
             self._flush_block()
 
     def handle_data(self, data: str) -> None:
-        if self.ignored_depth or not data:
+        if self.ignore_stack or not data:
             return
-        if self.cell_parts is not None:
-            self.cell_parts.append(data)
+        cell = self.table_stack[-1].current_cell if self.table_stack else None
+        if cell is not None:
+            cell.parts.append(data)
+            if self.link_stack:
+                self.link_stack[-1][1].append(data)
             return
         if not data.strip() and self.active_type is None:
             return
@@ -623,6 +945,8 @@ class _StructuredHtmlParser(HTMLParser):
             self.active_type = 'text_block'
             self.active_parts = []
         self.active_parts.append(data)
+        if self.link_stack:
+            self.link_stack[-1][1].append(data)
 
     def handle_entityref(self, name: str) -> None:
         self.handle_data(f'&{name};')
@@ -632,7 +956,9 @@ class _StructuredHtmlParser(HTMLParser):
 
     def result(self) -> list[DocumentSourceBlock]:
         self._flush_block()
-        self._flush_row()
+        while self.table_stack:
+            self._close_table()
+        self._flush_block()
         return self.blocks
 
 
@@ -2558,7 +2884,7 @@ def _parse_html_adapter(content: bytes, document_id: str) -> ParsedTextDocument:
         source_format='html',
         content_type='text/html',
         text_encoding=encoding,
-        parser_version='html-structure-v2',
+        parser_version='html-structure-v3',
         source_blocks=tuple(blocks),
     )
 
