@@ -325,7 +325,11 @@ async def test_task_idempotency_validation_preserves_semantics_and_historical_re
     historical_ids = [uuid4(), uuid4()]
     for historical_id, historical_key in zip(historical_ids, ('', '   '), strict=True):
         repository._connection.execute(
-            'INSERT INTO dataset_tasks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            'INSERT INTO dataset_tasks '
+            '(task_id, task_type, scenario_id, scenario_snapshot_version, graph_scope, '
+            'status, progress, error, idempotency_key, idempotency_actor, '
+            'created_at, updated_at) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
             (
                 str(historical_id),
                 'synthetic_historical',

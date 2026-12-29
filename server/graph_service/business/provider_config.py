@@ -258,3 +258,23 @@ def validate_queued_provider_config(payload: Any, settings: Any) -> ProviderConf
         model_id=current_model_id,
         fingerprint=current_fingerprint,
     )
+
+
+def validate_queued_document_ingest_provider_config(
+    payload: Any, settings: Any
+) -> ProviderConfigBinding:
+    """Validate provider binding for a queued document-ingest job.
+
+    Document-ingest jobs created after provider binding carry the effective base
+    URL, model ID and fingerprint and must match current settings exactly under
+    :func:`validate_queued_provider_config`. Historical payloads that durably
+    record both base_url and model_id remain compatible only when their
+    normalized fingerprint matches current settings; key rotation at the same
+    endpoint/model is allowed. A fully unbound historical payload has no durable
+    proof of its enqueue-time provider configuration and always fails with the
+    fixed unverifiable error before any Graphiti/provider client or ingestion
+    work is constructed. Partial provider bindings are malformed and fail the
+    same way.
+    """
+
+    return validate_queued_provider_config(payload, settings)
