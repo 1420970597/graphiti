@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import lzma
+import time
 import warnings
 import zlib
 from io import BytesIO
@@ -1122,7 +1123,7 @@ def test_html_chunk_locators_recover_normalized_text_with_inline_markup() -> Non
     assert len(source_block.text) > 1_000
     assert source_block.text.startswith(
         'Report-00 records readiness-00 before sortie 100. '
-        'Escort-00 uses screening-20 & verifies communications-00 with command.'
+        'Escort-00 uses screening-20 & verifies communications-00 (/report-0) with command.'
     )
 
     chunks = chunk_source_blocks(
@@ -1174,7 +1175,9 @@ def test_html_split_normalized_paragraph_offsets_recover_unicode_and_entities() 
     assert [block.block_type for block in parsed.source_blocks] == ['heading', 'paragraph']
     heading, paragraph = parsed.source_blocks
     assert heading.text == '舰队 & 准备 🚀'
-    assert paragraph.text.startswith('报告-00 记录 舰队-00 与 & 状态-20é 🚀；通信-00 保持 待命。')
+    assert paragraph.text.startswith(
+        '报告-00 记录 舰队-00 与 & 状态-20é 🚀；通信-00 (/舰队/0?a=1&b=2) 保持 待命。'
+    )
     assert len(paragraph.text) > 512
     for block in parsed.source_blocks:
         assert block.locator.char_start == 0
@@ -1258,21 +1261,525 @@ def test_html_long_normalized_fragment_offsets_reconstruct_chunk_text() -> None:
         assert '\n'.join(fragments) == chunk.text
 
 
-def test_html_parser_accepts_project_entry_html_file() -> None:
+def test_html_parser_ignores_project_entry_title_and_script_only_html() -> None:
     project_root = Path(__file__).resolve().parents[2]
-    parsed = parse_text_document(
-        'index.html',
-        (project_root / 'frontend' / 'index.html').read_bytes(),
-        document_id='project-ui',
+    with pytest.raises(DocumentParseError, match='no extractable text'):
+        parse_text_document(
+            'index.html',
+            (project_root / 'frontend' / 'index.html').read_bytes(),
+            document_id='project-ui',
+        )
+
+
+def test_html_preserves_definition_list_form_and_summary_block_boundaries() -> None:
+    source = (
+        '<dl><dt>Term</dt><dd>Definition</dd></dl>'
+        '<figure>Figure body</figure>'
+        '<textarea>Draft notes</textarea><button>Submit</button>'
+        '<details><summary>Show details</summary><p>Detail body</p></details>'
     )
 
-    assert parsed.source_format == 'html'
-    assert any('Graphiti' in block.text for block in parsed.source_blocks)
-    assert all('src/main.jsx' not in block.text for block in parsed.source_blocks)
+    parsed = parse_text_document('book.html', source.encode(), document_id='book')
+
+    assert parsed.parser_version == 'html-structure-v3'
+    assert [(block.block_type, block.text) for block in parsed.source_blocks] == [
+        ('paragraph', 'Term'),
+        ('paragraph', 'Definition'),
+        ('paragraph', 'Figure body'),
+        ('paragraph', 'Draft notes'),
+        ('paragraph', 'Submit'),
+        ('paragraph', 'Show details'),
+        ('paragraph', 'Detail body'),
+    ]
     assert all(
         block.locator.char_start == 0 and block.locator.char_end == len(block.text)
         for block in parsed.source_blocks
     )
+
+
+def test_html_no_alt_images_keep_inline_space_placeholders() -> None:
+    source = (
+        '<p>before<img src="a.png">after</p>'
+        '<p>before <img src="b.png" alt="   "> after</p>'
+        '<table><tr><td>left<img src="c.png">right</td></tr></table>'
+    )
+
+    parsed = parse_text_document('book.html', source.encode(), document_id='book')
+
+    assert [block.text for block in parsed.source_blocks] == [
+        'before after',
+        'before after',
+        'left right',
+    ]
+
+
+def test_html_preserves_links_colspan_and_excludes_title_metadata() -> None:
+    source = (
+        '<html><head><title>Secret title metadata</title></head><body>'
+        '<p>Read <a href="https://example.test/spec?a=1&amp;b=2">the spec</a>.</p>'
+        '<table><thead><tr><th colspan="2">Group</th><th>Name</th></tr></thead>'
+        '<tbody><tr><td colspan="2">Wide</td><td>Alpha</td></tr>'
+        '<tr><td>One</td><td>Two</td><td>Three</td></tr></tbody></table>'
+        '</body></html>'
+    )
+
+    parsed = parse_text_document('book.html', source.encode(), document_id='book')
+
+    assert [block.block_type for block in parsed.source_blocks] == [
+        'paragraph',
+        'table_row',
+        'table_row',
+        'table_row',
+    ]
+    assert [block.text for block in parsed.source_blocks] == [
+        'Read the spec (https://example.test/spec?a=1&b=2).',
+        'Group [colspan=2] | Name',
+        'Group: Wide [colspan=2] | Name: Alpha',
+        'Group: One | Group: Two | Name: Three',
+    ]
+    assert all('Secret title metadata' not in block.text for block in parsed.source_blocks)
+    assert [block.locator.table_index for block in parsed.source_blocks] == [None, 0, 0, 0]
+    assert [block.locator.row_index for block in parsed.source_blocks] == [None, 0, 1, 2]
+    assert all(
+        block.locator.char_start == 0 and block.locator.char_end == len(block.text)
+        for block in parsed.source_blocks
+    )
+
+
+def test_html_excludes_script_style_and_hidden_content() -> None:
+    source = (
+        '<html><head><title>Secret title</title><style>.x{display:none}</style>'
+        '<script>secret()</script></head><body>'
+        '<p>Visible start</p>'
+        '<p hidden>Hidden attribute</p>'
+        '<div style="display: none">CSS display hidden</div>'
+        '<div style="visibility:hidden!important">CSS visibility hidden</div>'
+        '<span aria-hidden="true">ARIA hidden</span>'
+        '<template>Template hidden</template><noscript>Noscript hidden</noscript>'
+        '<p>Tail <span hidden>inline hidden</span>visible</p>'
+        '</body></html>'
+    )
+
+    parsed = parse_text_document('book.html', source.encode(), document_id='book')
+
+    assert [block.text for block in parsed.source_blocks] == [
+        'Visible start',
+        'Tail visible',
+    ]
+    assert all(
+        forbidden not in block.text
+        for block in parsed.source_blocks
+        for forbidden in (
+            'Secret title',
+            'secret()',
+            'display:none',
+            'Hidden attribute',
+            'CSS display hidden',
+            'CSS visibility hidden',
+            'ARIA hidden',
+            'Template hidden',
+            'Noscript hidden',
+            'inline hidden',
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ('source', 'expected'),
+    [
+        (
+            '<ul><li hidden>Secret item<li>Visible item</ul>',
+            [('list_item', 'Visible item')],
+        ),
+        (
+            '<ul><li hidden>Secret item</ul><p>Visible after</p>',
+            [('paragraph', 'Visible after')],
+        ),
+        (
+            '<p hidden>Secret paragraph<p>Visible paragraph</p>',
+            [('paragraph', 'Visible paragraph')],
+        ),
+        (
+            '<div><p hidden>Secret paragraph<div>Visible block</div></div>',
+            [('text_block', 'Visible block')],
+        ),
+        (
+            '<div><p hidden>Secret paragraph</div><p>Visible after</p>',
+            [('paragraph', 'Visible after')],
+        ),
+        (
+            '<table><tr><td hidden>Secret cell<td>Visible cell</tr></table>',
+            [('table_row', 'Visible cell')],
+        ),
+        (
+            '<table><tr><td hidden>Secret cell</tr></table><p>Visible after</p>',
+            [('paragraph', 'Visible after')],
+        ),
+        (
+            '<select><option hidden>Secret option<option>Visible option</select>',
+            [('text_block', 'Visible option')],
+        ),
+        (
+            '<select><option hidden>Secret option</select><p>Visible after</p>',
+            [('paragraph', 'Visible after')],
+        ),
+        (
+            '<p hidden><span>Secret paragraph<p>Visible paragraph</p>',
+            [('paragraph', 'Visible paragraph')],
+        ),
+        (
+            '<ul><li hidden><span>Secret item<li>Visible item</ul>',
+            [('list_item', 'Visible item')],
+        ),
+        (
+            '<p hidden><span><em>Secret paragraph<p>Visible paragraph</p>',
+            [('paragraph', 'Visible paragraph')],
+        ),
+        (
+            '<div><p hidden><span>Secret paragraph</div><p>Visible after</p>',
+            [('paragraph', 'Visible after')],
+        ),
+        (
+            '<table><tr><td hidden><span>Secret cell<td>Visible cell</tr></table>',
+            [('table_row', 'Visible cell')],
+        ),
+        (
+            '<select><option hidden><span>Secret option<option>Visible option</select>',
+            [('text_block', 'Visible option')],
+        ),
+        (
+            '<dl><dt hidden><span>Secret term<dd>Visible definition</dd></dl>',
+            [('paragraph', 'Visible definition')],
+        ),
+        (
+            '<ul><li hidden><section><span>Secret item<li>Visible item</ul>',
+            [('list_item', 'Visible item')],
+        ),
+        (
+            '<ul><li hidden><section><span>Secret item</ul><p>Visible after</p>',
+            [('paragraph', 'Visible after')],
+        ),
+        (
+            '<ol><li hidden><section><span>Secret item</ol><p>Visible after</p>',
+            [('paragraph', 'Visible after')],
+        ),
+        (
+            '<ul><li hidden><ul><span>Secret nested item<li>Hidden nested item</ul>'
+            '<li>Visible item</ul>',
+            [('list_item', 'Visible item')],
+        ),
+        (
+            '<ul><li hidden><menu><li>Secret menu item</menu><li>Visible sibling item</ul>',
+            [('list_item', 'Visible sibling item')],
+        ),
+    ],
+)
+def test_html_hidden_subtrees_closed_by_optional_end_tags_do_not_swallow_visible_text(
+    source: str,
+    expected: list[tuple[str, str]],
+) -> None:
+    parsed = parse_text_document('book.html', source.encode(), document_id='book')
+
+    assert [(block.block_type, block.text) for block in parsed.source_blocks] == expected
+
+
+def test_html_content_visibility_uses_hidden_value_not_none() -> None:
+    source = (
+        '<p style="content-visibility: hidden">Hidden content visibility</p>'
+        '<p style="content-visibility: hidden !important">Hidden important</p>'
+        '<p style="content-visibility: none">Visible none value</p>'
+        '<p style="content-visibility: auto">Visible auto value</p>'
+    )
+
+    parsed = parse_text_document('book.html', source.encode(), document_id='book')
+
+    assert [block.text for block in parsed.source_blocks] == [
+        'Visible none value',
+        'Visible auto value',
+    ]
+
+
+def test_html_links_wrapping_flow_blocks_and_nested_tables_keep_href() -> None:
+    source = (
+        '<a href="/flow"><p>First flow</p><p>Second flow</p></a>'
+        '<a href="/table"><table><thead><tr><th>Outer</th></tr></thead>'
+        '<tbody><tr><td>Cell</td></tr></tbody></table></a>'
+        '<a href="/nested"><table><tr><td>Outer<table><tr><th>Inner</th></tr>'
+        '<tr><td>Cell</td></tr></table>tail</td></tr></table></a>'
+    )
+
+    parsed = parse_text_document('book.html', source.encode(), document_id='book')
+
+    assert [block.text for block in parsed.source_blocks] == [
+        'First flow (/flow)',
+        'Second flow (/flow)',
+        'Outer (/table)',
+        'Outer (/table): Cell (/table)',
+        'Outer tail (/nested)',
+        'Inner (/nested)',
+        'Inner (/nested): Cell (/nested)',
+    ]
+    assert [block.locator.table_index for block in parsed.source_blocks] == [
+        None,
+        None,
+        0,
+        0,
+        1,
+        2,
+        2,
+    ]
+    assert all(
+        block.locator.char_start == 0 and block.locator.char_end == len(block.text)
+        for block in parsed.source_blocks
+    )
+
+
+def test_html_links_inside_flow_content_keep_href_position() -> None:
+    parsed = parse_text_document(
+        'book.html',
+        (
+            b'<div><a href="/inline">Inline</a> tail</div>'
+            b'<table><tr><td>Before <a href="/cell">Cell link</a> after</td></tr></table>'
+        ),
+        document_id='book',
+    )
+
+    assert [block.text for block in parsed.source_blocks] == [
+        'Inline (/inline) tail',
+        'Before Cell link (/cell) after',
+    ]
+
+
+def test_html_paragraph_boundaries_inside_list_items_separate_text() -> None:
+    source = (
+        '<ul><li><p>First paragraph.</p><p>Second paragraph.</p></li>'
+        '<li>Label<p>Third paragraph.</p></li></ul>'
+    )
+
+    parsed = parse_text_document('book.html', source.encode(), document_id='book')
+
+    assert [(block.block_type, block.text) for block in parsed.source_blocks] == [
+        ('paragraph', 'First paragraph.'),
+        ('paragraph', 'Second paragraph.'),
+        ('list_item', 'Label'),
+        ('paragraph', 'Third paragraph.'),
+    ]
+
+
+def test_html_deeply_nested_hidden_markup_closes_linearly() -> None:
+    depth = 15000
+    source = (
+        '<div hidden>'
+        + '<span>' * depth
+        + 'secret'
+        + '</span>' * depth
+        + '</div><p>Visible after</p>'
+    )
+    started = time.monotonic()
+    parsed = parse_text_document('book.html', source.encode(), document_id='book')
+    elapsed = time.monotonic() - started
+
+    assert [block.text for block in parsed.source_blocks] == ['Visible after']
+    assert elapsed < 2.5
+
+
+def test_html_blank_whitespace_and_hidden_only_documents_are_rejected() -> None:
+    for payload in (
+        b'',
+        b'   \n\t',
+        b'<!-- comment only -->',
+        b'<title>Title only</title>',
+        b'<script>secret()</script><style>.x{}</style>',
+        b'<div hidden>Hidden only</div>',
+    ):
+        with pytest.raises(DocumentParseError):
+            parse_text_document('blank.html', payload, document_id='book')
+
+
+def test_html_malformed_and_unclosed_markup_preserves_extractable_order() -> None:
+    source = (
+        '<p>First <b>bold<p>Second'
+        '<div>Block text'
+        '<table><tr><td>Alpha<td>Beta<tr><td>Gamma</table>'
+        '<ul><li>One<li>Two</ul>'
+        '<h2>After</h2><p>Tail'
+        '</stray></td></tr>'
+    )
+
+    parsed = parse_text_document('book.html', source.encode(), document_id='book')
+
+    assert [(block.block_type, block.text) for block in parsed.source_blocks] == [
+        ('paragraph', 'First bold'),
+        ('paragraph', 'Second'),
+        ('text_block', 'Block text'),
+        ('table_row', 'Alpha | Beta'),
+        ('table_row', 'Gamma'),
+        ('list_item', 'One'),
+        ('list_item', 'Two'),
+        ('heading', 'After'),
+        ('paragraph', 'Tail'),
+    ]
+    assert [block.sequence for block in parsed.source_blocks] == list(
+        range(len(parsed.source_blocks))
+    )
+    assert all(
+        block.locator.block_start == block.locator.block_end == block.sequence
+        and block.locator.char_start == 0
+        and block.locator.char_end == len(block.text)
+        for block in parsed.source_blocks
+    )
+    assert [block.locator.table_index for block in parsed.source_blocks] == [
+        None,
+        None,
+        None,
+        0,
+        0,
+        None,
+        None,
+        None,
+        None,
+    ]
+    assert [block.locator.row_index for block in parsed.source_blocks] == [
+        None,
+        None,
+        None,
+        0,
+        1,
+        None,
+        None,
+        None,
+        None,
+    ]
+
+
+def test_html_nested_tables_keep_identity_owner_rows_and_chunk_provenance() -> None:
+    source = (
+        '<h1>Fleet</h1>'
+        '<table><thead><tr><th>Unit</th><th>Side</th></tr></thead>'
+        '<tbody><tr><td>Outer<table><thead><tr><th>Inner</th><th>Value</th></tr></thead>'
+        '<tbody><tr><td>In</td><td>One</td></tr></tbody></table>tail</td>'
+        '<td>Left</td></tr>'
+        '<tr><td>Next</td><td>Right</td></tr></tbody></table>'
+        '<p>After</p>'
+    )
+
+    parsed = parse_text_document('book.html', source.encode(), document_id='book')
+    blocks = list(parsed.source_blocks)
+
+    assert [
+        (block.block_type, block.text, block.locator.table_index, block.locator.row_index)
+        for block in blocks
+    ] == [
+        ('heading', 'Fleet', None, None),
+        ('table_row', 'Unit | Side', 0, 0),
+        ('table_row', 'Unit: Outer tail | Side: Left', 0, 1),
+        ('table_row', 'Inner | Value', 1, 0),
+        ('table_row', 'Inner: In | Value: One', 1, 1),
+        ('table_row', 'Unit: Next | Side: Right', 0, 2),
+        ('paragraph', 'After', None, None),
+    ]
+    assert [block.sequence for block in blocks] == list(range(len(blocks)))
+    assert all(
+        block.locator.block_start == block.locator.block_end == block.sequence
+        and block.locator.char_start == 0
+        and block.locator.char_end == len(block.text)
+        and block.locator.section_path == block.section_path
+        for block in blocks
+    )
+    assert blocks[1].section_path == ('Fleet',)
+    assert blocks[2].section_path == ('Fleet',)
+    assert blocks[-1].section_path == ('Fleet',)
+    assert 'Inner' not in blocks[2].text
+
+    chunks = chunk_source_blocks(
+        blocks,
+        scope=CorpusScope(corpus_id='corpus', group_id='group', display_name='Corpus'),
+        parser_version=parsed.parser_version,
+        max_characters=256,
+        overlap_characters=32,
+    )
+
+    assert chunks
+    for chunk in chunks:
+        for locator in chunk.source_locators:
+            assert locator.block_start is not None
+            block = blocks[locator.block_start]
+            assert locator.kind == block.locator.kind
+            assert locator.table_index == block.locator.table_index
+            assert locator.row_index == block.locator.row_index
+            assert locator.section_path == block.section_path
+            assert locator.char_start is not None
+            assert locator.char_end is not None
+            recovered = block.text[locator.char_start : locator.char_end]
+            assert recovered
+            if locator.kind != 'heading':
+                assert recovered in chunk.text
+
+
+def test_html_deeply_nested_tables_keep_identity_without_recursion() -> None:
+    depth = 1200
+    body = '<table><tr><td>Deepest cell</td></tr></table>'
+    for _ in range(depth):
+        body = f'<table><tr><td>{body}</td></tr></table>'
+
+    parsed = parse_text_document('book.html', body.encode(), document_id='book')
+
+    assert [
+        (block.text, block.locator.table_index, block.locator.row_index)
+        for block in parsed.source_blocks
+    ] == [('Deepest cell', depth, 0)]
+
+
+def test_html_nested_table_chunks_keep_nested_header_and_locator_consistency() -> None:
+    rows = ''.join(f'<tr><td>Row{index}</td><td>{"value" * 20}</td></tr>' for index in range(10))
+    source = (
+        '<h1>Fleet</h1><table><tr><th>Outer</th></tr><tr><td>'
+        '<table><thead><tr><th>Key</th><th>Note</th></tr></thead>'
+        f'<tbody>{rows}</tbody></table>'
+        '</td></tr></table>'
+    )
+    parsed = parse_text_document('book.html', source.encode(), document_id='book')
+    blocks = list(parsed.source_blocks)
+    chunks = chunk_source_blocks(
+        blocks,
+        scope=CorpusScope(corpus_id='corpus', group_id='group', display_name='Corpus'),
+        parser_version=parsed.parser_version,
+        max_characters=256,
+        overlap_characters=32,
+        min_characters=100,
+    )
+
+    assert len(chunks) > 1
+    nested_header = next(
+        block for block in blocks if block.locator.table_index == 1 and block.locator.row_index == 0
+    )
+    assert nested_header.text == 'Key | Note'
+    assert any(chunk.text.startswith('Fleet\n') for chunk in chunks)
+    for chunk in chunks:
+        assert len(chunk.text) <= 256
+        for locator in chunk.source_locators:
+            assert locator.block_start is not None
+            block = blocks[locator.block_start]
+            assert locator.kind == block.locator.kind
+            assert locator.table_index == block.locator.table_index
+            assert locator.row_index == block.locator.row_index
+            assert locator.section_path == block.section_path
+            assert locator.char_start is not None
+            assert locator.char_end is not None
+            recovered = block.text[locator.char_start : locator.char_end]
+            assert recovered
+            if locator.kind != 'heading':
+                assert recovered in chunk.text
+    nested_chunks = [
+        chunk
+        for chunk in chunks
+        if any(
+            locator.table_index == 1 and locator.row_index is not None and locator.row_index > 0
+            for locator in chunk.source_locators
+        )
+    ]
+    assert nested_chunks
+    assert all(nested_header.text in chunk.text for chunk in nested_chunks)
 
 
 def test_markdown_recognizes_tables_without_outer_pipes() -> None:
