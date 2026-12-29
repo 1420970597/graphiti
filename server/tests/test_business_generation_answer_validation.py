@@ -369,6 +369,36 @@ def test_single_citation_does_not_cover_multiple_sentences_on_same_line():
     assert validation['citations']['valid'] is False
 
 
+@pytest.mark.parametrize(
+    'answer',
+    [
+        '结论：敌方已调动兵力。[graph_edge:edge-1]',
+        '结论：Enemy troops have moved. [graph_edge:edge-1]',
+        '结论：敌方已调动兵力。[graph_edge:edge-1]敌方正在集结。',
+        '结论：Enemy troops have moved. [graph_edge:edge-1] More troops are gathering.',
+    ],
+)
+def test_trailing_citation_after_punctuation_stays_fail_closed(answer):
+    validation = validate_generated_answer(
+        answer=answer,
+        template='[[required_sections: 结论]]\n必须引用证据。',
+        template_version='answer-v1',
+        question='事实是什么？',
+        scenario_context='{}',
+        evidence=_evidence(),
+        scenario_evidence_version='snapshot-fields.v2',
+        **_scenario_binding_kwargs(),
+    )
+
+    assert validation['status'] == 'needs_review'
+    messages = [issue['message'] for issue in validation['issues']]
+    assert any(
+        'answer claim 1 has no supporting evidence citation' in message for message in messages
+    )
+    assert validation['evidence_support']['unsupported_claim_count'] == 1
+    assert validation['citations']['valid'] is False
+
+
 def test_required_citations_check_each_claim_and_missing_template_sections():
     validation = validate_generated_answer(
         answer='结论：没有引用的事实。\n依据：另一条事实。',
