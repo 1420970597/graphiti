@@ -726,15 +726,26 @@ export const jobsApi = {
     if (!Array.isArray(data)) return data
     return withJobListMetadata(data, jobListMetadataFromHeaders(headers, { limit, offset }))
   },
-  get(jobId) {
-    return request(`/jobs/${encodeURIComponent(jobId)}`)
+  get(jobId, { signal = null, timeoutMs } = {}) {
+    return request(`/jobs/${encodeURIComponent(jobId)}`, {
+      ...(signal ? { signal } : {}),
+      ...(timeoutMs ? { timeoutMs } : {}),
+    })
   },
-  async events(jobId, limit = JOB_EVENTS_PAGE_SIZE, { beforeEventId = null } = {}) {
+  async events(
+    jobId,
+    limit = JOB_EVENTS_PAGE_SIZE,
+    { beforeEventId = null, signal = null, timeoutMs } = {},
+  ) {
     const parameters = new URLSearchParams({ limit: String(limit) })
     if (beforeEventId) parameters.set('before_event_id', String(beforeEventId))
     const { data, headers } = await request(
       `/jobs/${encodeURIComponent(jobId)}/events?${parameters}`,
-      { includeResponseMetadata: true },
+      {
+        includeResponseMetadata: true,
+        ...(signal ? { signal } : {}),
+        ...(timeoutMs ? { timeoutMs } : {}),
+      },
     )
     if (!Array.isArray(data)) return data
     return withJobEventsMetadata(

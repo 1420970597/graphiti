@@ -275,7 +275,7 @@ test('document upload, page enrichment, ingest, and generation queue progress st
   assert.match(generateBody, /trackJob\(accepted, \{ snapshot, graphScope \}, requestSeq\)/)
   assert.match(mainSource, /const activeGenerationJobs = jobs\.filter\(\(job\) => job\.job_type === 'dataset_generation' && isActiveJob\(job\)\)/)
   assert.match(mainSource, /<h2>生成任务正在处理<\/h2>/)
-  assert.match(mainSource, /<JobProgress job=\{job\} onCancel=\{cancelJob\} canCancel=\{capabilities\.documentWrites\} \/>/)
+  assert.match(mainSource, /<JobProgress job=\{job\} onCancel=\{cancelJob\} onRetryPoll=\{retryJobPoll\} canCancel=\{capabilities\.documentWrites\} \/>/)
 })
 
 test('background terminal completions and actionable permission or failure toasts are preserved', () => {

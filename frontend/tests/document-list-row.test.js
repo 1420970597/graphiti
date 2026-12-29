@@ -70,6 +70,7 @@ function renderRow({
   jobs = [],
   canWrite = true,
   submitting = false,
+  onRetryPoll,
 } = {}) {
   return renderToStaticMarkup(React.createElement(
     'table',
@@ -85,6 +86,7 @@ function renderRow({
         onOpenDetails: () => {},
         onIngest: () => {},
         onCancelJob: () => {},
+        ...(onRetryPoll ? { onRetryPoll } : {}),
       }),
     ),
   ))
@@ -155,6 +157,25 @@ test('active ingest job shows one status and keeps progress, cancellation, unres
   assert.ok(findButton(status, '取消任务'), 'writers should be able to cancel active ingestion')
   assert.equal(findButton(actions, '写入图谱'), null)
   assert.ok(findButton(actions, '查看详情'))
+})
+
+test('a failed status poll exposes an actionable retry control for active jobs', () => {
+  const html = renderRow({
+    document: documentFixture({ ingest_status: 'processing' }),
+    jobs: [jobFixture({ status: 'running', progress: 40, pollError: '读取任务状态失败' })],
+    canWrite: true,
+    onRetryPoll: () => {},
+  })
+  const status = statusCell(html)
+  assert.match(visibleText(status), /读取任务状态失败/)
+  assert.ok(findButton(status, '重试读取状态'))
+
+  const withoutHandler = renderRow({
+    document: documentFixture({ ingest_status: 'processing' }),
+    jobs: [jobFixture({ status: 'running', progress: 40, pollError: '读取任务状态失败' })],
+    canWrite: true,
+  })
+  assert.equal(findButton(withoutHandler, '重试读取状态'), null)
 })
 
 test('read-only viewers see active progress and history without cancel or submit controls', () => {

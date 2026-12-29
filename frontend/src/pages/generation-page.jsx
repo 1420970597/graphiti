@@ -68,6 +68,7 @@ export default function renderGenerationPage(app) {
     publishedTemplates,
     refreshGenerationTasks,
     reloadGenerationTemplates,
+    retryJobPoll,
     samples,
     saveGenerationTemplate,
     scenarioInstanceFormState,
@@ -138,7 +139,7 @@ export default function renderGenerationPage(app) {
     <PageHeader eyebrow="训练样本" title="数据生成" action={<><Button variant="tertiary" size="small" iconLeft={<FileText size={15} />} onClick={() => navigate('help')}>格式说明</Button><Button variant="secondary" size="small" iconLeft={<RefreshCw size={15} />} onClick={refreshGenerationTasks}>刷新任务</Button></>} />
     {activeGenerationJobs.map((job) => <section className="panel" key={job.job_id}>
       <div className="panel-heading"><div><h2>生成任务正在处理</h2><p>任务 {job.task_id} · 图谱范围 {job.graphScope || '受服务端任务记录约束'}</p></div></div>
-      <JobProgress job={job} onCancel={cancelJob} canCancel={capabilities.documentWrites} />
+      <JobProgress job={job} onCancel={cancelJob} onRetryPoll={retryJobPoll} canCancel={capabilities.documentWrites} />
     </section>)}
     <Tabs value={generationTab} onValueChange={setGenerationTab} className="workflow-tabs">
       <TabsList variant="title" aria-label="数据生成工作区">

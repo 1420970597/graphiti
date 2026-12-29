@@ -96,6 +96,7 @@ export default function renderDocumentsPage(app) {
     page,
     refreshDocumentDetails,
     reloadDocuments,
+    retryJobPoll,
     reloadExtractionProfile,
     rerunGraphSearch,
     searchGraph,
@@ -215,6 +216,7 @@ export default function renderDocumentsPage(app) {
                 onOpenDetails={openDocumentDetails}
                 onIngest={ingestDocument}
                 onCancelJob={cancelJob}
+                onRetryPoll={retryJobPoll}
               />)}
               {!documentState.loading && !documentState.error && visibleDocuments.length === 0 && <EmptyRow colSpan={6}>尚无符合条件的文档。</EmptyRow>}
             </DataTable>
@@ -430,6 +432,7 @@ export default function renderDocumentsPage(app) {
           onRefresh={() => refreshDocumentDetails()}
           enrichmentJobs={jobs.filter((job) => job.job_type === PAGE_ENRICHMENT_JOB_TYPE && job.document_id === documentDetail.document_id)}
           onCancelJob={cancelJob}
+          onRetryPoll={retryJobPoll}
           onEnrichPages={enrichPages}
           onLoadPageImage={documentsApi.pageImage}
           canWrite={capabilities.documentWrites}
