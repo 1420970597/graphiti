@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 
 from graph_service.business.identity import BusinessUserStore
 from graph_service.business.repository import BusinessRepository
+from graph_service.business.secret_provider import environment_secret_provider
 from graph_service.config import get_settings
 
 _UNSAFE_HTTP_METHODS = frozenset({'POST', 'PUT', 'PATCH', 'DELETE'})
@@ -78,11 +79,7 @@ def narrow_corpus_scope(
 @lru_cache
 def get_business_user_store() -> BusinessUserStore:
     settings = get_settings()
-    bootstrap_password = (
-        settings.business_auth_bootstrap_password.get_secret_value()
-        if settings.business_auth_bootstrap_password is not None
-        else None
-    )
+    bootstrap_password = environment_secret_provider(settings).bootstrap_password()
     return BusinessUserStore(
         settings.business_database_path,
         bootstrap_username=settings.business_auth_bootstrap_username,

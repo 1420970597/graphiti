@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 import os
 import re
 import sqlite3
@@ -179,13 +178,17 @@ from graph_service.business.public_errors import (
 )
 from graph_service.business.request_limits import request_limit_error
 from graph_service.business.router import BusinessRepositoryDep
+from graph_service.business.secret_provider import (
+    environment_secret_provider,
+    redacting_logger,
+)
 from graph_service.config import ZepEnvDep, get_settings
 from graph_service.zep_graphiti import ZepGraphiti
 
 router = APIRouter(
     prefix='/api/v1', tags=['documents'], dependencies=[Depends(get_business_principal)]
 )
-logger = logging.getLogger(__name__)
+logger = redacting_logger(__name__)
 MAX_DOCUMENT_BYTES = 512 * 1024 * 1024
 DOCUMENT_UPLOAD_LIMIT_DETAIL = 'document exceeds the 512 MiB upload limit'
 INGEST_ACTIVE_CONFLICT_DETAIL = (
@@ -1415,7 +1418,7 @@ async def enrich_document_page(
                 result = await _await_owned_work(
                     run_in_threadpool(
                         OpenAICompatiblePageEnricher(
-                            api_key=settings.openai_api_key,
+                            api_key=environment_secret_provider(settings).openai_api_key() or '',
                             base_url=settings.openai_base_url,
                             model_id=settings.model_name,
                         ).enrich,
@@ -1969,14 +1972,18 @@ async def ingest_document_work(
                         'chunk_status': 'failed',
                         'page_start': failed_chunk.page_start,
                         'page_end': failed_chunk.page_end,
-                        'failure_type': type(error).__name__,
+                        'failure_type': _bounded_error_type_name(error),
                         **(diagnostic.event_detail() or {}),
                     },
                 )
             except (JobCancelledError, LeaseLostError):
                 raise
-            except Exception:
-                logger.exception('could not persist failed chunk progress for %s', document_id)
+            except Exception as progress_error:
+                logger.warning(
+                    'could not persist failed chunk progress for %s (error_type=%s)',
+                    document_id,
+                    _bounded_error_type_name(progress_error),
+                )
         if isinstance(error, ValidationError):
             try:
                 issue_summaries = []
@@ -1999,7 +2006,7 @@ async def ingest_document_work(
             'at chunk %s (pages %s-%s, HTTP %s, validation codes %s, error code %s)',
             document_id,
             document.group_id,
-            type(error).__name__,
+            _bounded_error_type_name(error),
             failed_chunk.chunk_id if failed_chunk else 'unknown',
             failed_chunk.page_start if failed_chunk else 'unknown',
             failed_chunk.page_end if failed_chunk else 'unknown',

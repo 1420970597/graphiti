@@ -17,6 +17,7 @@ from graph_service.business.credential_validation import (
     is_published_placeholder,
     provider_placeholder_setting_names,
 )
+from graph_service.business.secret_provider import environment_secret_provider
 
 SQLITE_READINESS_TIMEOUT_SECONDS = 1.0
 NEO4J_READINESS_TIMEOUT_SECONDS = 2.0
@@ -264,7 +265,7 @@ def _neo4j_required(settings: Any) -> bool:
 def _neo4j_connection_args(settings: Any) -> tuple[str, str, str] | None:
     uri = getattr(settings, 'neo4j_uri', None)
     user = getattr(settings, 'neo4j_user', None)
-    password = getattr(settings, 'neo4j_password', None)
+    password = environment_secret_provider(settings).neo4j_password()
     if not isinstance(uri, str) or not uri.strip():
         return None
     if not isinstance(user, str) or not user.strip():
@@ -595,7 +596,7 @@ async def _cached_dependency_readiness(
 
 
 def _llm_status(settings: Any) -> str:
-    api_key = getattr(settings, 'openai_api_key', None)
+    api_key = environment_secret_provider(settings).openai_api_key()
     if not isinstance(api_key, str) or not api_key.strip():
         return CHECK_UNAVAILABLE
     if any(name.startswith('LLM_') for name in provider_placeholder_setting_names(settings)):
@@ -610,7 +611,7 @@ def _embedding_status(settings: Any) -> str:
         return CHECK_NOT_CONFIGURED
     if any(name.startswith('EMBEDDING_') for name in provider_placeholder_setting_names(settings)):
         return CHECK_UNAVAILABLE
-    api_key = getattr(settings, 'embedding_api_key', None)
+    api_key = environment_secret_provider(settings).embedding_api_key()
     base_url = getattr(settings, 'embedding_base_url', None)
     if not isinstance(api_key, str) or not api_key.strip():
         return CHECK_UNAVAILABLE
