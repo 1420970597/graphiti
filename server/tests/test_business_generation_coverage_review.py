@@ -128,7 +128,12 @@ def test_generation_request_normalizes_and_rejects_duplicate_coverage_goals(app_
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     'status',
-    [DatasetStatus.NEEDS_REVIEW, DatasetStatus.REJECTED, DatasetStatus.DRAFT],
+    [
+        DatasetStatus.DRAFT,
+        DatasetStatus.NEEDS_REVIEW,
+        DatasetStatus.APPROVED,
+        DatasetStatus.REJECTED,
+    ],
 )
 async def test_generation_deduplicates_questions_from_existing_samples_of_any_status(
     app_state, status
@@ -195,7 +200,14 @@ async def test_generation_deduplicates_across_coverage_goals_and_attributes_dupl
             fact=fact,
         )
     outputs = iter(
-        ['["共享问题？"]', '["共享问题？", "乙问题？"]', '整理甲。', '回答甲。', '整理乙。', '回答乙。']
+        [
+            '["共享问题？"]',
+            '["共享问题？", "乙问题？"]',
+            '整理甲。',
+            '回答甲。',
+            '整理乙。',
+            '回答乙。',
+        ]
     )
 
     async def llm_call(_: str) -> str:
@@ -227,7 +239,7 @@ async def test_generation_deduplicates_across_coverage_goals_and_attributes_dupl
     assert stored == {'共享问题？', '乙问题？'}
 
 
-class BucketedCoverageGraph(ScriptedCoverageGraph):
+class BucketedCoverageGraph(FakeGraphiti):
     """Expose several verified edges across relation and source buckets."""
 
     def __init__(
@@ -239,19 +251,36 @@ class BucketedCoverageGraph(ScriptedCoverageGraph):
         edge_names: dict[str, str],
         edge_episodes: dict[str, list[str]],
     ) -> None:
-        super().__init__(
-            goal_edges=goal_edges,
-            answer_edges=answer_edges,
-            edge_facts=edge_facts,
-        )
+        super().__init__()
+        self.goal_edges = goal_edges
+        self.answer_edges = answer_edges
+        self.edge_facts = edge_facts
         self.edge_names = edge_names
         self.edge_episodes = edge_episodes
 
     def _edge(self, edge_uuid: str) -> SimpleNamespace:
-        edge = super()._edge(edge_uuid)
-        edge.name = self.edge_names[edge_uuid]
-        edge.episodes = self.edge_episodes[edge_uuid]
-        return edge
+        return SimpleNamespace(
+            uuid=edge_uuid,
+            group_id='books-graph',
+            name=self.edge_names[edge_uuid],
+            fact=self.edge_facts[edge_uuid],
+            source_node_uuid=self.source_node_uuid,
+            target_node_uuid=self.target_node_uuid,
+            episodes=self.edge_episodes[edge_uuid],
+        )
+
+    async def search(self, *, group_ids, query, scope, limit):
+        self.group_ids.append(group_ids)
+        edge_ids = self.answer_edges.get(query)
+        for goal, configured in self.goal_edges.items():
+            if query.startswith(goal):
+                edge_ids = configured
+                break
+        if edge_ids is None:
+            edge_ids = []
+        edges = [self._edge(edge_uuid) for edge_uuid in edge_ids]
+        episodes = [self.episode_nodes[EPISODE_ID]] if edges else []
+        return SimpleNamespace(edges=edges, episodes=episodes)
 
 
 @pytest.mark.asyncio
@@ -485,9 +514,7 @@ async def test_generation_reports_evidence_or_quality_filters_stop_reason(app_st
     [
         pytest.param(None, True, 'test-reviewer', id='missing-review'),
         pytest.param('unsupported', True, 'test-reviewer', id='unsupported-review'),
-        pytest.param(
-            'partially_supported', True, 'test-reviewer', id='partially-supported-review'
-        ),
+        pytest.param('partially_supported', True, 'test-reviewer', id='partially-supported-review'),
         pytest.param('supported', False, 'test-reviewer', id='stale-fingerprint'),
         pytest.param('supported', True, '', id='missing-reviewer'),
         pytest.param('supported', True, '   ', id='blank-reviewer'),
