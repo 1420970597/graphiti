@@ -3537,12 +3537,18 @@ class GenerationService:
                 response_content = (response_config.content or '').strip()
                 if not response_content:
                     raise ValueError('user_provided clarification response is blank')
+                source_ref = response_config.source_ref
+                if source_ref is None or not source_ref.strip():
+                    raise ValueError('user_provided clarification response requires source_ref')
                 source = UserTurnSource(
                     kind=UserTurnSourceKind.USER_PROVIDED,
-                    source_ref=response_config.source_ref,
+                    source_ref=source_ref,
                     note=response_config.note,
                 )
             elif response_config.kind is UserTurnSourceKind.SYNTHETIC_USER_SIMULATOR:
+                source_ref = response_config.source_ref
+                if source_ref is None or not source_ref.strip():
+                    raise ValueError('synthetic_user_simulator requires source_ref')
                 simulator_prompt = _clarification_simulator_prompt(
                     response_config.simulator_prompt or '',
                     trigger=trigger,
@@ -3560,7 +3566,7 @@ class GenerationService:
                 simulator_version = response_config.simulator_prompt_version or ''
                 source = UserTurnSource(
                     kind=UserTurnSourceKind.SYNTHETIC_USER_SIMULATOR,
-                    source_ref=response_config.source_ref,
+                    source_ref=source_ref,
                     note=response_config.note,
                     model_id=self.model_id,
                     prompt_version=f'{simulator_version}.{_content_digest(simulator_prompt)}',

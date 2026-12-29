@@ -14,6 +14,7 @@ from business_core.clarification import (
     ClarificationTriggerPredicate,
     UserTurnSource,
     UserTurnSourceKind,
+    clarification_context_update_for,
     evaluate_clarification_trigger,
 )
 from business_core.datasets import (
@@ -416,6 +417,17 @@ def test_multi_turn_sample_requires_matching_mode_and_conversation() -> None:
         DatasetSample.model_validate(values)
 
 
+def _clarification_context_update(
+    source_kind: UserTurnSourceKind = UserTurnSourceKind.USER_PROVIDED,
+) -> str:
+    return clarification_context_update_for(
+        trigger_id='clarify-scope',
+        kind=ClarificationTriggerKind.MISSING_REQUIREMENT,
+        pending_fields=['scope', 'time_window'],
+        source_kind=source_kind,
+    )
+
+
 def _user_clarification_turn(message: str = '东区，时间范围两小时。') -> dict[str, Any]:
     return {
         'turn_index': 2,
@@ -438,7 +450,7 @@ def _user_clarification_turn(message: str = '东区，时间范围两小时。')
             'pending_fields': ['scope', 'time_window'],
             'predicate': ClarificationTriggerPredicate.SCENARIO_FIELD_MISSING_OR_BLANK.value,
             'field_path': '/initial_situation/scope',
-            'context_update': '用户补充作用范围与时间范围后继续回答。',
+            'context_update': _clarification_context_update(),
         },
     }
 
@@ -678,10 +690,20 @@ def test_clarification_trigger_contract_is_deterministic() -> None:
                 **_trigger_values(),
                 'response': {
                     'kind': UserTurnSourceKind.SCENARIO_FIELD.value,
-                    'source_ref': 'scenario-field:path',
                 },
             },
             'requires scenario_field_path',
+        ),
+        (
+            {
+                **_trigger_values(),
+                'response': {
+                    'kind': UserTurnSourceKind.SCENARIO_FIELD.value,
+                    'source_ref': 'scenario-field:redundant',
+                    'scenario_field_path': '/initial_situation/area',
+                },
+            },
+            'must not configure source_ref',
         ),
         (
             _trigger_values(field_path='/initial_situation/~2'),
@@ -754,6 +776,36 @@ def test_user_turn_source_provenance_distinguishes_actual_from_simulated_content
         }
     )
     assert response.simulator_prompt_version == 'clarification-simulator.v1'
+    scenario_response = ClarificationResponseSource.model_validate(
+        {
+            'kind': UserTurnSourceKind.SCENARIO_FIELD.value,
+            'scenario_field_path': '/initial_situation/area',
+        }
+    )
+    assert scenario_response.source_ref is None
+    with pytest.raises(ValidationError, match='must not configure source_ref'):
+        ClarificationResponseSource.model_validate(
+            {
+                'kind': UserTurnSourceKind.SCENARIO_FIELD.value,
+                'source_ref': 'scenario-field:redundant',
+                'scenario_field_path': '/initial_situation/area',
+            }
+        )
+    with pytest.raises(ValidationError, match='requires source_ref'):
+        ClarificationResponseSource.model_validate(
+            {
+                'kind': UserTurnSourceKind.USER_PROVIDED.value,
+                'content': '用户提供内容。',
+            }
+        )
+    with pytest.raises(ValidationError, match='requires source_ref'):
+        ClarificationResponseSource.model_validate(
+            {
+                'kind': UserTurnSourceKind.SYNTHETIC_USER_SIMULATOR.value,
+                'simulator_prompt': '根据证据生成简短确认响应。',
+                'simulator_prompt_version': 'clarification-simulator.v1',
+            }
+        )
 
 
 @pytest.mark.parametrize(
@@ -795,6 +847,12 @@ def test_user_turn_source_provenance_distinguishes_actual_from_simulated_content
             lambda values: values['conversation']['turns'][2].__setitem__('clarification', None),
             'requires clarification, user_source and clarification_trigger_id',
         ),
+        (
+            lambda values: values['conversation']['turns'][2]['clarification'].__setitem__(
+                'context_update', '篡改后的上下文更新。'
+            ),
+            'context_update must match its deterministic trigger and source',
+        ),
     ],
 )
 def test_clarification_user_turn_requires_matching_request_and_source(
@@ -806,6 +864,18 @@ def test_clarification_user_turn_requires_matching_request_and_source(
         DatasetSample.model_validate(values)
 
 
+def test_clarification_turn_context_rejects_contradictory_kind_and_predicate() -> None:
+    values = _clarification_sample_values()
+    values['conversation']['turns'][2]['clarification']['kind'] = (
+        ClarificationTriggerKind.REQUIREMENT_CONFIRMATION.value
+    )
+    values['conversation']['turns'][2]['clarification']['predicate'] = (
+        ClarificationTriggerPredicate.SCENARIO_FIELD_MISSING_OR_BLANK.value
+    )
+    with pytest.raises(ValidationError, match='not valid for kind'):
+        DatasetConversation.model_validate(values['conversation'])
+
+
 def test_synthetic_and_scenario_clarification_turns_validate_provenance() -> None:
     values = _clarification_sample_values()
     values['conversation']['turns'][2]['user_source'] = {
@@ -815,6 +885,9 @@ def test_synthetic_and_scenario_clarification_turns_validate_provenance() -> Non
         'prompt_version': 'clarification-simulator.v1.digest',
         'parameters': {'temperature': 0.2},
     }
+    values['conversation']['turns'][2]['clarification']['context_update'] = (
+        _clarification_context_update(UserTurnSourceKind.SYNTHETIC_USER_SIMULATOR)
+    )
     synthetic = DatasetSample.model_validate(values)
     assert synthetic.conversation is not None
     user_turn = synthetic.conversation.turns[2]
@@ -829,6 +902,9 @@ def test_synthetic_and_scenario_clarification_turns_validate_provenance() -> Non
         'source_ref': 'scenario-field:scenario-1:3:abc',
         'scenario_field_path': '/initial_situation/area',
     }
+    values['conversation']['turns'][2]['clarification']['context_update'] = (
+        _clarification_context_update(UserTurnSourceKind.SCENARIO_FIELD)
+    )
     scenario_field = DatasetSample.model_validate(values)
     assert scenario_field.conversation is not None
     user_turn = scenario_field.conversation.turns[2]

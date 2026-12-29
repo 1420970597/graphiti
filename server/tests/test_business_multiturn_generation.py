@@ -12,6 +12,7 @@ from business_core.datasets import (
     MULTI_TURN_SAMPLE_SCHEMA_VERSION,
     ConversationMode,
     DatasetConversation,
+    DatasetSample,
     DatasetValidationError,
     validate_export_sample_limits,
     validate_sample,
@@ -1333,6 +1334,66 @@ def _clarification_trigger(
     return value
 
 
+async def _generate_user_clarification_sample(stage_state):
+    repository, samples, snapshot, task = stage_state
+    graphiti = RecordingGraphiti()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    outputs = iter(['["实体甲与实体乙有什么关系？"]', '请补充作用范围？', '最终回答。'])
+
+    async def llm_call(prompt: str) -> str:
+        return next(outputs)
+
+    service = _service(repository, samples, graphiti, document_store, llm_call)
+    payload = _request_payload(
+        snapshot,
+        include_think=False,
+        multi_turn_assistant_turns=1,
+        clarification_enabled=True,
+        clarification_triggers=[_clarification_trigger()],
+    )
+    payload.pop('think_template', None)
+    payload.pop('think_template_version', None)
+    request = GenerationRequest.model_validate(payload)
+    result = await service.generate(str(task.task_id), request)
+    sample = samples.get(result.sample_ids[0])
+    assert sample is not None
+    return sample
+
+
+@pytest.mark.asyncio
+async def test_clarification_stage_validation_recomputes_trigger_match_from_snapshot(
+    stage_state,
+):
+    sample = await _generate_user_clarification_sample(stage_state)
+    assert _stage_source_validation_errors(sample) == []
+    tampered = sample.model_copy(deep=True)
+    assert tampered.conversation is not None
+    user_turn = tampered.conversation.turns[2]
+    assert user_turn.clarification is not None
+    tampered.metadata['clarification_triggers'][0]['field_path'] = '/initial_situation/area'
+    tampered.metadata['clarification_evaluations'][0]['field_path'] = '/initial_situation/area'
+    user_turn.clarification.field_path = '/initial_situation/area'
+    errors = _stage_source_validation_errors(tampered)
+    assert any('lacks a matched deterministic trigger' in error for error in errors)
+
+
+@pytest.mark.asyncio
+async def test_clarification_stage_validation_rejects_tampered_context_update(stage_state):
+    sample = await _generate_user_clarification_sample(stage_state)
+    assert _stage_source_validation_errors(sample) == []
+    tampered = sample.model_copy(deep=True)
+    assert tampered.conversation is not None
+    user_turn = tampered.conversation.turns[2]
+    assert user_turn.clarification is not None
+    user_turn.clarification.context_update = '篡改后的上下文更新。'
+    errors = _stage_source_validation_errors(tampered)
+    assert any(
+        'context_update does not match its deterministic trigger and source' in error
+        for error in errors
+    )
+
+
 @pytest.mark.asyncio
 async def test_clarification_user_provided_turn_records_trigger_source_and_bindings(
     stage_state,
@@ -1613,6 +1674,17 @@ async def test_clarification_synthetic_simulator_records_model_and_prompt_proven
     errors = _stage_source_validation_errors(tampered)
     assert any('synthetic simulator provenance is invalid' in error for error in errors)
 
+    tampered_parameters = DatasetSample.model_validate_json(sample.model_dump_json())
+    assert tampered_parameters.conversation is not None
+    tampered_parameters_user = tampered_parameters.conversation.turns[2]
+    assert tampered_parameters_user.user_source is not None
+    tampered_parameters_user.user_source.parameters = {'temperature': 0.9}
+    parameter_errors = _stage_source_validation_errors(tampered_parameters)
+    assert any(
+        'synthetic simulator parameters do not match generation provenance' in error
+        for error in parameter_errors
+    )
+
 
 @pytest.mark.asyncio
 async def test_clarification_scenario_field_source_preserves_evidence_binding(stage_state):
@@ -1649,7 +1721,6 @@ async def test_clarification_scenario_field_source_preserves_evidence_binding(st
                 field_path='/initial_situation/area',
                 response={
                     'kind': 'scenario_field',
-                    'source_ref': 'scenario-field:fixture',
                     'note': '直接取自已冻结场景字段',
                     'scenario_field_path': '/initial_situation/area',
                 },
@@ -1727,7 +1798,6 @@ async def test_clarification_missing_scenario_field_fails_closed_without_inventi
                 trigger_id='clarify-missing-field',
                 response={
                     'kind': 'scenario_field',
-                    'source_ref': 'scenario-field:missing',
                     'scenario_field_path': '/initial_situation/scope',
                 },
             )
@@ -1866,12 +1936,46 @@ def test_clarification_request_validation_rejects_invalid_or_disabled_sources(st
                     _clarification_trigger(
                         response={
                             'kind': 'scenario_field',
-                            'source_ref': 'scenario-field:missing-path',
                         }
                     )
                 ],
             }
         )
+    with pytest.raises(ValidationError, match='must not configure source_ref'):
+        GenerationRequest.model_validate(
+            {
+                **base,
+                'clarification_triggers': [
+                    _clarification_trigger(
+                        response={
+                            'kind': 'scenario_field',
+                            'source_ref': 'scenario-field:redundant',
+                            'scenario_field_path': '/initial_situation/area',
+                        }
+                    )
+                ],
+            }
+        )
+    scenario_identity = generation_request_identity_payload(
+        GenerationRequest.model_validate(
+            {
+                **base,
+                'clarification_triggers': [
+                    _clarification_trigger(
+                        response={
+                            'kind': 'scenario_field',
+                            'scenario_field_path': '/initial_situation/area',
+                        }
+                    )
+                ],
+            }
+        )
+    )
+    assert scenario_identity['clarification_triggers'][0]['response']['source_ref'] is None
+    assert (
+        scenario_identity['clarification_triggers'][0]['response']['scenario_field_path']
+        == '/initial_situation/area'
+    )
 
     # Default request identity stays unchanged when clarification configuration is off.
     legacy = GenerationRequest.model_validate(generation_request(snapshot).model_dump(mode='json'))

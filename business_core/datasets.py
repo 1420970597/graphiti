@@ -24,6 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator,
 from business_core.clarification import (
     ClarificationTurnContext,
     UserTurnSource,
+    clarification_context_update_for,
 )
 from business_core.documents import EvidenceRef, SourceLocator
 from business_core.tool_schemas import (
@@ -1905,6 +1906,18 @@ class DatasetConversationTurn(BaseModel):
                 raise ValueError(
                     'clarification user turn trigger id must match clarification_trigger_id'
                 )
+            if self.clarification is not None and self.user_source is not None:
+                expected_context_update = clarification_context_update_for(
+                    trigger_id=self.clarification.trigger_id,
+                    kind=self.clarification.kind,
+                    pending_fields=self.clarification.pending_fields,
+                    source_kind=self.user_source.kind,
+                )
+                if self.clarification.context_update != expected_context_update:
+                    raise ValueError(
+                        'clarification user turn context_update must match its deterministic '
+                        'trigger and source'
+                    )
         elif role is ConversationTurnRole.ASSISTANT:
             if self.clarification_trigger_id is not None and self.tool_calls:
                 raise ValueError('clarification request turn must not include tool_calls')

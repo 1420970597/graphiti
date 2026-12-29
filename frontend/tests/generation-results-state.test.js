@@ -723,4 +723,24 @@ test('generation payload keeps single-turn default and adds explicit multi-turn 
   })
   assert.equal(clarificationOnly.clarification_enabled, true)
   assert.equal('clarification_triggers' in clarificationOnly, false)
+  const scenarioTrigger = {
+    trigger_id: 'confirm-area',
+    kind: 'requirement_confirmation',
+    reason: '确认已配置的区域。',
+    pending_fields: ['area'],
+    predicate: 'scenario_field_present',
+    field_path: '/initial_situation/area',
+    response: {
+      kind: 'scenario_field',
+      scenario_field_path: '/initial_situation/area',
+    },
+  }
+  const scenarioRequest = buildGenerationTaskRequest({
+    ...base,
+    outputMode: 'multi_turn',
+    clarificationEnabled: true,
+    clarificationTriggers: [scenarioTrigger],
+  })
+  assert.deepEqual(scenarioRequest.clarification_triggers, [scenarioTrigger])
+  assert.equal('source_ref' in scenarioRequest.clarification_triggers[0].response, false)
 })

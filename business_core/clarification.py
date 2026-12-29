@@ -74,6 +74,18 @@ _FIELD_PREDICATES = frozenset(
 _QUESTION_PREDICATES = frozenset({ClarificationTriggerPredicate.QUESTION_CONTAINS_ANY})
 
 
+def _require_kind_predicate_compatible(
+    kind: ClarificationTriggerKind,
+    predicate: ClarificationTriggerPredicate,
+    *,
+    context: str,
+) -> None:
+    if predicate not in _KIND_PREDICATES[kind]:
+        raise ValueError(
+            f'{context} predicate {predicate.value!r} is not valid for kind {kind.value!r}'
+        )
+
+
 def _require_nonblank(value: str, *, field: str) -> str:
     if not value.strip():
         raise ValueError(f'{field} must not be blank')
@@ -250,7 +262,7 @@ class ClarificationResponseSource(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
     kind: UserTurnSourceKind
-    source_ref: str = Field(min_length=1, max_length=500)
+    source_ref: str | None = Field(default=None, max_length=500)
     note: str = Field(default='', max_length=2_000)
     content: str | None = Field(default=None, max_length=MAX_CLARIFICATION_TEXT_LENGTH)
     scenario_field_path: str | None = Field(default=None, max_length=500)
@@ -259,8 +271,10 @@ class ClarificationResponseSource(BaseModel):
 
     @field_validator('source_ref')
     @classmethod
-    def validate_source_ref(cls, value: str) -> str:
-        return _require_nonblank(value, field='clarification response source_ref')
+    def validate_source_ref(cls, value: str | None) -> str | None:
+        if value is not None:
+            _require_nonblank(value, field='clarification response source_ref')
+        return value
 
     @field_validator('scenario_field_path')
     @classmethod
@@ -279,6 +293,8 @@ class ClarificationResponseSource(BaseModel):
     @model_validator(mode='after')
     def validate_response_source(self) -> ClarificationResponseSource:
         if self.kind is UserTurnSourceKind.USER_PROVIDED:
+            if not self.source_ref:
+                raise ValueError('user_provided clarification response requires source_ref')
             if self.content is None or not self.content.strip():
                 raise ValueError('user_provided clarification response requires nonblank content')
             if (
@@ -291,6 +307,8 @@ class ClarificationResponseSource(BaseModel):
                     'or scenario field sources'
                 )
         elif self.kind is UserTurnSourceKind.SYNTHETIC_USER_SIMULATOR:
+            if not self.source_ref:
+                raise ValueError('synthetic_user_simulator requires source_ref')
             if (
                 self.simulator_prompt is None
                 or not self.simulator_prompt.strip()
@@ -305,6 +323,11 @@ class ClarificationResponseSource(BaseModel):
                     'synthetic_user_simulator must not configure content or scenario_field_path'
                 )
         else:
+            if self.source_ref is not None:
+                raise ValueError(
+                    'scenario_field clarification response must not configure source_ref; '
+                    'user turn provenance binds the scenario evidence source id'
+                )
             if not self.scenario_field_path:
                 raise ValueError(
                     'scenario_field clarification response requires scenario_field_path'
@@ -378,11 +401,9 @@ class ClarificationTrigger(BaseModel):
 
     @model_validator(mode='after')
     def validate_trigger_contract(self) -> ClarificationTrigger:
-        if self.predicate not in _KIND_PREDICATES[self.kind]:
-            raise ValueError(
-                f'clarification trigger predicate {self.predicate.value!r} is not valid for '
-                f'kind {self.kind.value!r}'
-            )
+        _require_kind_predicate_compatible(
+            self.kind, self.predicate, context='clarification trigger'
+        )
         if self.predicate in _FIELD_PREDICATES:
             if self.field_path is None:
                 raise ValueError('clarification field predicate requires field_path')
@@ -444,6 +465,7 @@ class ClarificationTurnContext(BaseModel):
 
     @model_validator(mode='after')
     def validate_turn_context(self) -> ClarificationTurnContext:
+        _require_kind_predicate_compatible(self.kind, self.predicate, context='clarification turn')
         if self.predicate in _FIELD_PREDICATES:
             if self.field_path is None:
                 raise ValueError('clarification turn field predicate requires field_path')
@@ -472,6 +494,13 @@ class ClarificationEvaluation(BaseModel):
     predicate: ClarificationTriggerPredicate
     field_path: str | None = Field(default=None, max_length=500)
     matched_terms: list[str] = Field(default_factory=list, max_length=MAX_CLARIFICATION_MATCH_TERMS)
+
+    @model_validator(mode='after')
+    def validate_evaluation_contract(self) -> ClarificationEvaluation:
+        _require_kind_predicate_compatible(
+            self.kind, self.predicate, context='clarification evaluation'
+        )
+        return self
 
 
 def evaluate_clarification_trigger(
@@ -510,16 +539,31 @@ def evaluate_clarification_trigger(
     )
 
 
+def clarification_context_update_for(
+    *,
+    trigger_id: str,
+    kind: ClarificationTriggerKind,
+    pending_fields: list[str],
+    source_kind: UserTurnSourceKind,
+) -> str:
+    pending = ', '.join(pending_fields)
+    return (
+        f'clarification trigger {trigger_id} ({kind.value}) resolved pending '
+        f'fields: {pending}; source: {source_kind.value}; subsequent assistant turns include '
+        'this user response in conversation history'
+    )
+
+
 def clarification_context_update(
     trigger: ClarificationTrigger, source_kind: UserTurnSourceKind
 ) -> str:
     """Build the deterministic context-effect summary stored on the user turn."""
 
-    pending = ', '.join(trigger.pending_fields)
-    return (
-        f'clarification trigger {trigger.trigger_id} ({trigger.kind.value}) resolved pending '
-        f'fields: {pending}; source: {source_kind.value}; subsequent assistant turns include '
-        'this user response in conversation history'
+    return clarification_context_update_for(
+        trigger_id=trigger.trigger_id,
+        kind=trigger.kind,
+        pending_fields=trigger.pending_fields,
+        source_kind=source_kind,
     )
 
 
