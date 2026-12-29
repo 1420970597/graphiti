@@ -26,6 +26,7 @@ let accountApi
 let datasetsApi
 let documentsApi
 let generationApi
+let generationTemplatesApi
 let graphApi
 let jobsApi
 let samplesApi
@@ -97,6 +98,7 @@ before(async () => {
     datasetsApi,
     documentsApi,
     generationApi,
+    generationTemplatesApi,
     graphApi,
     jobsApi,
     samplesApi,
@@ -848,7 +850,7 @@ async function settleReviewWorkspace(t, harness) {
   const apiSnapshot = new Map()
   for (const api of [
     scenariosApi, documentsApi, samplesApi, usersApi, datasetsApi, graphApi, accountApi,
-    jobsApi, generationApi, systemSettingsApi,
+    jobsApi, generationApi, generationTemplatesApi, systemSettingsApi,
   ]) {
     apiSnapshot.set(api, Object.fromEntries(
       Object.entries(api).filter(([, value]) => typeof value === 'function'),
@@ -1061,7 +1063,7 @@ test('authorized job refresh restores a completed generation result', async (t) 
       updated_at: '2026-01-02T03:04:05.000000Z',
     }]
   }
-  for (const api of [scenariosApi, documentsApi, samplesApi, usersApi, datasetsApi, graphApi, accountApi]) {
+  for (const api of [scenariosApi, generationTemplatesApi, documentsApi, samplesApi, usersApi, datasetsApi, graphApi, accountApi]) {
     for (const key of Object.keys(api)) {
       if (typeof api[key] === 'function') api[key] = async () => ({ items: [] })
     }
@@ -1080,7 +1082,7 @@ test('authorized job refresh restores a completed generation result', async (t) 
 })
 
 async function stubGenerationPageApis() {
-  for (const api of [scenariosApi, documentsApi, samplesApi, usersApi, datasetsApi, graphApi, accountApi]) {
+  for (const api of [scenariosApi, generationTemplatesApi, documentsApi, samplesApi, usersApi, datasetsApi, graphApi, accountApi]) {
     for (const key of Object.keys(api)) {
       if (typeof api[key] === 'function') api[key] = async () => ({ items: [] })
     }
@@ -1237,6 +1239,80 @@ test('legacy restored results without inventory fields never render as zero cove
   harness.unmount()
 })
 
+test('generation page wires published template selection and the management library', async (t) => {
+  const harness = await renderApp(t)
+  await stubGenerationPageApis()
+  scenariosApi.list = async () => ({
+    items: [publishedScenarioFixture()],
+    total: 1,
+  })
+  const thinkTemplate = {
+    template_id: 'think-1',
+    version: 2,
+    template_kind: 'think',
+    name: 'Think evidence steps',
+    description: 'Synthetic think template',
+    content: 'Inspect evidence and list limits.',
+    reviewer: 'assigned-reviewer',
+    reviewed_by: 'api-reviewer',
+    status: 'published',
+    enabled: true,
+    updated_at: '2026-01-02T03:04:05Z',
+  }
+  const answerTemplate = {
+    template_id: 'answer-1',
+    version: 3,
+    template_kind: 'answer',
+    name: 'Official answer style',
+    description: 'Synthetic answer template',
+    content: 'Answer in a structured official style.',
+    reviewer: 'assigned-reviewer',
+    reviewed_by: 'api-reviewer',
+    status: 'published',
+    enabled: true,
+    updated_at: '2026-01-02T03:04:05Z',
+  }
+  generationTemplatesApi.list = async () => ({
+    items: [thinkTemplate, answerTemplate],
+    total: 2,
+  })
+  harness.flushEffects()
+  await flushPromises()
+  await flushPromises()
+  await navigate(harness, '数据生成')
+  harness.flushEffects()
+  await flushPromises()
+  await flushPromises()
+
+  const thinkDropdown = findInPage(harness, (element) => (
+    element.type === DropdownField
+    && element.props?.label === '已发布 think 步骤模板（可选）'
+  ))
+  assert.ok(thinkDropdown)
+  assert.equal(thinkDropdown.props.options.length, 2)
+  thinkDropdown.props.onValueChange('think-1:2')
+  harness.flushEffects()
+  const answerDropdown = findInPage(harness, (element) => (
+    element.type === DropdownField
+    && element.props?.label === '已发布公文答案模板（可选）'
+  ))
+  assert.ok(answerDropdown)
+  answerDropdown.props.onValueChange('answer-1:3')
+  harness.flushEffects()
+  assert.match(textOf(currentPage(harness)), /Think evidence steps v2/)
+  assert.match(textOf(currentPage(harness)), /Official answer style v3/)
+
+  const library = findInPage(harness, (element) => (
+    typeof element.type === 'function' && element.type.name === 'GenerationTemplateLibrary'
+  ))
+  assert.ok(library)
+  assert.equal(library.props.items.length, 2)
+  assert.equal(library.props.registryState.loading, false)
+  assert.equal(typeof library.props.onOpenCreate, 'function')
+  assert.equal(typeof library.props.onSubmitForReview, 'function')
+  harness.unmount()
+})
+
 test('the active-job poll dispatches terminal handling once and stops polling', async (t) => {
   const harness = await renderApp(t)
   const intervals = []
@@ -1258,7 +1334,7 @@ test('the active-job poll dispatches terminal handling once and stops polling', 
     pollCalls.push(jobId)
     return { ...running, status: 'succeeded' }
   }
-  for (const api of [scenariosApi, samplesApi, usersApi, datasetsApi, graphApi, accountApi]) {
+  for (const api of [scenariosApi, generationTemplatesApi, samplesApi, usersApi, datasetsApi, graphApi, accountApi]) {
     for (const key of Object.keys(api)) {
       if (typeof api[key] === 'function') api[key] = async () => ({ items: [] })
     }
@@ -2419,11 +2495,17 @@ test('settings and generation list controllers abort on route navigation', async
   await flushPromises()
 
   const templateCalls = []
+  const generationTemplateCalls = []
   const taskListCalls = []
   const countCalls = []
   scenariosApi.list = (search, status, options) => {
     const request = deferred()
     templateCalls.push({ search, status, options, request })
+    return request.promise
+  }
+  generationTemplatesApi.list = (_params, options) => {
+    const request = deferred()
+    generationTemplateCalls.push({ options, request })
     return request.promise
   }
   generationApi.listTasks = (options) => {
@@ -2440,19 +2522,21 @@ test('settings and generation list controllers abort on route navigation', async
   harness.flushEffects()
   await flushPromises()
   assert.equal(templateCalls.length, 1)
+  assert.equal(generationTemplateCalls.length, 1)
   assert.equal(taskListCalls.length, 1)
   assert.equal(countCalls.length, 1)
-  for (const call of [templateCalls[0], taskListCalls[0], countCalls[0]]) {
+  for (const call of [templateCalls[0], generationTemplateCalls[0], taskListCalls[0], countCalls[0]]) {
     assert.equal(call.options.signal instanceof AbortSignal, true)
     assert.equal(call.options.signal.aborted, false)
   }
   await navigate(harness, '帮助手册')
   harness.flushEffects()
   await flushPromises()
-  for (const call of [templateCalls[0], taskListCalls[0], countCalls[0]]) {
+  for (const call of [templateCalls[0], generationTemplateCalls[0], taskListCalls[0], countCalls[0]]) {
     assert.equal(call.options.signal.aborted, true)
   }
   templateCalls[0].request.reject(abortErrorForTest())
+  generationTemplateCalls[0].request.reject(abortErrorForTest())
   taskListCalls[0].request.reject(abortErrorForTest())
   countCalls[0].request.reject(abortErrorForTest())
   await flushPromises()

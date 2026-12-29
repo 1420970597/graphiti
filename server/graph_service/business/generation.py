@@ -103,7 +103,16 @@ from graph_service.business.jobs import (
     LeaseLostError,
     SQLiteJobQueue,
 )
-from graph_service.business.models import DatasetTask, ScenarioSnapshot, TaskStatus, utc_now
+from graph_service.business.models import (
+    DatasetTask,
+    GenerationTemplate,
+    GenerationTemplateKind,
+    GenerationTemplateReference,
+    ScenarioSnapshot,
+    TaskStatus,
+    TemplateStatus,
+    utc_now,
+)
 from graph_service.business.provenance import (
     EVIDENCE_DECLARATION_FIELDS,
     verified_episode_reference,
@@ -395,10 +404,12 @@ class GenerationRequest(BaseModel):
     question_count: int = Field(default=1, ge=1, le=50)
     coverage_goals: list[str] = Field(default_factory=list, max_length=MAX_COVERAGE_GOALS)
     coverage_iteration: CoverageIterationPolicy | None = None
+    think_template_ref: GenerationTemplateReference | None = None
     think_template: str | None = Field(default=None, max_length=10_000)
     think_template_version: str | None = Field(default=None, max_length=100)
-    answer_template: str = Field(min_length=1, max_length=10_000)
-    answer_template_version: str = Field(min_length=1, max_length=100)
+    answer_template_ref: GenerationTemplateReference | None = None
+    answer_template: str | None = Field(default=None, max_length=10_000)
+    answer_template_version: str | None = Field(default=None, max_length=100)
     instruction: str = Field(default='', max_length=5_000)
     include_think: bool = True
     output_mode: Literal['single_turn', 'multi_turn'] = 'single_turn'
@@ -431,10 +442,25 @@ class GenerationRequest(BaseModel):
 
     @model_validator(mode='after')
     def validate_templates(self) -> GenerationRequest:
-        if not self.answer_template.strip():
-            raise ValueError('answer_template must not be blank')
-        if not self.answer_template_version.strip():
-            raise ValueError('answer_template_version must not be blank')
+        if self.answer_template_ref is None:
+            if self.answer_template is None:
+                raise ValueError('answer_template is required when no template reference is used')
+            if not self.answer_template.strip():
+                raise ValueError('answer_template must not be blank')
+            if self.answer_template_version is None:
+                raise ValueError(
+                    'answer_template_version is required when no template reference is used'
+                )
+            if not self.answer_template_version.strip():
+                raise ValueError('answer_template_version must not be blank')
+        elif (self.answer_template is None) != (self.answer_template_version is None):
+            raise ValueError('answer template and version must be supplied together')
+        elif self.answer_template is not None and (
+            not self.answer_template.strip()
+            or self.answer_template_version is None
+            or not self.answer_template_version.strip()
+        ):
+            raise ValueError('answer template and version must not be blank')
         if self.output_mode == 'single_turn':
             if self.clarification_enabled or self.clarification_triggers:
                 raise ValueError('clarification_enabled requires output_mode multi_turn')
@@ -443,15 +469,28 @@ class GenerationRequest(BaseModel):
                     'multi_turn_assistant_turns only applies when output_mode is multi_turn'
                 )
         if self.include_think:
-            if self.think_template is None:
-                raise ValueError('think_template is required when include_think is enabled')
-            if not self.think_template.strip():
-                raise ValueError('think_template must not be blank')
-            if self.think_template_version is None:
-                raise ValueError('think_template_version is required when include_think is enabled')
-            if not self.think_template_version.strip():
-                raise ValueError('think_template_version must not be blank')
+            if self.think_template_ref is None:
+                if self.think_template is None:
+                    raise ValueError('think_template is required when include_think is enabled')
+                if not self.think_template.strip():
+                    raise ValueError('think_template must not be blank')
+                if self.think_template_version is None:
+                    raise ValueError(
+                        'think_template_version is required when include_think is enabled'
+                    )
+                if not self.think_template_version.strip():
+                    raise ValueError('think_template_version must not be blank')
+            elif (self.think_template is None) != (self.think_template_version is None):
+                raise ValueError('think template and version must be supplied together')
+            elif self.think_template is not None and (
+                not self.think_template.strip()
+                or self.think_template_version is None
+                or not self.think_template_version.strip()
+            ):
+                raise ValueError('think template and version must not be blank')
         else:
+            if self.think_template_ref is not None:
+                raise ValueError('think_template_ref requires include_think enabled')
             if (self.think_template is None) != (self.think_template_version is None):
                 raise ValueError('think template and version must be supplied together')
             if self.think_template is not None and not self.think_template.strip():
@@ -633,7 +672,89 @@ def generation_request_identity_payload(request: GenerationRequest) -> dict[str,
         payload.pop('decision_chain_version', None)
     if request.scenario_chain_pair_id is None:
         payload.pop('scenario_chain_pair_id', None)
+    # Registered template references are optional; omitting unset keys keeps
+    # historical inline-template request hashes unchanged.
+    if request.think_template_ref is None:
+        payload.pop('think_template_ref', None)
+    if request.answer_template_ref is None:
+        payload.pop('answer_template_ref', None)
     return payload
+
+
+def generation_template_version_label(template_id: UUID, version: int) -> str:
+    """Return the stable human-readable label stored for a pinned template version."""
+
+    return f'{template_id}:v{version}'
+
+
+def _resolve_published_generation_template(
+    business_repository: BusinessRepository,
+    reference: GenerationTemplateReference,
+    *,
+    expected_kind: GenerationTemplateKind,
+    stage: str,
+) -> GenerationTemplate:
+    template = business_repository.get_generation_template(reference.template_id, reference.version)
+    if template is None:
+        raise ValueError(f'{stage} template reference was not found')
+    if template.template_kind is not expected_kind:
+        raise ValueError(
+            f'{stage} template reference must reference a {expected_kind.value} template'
+        )
+    if template.status is not TemplateStatus.PUBLISHED or not template.enabled:
+        raise ValueError(
+            f'{stage} template reference must reference a published and enabled template'
+        )
+    return template
+
+
+def resolve_generation_request_templates(
+    business_repository: BusinessRepository, request: GenerationRequest
+) -> GenerationRequest:
+    """Resolve optional registry references into an immutable job snapshot.
+
+    Registry templates stay separate from job snapshots: resolution copies the
+    exact published version content and pin metadata into the request before it
+    is hashed and queued. Later edits or disabling of the registry record cannot
+    change the queued job or its generated records.
+    """
+
+    updates: dict[str, Any] = {}
+    if request.answer_template_ref is not None:
+        template = _resolve_published_generation_template(
+            business_repository,
+            request.answer_template_ref,
+            expected_kind=GenerationTemplateKind.ANSWER,
+            stage='answer',
+        )
+        label = generation_template_version_label(template.template_id, template.version)
+        if request.answer_template is not None and request.answer_template != template.content:
+            raise ValueError('answer template snapshot does not match referenced template version')
+        if request.answer_template_version is not None and request.answer_template_version != label:
+            raise ValueError('answer template version does not match referenced template version')
+        updates['answer_template'] = template.content
+        updates['answer_template_version'] = label
+    if request.think_template_ref is not None:
+        if not request.include_think:
+            raise ValueError('think_template_ref requires include_think enabled')
+        template = _resolve_published_generation_template(
+            business_repository,
+            request.think_template_ref,
+            expected_kind=GenerationTemplateKind.THINK,
+            stage='think',
+        )
+        label = generation_template_version_label(template.template_id, template.version)
+        if request.think_template is not None and request.think_template != template.content:
+            raise ValueError('think template snapshot does not match referenced template version')
+        if request.think_template_version is not None and request.think_template_version != label:
+            raise ValueError('think template version does not match referenced template version')
+        updates['think_template'] = template.content
+        updates['think_template_version'] = label
+    if not updates:
+        return request
+    payload = request.model_dump(mode='json')
+    payload.update(updates)
+    return GenerationRequest.model_validate(payload)
 
 
 class SampleReview(BaseModel):
@@ -875,6 +996,8 @@ _OPTIONAL_GENERATION_REQUEST_FIELDS = frozenset(
         'decision_chain_id',
         'decision_chain_version',
         'scenario_chain_pair_id',
+        'think_template_ref',
+        'answer_template_ref',
     }
 )
 
@@ -2617,6 +2740,14 @@ class GenerationService:
         task = self.business_repository.get_task(UUID(task_id))
         if task is None:
             raise KeyError('dataset task not found')
+        if request.answer_template is None or (
+            request.include_think and request.think_template is None
+        ):
+            request = resolve_generation_request_templates(self.business_repository, request)
+        answer_template = request.answer_template
+        answer_template_version = request.answer_template_version
+        if answer_template is None or answer_template_version is None:
+            raise ValueError('answer_template and answer_template_version are required')
         snapshot, scope = self._validate_scope(task, request)
         if self.sample_repository.list(task_id=task_id):
             raise ValueError('task already has generated samples')
@@ -3068,9 +3199,7 @@ class GenerationService:
             if request.include_think:
                 think_template, think_template_version = _enabled_think_template_values(request)
                 think_prompt_version = f'{think_template_version}.{_content_digest(think_template)}'
-            answer_prompt_version = (
-                f'{request.answer_template_version}.{_content_digest(request.answer_template)}'
-            )
+            answer_prompt_version = f'{answer_template_version}.{_content_digest(answer_template)}'
             generator_version = self.generator_version or (
                 (
                     MULTI_TURN_STEP_ORCHESTRATION_VERSION
@@ -3176,7 +3305,7 @@ class GenerationService:
                         answer = (
                             await self.llm_call(
                                 _template_prompt(
-                                    request.answer_template,
+                                    answer_template,
                                     question,
                                     scenario_context,
                                     evidence_context,
@@ -3244,15 +3373,26 @@ class GenerationService:
                     )
                     sample_metadata: dict[str, Any] = {
                         'include_think': request.include_think,
-                        'answer_template_version': request.answer_template_version,
+                        'answer_template_version': answer_template_version,
+                        'answer_template_snapshot': answer_template,
+                        'answer_template_sha256': _content_digest(answer_template),
                         'coverage_goals': request.coverage_goals,
                         'graph_scope': scope,
                         'generated_at': utc_now().isoformat(),
                         'scenario_evidence_version': SCENARIO_EVIDENCE_VERSION,
                         'stage_sources_version': STAGE_SOURCES_VERSION,
                         'stage_sources': stage_sources,
-                        'answer_template_snapshot': request.answer_template,
                     }
+                    if request.answer_template_ref is not None:
+                        sample_metadata['answer_template_id'] = str(
+                            request.answer_template_ref.template_id
+                        )
+                        sample_metadata['answer_template_registry_version'] = (
+                            request.answer_template_ref.version
+                        )
+                        sample_metadata['answer_template_ref'] = (
+                            request.answer_template_ref.model_dump(mode='json')
+                        )
                     if request.output_mode == 'multi_turn':
                         assistant_step_count = sum(
                             1
@@ -3345,6 +3485,17 @@ class GenerationService:
                             )
                         sample_metadata['think_template_version'] = think_template_version
                         sample_metadata['think_template_snapshot'] = think_template
+                        sample_metadata['think_template_sha256'] = _content_digest(think_template)
+                        if request.think_template_ref is not None:
+                            sample_metadata['think_template_id'] = str(
+                                request.think_template_ref.template_id
+                            )
+                            sample_metadata['think_template_registry_version'] = (
+                                request.think_template_ref.version
+                            )
+                            sample_metadata['think_template_ref'] = (
+                                request.think_template_ref.model_dump(mode='json')
+                            )
                     sample = DatasetSample(
                         sample_id=str(uuid4()),
                         task_id=task_id,
@@ -3499,7 +3650,7 @@ class GenerationService:
                     parameters=dict(stage_parameters),
                 )
             answer_prompt = _multi_turn_turn_prompt(
-                request.answer_template,
+                _answer_template_text(request),
                 question=question,
                 scenario=scenario_context,
                 evidence=evidence_context,
@@ -3749,7 +3900,7 @@ class GenerationService:
                     parameters=dict(stage_parameters),
                 )
             answer_prompt = _multi_turn_turn_prompt(
-                request.answer_template,
+                _answer_template_text(request),
                 question=question,
                 scenario=scenario_context,
                 evidence=evidence_context,
@@ -3908,7 +4059,7 @@ class GenerationService:
                     stage_parameters=stage_parameters,
                 )
                 answer_prompt = _configured_multi_turn_turn_prompt(
-                    request.answer_template,
+                    _answer_template_text(request),
                     step=step,
                     question=question,
                     scenario=scenario_context,
@@ -3980,7 +4131,7 @@ class GenerationService:
                     )
                 else:
                     tool_prompt = _multi_turn_tool_call_prompt(
-                        request.answer_template,
+                        _answer_template_text(request),
                         tool=tool,
                         step=step,
                         question=question,
@@ -5432,6 +5583,12 @@ def _enabled_think_template_values(request: GenerationRequest) -> tuple[str, str
     if request.think_template is None or request.think_template_version is None:
         raise ValueError('think template and version are required when include_think is enabled')
     return request.think_template, request.think_template_version
+
+
+def _answer_template_text(request: GenerationRequest) -> str:
+    if request.answer_template is None:
+        raise ValueError('answer_template is required')
+    return request.answer_template
 
 
 def _template_prompt(

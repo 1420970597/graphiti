@@ -192,7 +192,7 @@ UI 设计系统和各业务页面贯穿阶段 1-8。页面开发依赖对应的 
 
 ## 10. 阶段 6：Think 与答案生成
 
-- [ ] 6.1 定义版本化 think 步骤模板和军事公文答案模板，并设置审核者和启停状态。当前生成请求已对 think/answer 条件模板做校验、版本快照与摘要记录，但版本化步骤模板管理、审核者和启停状态仍待实现。
+- [x] 6.1 定义版本化 think 步骤模板和军事公文答案模板，并设置审核者和启停状态。已实现 `generation_templates` 版本化注册表（`think` / `answer` 两类）：草稿/待审核/已通过/已拒绝/已发布/已停用生命周期、指定审核者 `reviewer` 与实际审核记录 `reviewed_by`/时间/意见、乐观版本冲突、版本差异只读接口、追加式审计（创建/新版本/状态变更同事务且失败回滚）、禁止修改版本内容/标识/创建时间及删除的 SQLite 触发器；`data_admin`/`system_admin` 维护与启停、`reviewer`/`system_admin` 审核、`data_preparer`/`reviewer`/`read_only` 仅见授权可见状态（发布启用版本或待审核版本）并受 `graph_scope` 校验。生成任务可通过 `think_template_ref`/`answer_template_ref` 选择精确已发布启用版本，入队前解析并冻结文本与版本标签，旧内联 `think_template`/`answer_template` 请求保持兼容与历史请求哈希；样本记录模板 ID、注册版本、版本标签、内容 SHA-256 与引用快照，导出元数据白名单保留这些追溯字段，模板后续新版本或停用不影响已入队任务、既有样本与退回重生成。前端数据生成页提供已发布模板选择与“生成模板”版本管理页签（新建/新版本/提交/审核/发布/停用/启用，受角色门禁）；回归见 `server/tests/test_business_generation_templates.py`、`frontend/tests/generation-template-state.test.js` 与 `frontend/tests/generation-results-state.test.js`。当前注册表保存的是 think 步骤提示词与公文答案风格文本，多轮结构化步骤序列仍由请求内 `multi_turn_steps` 配置（TODO 6.9/6.10），不代表业务方已签署模板内容。
 - [x] 6.2 实现 think 内容生成，绑定问题、场景快照、证据包、模板、模型、参数和生成时间。新生成样本分别记录 question/think/answer 阶段的模型、提示版本、参数快照和版本化 `stage_sources` 摘要（问题目标/预算、来源键与证据摘要，不保存原文）；历史样本允许 generation_stages 为空。导出复核阶段摘要与完整证据摘要；生成参数变化时创建新的版本化任务快照。
 - [x] 6.3 实现 think 字段显式启用/关闭策略，支持不包含 think 的目标数据集；关闭时导出不泄漏 think，启用但模型返回空内容时失败而非静默跳过。think 模板/版本在启用时必填，关闭时可成对省略或成对提供且非空，answer 模板/版本始终必填；阶段、`stage_sources` 与导出按开关一致，兼容保留模板字段的旧关闭样本校验。
 - [ ] 6.4 实现答案正文生成，输入限于问题、已通过检查的 think、版本化场景快照和检索证据。当前按这些上下文生成并检查非空答案；think 内容审核、答案事实支持和模板遵从校验仍待增强。

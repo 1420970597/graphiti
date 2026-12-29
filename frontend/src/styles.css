@@ -96,6 +96,9 @@ button:disabled { cursor: not-allowed; opacity: .56; }
 .secondary-text { margin-top: 3px; color: #667477; font-size: 12px; overflow-wrap: anywhere; }
 .row-actions { white-space: nowrap; }
 .row-actions > * + * { margin-left: 6px; }
+.button-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.template-content-preview { margin-top: 4px; max-width: 520px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.template-review-content { max-height: 260px; overflow: auto; margin: 8px 0 0; padding: 10px; border-radius: 4px; background: #f5f8f6; color: #3c494b; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
 .document-name { display: flex; align-items: flex-start; gap: 8px; }
 .document-name > svg { margin-top: 2px; color: #a74646; flex: 0 0 auto; }
 .error-note { margin-top: 4px; color: var(--red); font-size: 11px; overflow-wrap: anywhere; }

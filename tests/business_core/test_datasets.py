@@ -371,6 +371,10 @@ def test_reserved_export_metadata_cannot_be_overridden_by_sample_metadata() -> N
 
 def test_export_metadata_is_limited_to_the_documented_allowlist() -> None:
     workflow_metadata: dict[str, Any] = {
+        'answer_template_id': 'answer-template-1',
+        'answer_template_ref': {'template_id': 'answer-template-1', 'version': 1},
+        'answer_template_registry_version': 1,
+        'answer_template_sha256': 'c' * 64,
         'answer_template_snapshot': '按公文模板回答。',
         'answer_template_version': 'answer-v1',
         'chosen_completion_id': 'completion-a',
@@ -396,6 +400,10 @@ def test_export_metadata_is_limited_to_the_documented_allowlist() -> None:
             'evidence_sha256': 'b' * 64,
             'scored_at': '2026-12-18T08:00:00+00:00',
         },
+        'think_template_id': 'think-template-1',
+        'think_template_ref': {'template_id': 'think-template-1', 'version': 2},
+        'think_template_registry_version': 2,
+        'think_template_sha256': 'd' * 64,
         'think_template_snapshot': '按步骤整理证据。',
         'think_template_version': 'think-v1',
     }
