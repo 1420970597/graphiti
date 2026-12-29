@@ -559,6 +559,39 @@ def test_audit_database_wrappers_refuse_source_path_aliases(
     assert not list(tmp_path.glob('*.partial'))
 
 
+def test_export_audit_connection_refuses_database_path_aliases(tmp_path) -> None:
+    database_path = tmp_path / 'connection-alias.db'
+    repository = BusinessRepository(str(database_path))
+    try:
+        _record(repository, 0)
+    finally:
+        repository.close()
+    original_bytes = database_path.read_bytes()
+    symlink_path = tmp_path / 'connection-alias-link.sqlite'
+    symlink_path.symlink_to(database_path.name)
+    connection = sqlite3.connect(database_path)
+    try:
+        for output_path in (database_path, symlink_path):
+            with pytest.raises(ValueError, match='must differ from the business database path'):
+                audit_module.export_audit_connection(connection, output_path)
+            assert database_path.read_bytes() == original_bytes
+        assert not list(tmp_path.glob('*.partial'))
+    finally:
+        connection.close()
+
+
+def test_export_audit_connection_allows_in_memory_database(tmp_path) -> None:
+    repository = BusinessRepository(':memory:')
+    try:
+        _record(repository, 0)
+        output_path = tmp_path / 'in-memory-export.jsonl'
+        report = audit_module.export_audit_connection(repository._connection, output_path)
+        assert report['valid'] is True
+        assert verify_audit_export_file(output_path)['valid'] is True
+    finally:
+        repository.close()
+
+
 def test_repository_audit_outputs_refuse_database_path_aliases(tmp_path) -> None:
     database_path = tmp_path / 'repository-alias.db'
     repository = BusinessRepository(str(database_path))

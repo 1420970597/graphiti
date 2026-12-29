@@ -766,6 +766,14 @@ def _create_export_partial(output: Path) -> tuple[Path, Any]:
     return partial, os.fdopen(descriptor, 'wb')
 
 
+def _connection_main_database_path(connection: sqlite3.Connection) -> str | None:
+    for row in connection.execute('PRAGMA database_list').fetchall():
+        if str(row[1]) == 'main':
+            file_path = str(row[2] or '')
+            return file_path or None
+    return None
+
+
 def export_audit_connection(
     connection: sqlite3.Connection,
     output_path: str | Path,
@@ -773,6 +781,9 @@ def export_audit_connection(
     checkpoint: object | None = None,
     created_at: str | None = None,
 ) -> dict[str, Any]:
+    source_path = _connection_main_database_path(connection)
+    if source_path is not None:
+        ensure_distinct_audit_output_path(source_path, output_path)
     output = Path(output_path).expanduser()
     checkpoint_value, checkpoint_error = _resolve_checkpoint_arg(checkpoint)
     verifier = AuditChainVerifier(checkpoint=checkpoint_value)
