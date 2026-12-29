@@ -32,6 +32,7 @@ from graph_service.business.documents_router import router as documents_router
 from graph_service.business.exports import DatasetExportRepository
 from graph_service.business.generation_router import router as generation_router
 from graph_service.business.graph_router import router as graph_router
+from graph_service.business.grpo_reward_router import router as grpo_reward_router
 from graph_service.business.health import (
     CHECK_UNAVAILABLE,
     ReadinessReport,
@@ -133,6 +134,7 @@ app.include_router(generation_router)
 app.include_router(jobs_router)
 app.include_router(decision_chain_router)
 app.include_router(chain_rubric_router)
+app.include_router(grpo_reward_router)
 app.include_router(graph_router)
 app.include_router(source_policy_router)
 app.include_router(source_deletion_router)
