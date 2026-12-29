@@ -78,11 +78,14 @@ def _insert_alias(
     job_id: str,
     key: str,
     created_at: datetime = OLD,
+    actor_subject: str | None = None,
+    job_type: str = 'document_ingest',
 ) -> None:
     connection.execute(
         'INSERT INTO business_job_idempotency_aliases '
-        '(idempotency_key, job_id, created_at) VALUES (?, ?, ?)',
-        (key, job_id, _iso(created_at)),
+        '(idempotency_key, actor_subject, job_type, job_id, created_at) '
+        'VALUES (?, ?, ?, ?, ?)',
+        (key, actor_subject, job_type, job_id, _iso(created_at)),
     )
 
 

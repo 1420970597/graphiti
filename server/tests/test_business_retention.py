@@ -1999,11 +1999,14 @@ def _insert_job_alias(
     job_id: str,
     alias: str,
     created_at: datetime = NOW - timedelta(days=120),
+    actor_subject: str | None = None,
+    job_type: str = 'document_ingest',
 ) -> None:
     connection.execute(
         'INSERT INTO business_job_idempotency_aliases '
-        '(idempotency_key, job_id, created_at) VALUES (?, ?, ?)',
-        (alias, job_id, _iso(created_at)),
+        '(idempotency_key, actor_subject, job_type, job_id, created_at) '
+        'VALUES (?, ?, ?, ?, ?)',
+        (alias, actor_subject, job_type, job_id, _iso(created_at)),
     )
 
 
@@ -2147,6 +2150,8 @@ def test_terminal_job_retention_archives_reconciled_rows_and_preserves_active_wo
     assert record['idempotency_aliases'] == [
         {
             'idempotency_key': 'old-alias',
+            'actor_subject': None,
+            'job_type': 'document_ingest',
             'job_id': old_job,
             'created_at': _iso(old),
         }
@@ -2164,6 +2169,7 @@ def test_terminal_job_retention_restores_job_events_and_aliases_idempotently(
         {'document_id': 'doc-restore'},
         idempotency_key='restore-primary',
         resource_key='restore-resource',
+        quota_actor='restore-actor',
         now=start,
     )
     bound = queue.enqueue(
@@ -2171,6 +2177,7 @@ def test_terminal_job_retention_restores_job_events_and_aliases_idempotently(
         {'document_id': 'doc-restore'},
         idempotency_key='restore-alias',
         resource_key='restore-resource',
+        quota_actor='restore-actor',
         now=start,
     )
     assert bound.job_id == job.job_id
@@ -2251,6 +2258,7 @@ def test_terminal_job_retention_restores_job_events_and_aliases_idempotently(
             {'document_id': 'doc-restore'},
             idempotency_key=key,
             resource_key='restore-resource',
+            quota_actor='restore-actor',
             now=start,
         )
         assert replayed.job_id == job.job_id

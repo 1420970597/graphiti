@@ -1177,9 +1177,10 @@ class BusinessRetention:
                             (job_id,),
                         ).fetchall()
                         alias_rows = self.connection.execute(
-                            'SELECT idempotency_key, job_id, created_at '
-                            'FROM business_job_idempotency_aliases '
-                            'WHERE job_id = ? ORDER BY idempotency_key',
+                            'SELECT idempotency_key, actor_subject, job_type, job_id, '
+                            'created_at FROM business_job_idempotency_aliases '
+                            'WHERE job_id = ? '
+                            'ORDER BY actor_subject, job_type, idempotency_key',
                             (job_id,),
                         ).fetchall()
                         record = {
@@ -1721,9 +1722,16 @@ class BusinessRetention:
             key = alias.get('idempotency_key')
             if not isinstance(key, str) or not key:
                 raise ValueError('terminal job archive alias has an invalid key')
+            actor_subject = alias.get('actor_subject', job.get('actor_subject'))
+            job_type = alias.get('job_type', job.get('job_type'))
+            if actor_subject is not None and not isinstance(actor_subject, str):
+                raise ValueError('terminal job archive alias has an invalid actor_subject')
+            if not isinstance(job_type, str) or not job_type:
+                raise ValueError('terminal job archive alias has an invalid job_type')
             existing_alias = self.connection.execute(
-                'SELECT * FROM business_job_idempotency_aliases WHERE idempotency_key = ?',
-                (key,),
+                'SELECT * FROM business_job_idempotency_aliases '
+                'WHERE idempotency_key = ? AND job_type = ? AND actor_subject IS ?',
+                (key, job_type, actor_subject),
             ).fetchone()
             if existing_alias is not None:
                 if existing_alias['job_id'] != job_id:
@@ -1731,11 +1739,17 @@ class BusinessRetention:
                         f'idempotency alias {key} is bound to a different terminal job'
                     )
                 continue
-            self.connection.execute(
-                'INSERT INTO business_job_idempotency_aliases '
-                '(idempotency_key, job_id, created_at) VALUES (?, ?, ?)',
-                (key, job_id, alias['created_at']),
-            )
+            try:
+                self.connection.execute(
+                    'INSERT INTO business_job_idempotency_aliases '
+                    '(idempotency_key, actor_subject, job_type, job_id, created_at) '
+                    'VALUES (?, ?, ?, ?, ?)',
+                    (key, actor_subject, job_type, job_id, alias['created_at']),
+                )
+            except sqlite3.IntegrityError as error:
+                raise ValueError(
+                    f'idempotency alias {key} conflicts with an existing binding'
+                ) from error
 
     def _restore_job_event(self, record: dict[str, Any], result: RestoreResult) -> None:
         job_id = str(record['job_id'])
