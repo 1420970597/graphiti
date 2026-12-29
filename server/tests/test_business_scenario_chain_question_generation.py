@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import sqlite3
+import threading
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -19,6 +20,10 @@ from graph_service.business.decision_chains import (
     DecisionChainStatus,
     accept_decision_chain,
     create_decision_chain,
+)
+from graph_service.business.generation import (
+    scenario_field_evidence,
+    scenario_field_source_id,
 )
 from graph_service.business.models import (
     ScenarioInstanceCreate,
@@ -175,6 +180,27 @@ def _make_accepted_chain(repository, graph_scope: str = SCOPE):
     )
 
 
+def _make_accepted_chain_with_evidence(
+    repository, evidence_refs: list[EvidenceRef], *, graph_scope: str = SCOPE
+):
+    dumped_refs = [reference.model_dump(mode='json') for reference in evidence_refs]
+    values = _eligible_chain_create(graph_scope=graph_scope).model_dump(mode='json')
+    values['steps'][0]['evidence'] = dumped_refs
+    values['steps'][1]['evidence'] = dumped_refs
+    values['evidence'] = dumped_refs
+    base = create_decision_chain(
+        repository, DecisionChainCreate.model_validate(values), actor='tester'
+    )
+    return accept_decision_chain(
+        repository,
+        base,
+        reviewer='reviewer-1',
+        note='ok',
+        actor='tester',
+        expected_version=base.version,
+    )
+
+
 def _make_draft_chain(repository, graph_scope: str = SCOPE):
     return create_decision_chain(
         repository, _eligible_chain_create(graph_scope=graph_scope), actor='tester'
@@ -247,6 +273,21 @@ def _plan(
     )
 
 
+def _generate_pair(repository, pair, **kwargs):
+    kwargs.setdefault('document_store', _document_store())
+    return generate_question_for_pair(repository, pair, **kwargs)
+
+
+def _generate_plan(repository, plan_id, **kwargs):
+    kwargs.setdefault('document_store', _document_store())
+    return generate_questions_for_plan(repository, plan_id, **kwargs)
+
+
+def _plan_report(repository, plan_id, **kwargs):
+    kwargs.setdefault('document_store', _document_store())
+    return generate_question_plan_report(repository, plan_id, **kwargs)
+
+
 def _principal(
     *,
     subject: str = 'broad',
@@ -276,7 +317,7 @@ def test_prompt_provenance_snapshots_and_validation_metadata(tmp_path) -> None:
             return VALID_QUESTION
 
         result = asyncio.run(
-            generate_question_for_pair(
+            _generate_pair(
                 repository,
                 pair,
                 graph_scope=SCOPE,
@@ -349,7 +390,12 @@ def test_prompt_provenance_snapshots_and_validation_metadata(tmp_path) -> None:
         assert 'step:s2' in result.coverage_units
         assert {item['source_id'] for item in result.evidence} == {'chunk-1', 'chunk-2'}
 
-        reloaded = get_question_generation(repository, result.generation_id, graph_scope=SCOPE)
+        reloaded = get_question_generation(
+            repository,
+            result.generation_id,
+            graph_scope=SCOPE,
+            document_store=_document_store(),
+        )
         assert reloaded is not None
         assert reloaded.chain_snapshot == result.chain_snapshot
         assert reloaded.review_status is QuestionReviewStatus.NEEDS_REVIEW
@@ -373,7 +419,7 @@ def test_idempotent_retry_and_concurrent_calls(tmp_path) -> None:
             return VALID_QUESTION
 
         first = asyncio.run(
-            generate_question_for_pair(
+            _generate_pair(
                 repository,
                 pair1,
                 graph_scope=SCOPE,
@@ -383,7 +429,7 @@ def test_idempotent_retry_and_concurrent_calls(tmp_path) -> None:
             )
         )
         second = asyncio.run(
-            generate_question_for_pair(
+            _generate_pair(
                 repository,
                 pair1,
                 graph_scope=SCOPE,
@@ -406,7 +452,7 @@ def test_idempotent_retry_and_concurrent_calls(tmp_path) -> None:
 
         async def run_concurrent():
             return await asyncio.gather(
-                generate_question_for_pair(
+                _generate_pair(
                     repository,
                     pair2,
                     graph_scope=SCOPE,
@@ -414,7 +460,7 @@ def test_idempotent_retry_and_concurrent_calls(tmp_path) -> None:
                     model_id='test-model',
                     actor='tester',
                 ),
-                generate_question_for_pair(
+                _generate_pair(
                     repository,
                     pair2,
                     graph_scope=SCOPE,
@@ -441,7 +487,7 @@ def test_idempotent_retry_and_concurrent_calls(tmp_path) -> None:
             raise RuntimeError('provider down')
 
         failed = asyncio.run(
-            generate_question_for_pair(
+            _generate_pair(
                 repository,
                 pair1,
                 graph_scope=SCOPE,
@@ -459,7 +505,7 @@ def test_idempotent_retry_and_concurrent_calls(tmp_path) -> None:
             return '应采取哪些措施以维持既定目标？'
 
         retried = asyncio.run(
-            generate_question_for_pair(
+            _generate_pair(
                 repository,
                 pair1,
                 graph_scope=SCOPE,
@@ -495,7 +541,7 @@ def test_cancelled_generation_releases_running_row_for_retry(tmp_path) -> None:
                 return VALID_QUESTION
 
             task = asyncio.create_task(
-                generate_question_for_pair(
+                _generate_pair(
                     repository,
                     pair,
                     graph_scope=SCOPE,
@@ -533,7 +579,7 @@ def test_cancelled_generation_releases_running_row_for_retry(tmp_path) -> None:
             return '应如何调整当前行动以应对取消后的重试？'
 
         retried = asyncio.run(
-            generate_question_for_pair(
+            _generate_pair(
                 repository,
                 pair,
                 graph_scope=SCOPE,
@@ -572,7 +618,7 @@ def test_abandoned_running_generation_is_recovered_and_stale_attempt_cannot_over
                 return '旧尝试的问题是什么？'
 
             stale_task = asyncio.create_task(
-                generate_question_for_pair(
+                _generate_pair(
                     repository,
                     pair,
                     graph_scope=SCOPE,
@@ -597,7 +643,7 @@ def test_abandoned_running_generation_is_recovered_and_stale_attempt_cannot_over
             async def recovery_llm(prompt: str) -> str:
                 return '应如何在恢复后确定下一步行动？'
 
-            recovered = await generate_question_for_pair(
+            recovered = await _generate_pair(
                 repository,
                 pair,
                 graph_scope=SCOPE,
@@ -664,7 +710,7 @@ def test_scope_and_corpus_visibility_enforced_on_reads_and_generation(tmp_path) 
 
         with pytest.raises(QuestionGenerationNotFoundError):
             asyncio.run(
-                generate_question_for_pair(
+                _generate_pair(
                     repository,
                     pair,
                     graph_scope=SCOPE,
@@ -684,7 +730,7 @@ def test_scope_and_corpus_visibility_enforced_on_reads_and_generation(tmp_path) 
         )
         with pytest.raises(HTTPException) as scope_error:
             asyncio.run(
-                generate_question_for_pair(
+                _generate_pair(
                     repository,
                     pair,
                     graph_scope=SCOPE,
@@ -698,7 +744,7 @@ def test_scope_and_corpus_visibility_enforced_on_reads_and_generation(tmp_path) 
         assert scope_error.value.status_code == 403
 
         result = asyncio.run(
-            generate_question_for_pair(
+            _generate_pair(
                 repository,
                 pair,
                 graph_scope=SCOPE,
@@ -778,7 +824,7 @@ def test_scope_and_corpus_visibility_enforced_on_reads_and_generation(tmp_path) 
         # is revoked, and generation must not call the provider again.
         with pytest.raises(QuestionGenerationNotFoundError):
             asyncio.run(
-                generate_question_for_pair(
+                _generate_pair(
                     repository,
                     pair,
                     graph_scope=SCOPE,
@@ -816,7 +862,7 @@ def test_plan_report_reports_ineligible_and_budget_truncated_pairs(tmp_path) -> 
             return VALID_QUESTION
 
         report = asyncio.run(
-            generate_question_plan_report(
+            _plan_report(
                 repository,
                 plan.plan_id,
                 graph_scope=SCOPE,
@@ -859,7 +905,7 @@ def test_plan_report_reports_ineligible_and_budget_truncated_pairs(tmp_path) -> 
                 assert outcome.reason
 
         listed = asyncio.run(
-            generate_questions_for_plan(
+            _generate_plan(
                 repository,
                 plan.plan_id,
                 graph_scope=SCOPE,
@@ -893,7 +939,7 @@ def test_generated_question_validation_rejects_invalid_and_duplicate(tmp_path) -
             return next(responses)
 
         invalid = asyncio.run(
-            generate_question_for_pair(
+            _generate_pair(
                 repository,
                 pair1,
                 graph_scope=SCOPE,
@@ -912,7 +958,7 @@ def test_generated_question_validation_rejects_invalid_and_duplicate(tmp_path) -
         assert 'generated question validation failed' in invalid.reason
 
         succeeded = asyncio.run(
-            generate_question_for_pair(
+            _generate_pair(
                 repository,
                 pair1,
                 graph_scope=SCOPE,
@@ -928,7 +974,7 @@ def test_generated_question_validation_rejects_invalid_and_duplicate(tmp_path) -
             return VALID_QUESTION
 
         duplicate = asyncio.run(
-            generate_question_for_pair(
+            _generate_pair(
                 repository,
                 pair2,
                 graph_scope=SCOPE,
@@ -966,7 +1012,7 @@ def test_review_gating_edit_and_export_eligibility(tmp_path) -> None:
             return VALID_QUESTION
 
         generated = asyncio.run(
-            generate_question_for_pair(
+            _generate_pair(
                 repository,
                 pair,
                 graph_scope=SCOPE,
@@ -1074,7 +1120,7 @@ def test_blocked_validation_preserves_approved_successful_generation(tmp_path) -
             return VALID_QUESTION
 
         generated = asyncio.run(
-            generate_question_for_pair(
+            _generate_pair(
                 repository,
                 pair,
                 graph_scope=SCOPE,
@@ -1121,7 +1167,7 @@ def test_blocked_validation_preserves_approved_successful_generation(tmp_path) -
             return '不应被调用的生成问题？'
 
         preserved = asyncio.run(
-            generate_question_for_pair(
+            _generate_pair(
                 repository,
                 pair,
                 graph_scope=SCOPE,
@@ -1181,7 +1227,7 @@ def test_blocked_validation_preserves_approved_successful_generation(tmp_path) -
         assert still_before['status'] == 'succeeded'
 
         forced = asyncio.run(
-            generate_question_for_pair(
+            _generate_pair(
                 repository,
                 pair,
                 graph_scope=SCOPE,
@@ -1219,7 +1265,7 @@ def test_provider_error_reason_is_redacted_before_persist_and_return(tmp_path) -
             )
 
         result = asyncio.run(
-            generate_question_for_pair(
+            _generate_pair(
                 repository,
                 pair,
                 graph_scope=SCOPE,
@@ -1252,7 +1298,12 @@ def test_provider_error_reason_is_redacted_before_persist_and_return(tmp_path) -
         assert secret not in audit_text
         assert sensitive_text not in audit_text
 
-        reloaded = get_question_generation(repository, result.generation_id, graph_scope=SCOPE)
+        reloaded = get_question_generation(
+            repository,
+            result.generation_id,
+            graph_scope=SCOPE,
+            document_store=_document_store(),
+        )
         assert reloaded is not None
         assert secret not in reloaded.model_dump_json()
         assert sensitive_text not in reloaded.model_dump_json()
@@ -1273,7 +1324,7 @@ def test_review_rejects_failed_generation(tmp_path) -> None:
             return VALID_QUESTION
 
         failed = asyncio.run(
-            generate_question_for_pair(
+            _generate_pair(
                 repository,
                 pair,
                 graph_scope=SCOPE,
@@ -1807,3 +1858,679 @@ def test_legacy_pair_and_generation_tables_migrate_together(tmp_path) -> None:
         assert legacy_table is None
     finally:
         migrated.close()
+
+
+def test_duplicate_detection_scopes_existing_questions_by_visible_corpus(tmp_path) -> None:
+    repository = BusinessRepository(str(tmp_path / 'business.db'))
+    try:
+        corpus_a = 'corpus-a'
+        corpus_b = 'corpus-b'
+        doc_store = FakeDocumentStore(
+            [
+                _document('doc-a', corpus_id=corpus_a),
+                _document('doc-b', corpus_id=corpus_b),
+            ]
+        )
+        broad = _principal(subject='broad', corpus_ids={corpus_a, corpus_b})
+        narrow = _principal(subject='narrow', corpus_ids={corpus_a})
+        chain_b = _make_accepted_chain_with_evidence(
+            repository, [_evidence(source_id='chunk-b', document_id='doc-b')]
+        )
+        snapshot_b = _make_snapshot(repository)
+        plan_b = _plan(
+            repository,
+            [chain_b],
+            [snapshot_b],
+            principal=broad,
+            document_store=doc_store,
+        )
+        pair_b = plan_b.entries[0]
+
+        async def broad_llm(prompt: str) -> str:
+            return VALID_QUESTION
+
+        broad_result = asyncio.run(
+            _generate_pair(
+                repository,
+                pair_b,
+                graph_scope=SCOPE,
+                principal=broad,
+                document_store=doc_store,
+                llm_call=broad_llm,
+                model_id='test-model',
+                actor='broad',
+            )
+        )
+        assert broad_result.status is QuestionGenerationStatus.SUCCEEDED
+
+        chain_a = _make_accepted_chain_with_evidence(
+            repository, [_evidence(source_id='chunk-a', document_id='doc-a')]
+        )
+        snapshot_a1 = _make_snapshot(repository)
+        snapshot_a2 = _make_snapshot(repository)
+        plan_a = _plan(
+            repository,
+            [chain_a],
+            [snapshot_a1, snapshot_a2],
+            principal=narrow,
+            document_store=doc_store,
+        )
+        pair_a1, pair_a2 = plan_a.entries
+        calls = {'n': 0}
+
+        async def narrow_llm(prompt: str) -> str:
+            calls['n'] += 1
+            return VALID_QUESTION
+
+        visible_result = asyncio.run(
+            _generate_pair(
+                repository,
+                pair_a1,
+                graph_scope=SCOPE,
+                principal=narrow,
+                document_store=doc_store,
+                llm_call=narrow_llm,
+                model_id='test-model',
+                actor='narrow',
+            )
+        )
+        assert visible_result.status is QuestionGenerationStatus.SUCCEEDED
+        assert calls['n'] == 1
+
+        duplicate_result = asyncio.run(
+            _generate_pair(
+                repository,
+                pair_a2,
+                graph_scope=SCOPE,
+                principal=narrow,
+                document_store=doc_store,
+                llm_call=narrow_llm,
+                model_id='test-model',
+                actor='narrow',
+            )
+        )
+        assert duplicate_result.status is QuestionGenerationStatus.FAILED
+        assert duplicate_result.reason is not None
+        assert 'duplicates an existing question' in duplicate_result.reason
+    finally:
+        repository.close()
+
+
+def test_restricted_reads_apply_principal_and_explicit_allowed_corpora(tmp_path) -> None:
+    repository = BusinessRepository(str(tmp_path / 'business.db'))
+    try:
+        corpus_a = 'corpus-a'
+        corpus_b = 'corpus-b'
+        doc_store = FakeDocumentStore([_document('doc-b', corpus_id=corpus_b)])
+        admin = _principal(
+            subject='admin',
+            roles={BusinessRole.DATA_ADMIN},
+            corpus_ids={corpus_b},
+        )
+        chain = _make_accepted_chain_with_evidence(
+            repository, [_evidence(source_id='chunk-b', document_id='doc-b')]
+        )
+        snapshot = _make_snapshot(repository)
+        plan = _plan(repository, [chain], [snapshot], principal=admin, document_store=doc_store)
+        pair = plan.entries[0]
+
+        async def llm_call(prompt: str) -> str:
+            return VALID_QUESTION
+
+        result = asyncio.run(
+            _generate_pair(
+                repository,
+                pair,
+                graph_scope=SCOPE,
+                principal=admin,
+                document_store=doc_store,
+                llm_call=llm_call,
+                model_id='test-model',
+                actor='admin',
+            )
+        )
+        assert result.status is QuestionGenerationStatus.SUCCEEDED
+
+        assert (
+            get_question_generation(
+                repository,
+                result.generation_id,
+                graph_scope=SCOPE,
+                principal=admin,
+                document_store=doc_store,
+                allowed_corpus_ids={corpus_a},
+            )
+            is None
+        )
+        assert (
+            get_question_generation_by_pair(
+                repository,
+                pair.pair_id,
+                plan_id=plan.plan_id,
+                graph_scope=SCOPE,
+                principal=admin,
+                document_store=doc_store,
+                allowed_corpus_ids={corpus_a},
+            )
+            is None
+        )
+        assert (
+            list_question_generations(
+                repository,
+                graph_scope=SCOPE,
+                principal=admin,
+                document_store=doc_store,
+                allowed_corpus_ids={corpus_a},
+            )
+            == []
+        )
+        assert (
+            get_question_generation(
+                repository,
+                result.generation_id,
+                graph_scope=SCOPE,
+                principal=admin,
+                document_store=doc_store,
+                allowed_corpus_ids={corpus_b},
+            )
+            is not None
+        )
+        assert (
+            len(
+                list_question_generations(
+                    repository,
+                    graph_scope=SCOPE,
+                    principal=admin,
+                    document_store=doc_store,
+                    allowed_corpus_ids={corpus_b},
+                )
+            )
+            == 1
+        )
+
+        restricted = _principal(subject='restricted', corpus_ids={corpus_a})
+        assert (
+            get_question_generation(
+                repository,
+                result.generation_id,
+                graph_scope=SCOPE,
+                principal=restricted,
+                document_store=doc_store,
+            )
+            is None
+        )
+        assert (
+            list_question_generations(
+                repository,
+                graph_scope=SCOPE,
+                principal=restricted,
+                document_store=doc_store,
+            )
+            == []
+        )
+        explicit_narrow = _principal(subject='narrowed', corpus_ids={corpus_a, corpus_b})
+        assert (
+            get_question_generation(
+                repository,
+                result.generation_id,
+                graph_scope=SCOPE,
+                principal=explicit_narrow,
+                document_store=doc_store,
+                allowed_corpus_ids={corpus_a},
+            )
+            is None
+        )
+        assert (
+            get_question_generation_by_pair(
+                repository,
+                pair.pair_id,
+                plan_id=plan.plan_id,
+                graph_scope=SCOPE,
+                principal=explicit_narrow,
+                document_store=doc_store,
+                allowed_corpus_ids={corpus_a},
+            )
+            is None
+        )
+        assert (
+            list_question_generations(
+                repository,
+                graph_scope=SCOPE,
+                principal=explicit_narrow,
+                document_store=doc_store,
+                allowed_corpus_ids={corpus_a},
+            )
+            == []
+        )
+    finally:
+        repository.close()
+
+
+def test_evidence_validation_fails_closed_and_rejects_forged_refs(tmp_path) -> None:
+    # A document-backed chain cannot be verified without a document store.
+    repository = BusinessRepository(str(tmp_path / 'no-store.db'))
+    try:
+        chain = _make_accepted_chain(repository)
+        snapshot = _make_snapshot(repository)
+        plan = _plan(repository, [chain], [snapshot])
+        pair = plan.entries[0]
+        calls = {'n': 0}
+
+        async def llm_call(prompt: str) -> str:
+            calls['n'] += 1
+            return VALID_QUESTION
+
+        result = asyncio.run(
+            generate_question_for_pair(
+                repository,
+                pair,
+                graph_scope=SCOPE,
+                llm_call=llm_call,
+                model_id='test-model',
+                actor='tester',
+            )
+        )
+        assert result.status is QuestionGenerationStatus.FAILED
+        assert result.reason is not None
+        assert 'cannot be verified without a document store' in result.reason
+        assert calls['n'] == 0
+    finally:
+        repository.close()
+
+    # Non-scenario evidence without document_id is rejected.
+    repository = BusinessRepository(str(tmp_path / 'no-document-id.db'))
+    try:
+        evidence = EvidenceRef(
+            kind='graph_edge',
+            source_id='edge-without-document',
+            excerpt='relation fact',
+        )
+        chain = _make_accepted_chain_with_evidence(repository, [evidence])
+        snapshot = _make_snapshot(repository)
+        plan = _plan(repository, [chain], [snapshot])
+        pair = plan.entries[0]
+        calls = {'n': 0}
+
+        async def llm_call(prompt: str) -> str:
+            calls['n'] += 1
+            return VALID_QUESTION
+
+        result = asyncio.run(
+            _generate_pair(
+                repository,
+                pair,
+                graph_scope=SCOPE,
+                document_store=_document_store(),
+                llm_call=llm_call,
+                model_id='test-model',
+                actor='tester',
+            )
+        )
+        assert result.status is QuestionGenerationStatus.FAILED
+        assert result.reason is not None
+        assert 'verifiable document_id' in result.reason
+        assert calls['n'] == 0
+    finally:
+        repository.close()
+
+    # A missing document reference is rejected.
+    repository = BusinessRepository(str(tmp_path / 'missing-document.db'))
+    try:
+        evidence = _evidence(document_id='missing-doc', source_id='chunk-missing')
+        chain = _make_accepted_chain_with_evidence(repository, [evidence])
+        snapshot = _make_snapshot(repository)
+        plan = _plan(repository, [chain], [snapshot])
+        pair = plan.entries[0]
+        calls = {'n': 0}
+
+        async def llm_call(prompt: str) -> str:
+            calls['n'] += 1
+            return VALID_QUESTION
+
+        result = asyncio.run(
+            _generate_pair(
+                repository,
+                pair,
+                graph_scope=SCOPE,
+                document_store=_document_store(),
+                llm_call=llm_call,
+                model_id='test-model',
+                actor='tester',
+            )
+        )
+        assert result.status is QuestionGenerationStatus.FAILED
+        assert result.reason is not None
+        assert 'not visible' in result.reason or 'not retrievable' in result.reason
+        assert calls['n'] == 0
+        direct_errors = question_generation_module._validate_evidence_visibility(
+            [evidence],
+            graph_scope=SCOPE,
+            scenario=snapshot,
+            document_store=_document_store(),
+            allowed_corpus_ids=None,
+        )
+        assert 'evidence document is not retrievable' in direct_errors
+    finally:
+        repository.close()
+
+    # Scenario-field references must match exact frozen paths/excerpts.
+    repository = BusinessRepository(str(tmp_path / 'scenario-field.db'))
+    try:
+        snapshot = _make_snapshot(repository)
+        valid_reference = scenario_field_evidence(snapshot)[0]
+        forged_excerpt = EvidenceRef(
+            kind='scenario_field',
+            source_id=valid_reference.source_id,
+            field_path=valid_reference.field_path,
+            excerpt='forged excerpt',
+        )
+        forged_path = EvidenceRef(
+            kind='scenario_field',
+            source_id=scenario_field_source_id(snapshot, '/forged'),
+            field_path='/forged',
+            excerpt=valid_reference.excerpt,
+        )
+        errors = question_generation_module._validate_evidence_visibility(
+            [forged_excerpt, forged_path],
+            graph_scope=SCOPE,
+            scenario=snapshot,
+            document_store=None,
+            allowed_corpus_ids=None,
+        )
+        assert (
+            errors.count('scenario_field evidence does not match the frozen scenario snapshot') == 2
+        )
+        assert question_generation_module._validate_evidence_visibility(
+            [{'kind': 'bogus'}],
+            graph_scope=SCOPE,
+            scenario=snapshot,
+            document_store=None,
+            allowed_corpus_ids=None,
+        ) == ['evidence reference is invalid']
+        chain = _make_accepted_chain_with_evidence(repository, [forged_excerpt])
+        plan = _plan(repository, [chain], [snapshot])
+        pair = plan.entries[0]
+        calls = {'n': 0}
+
+        async def llm_call(prompt: str) -> str:
+            calls['n'] += 1
+            return VALID_QUESTION
+
+        result = asyncio.run(
+            generate_question_for_pair(
+                repository,
+                pair,
+                graph_scope=SCOPE,
+                llm_call=llm_call,
+                model_id='test-model',
+                actor='tester',
+            )
+        )
+        assert result.status is QuestionGenerationStatus.FAILED
+        assert result.reason is not None
+        assert 'scenario_field evidence does not match' in result.reason
+        assert calls['n'] == 0
+    finally:
+        repository.close()
+
+    # Valid scenario-field-only evidence is verifiable without a document store.
+    repository = BusinessRepository(str(tmp_path / 'valid-scenario-field.db'))
+    try:
+        snapshot = _make_snapshot(repository)
+        valid_reference = scenario_field_evidence(snapshot)[0]
+        chain = _make_accepted_chain_with_evidence(repository, [valid_reference])
+        plan = _plan(repository, [chain], [snapshot])
+        pair = plan.entries[0]
+
+        async def llm_call(prompt: str) -> str:
+            return VALID_QUESTION
+
+        result = asyncio.run(
+            generate_question_for_pair(
+                repository,
+                pair,
+                graph_scope=SCOPE,
+                llm_call=llm_call,
+                model_id='test-model',
+                actor='tester',
+            )
+        )
+        assert result.status is QuestionGenerationStatus.SUCCEEDED
+        assert result.question == VALID_QUESTION
+    finally:
+        repository.close()
+
+
+def test_review_cannot_overwrite_failed_status_and_transitions_bump_revision(
+    tmp_path, monkeypatch
+) -> None:
+    repository = BusinessRepository(str(tmp_path / 'business.db'))
+    try:
+        doc_store = _document_store()
+        broad = _principal(subject='broad', corpus_ids={CORPUS_ID})
+        chain = _make_accepted_chain(repository)
+        snapshot = _make_snapshot(repository)
+        plan = _plan(repository, [chain], [snapshot], principal=broad, document_store=doc_store)
+        pair = plan.entries[0]
+
+        async def llm_call(prompt: str) -> str:
+            return VALID_QUESTION
+
+        generated = asyncio.run(
+            _generate_pair(
+                repository,
+                pair,
+                graph_scope=SCOPE,
+                principal=broad,
+                document_store=doc_store,
+                llm_call=llm_call,
+                model_id='test-model',
+                actor='broad',
+            )
+        )
+        assert generated.status is QuestionGenerationStatus.SUCCEEDED
+        initial_revision = generated.revision
+
+        repository.set_template_status(
+            snapshot.template_id,
+            snapshot.template_version,
+            TemplateStatus.INACTIVE,
+            actor='tester',
+        )
+        blocked = asyncio.run(
+            generate_question_for_pair(
+                repository,
+                pair,
+                graph_scope=SCOPE,
+                principal=broad,
+                document_store=doc_store,
+                llm_call=llm_call,
+                model_id='test-model',
+                actor='broad',
+                force=True,
+            )
+        )
+        assert blocked.status is QuestionGenerationStatus.FAILED
+        assert blocked.revision > initial_revision
+
+        with pytest.raises(QuestionGenerationConflictError):
+            review_question_generation(
+                repository,
+                generated.generation_id,
+                decision='approved',
+                actor='reviewer-1',
+                reason='stale approval',
+                expected_revision=initial_revision,
+                graph_scope=SCOPE,
+                principal=broad,
+                document_store=doc_store,
+            )
+
+        # Even if the caller had a stale succeeded pre-read and omitted
+        # expected_revision, the transaction must not overwrite FAILED status.
+        monkeypatch.setattr(
+            question_generation_module,
+            'get_question_generation',
+            lambda *args, **kwargs: generated,
+        )
+        with pytest.raises(QuestionGenerationConflictError):
+            review_question_generation(
+                repository,
+                generated.generation_id,
+                decision='approved',
+                actor='reviewer-1',
+                reason='stale approval',
+                expected_revision=None,
+                graph_scope=SCOPE,
+                principal=broad,
+                document_store=doc_store,
+            )
+        monkeypatch.undo()
+        stored_row = repository._connection.execute(
+            'SELECT payload FROM chain_scenario_question_generations WHERE generation_id = ?',
+            (str(generated.generation_id),),
+        ).fetchone()
+        stored = json.loads(stored_row['payload'])
+        assert stored['status'] == 'failed'
+        assert stored['question'] is None
+        assert stored['review_history'] == generated.review_history
+        assert stored['revision'] == blocked.revision
+
+        repository.set_template_status(
+            snapshot.template_id,
+            snapshot.template_version,
+            TemplateStatus.PUBLISHED,
+            actor='tester',
+        )
+
+        async def retry_llm(prompt: str) -> str:
+            return '如何在该山地场景和补给限制下完成既定目标？'
+
+        retried = asyncio.run(
+            _generate_pair(
+                repository,
+                pair,
+                graph_scope=SCOPE,
+                principal=broad,
+                document_store=doc_store,
+                llm_call=retry_llm,
+                model_id='test-model',
+                actor='broad',
+            )
+        )
+        assert retried.status is QuestionGenerationStatus.SUCCEEDED
+        assert retried.revision > blocked.revision
+    finally:
+        repository.close()
+
+
+def test_concurrent_reviews_cannot_both_commit_duplicate_text(tmp_path) -> None:
+    database_path = str(tmp_path / 'business.db')
+    setup = BusinessRepository(database_path)
+    try:
+        doc_store = _document_store()
+        broad = _principal(subject='broad', corpus_ids={CORPUS_ID})
+        chain = _make_accepted_chain(setup)
+        snapshot1 = _make_snapshot(setup)
+        snapshot2 = _make_snapshot(setup)
+        plan = _plan(
+            setup,
+            [chain],
+            [snapshot1, snapshot2],
+            principal=broad,
+            document_store=doc_store,
+        )
+        pair1, pair2 = plan.entries
+        question1 = '应如何确定第一阶段行动方案？'
+        question2 = '应如何组织第二阶段后勤保障？'
+
+        async def llm1(prompt: str) -> str:
+            return question1
+
+        async def llm2(prompt: str) -> str:
+            return question2
+
+        generated1 = asyncio.run(
+            _generate_pair(
+                setup,
+                pair1,
+                graph_scope=SCOPE,
+                principal=broad,
+                document_store=doc_store,
+                llm_call=llm1,
+                model_id='test-model',
+                actor='broad',
+            )
+        )
+        generated2 = asyncio.run(
+            _generate_pair(
+                setup,
+                pair2,
+                graph_scope=SCOPE,
+                principal=broad,
+                document_store=doc_store,
+                llm_call=llm2,
+                model_id='test-model',
+                actor='broad',
+            )
+        )
+        assert generated1.status is QuestionGenerationStatus.SUCCEEDED
+        assert generated2.status is QuestionGenerationStatus.SUCCEEDED
+    finally:
+        setup.close()
+
+    shared_question = '如何在同一场景下统一行动方案与后勤保障？'
+    barrier = threading.Barrier(2)
+    successes: list[object] = []
+    failures: list[BaseException] = []
+
+    def review_worker(generation) -> None:
+        repository = BusinessRepository(database_path)
+        try:
+            doc_store = _document_store()
+            barrier.wait(timeout=5)
+            result = review_question_generation(
+                repository,
+                generation.generation_id,
+                decision='approved',
+                actor='reviewer-1',
+                question=shared_question,
+                reason='merge wording',
+                expected_revision=generation.revision,
+                graph_scope=SCOPE,
+                principal=broad,
+                document_store=doc_store,
+            )
+            successes.append(result)
+        except BaseException as exc:
+            failures.append(exc)
+        finally:
+            repository.close()
+
+    threads = [
+        threading.Thread(target=review_worker, args=(generated1,)),
+        threading.Thread(target=review_worker, args=(generated2,)),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=15)
+    assert len(successes) == 1
+    assert len(failures) == 1
+    assert isinstance(failures[0], ValueError)
+    assert 'duplicates an existing question' in str(failures[0])
+
+    verify_repo = BusinessRepository(database_path)
+    try:
+        rows = verify_repo._connection.execute(
+            'SELECT payload FROM chain_scenario_question_generations '
+            'WHERE plan_id = ? ORDER BY pair_id',
+            (str(plan.plan_id),),
+        ).fetchall()
+        payloads = [json.loads(row['payload']) for row in rows]
+        assert {payload['question'] for payload in payloads} == {shared_question, question1} or {
+            payload['question'] for payload in payloads
+        } == {shared_question, question2}
+        assert sum(1 for payload in payloads if payload['review_status'] == 'approved') == 1
+    finally:
+        verify_repo.close()

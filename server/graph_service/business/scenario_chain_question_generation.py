@@ -420,6 +420,60 @@ def stable_question_generation_id(
     return uuid5(QUESTION_GENERATION_NAMESPACE, _canonical_json(payload))
 
 
+def _evidence_reference(item: Any) -> Any | None:
+    from business_core.documents import EvidenceRef
+
+    try:
+        if isinstance(item, EvidenceRef):
+            return item
+        if isinstance(item, dict):
+            return EvidenceRef.model_validate(item)
+        return EvidenceRef.model_validate(item.model_dump(mode='json'))
+    except Exception:
+        return None
+
+
+def _scenario_field_reference_matches(reference: Any, scenario: ScenarioSnapshot) -> bool:
+    from business_core.documents import EvidenceRef
+
+    from graph_service.business.generation import (
+        iter_legacy_scenario_field_values,
+        scenario_field_evidence,
+        scenario_field_excerpt_matches,
+        scenario_field_source_id,
+    )
+
+    if (
+        not isinstance(reference, EvidenceRef)
+        or reference.kind != 'scenario_field'
+        or not reference.field_path
+    ):
+        return False
+    try:
+        expected_by_path = {
+            expected.field_path: expected for expected in scenario_field_evidence(scenario)
+        }
+        expected = expected_by_path.get(reference.field_path)
+        if expected is not None and reference == expected:
+            return True
+        for field_path, value in iter_legacy_scenario_field_values(scenario.data):
+            if field_path != reference.field_path:
+                continue
+            expected_base = EvidenceRef(
+                kind='scenario_field',
+                source_id=scenario_field_source_id(scenario, field_path),
+                field_path=field_path,
+            )
+            if reference.model_dump(exclude={'excerpt'}) != expected_base.model_dump(
+                exclude={'excerpt'}
+            ):
+                return False
+            return scenario_field_excerpt_matches(value, reference.excerpt)
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        return False
+    return False
+
+
 def _normalized_evidence(raw: Any) -> list[dict[str, Any]]:
     from business_core.documents import EvidenceRef
 
@@ -607,6 +661,8 @@ def validate_generated_question(
     scenario: ScenarioSnapshot | None = None,
     evidence: Iterable[Any] | None = None,
     existing_questions: Iterable[str] = (),
+    document_store: Any = None,
+    allowed_corpus_ids: set[str] | None = None,
 ) -> list[str]:
     errors = _question_text_errors(question)
     if errors:
@@ -632,24 +688,78 @@ def validate_generated_question(
             if not decision_chain_eligible_for_generation(chain):
                 errors.append('decision chain is not eligible for generation')
     if evidence is not None:
+        raw_evidence = list(evidence)
         try:
-            normalized = _normalized_evidence(list(evidence))
+            normalized = _normalized_evidence(raw_evidence)
         except Exception:
             errors.append('evidence references are invalid')
             normalized = []
         if not normalized:
             errors.append('evidence is required for a generated question')
+        else:
+            graph_scope = (
+                pair.graph_scope
+                if pair is not None
+                else (scenario.graph_scope if scenario is not None else None)
+            )
+            if graph_scope is None:
+                errors.append('evidence graph scope cannot be verified')
+            else:
+                errors.extend(
+                    _validate_evidence_visibility(
+                        raw_evidence,
+                        graph_scope=graph_scope,
+                        scenario=scenario,
+                        document_store=document_store,
+                        allowed_corpus_ids=allowed_corpus_ids,
+                    )
+                )
     if _question_duplicates_existing(text, existing_questions):
         errors.append('question duplicates an existing question')
     return errors
+
+
+def _stored_scenario_snapshot(
+    repository: BusinessRepository, result: QuestionGenerationResult
+) -> ScenarioSnapshot | None:
+    snapshot = repository.get_snapshot(result.scenario_id, result.scenario_snapshot_version)
+    if snapshot is None or snapshot.graph_scope != result.graph_scope:
+        return None
+    if scenario_snapshot_content_hash(snapshot) != result.scenario_content_hash:
+        return None
+    return snapshot
+
+
+def _stored_result_evidence_errors(
+    repository: BusinessRepository,
+    result: QuestionGenerationResult,
+    *,
+    principal: BusinessPrincipal | None,
+    document_store: Any,
+    allowed_corpus_ids: set[str] | None,
+) -> list[str]:
+    snapshot = _stored_scenario_snapshot(repository, result)
+    if snapshot is None:
+        return ['stored scenario snapshot cannot be verified']
+    return _validate_evidence_visibility(
+        list(result.evidence),
+        graph_scope=result.graph_scope,
+        scenario=snapshot,
+        document_store=document_store,
+        allowed_corpus_ids=_derive_allowed_corpus_ids(principal, allowed_corpus_ids),
+    )
 
 
 def _existing_question_texts(
     repository: BusinessRepository,
     *,
     graph_scope: str,
+    principal: BusinessPrincipal | None = None,
+    document_store: Any = None,
+    allowed_corpus_ids: set[str] | None = None,
     exclude_generation_id: UUID | None = None,
 ) -> list[str]:
+    derived_allowed = _derive_allowed_corpus_ids(principal, allowed_corpus_ids)
     with repository._lock:
         rows = repository._connection.execute(
             'SELECT payload FROM chain_scenario_question_generations '
@@ -658,14 +768,24 @@ def _existing_question_texts(
         ).fetchall()
     questions: list[str] = []
     for row in rows:
-        try:
-            payload = json.loads(row['payload'])
-        except Exception:
+        result = _row_to_result(row)
+        if result is None:
             continue
-        generation_id = payload.get('generation_id')
-        if exclude_generation_id is not None and str(generation_id) == str(exclude_generation_id):
+        if exclude_generation_id is not None and result.generation_id == exclude_generation_id:
             continue
-        question = payload.get('question')
+        # Only compare against questions whose stored evidence is visible to
+        # this caller; hidden-corpus or unverifiable rows neither block nor
+        # reveal that they exist.
+        if not _result_visible(
+            repository,
+            result,
+            principal=principal,
+            document_store=document_store,
+            allowed_corpus_ids=derived_allowed,
+            require_evidence=True,
+        ):
+            continue
+        question = result.question
         if isinstance(question, str) and question.strip():
             questions.append(question)
     return questions
@@ -761,9 +881,12 @@ def _result_visible(
     *,
     principal: BusinessPrincipal | None,
     document_store: Any,
+    allowed_corpus_ids: set[str] | None = None,
+    require_evidence: bool = False,
 ) -> bool:
     if not _principal_allows_scope(principal, result.graph_scope):
         return False
+    derived_allowed = _derive_allowed_corpus_ids(principal, allowed_corpus_ids)
     plan = get_combination_plan(
         repository,
         result.plan_id,
@@ -773,6 +896,7 @@ def _result_visible(
     )
     if plan is None or plan.graph_scope != result.graph_scope:
         return False
+    matching_entry = None
     for entry in plan.entries:
         if (
             entry.pair_id == result.pair_id
@@ -785,8 +909,42 @@ def _result_visible(
             and entry.scenario_snapshot_version == result.scenario_snapshot_version
             and entry.scenario_content_hash == result.scenario_content_hash
         ):
-            return True
-    return False
+            matching_entry = entry
+            break
+    if matching_entry is None:
+        return False
+    if matching_entry.status is CombinationStatus.ELIGIBLE or result.evidence:
+        chain = get_decision_chain(
+            repository,
+            result.chain_id,
+            version=result.chain_version,
+            graph_scope=result.graph_scope,
+        )
+        if chain is None:
+            return False
+        if document_store is None:
+            if derived_allowed is not None:
+                return False
+        elif not decision_chain_correction_dependencies_visible(
+            chain,
+            repository=repository,
+            document_store=document_store,
+            graph_scope=result.graph_scope,
+            allowed_corpus_ids=derived_allowed,
+        ):
+            return False
+    if result.evidence:
+        if _stored_result_evidence_errors(
+            repository,
+            result,
+            principal=principal,
+            document_store=document_store,
+            allowed_corpus_ids=derived_allowed,
+        ):
+            return False
+    elif require_evidence:
+        return False
+    return True
 
 
 def get_question_generation(
@@ -819,7 +977,13 @@ def get_question_generation(
         return None
     if scope_filter is not None and result.graph_scope not in scope_filter:
         return None
-    if not _result_visible(repository, result, principal=principal, document_store=document_store):
+    if not _result_visible(
+        repository,
+        result,
+        principal=principal,
+        document_store=document_store,
+        allowed_corpus_ids=_derive_allowed_corpus_ids(principal, allowed_corpus_ids),
+    ):
         return None
     return result
 
@@ -867,7 +1031,13 @@ def get_question_generation_by_pair(
         return None
     if resolved_scope is not None and result.graph_scope != resolved_scope:
         return None
-    if not _result_visible(repository, result, principal=principal, document_store=document_store):
+    if not _result_visible(
+        repository,
+        result,
+        principal=principal,
+        document_store=document_store,
+        allowed_corpus_ids=_derive_allowed_corpus_ids(principal, allowed_corpus_ids),
+    ):
         return None
     return result
 
@@ -955,7 +1125,11 @@ def list_question_generations(
             if resolved_scope is not None and parsed.graph_scope != resolved_scope:
                 continue
             if not _result_visible(
-                repository, parsed, principal=principal, document_store=document_store
+                repository,
+                parsed,
+                principal=principal,
+                document_store=document_store,
+                allowed_corpus_ids=_derive_allowed_corpus_ids(principal, allowed_corpus_ids),
             ):
                 continue
             if visible_skipped < offset:
@@ -998,6 +1172,7 @@ def _persist_update(
                 or current.status is not QuestionGenerationStatus.RUNNING
                 or current.attempt_token != result.attempt_token
                 or current.attempt != result.attempt
+                or current.revision != result.revision - 1
             ):
                 # A stale attempt must never overwrite a newer reclaimed
                 # attempt or terminal result.
@@ -1034,6 +1209,7 @@ def _persist_update(
                     'reason': result.reason,
                     'review_reason': result.review_reason,
                     'attempt': result.attempt,
+                    'revision': result.revision,
                 },
             )
             repository._connection.commit()
@@ -1099,6 +1275,7 @@ def _store_failed_atomic(
     force: bool = False,
     principal: BusinessPrincipal | None = None,
     document_store: Any = None,
+    allowed_corpus_ids: set[str] | None = None,
 ) -> QuestionGenerationResult:
     with repository._lock:
         repository._connection.execute('BEGIN IMMEDIATE')
@@ -1114,6 +1291,9 @@ def _store_failed_atomic(
                             existing,
                             principal=principal,
                             document_store=document_store,
+                            allowed_corpus_ids=_derive_allowed_corpus_ids(
+                                principal, allowed_corpus_ids
+                            ),
                         )
                     except Exception:
                         authorized = False
@@ -1152,6 +1332,7 @@ def _store_failed_atomic(
                     reviewed_at=None,
                     lease_expires_at=None,
                     lease_owner=None,
+                    revision=existing.revision + 1,
                     export_eligible=False,
                     updated_at=failed_skeleton.updated_at,
                 )
@@ -1186,6 +1367,7 @@ def _store_failed_atomic(
                         'status': failed.status.value,
                         'reason': failed.reason,
                         'attempt': failed.attempt,
+                        'revision': failed.revision,
                         'recovered_abandoned': recovered_abandoned,
                     },
                 )
@@ -1264,11 +1446,7 @@ def _claim_running_atomic(
                     reviewed_by=None,
                     reviewed_at=None,
                     review_history=list(existing.review_history),
-                    revision=(
-                        existing.revision + 1
-                        if force and existing.status is QuestionGenerationStatus.SUCCEEDED
-                        else existing.revision
-                    ),
+                    revision=existing.revision + 1,
                     attempt=existing.attempt + 1,
                     attempt_token=attempt_token,
                     lease_owner=lease_owner,
@@ -1330,6 +1508,7 @@ def _claim_running_atomic(
                         'pair_id': str(claimed.pair_id),
                         'status': claimed.status.value,
                         'attempt': claimed.attempt,
+                        'revision': claimed.revision,
                         'previous_attempt': previous_attempt,
                         'recovered_abandoned': recovered_abandoned,
                         'lease_owner': claimed.lease_owner,
@@ -1490,8 +1669,27 @@ def _validate_scope_and_evidence(
     blocked = _chain_blocked_reason(chain)
     if blocked:
         return chain, scenario, template, blocked
+    derived_corpus_ids = _derive_allowed_corpus_ids(principal, allowed_corpus_ids)
+    if not isinstance(scenario.data, dict):
+        return chain, scenario, template, 'scenario snapshot data is invalid'
+    evidence = _all_chain_evidence(chain)
+    if not evidence:
+        return chain, scenario, template, 'decision chain evidence is missing'
+    evidence_errors = _validate_evidence_visibility(
+        evidence,
+        graph_scope=graph_scope,
+        scenario=scenario,
+        document_store=document_store,
+        allowed_corpus_ids=derived_corpus_ids,
+    )
+    if evidence_errors:
+        return (
+            chain,
+            scenario,
+            template,
+            'evidence validation failed: ' + '; '.join(evidence_errors),
+        )
     if document_store is not None:
-        derived_corpus_ids = _derive_allowed_corpus_ids(principal, allowed_corpus_ids)
         visible = decision_chain_correction_dependencies_visible(
             chain,
             repository=repository,
@@ -1503,10 +1701,6 @@ def _validate_scope_and_evidence(
             return chain, scenario, template, CORRECTION_DEPENDENCIES_NOT_VISIBLE_REASON
     elif principal is not None and not principal.can_access_all_scopes:
         return chain, scenario, template, CORRECTION_DEPENDENCIES_NOT_VISIBLE_REASON
-    if not _all_chain_evidence(chain):
-        return chain, scenario, template, 'decision chain evidence is missing'
-    if not isinstance(scenario.data, dict):
-        return chain, scenario, template, 'scenario snapshot data is invalid'
     return chain, scenario, template, None
 
 
@@ -1525,29 +1719,46 @@ def _canonical_pair_for_generation(
 
 
 def _validate_evidence_visibility(
-    evidence: list[dict[str, Any]],
+    evidence: Iterable[Any],
     *,
     graph_scope: str,
+    scenario: ScenarioSnapshot | None = None,
     document_store: Any,
     allowed_corpus_ids: set[str] | None,
 ) -> list[str]:
-    if not evidence:
+    evidence_items = list(evidence)
+    if not evidence_items:
         return ['evidence is required for a generated question']
     errors: list[str] = []
-    if document_store is None:
-        if allowed_corpus_ids is not None:
-            return [CORRECTION_DEPENDENCIES_NOT_VISIBLE_REASON]
-        return errors
-    for reference in evidence:
-        document_id = reference.get('document_id')
-        if not document_id:
+    for item in evidence_items:
+        reference = _evidence_reference(item)
+        if reference is None:
+            errors.append('evidence reference is invalid')
+            continue
+        if reference.kind == 'scenario_field':
+            if scenario is None:
+                errors.append(
+                    'scenario_field evidence cannot be verified without the frozen scenario snapshot'
+                )
+            elif not _scenario_field_reference_matches(reference, scenario):
+                errors.append('scenario_field evidence does not match the frozen scenario snapshot')
+            continue
+        if not reference.document_id:
+            errors.append('non-scenario evidence requires a verifiable document_id')
+            continue
+        if document_store is None:
+            errors.append(
+                'evidence document visibility cannot be verified without a document store'
+            )
             continue
         try:
-            document = document_store.get(document_id)
+            document = document_store.get(reference.document_id)
         except Exception:
             errors.append('evidence document could not be retrieved')
             continue
-        if document is None:
+        if document is None or getattr(document, 'document_id', reference.document_id) != (
+            reference.document_id
+        ):
             errors.append('evidence document is not retrievable')
             continue
         if getattr(document, 'group_id', None) != graph_scope:
@@ -1637,6 +1848,7 @@ async def generate_question_for_pair(
             force=force,
             principal=principal,
             document_store=document_store,
+            allowed_corpus_ids=derived_corpus_ids,
         )
 
     chain, scenario, template, blocked = _validate_scope_and_evidence(
@@ -1664,6 +1876,7 @@ async def generate_question_for_pair(
             force=force,
             principal=principal,
             document_store=document_store,
+            allowed_corpus_ids=derived_corpus_ids,
         )
     assert chain is not None and scenario is not None
 
@@ -1685,6 +1898,7 @@ async def generate_question_for_pair(
             force=force,
             principal=principal,
             document_store=document_store,
+            allowed_corpus_ids=derived_corpus_ids,
         )
 
     chain_snapshot = chain.model_dump(mode='json')
@@ -1778,6 +1992,7 @@ async def generate_question_for_pair(
             review_status=QuestionReviewStatus.NOT_GENERATABLE,
             lease_owner=None,
             lease_expires_at=None,
+            revision=claimed.revision + 1,
             export_eligible=False,
             updated_at=utc_now(),
         )
@@ -1789,6 +2004,7 @@ async def generate_question_for_pair(
     validation_errors = _validate_evidence_visibility(
         evidence,
         graph_scope=scope,
+        scenario=scenario,
         document_store=document_store,
         allowed_corpus_ids=derived_corpus_ids,
     )
@@ -1813,6 +2029,9 @@ async def generate_question_for_pair(
     existing_questions = _existing_question_texts(
         repository,
         graph_scope=scope,
+        principal=principal,
+        document_store=document_store,
+        allowed_corpus_ids=derived_corpus_ids,
         exclude_generation_id=claimed.generation_id,
     )
     validation_errors = validate_generated_question(
@@ -1822,6 +2041,8 @@ async def generate_question_for_pair(
         scenario=scenario,
         evidence=evidence,
         existing_questions=existing_questions,
+        document_store=document_store,
+        allowed_corpus_ids=derived_corpus_ids,
     )
     if validation_errors:
         reason = 'generated question validation failed: ' + '; '.join(validation_errors)
@@ -1841,6 +2062,7 @@ async def generate_question_for_pair(
         review_status=QuestionReviewStatus.NEEDS_REVIEW,
         lease_owner=None,
         lease_expires_at=None,
+        revision=claimed.revision + 1,
         export_eligible=False,
         updated_at=utc_now(),
     )
@@ -1860,6 +2082,7 @@ async def generate_question_for_pair(
                 or current.status is not QuestionGenerationStatus.RUNNING
                 or current.attempt_token != claimed.attempt_token
                 or current.attempt != claimed.attempt
+                or current.revision != claimed.revision
             ):
                 repository._connection.rollback()
                 if current is not None:
@@ -1868,6 +2091,9 @@ async def generate_question_for_pair(
             current_questions = _existing_question_texts(
                 repository,
                 graph_scope=scope,
+                principal=principal,
+                document_store=document_store,
+                allowed_corpus_ids=derived_corpus_ids,
                 exclude_generation_id=succeeded.generation_id,
             )
             if _question_duplicates_existing(raw_question, current_questions):
@@ -1984,6 +2210,7 @@ def review_question_generation(
     normalized_reason = _normalize_review_reason(reason)
     if resolved_decision is QuestionReviewStatus.REJECTED and not normalized_reason:
         raise ValueError('rejected questions require a reason')
+    derived_corpus_ids = _derive_allowed_corpus_ids(principal, allowed_corpus_ids)
     current = get_question_generation(
         repository,
         generation_id,
@@ -1991,7 +2218,7 @@ def review_question_generation(
         scope=scope,
         principal=principal,
         document_store=document_store,
-        allowed_corpus_ids=allowed_corpus_ids,
+        allowed_corpus_ids=derived_corpus_ids,
     )
     if current is None:
         raise QuestionGenerationNotFoundError('question generation not found')
@@ -2003,79 +2230,6 @@ def review_question_generation(
         raise QuestionGenerationConflictError(
             'failed or blocked question generation cannot be reviewed'
         )
-    derived_corpus_ids = _derive_allowed_corpus_ids(principal, allowed_corpus_ids)
-    new_question = current.question
-    previous_question = current.question
-    if question is not None and question.strip() != current.question.strip():
-        candidate = question.strip()
-        existing_questions = _existing_question_texts(
-            repository,
-            graph_scope=current.graph_scope,
-            exclude_generation_id=current.generation_id,
-        )
-        validation_errors = _question_text_errors(candidate)
-        if not validation_errors and _question_duplicates_existing(candidate, existing_questions):
-            validation_errors.append('question duplicates an existing question')
-        if not validation_errors:
-            validation_errors.extend(
-                _validate_evidence_visibility(
-                    list(current.evidence),
-                    graph_scope=current.graph_scope,
-                    document_store=document_store,
-                    allowed_corpus_ids=derived_corpus_ids,
-                )
-            )
-        if validation_errors:
-            raise ValueError('question validation failed: ' + '; '.join(validation_errors))
-        new_question = candidate
-    elif resolved_decision is QuestionReviewStatus.APPROVED:
-        existing_questions = _existing_question_texts(
-            repository,
-            graph_scope=current.graph_scope,
-            exclude_generation_id=current.generation_id,
-        )
-        validation_errors = _question_text_errors(current.question)
-        if not validation_errors and _question_duplicates_existing(
-            current.question, existing_questions
-        ):
-            validation_errors.append('question duplicates an existing question')
-        if not validation_errors:
-            validation_errors.extend(
-                _validate_evidence_visibility(
-                    list(current.evidence),
-                    graph_scope=current.graph_scope,
-                    document_store=document_store,
-                    allowed_corpus_ids=derived_corpus_ids,
-                )
-            )
-        if validation_errors:
-            raise ValueError('question validation failed: ' + '; '.join(validation_errors))
-    now = utc_now()
-    new_revision = current.revision + 1
-    event = QuestionGenerationReviewEvent(
-        decision=resolved_decision,
-        actor=actor,
-        reason=normalized_reason,
-        previous_question=previous_question if new_question != previous_question else None,
-        new_question=new_question if new_question != previous_question else None,
-        revision=new_revision,
-        reviewed_at=now,
-    )
-    updated = _update_result(
-        current,
-        question=new_question,
-        original_question=current.original_question or current.question,
-        review_status=resolved_decision,
-        review_reason=normalized_reason,
-        reviewed_by=actor,
-        reviewed_at=now,
-        revision=new_revision,
-        review_history=[*current.review_history, event],
-        validation_errors=[],
-        validated=True,
-        export_eligible=resolved_decision is QuestionReviewStatus.APPROVED,
-        updated_at=now,
-    )
     with repository._lock:
         repository._connection.execute('BEGIN IMMEDIATE')
         try:
@@ -2094,10 +2248,88 @@ def review_question_generation(
                 raise QuestionGenerationConflictError(
                     'question generation changed since it was read; reload before reviewing'
                 )
+            if latest.status is not QuestionGenerationStatus.SUCCEEDED or not latest.question:
+                raise QuestionGenerationConflictError(
+                    'failed or blocked question generation cannot be reviewed'
+                )
+            if not _result_visible(
+                repository,
+                latest,
+                principal=principal,
+                document_store=document_store,
+                allowed_corpus_ids=derived_corpus_ids,
+                require_evidence=True,
+            ):
+                raise QuestionGenerationNotFoundError('question generation not found')
+            new_question = latest.question
+            previous_question = latest.question
+            should_validate = False
+            if question is not None and question.strip() != latest.question.strip():
+                new_question = question.strip()
+                should_validate = True
+            elif resolved_decision is QuestionReviewStatus.APPROVED:
+                should_validate = True
+            if should_validate:
+                validation_errors = _question_text_errors(new_question)
+                if not validation_errors:
+                    existing_questions = _existing_question_texts(
+                        repository,
+                        graph_scope=latest.graph_scope,
+                        principal=principal,
+                        document_store=document_store,
+                        allowed_corpus_ids=derived_corpus_ids,
+                        exclude_generation_id=latest.generation_id,
+                    )
+                    if _question_duplicates_existing(new_question, existing_questions):
+                        validation_errors.append('question duplicates an existing question')
+                if not validation_errors:
+                    scenario_snapshot = _stored_scenario_snapshot(repository, latest)
+                    if scenario_snapshot is None:
+                        validation_errors.append('stored scenario snapshot cannot be verified')
+                    else:
+                        validation_errors.extend(
+                            _validate_evidence_visibility(
+                                list(latest.evidence),
+                                graph_scope=latest.graph_scope,
+                                scenario=scenario_snapshot,
+                                document_store=document_store,
+                                allowed_corpus_ids=derived_corpus_ids,
+                            )
+                        )
+                if validation_errors:
+                    raise ValueError('question validation failed: ' + '; '.join(validation_errors))
+            now = utc_now()
+            new_revision = latest.revision + 1
+            event = QuestionGenerationReviewEvent(
+                decision=resolved_decision,
+                actor=actor,
+                reason=normalized_reason,
+                previous_question=(
+                    previous_question if new_question != previous_question else None
+                ),
+                new_question=new_question if new_question != previous_question else None,
+                revision=new_revision,
+                reviewed_at=now,
+            )
+            updated = _update_result(
+                latest,
+                question=new_question,
+                original_question=latest.original_question or latest.question,
+                review_status=resolved_decision,
+                review_reason=normalized_reason,
+                reviewed_by=actor,
+                reviewed_at=now,
+                revision=new_revision,
+                review_history=[*latest.review_history, event],
+                validation_errors=[],
+                validated=True,
+                export_eligible=resolved_decision is QuestionReviewStatus.APPROVED,
+                updated_at=now,
+            )
             cursor = repository._connection.execute(
                 'UPDATE chain_scenario_question_generations '
                 'SET payload = ?, status = ?, review_status = ?, updated_at = ? '
-                'WHERE generation_id = ? AND plan_id = ? AND pair_id = ?',
+                "WHERE generation_id = ? AND plan_id = ? AND pair_id = ? AND status = 'succeeded'",
                 (
                     updated.model_dump_json(),
                     updated.status.value,
