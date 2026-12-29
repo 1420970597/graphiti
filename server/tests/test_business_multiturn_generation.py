@@ -2253,6 +2253,64 @@ async def test_multi_turn_missing_intermediate_turn_think_is_rejected(stage_stat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('tamper', ['missing_turns', 'extra_record'])
+async def test_multi_turn_validation_requires_exact_assistant_turn_records(stage_state, tamper):
+    repository, samples, snapshot, task = stage_state
+    graphiti = RecordingGraphiti()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    outputs = iter(
+        [
+            '["实体甲与实体乙有什么关系？"]',
+            '中间推理。',
+            '中间回应。',
+            '最终推理。',
+            '最终回答。',
+        ]
+    )
+
+    async def llm_call(_: str) -> str:
+        return next(outputs)
+
+    service = _service(repository, samples, graphiti, document_store, llm_call)
+    request = GenerationRequest.model_validate(
+        _request_payload(snapshot, multi_turn_assistant_turns=2)
+    )
+    result = await service.generate(str(task.task_id), request)
+    sample = samples.get(result.sample_ids[0])
+    assert sample is not None
+    validation = sample.metadata['answer_validation']
+    assert _stage_source_validation_errors(sample) == []
+    if tamper == 'missing_turns':
+        mutated_validation = {key: value for key, value in validation.items() if key != 'turns'}
+        expected = 'required for multi-turn conversations'
+    else:
+        mutated_validation = {
+            **validation,
+            'turns': [
+                *validation['turns'],
+                {
+                    **validation['turns'][0],
+                    'turn_index': 0,
+                    'turn_id': 'turn-0',
+                },
+            ],
+        }
+        expected = 'do not map exactly to assistant turns'
+    tampered = sample.model_copy(
+        update={
+            'metadata': {
+                **sample.metadata,
+                'answer_validation': mutated_validation,
+            }
+        }
+    )
+    errors = answer_validation_errors(tampered)
+    assert any(expected in error for error in errors), errors
+    assert any(expected in error for error in _stage_source_validation_errors(tampered))
+
+
+@pytest.mark.asyncio
 async def test_configured_multi_turn_intermediate_answer_retries_citations(stage_state):
     repository, samples, snapshot, task = stage_state
     graphiti = RecordingGraphiti()

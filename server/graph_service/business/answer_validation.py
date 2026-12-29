@@ -1199,20 +1199,28 @@ def _conversation_turn_validation_errors(
     turns = getattr(conversation, 'turns', None)
     if not isinstance(turns, list | tuple):
         return []
-    stored_by_index: dict[int, Mapping[str, Any]] | None = None
-    if validation is not None and 'turns' in validation:
-        stored_by_index = {}
-        stored_turns = validation.get('turns')
-        if isinstance(stored_turns, list):
-            for record in stored_turns:
-                if isinstance(record, Mapping) and isinstance(record.get('turn_index'), int):
-                    stored_by_index[record['turn_index']] = record
     errors: list[str] = []
+    stored_by_index: dict[int, Mapping[str, Any]] | None = None
+    if validation is not None:
+        if 'turns' not in validation:
+            errors.append(
+                'sample answer validation turns are required for multi-turn conversations'
+            )
+        else:
+            stored_by_index = {}
+            stored_turns = validation.get('turns')
+            if isinstance(stored_turns, list):
+                for record in stored_turns:
+                    if isinstance(record, Mapping) and isinstance(record.get('turn_index'), int):
+                        stored_by_index[record['turn_index']] = record
+    assistant_turn_indices: set[int] = set()
     for turn in turns:
         role = getattr(turn, 'role', None)
         if getattr(role, 'value', role) != ConversationTurnRole.ASSISTANT.value:
             continue
         turn_index = getattr(turn, 'turn_index', None)
+        if isinstance(turn_index, int) and not isinstance(turn_index, bool):
+            assistant_turn_indices.add(turn_index)
         turn_id_value = getattr(turn, 'turn_id', None)
         turn_id = (
             turn_id_value
@@ -1312,6 +1320,8 @@ def _conversation_turn_validation_errors(
                 errors.append(
                     f'sample answer validation assistant turn {turn_id} answer is unexpected'
                 )
+    if stored_by_index is not None and set(stored_by_index) != assistant_turn_indices:
+        errors.append('sample answer validation turns do not map exactly to assistant turns')
     return errors
 
 
