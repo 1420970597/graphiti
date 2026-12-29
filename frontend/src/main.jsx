@@ -35,7 +35,7 @@ import { IngestionFailureDiagnostics } from './IngestionFailureDiagnostics.jsx'
 import { GenerationFailureDiagnostics } from './GenerationFailureDiagnostics.jsx'
 import { resolveGenerationDiagnostic } from './generation-diagnostics.js'
 import { beginDialogOperation, createDialogOperationState, invalidateDialogOperation, isCurrentDialogOperation, settleDialogOperation } from './dialog-operation-state.js'
-import { beginRequest, createRequestState, invalidateRequest, isCurrentRequest } from './request-state.js'
+import { beginRequest, createRequestState, invalidateRequest, isCurrentRequest, settleRequest } from './request-state.js'
 import { batchReviewTargets, classifyBatchReviewError, createEmptyBatchReviewState, mergeReviewTokens, pruneBatchReviewSelection, summarizeBatchReviewOutcomes, upsertSampleRows } from './batch-review.js'
 import { INGESTION_STAGE_LABELS, resolveIngestionDiagnostic } from './ingestion-diagnostics.js'
 import { formatExportFailure, formatExportPreparationFailure, formatExportPreviewWarnings, formatExportSampleIssue, formatIngestionFailureToast, formatIngestionSubmitFailure, formatLoginFailure, formatSessionVerificationFailure, isSessionCredentialRejection } from './user-facing-errors.js'
@@ -72,7 +72,8 @@ import {
 } from './workspace-history.js'
 import { buildScenarioInstanceRequest, canInstantiateScenario, createScenarioInstanceFormState, createScenarioInstantiationTarget, describeScenarioInstantiationResult, diffScenarioInstance, scenarioTemplateKey, syncScenarioInstanceFormState, updateScenarioInstanceFormDraft, validateScenarioInstantiationScope } from './scenario-instance-state.js'
 import { canIngestDocument, countPendingReviewStatusCounts, documentDisplayStatus, isActionableIngestFailure, summarizeOverviewWork } from './overview-work-queue.js'
-import { DEFAULT_PAGE_SIZE, EXPORT_HISTORY_PAGE_SIZE, mergeTaskSampleCounts, pageRequestKey, probePageSize, splitProbedPage } from './pagination.js'
+import { DEFAULT_PAGE_SIZE, EXPORT_HISTORY_PAGE_SIZE, mergeTaskSampleCounts, pageRangeLabel, pageRequestKey, previousPageOffset, probePageSize, splitProbedPage } from './pagination.js'
+import { JOB_EVENTS_PAGE_SIZE, JOB_HISTORY_PAGE_SIZE, mergeJobEvents, readJobEventsMetadata, readJobListMetadata } from './job-pagination.js'
 import { GENERATION_UNAVAILABLE_TEXT, buildCoverageIterationRequest, buildGenerationTaskRequest, describeGenerationCoverageInventory, describeGenerationUncoveredCoverageUnits, resolveGenerationRestoreAction, shouldLoadGenerationInstantiation } from './generation-results-state.js'
 
 export { clearSessionBrowserData }
@@ -803,11 +804,23 @@ function describeJobEvent(event) {
   return `${statusLabels[event.event_type] ?? event.stage ?? event.event_type}${failureLabel}`
 }
 
-function JobEventDetails({ job }) {
+export function JobEventDetails({ job }) {
   const [isOpen, setIsOpen] = useState(false)
   const [events, setEvents] = useState([])
+  const [page, setPage] = useState({ total: null, hasMore: false, nextBeforeEventId: null })
   const [loading, setLoading] = useState(false)
+  const [loadingOlder, setLoadingOlder] = useState(false)
   const [error, setError] = useState('')
+  const loadedOlderRef = useRef(false)
+  const jobIdRef = useRef(job.job_id)
+  jobIdRef.current = job.job_id
+
+  useEffect(() => {
+    loadedOlderRef.current = false
+    setEvents([])
+    setPage({ total: null, hasMore: false, nextBeforeEventId: null })
+    setError('')
+  }, [job.job_id])
 
   useEffect(() => {
     if (!isOpen) return undefined
@@ -819,9 +832,19 @@ function JobEventDetails({ job }) {
       if (requestPending) return
       requestPending = true
       try {
-        const result = await jobsApi.events(job.job_id)
+        const result = await jobsApi.events(job.job_id, JOB_EVENTS_PAGE_SIZE)
         if (active) {
-          setEvents(Array.isArray(result) ? result.slice(-10).reverse() : [])
+          setEvents((current) => mergeJobEvents(current, result))
+          const metadata = readJobEventsMetadata(result)
+          if (metadata && !loadedOlderRef.current) {
+            setPage({
+              total: metadata.total,
+              hasMore: metadata.hasMore,
+              nextBeforeEventId: metadata.nextBeforeEventId,
+            })
+          } else if (metadata && metadata.total !== null) {
+            setPage((current) => ({ ...current, total: metadata.total }))
+          }
           setError('')
         }
       } catch (requestError) {
@@ -843,6 +866,37 @@ function JobEventDetails({ job }) {
     }
   }, [isOpen, job.job_id, job.status])
 
+  async function loadOlderEvents() {
+    if (loadingOlder || !page.hasMore || page.nextBeforeEventId === null) return
+    const jobId = job.job_id
+    setLoadingOlder(true)
+    try {
+      const result = await jobsApi.events(jobId, JOB_EVENTS_PAGE_SIZE, {
+        beforeEventId: page.nextBeforeEventId,
+      })
+      if (jobIdRef.current !== jobId) return
+      const metadata = readJobEventsMetadata(result)
+      loadedOlderRef.current = true
+      setEvents((current) => mergeJobEvents(current, result))
+      setPage((current) => (
+        metadata
+          ? {
+              total: metadata.total ?? current.total,
+              hasMore: metadata.hasMore,
+              nextBeforeEventId: metadata.nextBeforeEventId,
+            }
+          : { ...current, hasMore: false, nextBeforeEventId: null }
+      ))
+      setError('')
+    } catch (requestError) {
+      if (jobIdRef.current === jobId) setError(requestError.message)
+    } finally {
+      if (jobIdRef.current === jobId) setLoadingOlder(false)
+    }
+  }
+
+  const total = typeof page.total === 'number' ? page.total : null
+  const truncated = page.hasMore || (total !== null && events.length < total)
   return <details className="job-event-details" onToggle={(event) => setIsOpen(event.currentTarget.open)}>
     <summary>查看处理记录 / 查看日志</summary>
     {loading && events.length === 0 && <div className="job-event-state">正在读取…</div>}
@@ -857,6 +911,10 @@ function JobEventDetails({ job }) {
         <span>{describeJobEvent(event)}</span>
       </li>)}
     </ol>}
+    {(total !== null || truncated) && <div className="job-event-state job-event-page">
+      <span>{total !== null ? `已显示 ${events.length} / 共 ${total} 条记录` : `已显示 ${events.length} 条记录`}{truncated ? '，仅显示部分历史' : ''}</span>
+      {page.hasMore && page.nextBeforeEventId !== null && <Button variant="tertiary" size="small" disabled={loadingOlder} onClick={loadOlderEvents}>{loadingOlder ? '正在读取…' : '加载更早记录'}</Button>}
+    </div>}
   </details>
 }
 
@@ -1094,10 +1152,10 @@ export function AppContent({ sessionEpoch }) {
   }
   pageRef.current = page
   const [tokenPresent, setTokenPresent] = useState(false)
-  const [authChecking, setAuthChecking] = useState(() => Boolean(sessionStorage.getItem(SESSION_TOKEN_KEY)))
+  const [authChecking, setAuthChecking] = useState(true)
   const [authVerificationError, setAuthVerificationError] = useState('')
   const [identity, setIdentity] = useState(null)
-  const [loginOpen, setLoginOpen] = useState(() => !sessionStorage.getItem(SESSION_TOKEN_KEY))
+  const [loginOpen, setLoginOpen] = useState(false)
   const [toast, setToast] = useState(null)
   const toastSequence = useRef(0)
   const [scenarios, setScenarios] = useState([])
@@ -1160,6 +1218,7 @@ export function AppContent({ sessionEpoch }) {
   const [extractionProfileSavingScopes, setExtractionProfileSavingScopes] = useState(() => new Map())
   const [extractionProfileErrors, setExtractionProfileErrors] = useState(() => new Map())
   const extractionProfileRequest = useRef(0)
+  const extractionProfileController = useRef(null)
   const extractionProfileSaveRequest = useRef(0)
   const extractionProfileSavingRef = useRef(new Map())
   const extractionProfileMetaRef = useRef(extractionProfileMeta)
@@ -1184,6 +1243,7 @@ export function AppContent({ sessionEpoch }) {
   const [graphReviewSourceStates, setGraphReviewSourceStates] = useState({})
   const graphReviewRequest = useRef(0)
   const graphSearchRequest = useRef(0)
+  const graphSearchController = useRef(null)
   const graphSearchKey = useRef('')
   const graphScopeManual = useRef(false)
   const autoGraphScope = useRef('')
@@ -1213,11 +1273,13 @@ export function AppContent({ sessionEpoch }) {
   const [loginError, setLoginError] = useState('')
   const [users, setUsers] = useState([])
   const [usersState, setUsersState] = useState({ loading: false, error: '' })
+  const usersRequest = useRef(createRequestState())
   const [userDialog, setUserDialog] = useState(null)
   const [userSaving, setUserSaving] = useState(false)
   const [userError, setUserError] = useState('')
   const [systemSettings, setSystemSettings] = useState(null)
   const [systemSettingsState, setSystemSettingsState] = useState({ loading: false, error: '' })
+  const systemSettingsRequest = useRef(createRequestState())
   const [systemSettingsSaving, setSystemSettingsSaving] = useState(false)
   const [systemSettingsError, setSystemSettingsError] = useState('')
   const [systemSettingsSuccess, setSystemSettingsSuccess] = useState('')
@@ -1231,6 +1293,7 @@ export function AppContent({ sessionEpoch }) {
   const [generationTasks, setGenerationTasks] = useState([])
   const [generationTaskState, setGenerationTaskState] = useState({ loading: false, error: '' })
   const [generationTaskDetail, setGenerationTaskDetail] = useState(emptyGenerationTaskDetail)
+  const generationTasksRequest = useRef(createRequestState())
   const generationTaskDetailRequest = useRef(createRequestState())
   const [generationSaving, setGenerationSaving] = useState(false)
   const [generationError, setGenerationError] = useState('')
@@ -1243,6 +1306,12 @@ export function AppContent({ sessionEpoch }) {
   const [scenarioInstanceFormState, setScenarioInstanceFormState] = useState(() => createScenarioInstanceFormState())
   const [generationTab, setGenerationTab] = useState('configure')
   const [jobs, setJobs] = useState([])
+  const [jobsPage, setJobsPage] = useState({ total: null, limit: 100, offset: 0, nextOffset: null, hasMore: false })
+  const [jobHistoryOpen, setJobHistoryOpen] = useState(false)
+  const [jobHistory, setJobHistory] = useState([])
+  const [jobHistoryPage, setJobHistoryPage] = useState({ offset: 0, total: null, nextOffset: null })
+  const [jobHistoryState, setJobHistoryState] = useState({ loading: false, error: '' })
+  const jobHistoryRequest = useRef(createRequestState())
   // Authoritative job store for this session: it applies every server response
   // synchronously (so late list snapshots reconcile against newer poll/enqueue
   // records) and owns the one terminal side effect per tracked job.
@@ -1297,9 +1366,9 @@ export function AppContent({ sessionEpoch }) {
   const [exportInstruction, setExportInstruction] = useState('')
   const [exportTrainerOnly, setExportTrainerOnly] = useState(false)
   const [includeThink, setIncludeThink] = useState(true)
-  const [exportState, setExportState] = useState({ loading: false, error: '', fileName: '', schemaVersion: '' })
+  const [exportState, setExportState] = useState({ loading: false, error: '', fileName: '', schemaVersion: '', cancelled: false })
   const [exportPreview, setExportPreview] = useState(null)
-  const [exportPreviewState, setExportPreviewState] = useState({ loading: false, error: '' })
+  const [exportPreviewState, setExportPreviewState] = useState({ loading: false, error: '', cancelled: false })
   const [exportHistory, setExportHistory] = useState([])
   const [exportHistoryState, setExportHistoryState] = useState({
     loading: false,
@@ -1321,8 +1390,14 @@ export function AppContent({ sessionEpoch }) {
   const generationResultRef = React.useRef(generationResult)
   const sampleDetailRequest = React.useRef(0)
   const sampleScoreRequest = React.useRef(0)
+  const sampleScoreController = React.useRef(null)
+  const sampleScoreIdempotency = React.useRef({ signature: '', key: '' })
   const exportPreviewRequest = React.useRef(0)
+  const exportPreviewController = React.useRef(null)
+  const exportController = React.useRef(null)
+  const [scoreCancelled, setScoreCancelled] = useState(false)
   const generationTemplateRequest = React.useRef(0)
+  const generationTemplateController = React.useRef(null)
   const generationSnapshotRequest = React.useRef(0)
   const generationInstantiationRequest = React.useRef(0)
   // Self-service account reads share one latest-request slot, and each write
@@ -1374,6 +1449,23 @@ export function AppContent({ sessionEpoch }) {
   }, [graphScope])
 
   useEffect(() => {
+    if (page !== 'documents' || documentTab !== 'entities' || !tokenPresent) return undefined
+    return () => {
+      const controller = graphSearchController.current
+      graphSearchController.current = null
+      graphSearchRequest.current += 1
+      if (controller && !controller.signal.aborted) {
+        try { controller.abort() } catch { /* best effort */ }
+      }
+      if (controller) {
+        setGraphState((current) => current.loading
+          ? { loading: false, error: '', cancelled: false }
+          : current)
+      }
+    }
+  }, [page, documentTab, tokenPresent])
+
+  useEffect(() => {
     if (!tokenPresent || graphScopeManual.current) return
     const current = graphScope.trim()
     if (current && current !== autoGraphScope.current) return
@@ -1421,18 +1513,11 @@ export function AppContent({ sessionEpoch }) {
 
   useEffect(() => {
     clearLegacyJobStorage()
-    const savedToken = sessionStorage.getItem(SESSION_TOKEN_KEY)
-    if (!savedToken) {
-      setAuthChecking(false)
-      setAuthVerificationError('')
-      retrySessionVerificationRef.current = () => {}
-      return undefined
-    }
+    clearSessionBrowserData(undefined, sessionStorage)
     let active = true
     const epoch = sessionEpoch.current
     const verify = () => {
       if (!active || sessionEpoch.current !== epoch) return
-      if (sessionStorage.getItem(SESSION_TOKEN_KEY) !== savedToken) return
       const requestId = authVerificationRequest.current + 1
       authVerificationRequest.current = requestId
       setAuthChecking(true)
@@ -1440,7 +1525,6 @@ export function AppContent({ sessionEpoch }) {
       authApi.me().then((result) => {
         if (!active || sessionEpoch.current !== epoch) return
         if (authVerificationRequest.current !== requestId) return
-        if (sessionStorage.getItem(SESSION_TOKEN_KEY) !== savedToken) return
         if (!isVerifiedSessionIdentity(result)) {
           setAuthChecking(false)
           setTokenPresent(false)
@@ -1457,10 +1541,8 @@ export function AppContent({ sessionEpoch }) {
       }).catch((error) => {
         if (!active || sessionEpoch.current !== epoch) return
         if (authVerificationRequest.current !== requestId) return
-        if (sessionStorage.getItem(SESSION_TOKEN_KEY) !== savedToken) return
         setAuthChecking(false)
         if (isSessionCredentialRejection(error)) {
-          clearSessionBrowserData(undefined, sessionStorage)
           resetPrivateWorkspaceState()
           retrySessionVerificationRef.current = () => {}
           setTokenPresent(false)
@@ -1508,6 +1590,16 @@ export function AppContent({ sessionEpoch }) {
     jobsApi.list({ limit: 100 }).then((remoteJobs) => {
       if (!isCurrentSessionRequest(active, epoch, sessionEpoch.current)) return
       if (!Array.isArray(remoteJobs)) return
+      const metadata = readJobListMetadata(remoteJobs)
+      setJobsPage(metadata
+        ? {
+            total: metadata.total,
+            limit: metadata.limit,
+            offset: metadata.offset,
+            nextOffset: metadata.nextOffset,
+            hasMore: metadata.hasMore,
+          }
+        : { total: null, limit: 100, offset: 0, nextOffset: null, hasMore: false })
       jobSession.applyList(remoteJobs, {
         hasGenerationResult: Boolean(generationResultRef.current),
         snapshotSeq,
@@ -1614,6 +1706,7 @@ export function AppContent({ sessionEpoch }) {
     return () => {
       active = false
       window.clearTimeout(timer)
+      invalidateRequest(scenarioListRequest.current)
     }
   }, [page, scenarioSearch, tokenPresent])
 
@@ -1621,8 +1714,9 @@ export function AppContent({ sessionEpoch }) {
     if (page !== 'overview' || !tokenPresent) return undefined
     let active = true
     setOverviewStats({ loading: true, error: '', pendingReviewCount: null })
-    samplesApi.counts().then((counts) => {
-      if (active) {
+    const controller = new AbortController()
+    samplesApi.counts({}, { signal: controller.signal }).then((counts) => {
+      if (active && !controller.signal.aborted) {
         setOverviewStats({
           loading: false,
           error: '',
@@ -1630,40 +1724,36 @@ export function AppContent({ sessionEpoch }) {
         })
       }
     }).catch((error) => {
-      if (active) {
+      if (active && !controller.signal.aborted && !isAbortError(error)) {
         setOverviewStats({ loading: false, error: error.message, pendingReviewCount: null })
       }
     })
-    return () => { active = false }
+    return () => {
+      active = false
+      controller.abort()
+    }
   }, [page, tokenPresent])
 
   useEffect(() => {
     if (page !== 'generation' || !tokenPresent) return undefined
     reloadGenerationTemplates()
-    return () => { generationTemplateRequest.current += 1 }
+    return () => {
+      generationTemplateRequest.current += 1
+      const controller = generationTemplateController.current
+      generationTemplateController.current = null
+      if (controller && !controller.signal.aborted) {
+        try { controller.abort() } catch { /* best effort */ }
+      }
+    }
   }, [page, tokenPresent])
 
   useEffect(() => {
     if (page !== 'generation' || !tokenPresent) return undefined
-    let active = true
-    async function loadTasks() {
-      setGenerationTaskState({ loading: true, error: '' })
-      try {
-        const [tasks, counts] = await Promise.all([
-          generationApi.listTasks(),
-          samplesApi.counts(),
-        ])
-        const records = mergeTaskSampleCounts(tasks, counts?.by_task)
-        if (active) {
-          setGenerationTasks(records)
-          setGenerationTaskState({ loading: false, error: '' })
-        }
-      } catch (error) {
-        if (active) setGenerationTaskState({ loading: false, error: `读取任务失败：${error.message}` })
-      }
+    void refreshGenerationTasks()
+    return () => {
+      invalidateRequest(generationTasksRequest.current)
+      invalidateRequest(generationTaskDetailRequest.current)
     }
-    loadTasks()
-    return () => { active = false }
   }, [page, tokenPresent])
 
   useEffect(() => {
@@ -1727,7 +1817,8 @@ export function AppContent({ sessionEpoch }) {
     const offset = append ? (samplePage.nextOffset ?? 0) : 0
     const key = pageRequestKey({ filter: status, search, offset })
     const windowKey = pageRequestKey({ filter: status, search, offset: 0 })
-    const request = beginRequest(sampleListRequest.current, { sessionEpoch: epoch, key })
+    const controller = new AbortController()
+    const request = beginRequest(sampleListRequest.current, { sessionEpoch: epoch, key, controller })
     if (!request) return null
     const isCurrent = () => isCurrentRequest(
       sampleListRequest.current,
@@ -1742,7 +1833,7 @@ export function AppContent({ sessionEpoch }) {
         search,
         limit: refreshCount ?? DEFAULT_PAGE_SIZE,
         offset,
-      })
+      }, { signal: controller.signal })
       if (!isCurrent()) return null
       const items = normalizeSampleList(result?.items)
       // Offset pages can overlap; upsert by id so a row is rendered once with
@@ -1800,6 +1891,13 @@ export function AppContent({ sessionEpoch }) {
     const requestId = sampleDetailRequest.current + 1
     sampleDetailRequest.current = requestId
     sampleScoreRequest.current += 1
+    const previousScoreController = sampleScoreController.current
+    sampleScoreController.current = null
+    if (previousScoreController && !previousScoreController.signal.aborted) {
+      try { previousScoreController.abort() } catch { /* best effort */ }
+    }
+    sampleScoreIdempotency.current = { signature: '', key: '' }
+    setScoreCancelled(false)
     setSelectedSample(null)
     setPreferenceSelection(createEmptyPreferenceSelection())
     setReviewReason('')
@@ -1812,8 +1910,9 @@ export function AppContent({ sessionEpoch }) {
       return undefined
     }
     let active = true
+    const controller = new AbortController()
     setSampleDetailState({ loading: true, error: '' })
-    samplesApi.get(selectedSampleId).then((result) => {
+    samplesApi.get(selectedSampleId, { signal: controller.signal }).then((result) => {
       if (!active || sampleDetailRequest.current !== requestId) return
       const sample = normalizeSample(result)
       const sampleThink = sample.metadata?.include_think === false ? '' : sample.think ?? ''
@@ -1828,12 +1927,20 @@ export function AppContent({ sessionEpoch }) {
       setSampleDetailState({ loading: false, error: '' })
     }).catch((error) => {
       if (!active || sampleDetailRequest.current !== requestId) return
+      if (isAbortError(error)) return
       setSelectedSample(null)
       setSampleDetailState({ loading: false, error: `读取样本详情失败：${error.message}` })
     })
     return () => {
       active = false
+      controller.abort()
       sampleDetailRequest.current += 1
+      sampleScoreRequest.current += 1
+      const scoreController = sampleScoreController.current
+      sampleScoreController.current = null
+      if (scoreController && !scoreController.signal.aborted) {
+        try { scoreController.abort() } catch { /* best effort */ }
+      }
     }
   }, [page, selectedSampleId, sampleDetailReload, tokenPresent])
 
@@ -1842,20 +1949,34 @@ export function AppContent({ sessionEpoch }) {
     let active = true
     exportPreviewRequest.current += 1
     setExportPreview(null)
-    setExportPreviewState({ loading: false, error: '' })
-    setExportState({ loading: false, error: '', fileName: '', schemaVersion: '' })
+    setExportPreviewState({ loading: false, error: '', cancelled: false })
+    setExportState({ loading: false, error: '', fileName: '', schemaVersion: '', cancelled: false })
     setSampleState({ loading: true, error: '' })
-    samplesApi.list().then((result) => {
-      if (active) {
+    const samplesController = new AbortController()
+    samplesApi.list({}, { signal: samplesController.signal }).then((result) => {
+      if (active && !samplesController.signal.aborted) {
         setSamples(normalizeSampleList(result))
         setSampleState({ loading: false, error: '' })
       }
     }).catch((error) => {
-      if (active) setSampleState({ loading: false, error: `读取可导出样本失败：${error.message}` })
+      if (active && !samplesController.signal.aborted && !isAbortError(error)) {
+        setSampleState({ loading: false, error: `读取可导出样本失败：${error.message}` })
+      }
     })
     return () => {
       active = false
+      samplesController.abort()
       exportPreviewRequest.current += 1
+      const previewController = exportPreviewController.current
+      exportPreviewController.current = null
+      if (previewController && !previewController.signal.aborted) {
+        try { previewController.abort() } catch { /* best effort */ }
+      }
+      const exportRequestController = exportController.current
+      exportController.current = null
+      if (exportRequestController && !exportRequestController.signal.aborted) {
+        try { exportRequestController.abort() } catch { /* best effort */ }
+      }
     }
   }, [page, tokenPresent])
 
@@ -1863,7 +1984,10 @@ export function AppContent({ sessionEpoch }) {
     if (page !== 'exports' || !tokenPresent) return undefined
     let active = true
     reloadExportHistory({ isCancelled: () => !active })
-    return () => { active = false }
+    return () => {
+      active = false
+      invalidateRequest(exportHistoryRequest.current)
+    }
   }, [page, tokenPresent])
 
   useEffect(() => {
@@ -1889,41 +2013,73 @@ export function AppContent({ sessionEpoch }) {
 
   useEffect(() => {
     if (!shouldLoadSettingsUsers({ page, tokenPresent, identity })) {
+      invalidateRequest(usersRequest.current)
       setUsers([])
       return undefined
     }
     let active = true
+    const epoch = sessionEpoch.current
+    const key = 'users'
+    const controller = new AbortController()
+    const request = beginRequest(usersRequest.current, { sessionEpoch: epoch, key, controller })
+    const isCurrent = () => active && !controller.signal.aborted && isCurrentRequest(
+      usersRequest.current,
+      request,
+      { sessionEpoch: sessionEpoch.current, key },
+    )
     setUsersState({ loading: true, error: '' })
-    usersApi.list().then((result) => {
-      if (active) {
+    usersApi.list({ signal: controller.signal }).then((result) => {
+      if (isCurrent()) {
         setUsers(normalizeUserList(result))
         setUsersState({ loading: false, error: '' })
       }
     }).catch((error) => {
-      if (active) setUsersState({ loading: false, error: error.message })
+      if (isCurrent() && !isAbortError(error)) {
+        setUsersState({ loading: false, error: error.message })
+      }
     })
-    return () => { active = false }
+    return () => {
+      active = false
+      controller.abort()
+      invalidateRequest(usersRequest.current)
+    }
   }, [page, tokenPresent, identity])
 
   useEffect(() => {
     if (!shouldLoadSettingsUsers({ page, tokenPresent, identity })) {
+      invalidateRequest(systemSettingsRequest.current)
       setSystemSettings(null)
       setSystemSettingsState({ loading: false, error: '' })
       return undefined
     }
     let active = true
+    const epoch = sessionEpoch.current
+    const key = 'system-settings'
+    const controller = new AbortController()
+    const request = beginRequest(systemSettingsRequest.current, { sessionEpoch: epoch, key, controller })
+    const isCurrent = () => active && !controller.signal.aborted && isCurrentRequest(
+      systemSettingsRequest.current,
+      request,
+      { sessionEpoch: sessionEpoch.current, key },
+    )
     setSystemSettingsError('')
     setSystemSettingsSuccess('')
     setSystemSettingsState({ loading: true, error: '' })
-    systemSettingsApi.get().then((result) => {
-      if (active) {
+    systemSettingsApi.get({ signal: controller.signal }).then((result) => {
+      if (isCurrent()) {
         setSystemSettings(normalizeSystemSettings(result))
         setSystemSettingsState({ loading: false, error: '' })
       }
     }).catch((error) => {
-      if (active) setSystemSettingsState({ loading: false, error: error.message })
+      if (isCurrent() && !isAbortError(error)) {
+        setSystemSettingsState({ loading: false, error: error.message })
+      }
     })
-    return () => { active = false }
+    return () => {
+      active = false
+      controller.abort()
+      invalidateRequest(systemSettingsRequest.current)
+    }
   }, [page, tokenPresent, identity])
 
   useEffect(() => {
@@ -2001,9 +2157,11 @@ export function AppContent({ sessionEpoch }) {
       return
     }
     const key = pageRequestKey({ filter: corpus, search, offset })
+    const controller = new AbortController()
     const request = beginRequest(documentListRequest.current, {
       sessionEpoch: sessionEpoch.current,
       key,
+      controller,
     })
     if (!request) return
     const isCurrent = () => isCurrentRequest(
@@ -2016,7 +2174,7 @@ export function AppContent({ sessionEpoch }) {
       search,
       limit: probePageSize(DEFAULT_PAGE_SIZE),
       offset,
-    }).then((result) => {
+    }, { signal: controller.signal }).then((result) => {
       if (!isCurrent()) return
       const { items, hasMore } = splitProbedPage(normalizeRecordList(result), DEFAULT_PAGE_SIZE)
       setDocumentPageItems(items)
@@ -2032,9 +2190,11 @@ export function AppContent({ sessionEpoch }) {
   function reloadAllDocuments() {
     const corpus = pageRef.current === 'exports' ? '' : documentCorpus.trim()
     const key = pageRequestKey({ filter: corpus, offset: 0 })
+    const controller = new AbortController()
     const request = beginRequest(documentAllRequest.current, {
       sessionEpoch: sessionEpoch.current,
       key,
+      controller,
     })
     if (!request) return
     const isCurrent = () => isCurrentRequest(
@@ -2043,7 +2203,7 @@ export function AppContent({ sessionEpoch }) {
       { sessionEpoch: sessionEpoch.current, key },
     )
     setDocumentState({ loading: true, error: '' })
-    documentsApi.list(corpus).then((result) => {
+    documentsApi.list(corpus, {}, { signal: controller.signal }).then((result) => {
       if (!isCurrent()) return
       setDocuments(normalizeRecordList(result))
       setDocumentState({ loading: false, error: '' })
@@ -2064,35 +2224,55 @@ export function AppContent({ sessionEpoch }) {
 
   function reloadUsers() {
     if (resolveSettingsAccess(identity) !== 'granted') {
+      invalidateRequest(usersRequest.current)
       setUsers([])
       return
     }
     const epoch = sessionEpoch.current
+    const key = 'users'
+    const controller = new AbortController()
+    const request = beginRequest(usersRequest.current, { sessionEpoch: epoch, key, controller })
+    const isCurrent = () => !controller.signal.aborted && isCurrentRequest(
+      usersRequest.current,
+      request,
+      { sessionEpoch: sessionEpoch.current, key },
+    )
     setUsersState({ loading: true, error: '' })
-    usersApi.list().then((result) => {
-      if (sessionEpoch.current !== epoch) return
+    usersApi.list({ signal: controller.signal }).then((result) => {
+      if (!isCurrent()) return
       setUsers(normalizeUserList(result))
       setUsersState({ loading: false, error: '' })
     }).catch((error) => {
-      if (sessionEpoch.current === epoch) setUsersState({ loading: false, error: error.message })
+      if (isCurrent() && !isAbortError(error)) {
+        setUsersState({ loading: false, error: error.message })
+      }
     })
   }
 
   function reloadSystemSettings() {
     if (resolveSettingsAccess(identity) !== 'granted') {
+      invalidateRequest(systemSettingsRequest.current)
       setSystemSettings(null)
       return
     }
     const epoch = sessionEpoch.current
+    const key = 'system-settings'
+    const controller = new AbortController()
+    const request = beginRequest(systemSettingsRequest.current, { sessionEpoch: epoch, key, controller })
+    const isCurrent = () => !controller.signal.aborted && isCurrentRequest(
+      systemSettingsRequest.current,
+      request,
+      { sessionEpoch: sessionEpoch.current, key },
+    )
     setSystemSettingsError('')
     setSystemSettingsSuccess('')
     setSystemSettingsState({ loading: true, error: '' })
-    systemSettingsApi.get().then((result) => {
-      if (sessionEpoch.current !== epoch) return
+    systemSettingsApi.get({ signal: controller.signal }).then((result) => {
+      if (!isCurrent()) return
       setSystemSettings(normalizeSystemSettings(result))
       setSystemSettingsState({ loading: false, error: '' })
     }).catch((error) => {
-      if (sessionEpoch.current === epoch) {
+      if (isCurrent() && !isAbortError(error)) {
         setSystemSettingsState({ loading: false, error: error.message })
       }
     })
@@ -2246,10 +2426,16 @@ export function AppContent({ sessionEpoch }) {
   }
 
   async function reloadGenerationTemplates() {
+    const controller = new AbortController()
+    const previousController = generationTemplateController.current
+    if (previousController && !previousController.signal.aborted) {
+      try { previousController.abort() } catch { /* best effort */ }
+    }
+    generationTemplateController.current = controller
     const requestId = ++generationTemplateRequest.current
     setTemplateState({ loading: true, error: '' })
     try {
-      const result = await scenariosApi.list('', 'published')
+      const result = await scenariosApi.list('', 'published', { signal: controller.signal })
       if (generationTemplateRequest.current !== requestId) return
       const items = result.items ?? []
       setPublishedTemplates(items)
@@ -2395,6 +2581,43 @@ export function AppContent({ sessionEpoch }) {
     return jobSession.track(job, context, requestSeq)
   }
 
+  async function loadJobHistory({ offset = 0 } = {}) {
+    if (!tokenPresent || !identity) return
+    const epoch = sessionEpoch.current
+    const key = pageRequestKey({ offset })
+    const request = beginRequest(jobHistoryRequest.current, { sessionEpoch: epoch, key })
+    setJobHistoryState({ loading: true, error: '' })
+    try {
+      const result = await jobsApi.list({ limit: JOB_HISTORY_PAGE_SIZE, offset })
+      if (!settleRequest(jobHistoryRequest.current, request, { sessionEpoch: epoch, key })) return
+      const items = Array.isArray(result) ? result : []
+      const metadata = readJobListMetadata(result)
+      setJobHistory(items)
+      setJobHistoryPage({
+        offset,
+        total: metadata?.total ?? null,
+        nextOffset: metadata?.nextOffset ?? null,
+      })
+      setJobHistoryState({ loading: false, error: '' })
+    } catch (error) {
+      if (!settleRequest(jobHistoryRequest.current, request, { sessionEpoch: epoch, key })) return
+      setJobHistoryState({ loading: false, error: `读取任务历史失败：${error.message}` })
+    }
+  }
+
+  function openJobHistory() {
+    setJobHistoryOpen(true)
+    setJobHistory([])
+    setJobHistoryPage({ offset: 0, total: null, nextOffset: null })
+    loadJobHistory({ offset: 0 })
+  }
+
+  function closeJobHistory() {
+    invalidateRequest(jobHistoryRequest.current)
+    setJobHistoryOpen(false)
+    setJobHistoryState({ loading: false, error: '' })
+  }
+
   async function cancelJob(job) {
     if (!getWorkspaceCapabilities(identity?.roles ?? []).documentWrites) {
       notify('danger', '当前账号无取消任务权限。')
@@ -2458,7 +2681,12 @@ export function AppContent({ sessionEpoch }) {
   }
 
   function clearGraphSearchState() {
+    const controller = graphSearchController.current
     graphSearchRequest.current += 1
+    graphSearchController.current = null
+    if (controller && !controller.signal.aborted) {
+      try { controller.abort() } catch { /* best effort */ }
+    }
     graphSearchKey.current = ''
     graphReviewRequest.current += 1
     setGraphSearchEpoch((current) => current + 1)
@@ -2486,11 +2714,25 @@ export function AppContent({ sessionEpoch }) {
     updateGraphScope(nextScope)
   }
 
+  function abortExtractionProfileController() {
+    const controller = extractionProfileController.current
+    extractionProfileController.current = null
+    if (controller && !controller.signal.aborted) {
+      try { controller.abort() } catch { /* best effort */ }
+    }
+  }
+
+  function abortExtractionProfileRead() {
+    extractionProfileRequest.current += 1
+    abortExtractionProfileController()
+  }
+
   function updateGraphScope(nextScope) {
     const normalizedNextScope = typeof nextScope === 'string' ? nextScope : ''
     if (normalizedNextScope !== extractionProfileScope.current) {
       extractionProfileScope.current = normalizedNextScope
       extractionProfileRequest.current += 1
+      abortExtractionProfileController()
       setExtractionProfileMeta(null)
       setExtractionProfileDraft(createEmptyExtractionProfileDraft(normalizedNextScope))
       setExtractionProfileState({
@@ -2504,15 +2746,21 @@ export function AppContent({ sessionEpoch }) {
   }
 
   async function runGraphSearch({ scope, query, filters = {}, preserveRelationId = '', limit = graphSearchLimit }) {
+    const controller = new AbortController()
+    const previousController = graphSearchController.current
+    if (previousController && !previousController.signal.aborted) {
+      try { previousController.abort() } catch { /* best effort */ }
+    }
+    graphSearchController.current = controller
     const requestId = ++graphSearchRequest.current
     const epoch = sessionEpoch.current
     const normalizedFilters = normalizeGraphSearchFilters(filters)
     const normalizedLimit = normalizeGraphSearchLimit(limit)
     const searchKey = graphSearchSnapshotKey({ graph_scope: scope, query, filters: normalizedFilters })
     graphSearchKey.current = searchKey
-    setGraphState({ loading: true, error: '' })
+    setGraphState({ loading: true, error: '', cancelled: false })
     try {
-      const result = await graphApi.search(scope, query, normalizedLimit, normalizedFilters)
+      const result = await graphApi.search(scope, query, normalizedLimit, normalizedFilters, { signal: controller.signal })
       if (!isCurrentGraphSearchRequest({
         requestId,
         activeRequestId: graphSearchRequest.current,
@@ -2528,7 +2776,7 @@ export function AppContent({ sessionEpoch }) {
         normalizedGraphResult.relations,
         preserveRelationId,
       ))
-      setGraphState({ loading: false, error: '' })
+      setGraphState({ loading: false, error: '', cancelled: false })
       return result
     } catch (error) {
       if (!isCurrentGraphSearchRequest({
@@ -2539,9 +2787,27 @@ export function AppContent({ sessionEpoch }) {
         searchKey,
         activeSearchKey: graphSearchKey.current,
       })) return null
-      setGraphState({ loading: false, error: formatGraphSearchError(error) })
+      if (isAbortError(error)) {
+        setGraphState({ loading: false, error: '', cancelled: true })
+        return null
+      }
+      setGraphState({ loading: false, error: formatGraphSearchError(error), cancelled: false })
       return null
+    } finally {
+      if (graphSearchController.current === controller) {
+        graphSearchController.current = null
+      }
     }
+  }
+
+  function cancelGraphSearch() {
+    const controller = graphSearchController.current
+    graphSearchRequest.current += 1
+    if (controller && !controller.signal.aborted) {
+      try { controller.abort() } catch { /* best effort */ }
+    }
+    graphSearchController.current = null
+    setGraphState({ loading: false, error: '', cancelled: true })
   }
 
   async function searchGraph(event) {
@@ -2632,7 +2898,7 @@ export function AppContent({ sessionEpoch }) {
   async function reloadExtractionProfile() {
     const scope = graphScope.trim()
     if (!scope) {
-      extractionProfileRequest.current += 1
+      abortExtractionProfileRead()
       setExtractionProfileMeta(null)
       setExtractionProfileDraft(createEmptyExtractionProfileDraft(''))
       setExtractionProfileState({ scope: '', loading: false, error: '请先填写图谱范围。' })
@@ -2641,11 +2907,17 @@ export function AppContent({ sessionEpoch }) {
     }
     const scopeError = textLimitError(scope, { label: '图谱范围', max: GRAPH_SCOPE_MAX_LENGTH })
     if (scopeError) {
-      extractionProfileRequest.current += 1
+      abortExtractionProfileRead()
       setExtractionProfileState({ scope, loading: false, error: scopeError })
       return
     }
     if (extractionProfileScope.current.trim() !== scope) return
+    const controller = new AbortController()
+    const previousController = extractionProfileController.current
+    if (previousController && !previousController.signal.aborted) {
+      try { previousController.abort() } catch { /* best effort */ }
+    }
+    extractionProfileController.current = controller
     const requestId = ++extractionProfileRequest.current
     const session = sessionEpoch.current
     if (!isExtractionProfileMetaCurrent(extractionProfileMeta, scope)) {
@@ -2655,7 +2927,7 @@ export function AppContent({ sessionEpoch }) {
     setExtractionProfileState({ scope, loading: true, error: '' })
     setExtractionProfileErrorForScope(scope, '')
     try {
-      const result = await graphApi.getExtractionProfile(scope)
+      const result = await graphApi.getExtractionProfile(scope, { signal: controller.signal })
       if (!isCurrentExtractionProfileRequest(
         scope,
         extractionProfileScope.current,
@@ -2719,7 +2991,7 @@ export function AppContent({ sessionEpoch }) {
       next.set(scope, requestId)
       return next
     })
-    extractionProfileRequest.current += 1
+    abortExtractionProfileRead()
     setExtractionProfileErrorForScope(scope, '')
     try {
       const profile = parseExtractionProfileDraft(extractionProfileDraft)
@@ -2775,7 +3047,7 @@ export function AppContent({ sessionEpoch }) {
   useEffect(() => {
     if (page !== 'documents' || documentTab !== 'profile' || !tokenPresent) return undefined
     void reloadExtractionProfile()
-    return () => { extractionProfileRequest.current += 1 }
+    return () => { abortExtractionProfileRead() }
   }, [page, documentTab, graphScope, tokenPresent])
 
   async function openGraphReview(relation) {
@@ -2910,7 +3182,8 @@ export function AppContent({ sessionEpoch }) {
     }
     const epoch = sessionEpoch.current
     const key = pageRequestKey({ filter: query, offset })
-    const request = beginRequest(scenarioListRequest.current, { sessionEpoch: epoch, key })
+    const controller = new AbortController()
+    const request = beginRequest(scenarioListRequest.current, { sessionEpoch: epoch, key, controller })
     if (!request) return null
     if (markLoading) setScenarioState({ loading: true, error: '' })
     const isCurrent = () => !isCancelled() && isCurrentRequest(
@@ -2922,6 +3195,7 @@ export function AppContent({ sessionEpoch }) {
       const result = await scenariosApi.list(query, '', {
         limit: DEFAULT_PAGE_SIZE,
         offset,
+        signal: controller.signal,
       })
       if (!isCurrent()) return null
       const rawItems = Array.isArray(result?.items) ? result.items : []
@@ -2954,24 +3228,34 @@ export function AppContent({ sessionEpoch }) {
       templateId: template.template_id,
       expectedVersion: template.version,
       title: `新建「${template.name}」的版本`,
+      schema_version: template.schema_version ?? 'scenario.template.v1',
       name: template.name,
       description: template.description ?? '',
       initial_situation: JSON.stringify(template.initial_situation ?? {}, null, 2),
       forces: JSON.stringify(template.forces ?? [], null, 2),
       objectives: JSON.stringify(template.objectives ?? [], null, 2),
       constraints: JSON.stringify(template.constraints ?? [], null, 2),
+      stages: JSON.stringify(template.stages ?? [], null, 2),
       parameters: JSON.stringify(template.parameters ?? {}, null, 2),
+      units: JSON.stringify(template.units ?? {}, null, 2),
+      unit_system: template.unit_system ?? '',
+      source: JSON.stringify(template.source ?? {}, null, 2),
       source_reference: template.source_reference ?? '',
     } : {
       templateId: '',
       title: '新建场景模板',
+      schema_version: 'scenario.template.v1',
       name: '',
       description: '',
       initial_situation: '{}',
       forces: '[]',
       objectives: '[]',
       constraints: '[]',
+      stages: '[]',
       parameters: '{}',
+      units: '{}',
+      unit_system: '',
+      source: '{}',
       source_reference: '',
     })
   }
@@ -3017,7 +3301,10 @@ export function AppContent({ sessionEpoch }) {
       const initialSituation = readJson('initial_situation', {})
       const objectives = readJson('objectives', [])
       const constraints = readJson('constraints', [])
+      const stages = readJson('stages', [])
       const parameters = readJson('parameters', {})
+      const units = readJson('units', {})
+      const source = readJson('source', {})
       if (!Array.isArray(forces) || !forces.every(isJsonObject)) {
         throw new Error('兵力配置必须是对象数组')
       }
@@ -3030,17 +3317,31 @@ export function AppContent({ sessionEpoch }) {
       if (!Array.isArray(constraints) || !constraints.every((value) => typeof value === 'string' && value.trim())) {
         throw new Error('约束条件必须是非空文本列表')
       }
+      if (!Array.isArray(stages) || !stages.every(isJsonObject)) {
+        throw new Error('阶段配置必须是对象数组')
+      }
       if (!parameters || Array.isArray(parameters) || typeof parameters !== 'object') {
         throw new Error('参数必须是 JSON 对象')
       }
+      if (!units || Array.isArray(units) || typeof units !== 'object') {
+        throw new Error('计量单位必须是 JSON 对象')
+      }
+      if (!source || Array.isArray(source) || typeof source !== 'object') {
+        throw new Error('结构化来源必须是 JSON 对象')
+      }
       values = {
+        schema_version: String(form.get('schema_version') ?? 'scenario.template.v1').trim() || 'scenario.template.v1',
         name: scenarioName.value,
         description: String(form.get('description') ?? '').trim(),
         initial_situation: initialSituation,
         forces,
         objectives: objectives.map((value) => value.trim()),
         constraints: constraints.map((value) => value.trim()),
+        stages,
         parameters,
+        units,
+        unit_system: String(form.get('unit_system') ?? '').trim(),
+        source,
         source_reference: String(form.get('source_reference') ?? '').trim(),
       }
     } catch (error) {
@@ -3573,30 +3874,42 @@ export function AppContent({ sessionEpoch }) {
 
   async function refreshGenerationTasks() {
     const epoch = sessionEpoch.current
+    const key = 'generation-tasks'
+    const controller = new AbortController()
+    const request = beginRequest(generationTasksRequest.current, {
+      sessionEpoch: epoch,
+      key,
+      controller,
+    })
+    const isCurrent = () => !controller.signal.aborted && isCurrentRequest(
+      generationTasksRequest.current,
+      request,
+      { sessionEpoch: sessionEpoch.current, key },
+    )
     setGenerationTaskState({ loading: true, error: '' })
     try {
       const [tasks, counts] = await Promise.all([
-        generationApi.listTasks(),
-        samplesApi.counts(),
+        generationApi.listTasks({ signal: controller.signal }),
+        samplesApi.counts({}, { signal: controller.signal }),
       ])
+      if (!isCurrent()) return
       const records = mergeTaskSampleCounts(tasks, counts?.by_task)
-      if (sessionEpoch.current !== epoch) return
       setGenerationTasks(records)
       setGenerationTaskState({ loading: false, error: '' })
     } catch (error) {
-      if (sessionEpoch.current === epoch) {
-        setGenerationTaskState({ loading: false, error: `读取任务失败：${error.message}` })
-      }
+      if (!isCurrent() || isAbortError(error)) return
+      setGenerationTaskState({ loading: false, error: `读取任务失败：${error.message}` })
     }
   }
 
   async function openGenerationTaskDetails(taskId) {
-    const settle = beginGenerationTaskPageRequest(taskId, 0)
+    const controller = new AbortController()
+    const settle = beginGenerationTaskPageRequest(taskId, 0, controller)
     setGenerationTaskDetail({ ...emptyGenerationTaskDetail(), open: true, loading: true, taskId })
     try {
       const [task, samplePageResult] = await Promise.all([
-        generationApi.getTask(taskId),
-        samplesApi.page({ taskId, limit: DEFAULT_PAGE_SIZE, offset: 0 }),
+        generationApi.getTask(taskId, { signal: controller.signal }),
+        samplesApi.page({ taskId, limit: DEFAULT_PAGE_SIZE, offset: 0 }, { signal: controller.signal }),
       ])
       if (!settle()) return
       setGenerationTaskDetail((current) => current.taskId === taskId
@@ -3614,7 +3927,7 @@ export function AppContent({ sessionEpoch }) {
           }
         : current)
     } catch (error) {
-      if (!settle()) return
+      if (!settle() || isAbortError(error)) return
       setGenerationTaskDetail((current) => current.taskId === taskId
         ? { ...current, loading: false, error: `读取任务详情失败：${error.message}` }
         : current)
@@ -3624,14 +3937,15 @@ export function AppContent({ sessionEpoch }) {
   async function loadMoreGenerationTaskSamples() {
     const { taskId, nextOffset } = generationTaskDetail
     if (!taskId || nextOffset === null || generationTaskDetailRequest.current.active) return
-    const settle = beginGenerationTaskPageRequest(taskId, nextOffset)
+    const controller = new AbortController()
+    const settle = beginGenerationTaskPageRequest(taskId, nextOffset, controller)
     setGenerationTaskDetail((current) => ({ ...current, loadingMore: true, error: '' }))
     try {
       const result = await samplesApi.page({
         taskId,
         limit: DEFAULT_PAGE_SIZE,
         offset: nextOffset,
-      })
+      }, { signal: controller.signal })
       if (!settle()) return
       setGenerationTaskDetail((current) => current.taskId !== taskId ? current : {
         ...current,
@@ -3641,17 +3955,17 @@ export function AppContent({ sessionEpoch }) {
         nextOffset: typeof result?.next_offset === 'number' ? result.next_offset : null,
       })
     } catch (error) {
-      if (!settle()) return
+      if (!settle() || isAbortError(error)) return
       setGenerationTaskDetail((current) => current.taskId === taskId
         ? { ...current, loadingMore: false, error: `读取更多样本失败：${error.message}` }
         : current)
     }
   }
 
-  function beginGenerationTaskPageRequest(taskId, offset) {
+  function beginGenerationTaskPageRequest(taskId, offset, controller = null) {
     const key = pageRequestKey({ taskId, offset })
     const state = generationTaskDetailRequest.current
-    const request = beginRequest(state, { sessionEpoch: sessionEpoch.current, key })
+    const request = beginRequest(state, { sessionEpoch: sessionEpoch.current, key, controller })
     return () => settleRequest(state, request, { sessionEpoch: sessionEpoch.current, key })
   }
 
@@ -3801,8 +4115,13 @@ export function AppContent({ sessionEpoch }) {
   async function reloadSamples() {
     const epoch = sessionEpoch.current
     exportPreviewRequest.current += 1
+    const previewController = exportPreviewController.current
+    exportPreviewController.current = null
+    if (previewController && !previewController.signal.aborted) {
+      try { previewController.abort() } catch { /* best effort */ }
+    }
     setExportPreview(null)
-    setExportPreviewState({ loading: false, error: '' })
+    setExportPreviewState({ loading: false, error: '', cancelled: false })
     if (page === 'review') {
       // Re-read the window the reviewer already had open, capped at the page
       // endpoint's maximum, so a write does not silently jump back to page one.
@@ -3812,14 +4131,23 @@ export function AppContent({ sessionEpoch }) {
       })
       return
     }
+    const key = pageRequestKey({ filter: 'all', offset: 0 })
+    const controller = new AbortController()
+    const request = beginRequest(sampleListRequest.current, { sessionEpoch: epoch, key, controller })
+    if (!request) return
+    const isCurrent = () => !controller.signal.aborted && isCurrentRequest(
+      sampleListRequest.current,
+      request,
+      { sessionEpoch: sessionEpoch.current, key },
+    )
     setSampleState({ loading: true, error: '' })
     try {
-      const result = await samplesApi.list({ status: '' })
-      if (sessionEpoch.current !== epoch) return
+      const result = await samplesApi.list({ status: '' }, { signal: controller.signal })
+      if (!isCurrent()) return
       setSamples(normalizeSampleList(result))
       setSampleState({ loading: false, error: '' })
     } catch (error) {
-      if (sessionEpoch.current === epoch) {
+      if (isCurrent() && !isAbortError(error)) {
         setSampleState({ loading: false, error: `读取样本失败：${error.message}` })
       }
     }
@@ -3894,17 +4222,36 @@ export function AppContent({ sessionEpoch }) {
     const epoch = sessionEpoch.current
     const detailToken = sampleDetailRequest.current
     const requestId = ++sampleScoreRequest.current
+    const controller = new AbortController()
+    const previousController = sampleScoreController.current
+    if (previousController && !previousController.signal.aborted) {
+      try { previousController.abort() } catch { /* best effort */ }
+    }
+    sampleScoreController.current = controller
+    const payload = {
+      rubric: {
+        version: String(form.get('rubric_version') ?? '').trim(),
+        dimensions,
+        ...(Object.keys(weights).length ? { weights } : {}),
+        ...(minimumScore !== undefined ? { minimum_score: minimumScore } : {}),
+      },
+      candidates,
+    }
+    const signature = JSON.stringify([sampleId, payload])
+    let idempotencyKey = sampleScoreIdempotency.current.signature === signature
+      ? sampleScoreIdempotency.current.key
+      : ''
+    if (!idempotencyKey) {
+      idempotencyKey = makeIdempotencyKey(`score-${sampleId}`)
+      sampleScoreIdempotency.current = { signature, key: idempotencyKey }
+    }
+    setScoreCancelled(false)
     setScoreSaving(true)
     setScoreError('')
     try {
-      const result = await samplesApi.score(sampleId, {
-        rubric: {
-          version: String(form.get('rubric_version') ?? '').trim(),
-          dimensions,
-          ...(Object.keys(weights).length ? { weights } : {}),
-          ...(minimumScore !== undefined ? { minimum_score: minimumScore } : {}),
-        },
-        candidates,
+      const result = await samplesApi.score(sampleId, payload, {
+        signal: controller.signal,
+        idempotencyKey,
       })
       if (sessionEpoch.current !== epoch) return
       if (sampleDetailRequest.current === detailToken && sampleScoreRequest.current === requestId) {
@@ -3912,15 +4259,41 @@ export function AppContent({ sessionEpoch }) {
         setSelectedSample(sample)
         setCandidateInputs(sample.completions.map(({ completion_id, answer, think }) => ({ completion_id, answer, think: think ?? '' })))
         setPreferenceSelection(createEmptyPreferenceSelection())
+        sampleScoreIdempotency.current = { signature: '', key: '' }
         await reloadSamples()
       }
     } catch (error) {
-      if (sessionEpoch.current === epoch && sampleDetailRequest.current === detailToken) {
-        setScoreError(error.message)
+      if (
+        sessionEpoch.current !== epoch
+        || sampleDetailRequest.current !== detailToken
+        || sampleScoreRequest.current !== requestId
+      ) return
+      if (isAbortError(error)) {
+        setScoreCancelled(true)
+        setScoreSaving(false)
+        return
       }
+      setScoreError(error.message)
     } finally {
-      if (sampleScoreRequest.current === requestId) setScoreSaving(false)
+      if (sampleScoreRequest.current === requestId) {
+        if (sampleScoreController.current === controller) {
+          sampleScoreController.current = null
+        }
+        setScoreSaving(false)
+      }
     }
+  }
+
+  function cancelSampleScore() {
+    const controller = sampleScoreController.current
+    sampleScoreRequest.current += 1
+    sampleScoreController.current = null
+    if (controller && !controller.signal.aborted) {
+      try { controller.abort() } catch { /* best effort */ }
+    }
+    setScoreError('')
+    setScoreSaving(false)
+    setScoreCancelled(true)
   }
 
   async function submitSampleReview(status) {
@@ -4109,9 +4482,14 @@ export function AppContent({ sessionEpoch }) {
 
   function clearExportPreflight() {
     exportPreviewRequest.current += 1
+    const controller = exportPreviewController.current
+    exportPreviewController.current = null
+    if (controller && !controller.signal.aborted) {
+      try { controller.abort() } catch { /* best effort */ }
+    }
     setExportPreview(null)
-    setExportPreviewState({ loading: false, error: '' })
-    setExportState({ loading: false, error: '', fileName: '', schemaVersion: '' })
+    setExportPreviewState({ loading: false, error: '', cancelled: false })
+    setExportState({ loading: false, error: '', fileName: '', schemaVersion: '', cancelled: false })
   }
 
   function changeExportFilter(setter, value) {
@@ -4162,10 +4540,21 @@ export function AppContent({ sessionEpoch }) {
       '服务端会再次校验审核状态、来源证据和 schema。继续下载？',
     )) return
     const epoch = sessionEpoch.current
-    setExportState({ loading: true, error: '', fileName: '', schemaVersion: '' })
+    const controller = new AbortController()
+    const previousController = exportController.current
+    if (previousController && !previousController.signal.aborted) {
+      try { previousController.abort() } catch { /* best effort */ }
+    }
+    exportController.current = controller
+    const isCurrentExport = () => sessionEpoch.current === epoch
+      && pageRef.current === 'exports'
+      && exportController.current === controller
+      && !controller.signal.aborted
+    setExportState({ loading: true, error: '', fileName: '', schemaVersion: '', cancelled: false })
     try {
-      const result = await datasetsApi.export(request)
+      const result = await datasetsApi.export(request, { signal: controller.signal })
       if (sessionEpoch.current !== epoch) return
+      if (!isCurrentExport()) return
       const url = URL.createObjectURL(result.blob)
       const anchor = document.createElement('a')
       anchor.href = url
@@ -4185,43 +4574,105 @@ export function AppContent({ sessionEpoch }) {
       })
       await reloadExportHistory()
     } catch (error) {
-      if (sessionEpoch.current === epoch) {
+      if (sessionEpoch.current !== epoch) return
+      if (!isCurrentExport()) return
+      if (isAbortError(error)) {
         setExportState({
           loading: false,
-          error: formatExportFailure(error, 'export'),
+          error: '',
           fileName: '',
           schemaVersion: '',
+          cancelled: true,
         })
+        return
+      }
+      setExportState({
+        loading: false,
+        error: formatExportFailure(error, 'export'),
+        fileName: '',
+        schemaVersion: '',
+        cancelled: false,
+      })
+    } finally {
+      if (exportController.current === controller) {
+        exportController.current = null
       }
     }
   }
 
+  function cancelDatasetExport() {
+    const controller = exportController.current
+    exportController.current = null
+    if (controller && !controller.signal.aborted) {
+      try { controller.abort() } catch { /* best effort */ }
+    }
+    setExportState({
+      loading: false,
+      error: '',
+      fileName: '',
+      schemaVersion: '',
+      cancelled: true,
+    })
+    if (pageRef.current === 'exports') void reloadExportHistory()
+  }
+
   async function previewDatasetExport() {
     if (!getWorkspaceCapabilities(identity?.roles ?? []).exportPreview) {
-      setExportPreviewState({ loading: false, error: '当前账号无数据集导出权限。' })
+      setExportPreviewState({ loading: false, error: '当前账号无数据集导出权限。', cancelled: false })
       return
     }
+    const epoch = sessionEpoch.current
+    const controller = new AbortController()
+    const previousController = exportPreviewController.current
+    if (previousController && !previousController.signal.aborted) {
+      try { previousController.abort() } catch { /* best effort */ }
+    }
+    exportPreviewController.current = controller
     const requestId = ++exportPreviewRequest.current
     let request
     try {
       request = currentDatasetExportRequest()
     } catch (error) {
-      setExportPreviewState({ loading: false, error: formatExportPreparationFailure(error) })
+      exportPreviewController.current = null
+      setExportPreviewState({ loading: false, error: formatExportPreparationFailure(error), cancelled: false })
       return
     }
     const requestKey = JSON.stringify(request)
+    const isCurrentPreview = () => sessionEpoch.current === epoch
+      && pageRef.current === 'exports'
+      && exportPreviewRequest.current === requestId
+      && exportPreviewController.current === controller
+      && !controller.signal.aborted
     setExportPreview(null)
-    setExportPreviewState({ loading: true, error: '' })
-    setExportState({ loading: false, error: '', fileName: '', schemaVersion: '' })
+    setExportPreviewState({ loading: true, error: '', cancelled: false })
+    setExportState({ loading: false, error: '', fileName: '', schemaVersion: '', cancelled: false })
     try {
-      const result = await datasetsApi.preview(request)
-      if (exportPreviewRequest.current !== requestId) return
+      const result = await datasetsApi.preview(request, { signal: controller.signal })
+      if (!isCurrentPreview()) return
       setExportPreview({ ...result, requestKey })
-      setExportPreviewState({ loading: false, error: '' })
+      setExportPreviewState({ loading: false, error: '', cancelled: false })
     } catch (error) {
-      if (exportPreviewRequest.current !== requestId) return
-      setExportPreviewState({ loading: false, error: formatExportFailure(error, 'preview') })
+      if (!isCurrentPreview()) return
+      if (isAbortError(error)) {
+        setExportPreviewState({ loading: false, error: '', cancelled: true })
+        return
+      }
+      setExportPreviewState({ loading: false, error: formatExportFailure(error, 'preview'), cancelled: false })
+    } finally {
+      if (exportPreviewController.current === controller) {
+        exportPreviewController.current = null
+      }
     }
+  }
+
+  function cancelDatasetExportPreview() {
+    const controller = exportPreviewController.current
+    exportPreviewRequest.current += 1
+    exportPreviewController.current = null
+    if (controller && !controller.signal.aborted) {
+      try { controller.abort() } catch { /* best effort */ }
+    }
+    setExportPreviewState({ loading: false, error: '', cancelled: true })
   }
 
   function beginExportHistoryAction(exportId) {
@@ -4248,7 +4699,8 @@ export function AppContent({ sessionEpoch }) {
   async function reloadExportHistory({ offset = exportHistoryPage.offset, isCancelled = () => false } = {}) {
     const epoch = sessionEpoch.current
     const key = pageRequestKey({ offset })
-    const request = beginRequest(exportHistoryRequest.current, { sessionEpoch: epoch, key })
+    const controller = new AbortController()
+    const request = beginRequest(exportHistoryRequest.current, { sessionEpoch: epoch, key, controller })
     if (!request) return null
     setExportHistoryState((current) => ({ ...current, loading: true, refreshError: '' }))
     const isCurrent = () => !isCancelled() && isCurrentRequest(
@@ -4262,7 +4714,7 @@ export function AppContent({ sessionEpoch }) {
       const result = await datasetsApi.listExports({
         limit: probePageSize(EXPORT_HISTORY_PAGE_SIZE),
         offset,
-      })
+      }, { signal: controller.signal })
       if (!isCurrent()) return null
       const { items, hasMore } = splitProbedPage(result, EXPORT_HISTORY_PAGE_SIZE)
       setExportHistory(items)
@@ -4513,11 +4965,14 @@ export function AppContent({ sessionEpoch }) {
     invalidateRequest(scenarioListRequest.current)
     invalidateRequest(exportHistoryRequest.current)
     invalidateRequest(exportHistoryAction.current)
+    invalidateRequest(jobHistoryRequest.current)
     authVerificationRequest.current += 1
-    extractionProfileRequest.current += 1
+    abortExtractionProfileRead()
     extractionProfileSaveRequest.current += 1
     extractionProfileSavingRef.current.clear()
     graphSearchRequest.current += 1
+    graphSearchController.current?.abort()
+    graphSearchController.current = null
     graphReviewRequest.current += 1
     documentDetailRequest.current += 1
     documentUploadRequest.current += 1
@@ -4525,8 +4980,21 @@ export function AppContent({ sessionEpoch }) {
     documentUploadController.current = null
     sampleDetailRequest.current += 1
     sampleScoreRequest.current += 1
+    sampleScoreController.current?.abort()
+    sampleScoreController.current = null
+    sampleScoreIdempotency.current = { signature: '', key: '' }
     exportPreviewRequest.current += 1
+    exportPreviewController.current?.abort()
+    exportPreviewController.current = null
+    exportController.current?.abort()
+    exportController.current = null
     generationTemplateRequest.current += 1
+    generationTemplateController.current?.abort()
+    generationTemplateController.current = null
+    invalidateRequest(generationTasksRequest.current)
+    invalidateRequest(generationTaskDetailRequest.current)
+    invalidateRequest(usersRequest.current)
+    invalidateRequest(systemSettingsRequest.current)
     generationSnapshotRequest.current += 1
     generationInstantiationRequest.current += 1
     invalidateDialogOperation(scenarioInstantiateOperation.current)
@@ -4538,6 +5006,11 @@ export function AppContent({ sessionEpoch }) {
     clearLegacyJobStorage()
     invalidateSessionRequests()
     setJobs([])
+    setJobsPage({ total: null, limit: 100, offset: 0, nextOffset: null, hasMore: false })
+    setJobHistoryOpen(false)
+    setJobHistory([])
+    setJobHistoryPage({ offset: 0, total: null, nextOffset: null })
+    setJobHistoryState({ loading: false, error: '' })
     setIdentity(null)
     setToast(null)
     setOverviewStats({ loading: false, error: '', pendingReviewCount: null })
@@ -4641,6 +5114,7 @@ export function AppContent({ sessionEpoch }) {
     setSampleDetailReload(0)
     setScoreSaving(false)
     setScoreError('')
+    setScoreCancelled(false)
     setReviewSaving(false)
     setReviewError('')
     setReviewReason('')
@@ -4664,9 +5138,9 @@ export function AppContent({ sessionEpoch }) {
     setExportCorpusIds([])
     setExportGraphScopes([])
     setIncludeThink(true)
-    setExportState({ loading: false, error: '', fileName: '', schemaVersion: '' })
+    setExportState({ loading: false, error: '', fileName: '', schemaVersion: '', cancelled: false })
     setExportPreview(null)
-    setExportPreviewState({ loading: false, error: '' })
+    setExportPreviewState({ loading: false, error: '', cancelled: false })
     setExportHistory([])
     setExportHistoryState({ loading: false, error: '', refreshError: '', actionId: '' })
     setExportHistoryPage({ offset: 0, hasMore: false })
@@ -4759,7 +5233,18 @@ export function AppContent({ sessionEpoch }) {
             />
           </section>
           <section className="panel">
-            <div className="panel-heading"><div><h2>最近任务</h2></div><Button variant="tertiary" size="small" onClick={() => navigate('generation')} iconRight={<ArrowRight size={15} />}>任务工作区</Button></div>
+            <div className="panel-heading">
+              <div>
+                <h2>最近任务</h2>
+                <p>{jobs.length > 0
+                  ? `显示最近 ${Math.min(5, jobs.length)} 条${jobsPage.total !== null ? ` / 共 ${jobsPage.total} 条可见任务` : ''}${jobsPage.total !== null && jobsPage.total > jobs.length ? '（任务窗口已截断）' : ''}`
+                  : '任务按服务端稳定排序返回'}</p>
+              </div>
+              <div className="page-actions">
+                <Button variant="tertiary" size="small" onClick={openJobHistory}>全部任务</Button>
+                <Button variant="tertiary" size="small" onClick={() => navigate('generation')} iconRight={<ArrowRight size={15} />}>任务工作区</Button>
+              </div>
+            </div>
             {jobs.length > 0 ? <ul className="recent-job-list">{jobs.slice(0, 5).map((job) => {
               const recentJob = describeRecentJob(job, documents)
               const accessibleLabel = recentJob.idText
@@ -4772,6 +5257,34 @@ export function AppContent({ sessionEpoch }) {
             })}</ul> : <div className="empty-state">暂无后台任务</div>}
           </section>
         </div>
+        {jobHistoryOpen && <Modal title="任务历史" description="按服务端稳定排序分页查看可见任务和更早的处理记录" className="job-history-modal" onClose={closeJobHistory}>
+          {jobHistoryState.error && <Callout variant="danger" title="任务历史读取失败" description={jobHistoryState.error} />}
+          {jobHistoryState.loading && jobHistory.length === 0 && <div className="loading-state">正在读取任务历史…</div>}
+          {!jobHistoryState.loading && !jobHistoryState.error && jobHistory.length === 0 && <div className="empty-state">当前授权范围内没有任务记录。</div>}
+          {jobHistory.length > 0 && <ul className="recent-job-list job-history-list">
+            {jobHistory.map((job) => {
+              const recentJob = describeRecentJob(job, documents)
+              const accessibleLabel = recentJob.idText
+                ? `${recentJob.title}，${recentJob.subtitle}。${recentJob.idText}`
+                : `${recentJob.title}，${recentJob.subtitle}`
+              return <li key={job.job_id} title={recentJob.tooltip} aria-label={accessibleLabel}>
+                <div>
+                  <strong>{recentJob.title}</strong>
+                  <span>{recentJob.subtitle}{job.updated_at ? ` · ${formatDisplayDateTime(job.updated_at)}` : ''}</span>
+                  {['document_ingest', PAGE_ENRICHMENT_JOB_TYPE].includes(job.job_type) && <JobEventDetails job={job} />}
+                </div>
+                <StatusTag status={recentJob.status} label={recentJob.statusLabel || undefined} />
+              </li>
+            })}
+          </ul>}
+          <div className="table-footer job-history-footer">
+            <span>{pageRangeLabel({ offset: jobHistoryPage.offset, itemCount: jobHistory.length, total: jobHistoryPage.total })}{jobHistoryPage.nextOffset !== null ? ' · 还有更早的任务记录' : ''}</span>
+            <div className="page-navigation">
+              <Button variant="secondary" size="small" disabled={jobHistoryPage.offset === 0 || jobHistoryState.loading} onClick={() => loadJobHistory({ offset: previousPageOffset({ offset: jobHistoryPage.offset, pageSize: JOB_HISTORY_PAGE_SIZE }) })}>上一页</Button>
+              <Button variant="secondary" size="small" disabled={jobHistoryPage.nextOffset === null || jobHistoryState.loading} onClick={() => loadJobHistory({ offset: jobHistoryPage.nextOffset })}>{jobHistoryState.loading ? '读取中…' : '下一页'}</Button>
+            </div>
+          </div>
+        </Modal>}
       </>
     )
   }
@@ -4996,6 +5509,7 @@ export function AppContent({ sessionEpoch }) {
     canSubmitGraphReview,
     cancelDocumentUpload,
     cancelJob,
+    cancelGraphSearch,
     changeGraphScope,
     changeGraphSearchLimit,
     closeDocumentDetails,
@@ -5170,6 +5684,8 @@ export function AppContent({ sessionEpoch }) {
     exportCorpusIds,
     exportCoverageUnits,
     exportDataset,
+    cancelDatasetExport,
+    cancelDatasetExportPreview,
     exportFormat,
     exportGraphScopes,
     exportHistory,
@@ -5307,6 +5823,8 @@ export function AppContent({ sessionEpoch }) {
     samplePage,
     sampleSearch,
     sampleState,
+    cancelSampleScore,
+    scoreCancelled,
     scoreError,
     scoreSaving,
     scoreSelectedSample,
@@ -5768,6 +6286,14 @@ export function ScenarioDraftForm({
       <summary>扩展参数 JSON</summary>
       <Field label="扩展参数对象"><TextArea name="parameters" defaultValue={dialog.parameters} rows={4} required /></Field>
     </details>
+    <details className="advanced-fields scenario-advanced-parameters">
+      <summary>阶段 / 单位 / 结构化来源 JSON（可选）</summary>
+      <input type="hidden" name="schema_version" value={dialog.schema_version ?? 'scenario.template.v1'} readOnly />
+      <Field label="阶段配置 JSON 数组"><TextArea name="stages" defaultValue={dialog.stages ?? '[]'} rows={4} spellCheck="false" /></Field>
+      <Field label="计量单位 JSON 对象"><TextArea name="units" defaultValue={dialog.units ?? '{}'} rows={4} spellCheck="false" /></Field>
+      <Field label="单位体系"><Input name="unit_system" defaultValue={dialog.unit_system ?? ''} maxLength={100} placeholder="如 metric 或自定义体系" /></Field>
+      <Field label="结构化来源 JSON 对象"><TextArea name="source" defaultValue={dialog.source ?? '{}'} rows={4} spellCheck="false" /></Field>
+    </details>
     <Field label="来源说明"><Input name="source_reference" defaultValue={dialog.source_reference} maxLength={500} placeholder="引用或补充说明" /></Field>
     {error && <Callout variant="danger" title="保存失败" description={error} />}
     <div className="modal-actions"><Button variant="secondary" type="button" onClick={onCancel} disabled={saving}>取消</Button><Button variant="primary" type="submit" disabled={saving}>{saving ? '保存中…' : '保存草稿'}</Button></div>
@@ -6203,7 +6729,24 @@ export function DocumentDetailView({
   const [chunkPreview, setChunkPreview] = useState(null)
   const [chunkPreviewContext, setChunkPreviewContext] = useState(null)
   const [chunkProfileState, setChunkProfileState] = useState({ loading: false, operation: '', error: '' })
+  const chunkProfileStateRef = useRef(chunkProfileState)
+  chunkProfileStateRef.current = chunkProfileState
   const chunkPreviewRequest = useRef(0)
+  const chunkProfileController = useRef(null)
+  const chunkProfileDocumentId = useRef(document.document_id)
+  // 'preview' | 'apply' while a cancelled-result notice is visible, else ''.
+  const [chunkProfileCancelled, setChunkProfileCancelled] = useState('')
+  function abortChunkProfileController() {
+    const controller = chunkProfileController.current
+    chunkProfileController.current = null
+    if (controller && !controller.signal.aborted) {
+      try { controller.abort() } catch { /* best effort */ }
+    }
+    return controller
+  }
+  useEffect(() => () => {
+    abortChunkProfileController()
+  }, [])
   const currentChunkRequestSnapshot = useRef('')
   currentChunkRequestSnapshot.current = chunkProfileRequestKey(chunkProfile)
   const documentSourceSnapshot = useMemo(
@@ -6262,18 +6805,40 @@ export function DocumentDetailView({
       chunk_max_characters: String(document.chunk_max_characters),
       chunk_overlap_characters: String(document.chunk_overlap_characters),
     })
+    const currentState = chunkProfileStateRef.current
+    const activeController = chunkProfileController.current
+    const documentChanged = chunkProfileDocumentId.current !== document.document_id
+    chunkProfileDocumentId.current = document.document_id
+    abortChunkProfileController()
     chunkPreviewRequest.current += 1
     setChunkPreview(null)
     setChunkPreviewContext(null)
-    setChunkProfileState(preserveChunkProfileWrite)
+    if (activeController && currentState.loading) {
+      setChunkProfileCancelled(currentState.operation || 'preview')
+      setChunkProfileState({ loading: false, operation: '', error: '' })
+    } else {
+      if (documentChanged) setChunkProfileCancelled('')
+      setChunkProfileState(preserveChunkProfileWrite(currentState))
+    }
     setChunkPage(0)
     setChunkOnlyAnomalies(false)
   }, [document.document_id, document.chunking_strategy_version, document.chunk_min_characters, document.chunk_max_characters, document.chunk_overlap_characters])
   useEffect(() => {
+    const currentState = chunkProfileStateRef.current
+    const activeController = chunkProfileController.current
+    const documentChanged = chunkProfileDocumentId.current !== document.document_id
+    chunkProfileDocumentId.current = document.document_id
+    abortChunkProfileController()
     chunkPreviewRequest.current += 1
     setChunkPreview(null)
     setChunkPreviewContext(null)
-    setChunkProfileState(preserveChunkProfileWrite)
+    if (activeController && currentState.loading) {
+      setChunkProfileCancelled(currentState.operation || 'preview')
+      setChunkProfileState({ loading: false, operation: '', error: '' })
+    } else {
+      if (documentChanged) setChunkProfileCancelled('')
+      setChunkProfileState(preserveChunkProfileWrite(currentState))
+    }
     setChunkPage(0)
     setChunkOnlyAnomalies(false)
   }, [document, documentSourceSnapshot])
@@ -6353,20 +6918,31 @@ export function DocumentDetailView({
   const eligiblePageKey = eligiblePages.map((page) => page.page_number).join(',')
 
   function updateChunkProfile(key, value) {
+    abortChunkProfileController()
     chunkPreviewRequest.current += 1
     setChunkProfile((current) => ({ ...current, [key]: value }))
     setChunkPreview(null)
     setChunkPreviewContext(null)
+    setChunkProfileCancelled('')
     setChunkProfileState({ loading: false, operation: '', error: '' })
     setChunkPage(0)
     setChunkOnlyAnomalies(false)
   }
 
   function refreshChunkDocument() {
+    const currentState = chunkProfileStateRef.current
+    const activeController = chunkProfileController.current
+    abortChunkProfileController()
     chunkPreviewRequest.current += 1
     setChunkPreview(null)
     setChunkPreviewContext(null)
-    setChunkProfileState(preserveChunkProfileWrite)
+    if (activeController && currentState.loading) {
+      setChunkProfileCancelled(currentState.operation || 'preview')
+      setChunkProfileState({ loading: false, operation: '', error: '' })
+    } else {
+      setChunkProfileCancelled('')
+      setChunkProfileState(preserveChunkProfileWrite(currentState))
+    }
     setChunkPage(0)
     setChunkOnlyAnomalies(false)
     onRefresh()
@@ -6375,14 +6951,19 @@ export function DocumentDetailView({
   async function previewChunkProfile() {
     const requestProfile = parseChunkProfileForm(chunkProfile)
     if (!canWrite || !requestProfile || ingestionLocked || chunkProfileState.loading) return
+    const controller = new AbortController()
+    abortChunkProfileController()
+    chunkProfileController.current = controller
     const requestId = chunkPreviewRequest.current + 1
     const sourceSnapshot = documentSourceSnapshot
     const profileSnapshot = chunkDocumentProfileSnapshot
     const requestSnapshot = chunkProfileRequestKey(requestProfile)
     chunkPreviewRequest.current = requestId
+    setChunkProfileCancelled('')
     setChunkProfileState({ loading: true, operation: 'preview', error: '' })
     try {
-      const preview = await documentsApi.previewChunkProfile(document.document_id, requestProfile)
+      const preview = await documentsApi.previewChunkProfile(document.document_id, requestProfile, { signal: controller.signal })
+      if (chunkProfileController.current === controller) chunkProfileController.current = null
       if (!isCurrentChunkProfileRequest({
         requestId,
         latestRequestId: chunkPreviewRequest.current,
@@ -6405,6 +6986,7 @@ export function DocumentDetailView({
         setChunkPreviewContext(null)
         setChunkPage(0)
         setChunkOnlyAnomalies(false)
+        setChunkProfileCancelled('')
         setChunkProfileState({
           loading: false,
           operation: '',
@@ -6416,6 +6998,7 @@ export function DocumentDetailView({
       setChunkPreviewContext(context)
       setChunkPage(0)
       setChunkOnlyAnomalies(false)
+      setChunkProfileCancelled('')
       setChunkProfileState({ loading: false, operation: '', error: '' })
     } catch (error) {
       if (!isCurrentChunkProfileRequest({
@@ -6426,38 +7009,73 @@ export function DocumentDetailView({
         profileSnapshot: requestSnapshot,
         latestProfileSnapshot: currentChunkRequestSnapshot.current,
       })) return
+      if (isAbortError(error)) {
+        setChunkProfileCancelled('preview')
+        setChunkProfileState({ loading: false, operation: '', error: '' })
+        return
+      }
+      setChunkProfileCancelled('')
       setChunkProfileState({ loading: false, operation: '', error: error.message })
+    } finally {
+      if (chunkProfileController.current === controller) {
+        chunkProfileController.current = null
+      }
     }
+  }
+
+  function cancelChunkProfileOperation(operation = chunkProfileState.operation) {
+    abortChunkProfileController()
+    chunkPreviewRequest.current += 1
+    setChunkProfileState({ loading: false, operation: '', error: '' })
+    setChunkProfileCancelled(operation === 'apply' ? 'apply' : 'preview')
   }
 
   async function applyChunkProfile() {
     const payload = chunkApplyPayload
     if (!canWrite || !payload || ingestionLocked || chunkProfileState.loading) return
+    const controller = new AbortController()
+    abortChunkProfileController()
+    chunkProfileController.current = controller
     const requestId = chunkPreviewRequest.current + 1
     const sourceSnapshot = documentSourceSnapshot
     const requestSnapshot = chunkProfileRequestKey(chunkProfile)
     chunkPreviewRequest.current = requestId
+    setChunkProfileCancelled('')
     setChunkProfileState({ loading: true, operation: 'apply', error: '' })
     try {
-      await documentsApi.applyChunkProfile(document.document_id, payload)
-      if (isCurrentChunkProfileRequest({
+      await documentsApi.applyChunkProfile(document.document_id, payload, { signal: controller.signal })
+      if (chunkProfileController.current === controller) chunkProfileController.current = null
+      if (!isCurrentChunkProfileRequest({
         requestId,
         latestRequestId: chunkPreviewRequest.current,
         sourceSnapshot,
         latestSourceSnapshot: currentDocumentSourceSnapshot.current,
         profileSnapshot: requestSnapshot,
         latestProfileSnapshot: currentChunkRequestSnapshot.current,
-      })) {
-        setChunkPreview(null)
-        setChunkPreviewContext(null)
-        setChunkPage(0)
-        setChunkOnlyAnomalies(false)
-      }
+      })) return
+      setChunkPreview(null)
+      setChunkPreviewContext(null)
+      setChunkPage(0)
+      setChunkOnlyAnomalies(false)
       await onRefresh()
       setChunkProfileState((current) => current.operation === 'apply'
         ? { loading: false, operation: '', error: '' }
         : current)
     } catch (error) {
+      if (isAbortError(error)) {
+        if (isCurrentChunkProfileRequest({
+          requestId,
+          latestRequestId: chunkPreviewRequest.current,
+          sourceSnapshot,
+          latestSourceSnapshot: currentDocumentSourceSnapshot.current,
+          profileSnapshot: requestSnapshot,
+          latestProfileSnapshot: currentChunkRequestSnapshot.current,
+        })) {
+          setChunkProfileCancelled('apply')
+          setChunkProfileState({ loading: false, operation: '', error: '' })
+        }
+        return
+      }
       if (isCurrentChunkProfileRequest({
         requestId,
         latestRequestId: chunkPreviewRequest.current,
@@ -6470,11 +7088,16 @@ export function DocumentDetailView({
         setChunkPreviewContext(null)
         setChunkPage(0)
         setChunkOnlyAnomalies(false)
+        setChunkProfileCancelled('')
         setChunkProfileState({ loading: false, operation: '', error: error.message })
       } else {
         setChunkProfileState((current) => current.operation === 'apply'
           ? { loading: false, operation: '', error: error.message }
           : current)
+      }
+    } finally {
+      if (chunkProfileController.current === controller) {
+        chunkProfileController.current = null
       }
     }
   }
@@ -6714,12 +7337,14 @@ export function DocumentDetailView({
         <div className="chunk-profile-actions">
           <Button variant="secondary" size="small" iconLeft={<ScanEye size={14} />} disabled={chunkProfileFieldsDisabled || !chunkProfileValid} onClick={previewChunkProfile}>{chunkProfileState.operation === 'preview' ? '生成预览…' : '预览分块'}</Button>
           <Button variant="primary" size="small" iconLeft={<Check size={14} />} disabled={chunkProfileFieldsDisabled || !chunkApplyPayload} onClick={applyChunkProfile}>{chunkProfileState.operation === 'apply' ? '应用中…' : '应用配置'}</Button>
+          {chunkProfileState.loading && <Button variant="secondary" size="small" type="button" aria-label={chunkProfileState.operation === 'apply' ? '取消应用分块配置' : '取消预览分块'} onClick={() => cancelChunkProfileOperation(chunkProfileState.operation)}>{chunkProfileState.operation === 'apply' ? '取消应用' : '取消预览'}</Button>}
         </div>
       </div>
       {!canWrite && <p className="chunk-profile-state">当前账号仅可查看文档分块。</p>}
       {ingestionLocked && <p className="chunk-profile-state">图谱摄取已开始，分块配置已锁定。</p>}
       {!chunkProfileValid && <p className="chunk-profile-error">请选择受支持的分块策略，并检查字符数范围；最小长度加重叠长度须小于最大长度。</p>}
       {chunkProfileState.error && <Callout variant="danger" title="分块配置未完成" description={chunkProfileState.error} />}
+      {chunkProfileCancelled && <Callout variant="info" title={chunkProfileCancelled === 'apply' ? '分块应用已取消' : '分块预览已取消'} description={chunkProfileCancelled === 'apply' ? '已中止等待应用分块配置；服务端可能仍会完成保存，请刷新详情确认。' : '已中止本次分块预览，可调整参数后重新预览。'} />}
       <ChunkPreviewSummary
         profile={chunkView.profile}
         summary={chunkSummary}
