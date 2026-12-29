@@ -1155,13 +1155,18 @@ async def test_scenario_instance_api_persists_inputs_overrides_and_structured_di
     assert body['input_parameters'] == {'sea_state': 3}
     assert body['overrides'] == request['overrides']
     assert body['snapshot']['data'] == {
+        'schema_version': 'scenario.template.v1',
         'name': 'Instantiation base',
         'description': 'Instance copy',
         'initial_situation': {'area': 'north'},
         'forces': [],
         'objectives': ['Hold north'],
         'constraints': [],
+        'stages': [],
         'parameters': {'sea_state': 3, 'visibility': 'clear'},
+        'units': {},
+        'unit_system': '',
+        'source': {},
         'source_reference': '',
     }
     assert body['diff'] == [
