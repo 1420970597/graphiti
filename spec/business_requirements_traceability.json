@@ -480,15 +480,18 @@
       "title": "链路—场景组合问题生成",
       "status": "partial",
       "implementation": [
-        "server/graph_service/business/scenario_chain_pairs.py",
+        "server/graph_service/business/repository.py",
         "server/graph_service/business/scenario_chain_combination_router.py",
-        "server/graph_service/business/repository.py"
+        "server/graph_service/business/scenario_chain_pairs.py",
+        "server/graph_service/business/scenario_chain_question_generation.py",
+        "server/graph_service/business/scenario_chain_question_generation_router.py"
       ],
       "tests": [
         "server/tests/test_business_scenario_chain_combinations.py",
+        "server/tests/test_business_scenario_chain_question_generation.py",
         "server/tests/test_business_traceability.py"
       ],
-      "gaps": "已实现 TODO 5.9 第一片：m×n 候选组合规划契约、服务、SQLite 不可变持久化与 API（稳定组合 ID、链路/场景/图谱版本固定、组合总数、处理状态、失败原因、预算截断留痕、可排程数量、非穷尽/覆盖信息）；证据不足与不可用组合显式保留，scope 隔离与信任边界校验。未实现 LLM 问题生成（5.10）、组合级覆盖/部分失败编排（5.11）、前端与完整覆盖。"
+      "gaps": "Implemented TODO 5.10 first backend slice: one question per eligible pair with frozen snapshots, scope/corpus validation, evidence sufficiency, idempotency and pending/running/succeeded/failed state. Multi-turn, think/answer, semantic accuracy and broad coverage stopping remain pending (5.11+)."
     },
     {
       "id": "FR-17",
@@ -963,13 +966,16 @@
       "title": "链路—场景 m×n 组合生成",
       "status": "partial",
       "implementation": [
+        "server/graph_service/business/scenario_chain_combination_router.py",
         "server/graph_service/business/scenario_chain_pairs.py",
-        "server/graph_service/business/scenario_chain_combination_router.py"
+        "server/graph_service/business/scenario_chain_question_generation.py",
+        "server/graph_service/business/scenario_chain_question_generation_router.py"
       ],
       "tests": [
-        "server/tests/test_business_scenario_chain_combinations.py"
+        "server/tests/test_business_scenario_chain_combinations.py",
+        "server/tests/test_business_scenario_chain_question_generation.py"
       ],
-      "gaps": "已实现 m×n 候选组合规划、状态/失败原因、预算截断留痕；组合生成、完整覆盖报告仍待 5.10-5.11。"
+      "gaps": "Implemented TODO 5.10 first backend slice: one question per eligible pair with frozen snapshots, scope/corpus validation, evidence sufficiency, idempotency and pending/running/succeeded/failed state. Multi-turn, think/answer, semantic accuracy and broad coverage stopping remain pending (5.11+)."
     },
     {
       "id": "AC-17",

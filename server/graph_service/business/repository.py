@@ -687,6 +687,25 @@ class BusinessRepository:
                     'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (9, ?)',
                     (utc_now().isoformat(),),
                 )
+                self._connection.execute(
+                    '''
+                    CREATE TABLE IF NOT EXISTS chain_scenario_question_generations (
+                        generation_id TEXT NOT NULL PRIMARY KEY,
+                        pair_id TEXT NOT NULL,
+                        plan_id TEXT NOT NULL,
+                        graph_scope TEXT NOT NULL,
+                        payload TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        FOREIGN KEY (pair_id) REFERENCES scenario_chain_pairs (pair_id)
+                    )
+                    '''
+                )
+                self._connection.execute(
+                    'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (10, ?)',
+                    (utc_now().isoformat(),),
+                )
                 self._connection.commit()
             except BaseException:
                 self._connection.rollback()
