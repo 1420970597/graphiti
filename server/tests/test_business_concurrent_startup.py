@@ -377,7 +377,10 @@ def _seed_legacy_database(database_path: Path) -> LegacyExportSeed:
             ),
         )
         connection.execute(
-            'INSERT INTO dataset_tasks VALUES (?, ?, ?, 1, ?, ?, 0, NULL, NULL, ?, ?)',
+            'INSERT INTO dataset_tasks '
+            '(task_id, task_type, scenario_id, scenario_snapshot_version, graph_scope, '
+            'status, progress, error, idempotency_key, created_at, updated_at) '
+            'VALUES (?, ?, ?, 1, ?, ?, 0, NULL, NULL, ?, ?)',
             (task_id, 'generation', scenario_id, 'legacy-scope', 'queued', timestamp, timestamp),
         )
         connection.execute(

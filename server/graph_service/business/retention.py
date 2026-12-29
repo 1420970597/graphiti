@@ -19,21 +19,34 @@ What is retained
 * Job events: events are archived, then deleted, only when their job is
   terminal and domain reconciled. Queued, running, retry-wait and
   not-yet-reconciled jobs keep every event, and the newest event of every job is
-  always kept so terminal readback still shows the final state. Job rows,
-  payloads, results and idempotency aliases are never touched.
+  always kept so terminal readback still shows the final state.
+* Terminal jobs: reconciled ``succeeded``/``failed``/``cancelled`` job rows at
+  or before the cutoff are archived with their remaining events and idempotency
+  aliases, then deleted together in the same ``BEGIN IMMEDIATE`` transaction.
+  Queued, running, retry-wait and not-yet-reconciled rows are never selected,
+  and the newest generation job for a task that still owns samples stays in
+  place so sample return/regeneration ownership remains verifiable. The primary
+  idempotency key and aliases of every retained job keep replaying exactly as
+  before; once a job is archived and cleared at the end of its retention window
+  its keys may be reused. Restore reinserts the job, its ownership columns, its
+  archived events and its idempotency aliases idempotently.
 * Export manifests: only already archived manifests (payload bytes already
   purged) at or before the cutoff are archived. Active exports are never
   selected. A compact replay tombstone keeps the export id, the request
   identity hash and the revocation state, so stable export-id replay,
   equivalent-request lookup and revoked replay blocking keep their existing
   answers. The full manifest stays in the verified archive file for restore.
-* Audit events: never deleted. ``audit_events`` is an append-only hash chain
-  protected by triggers, and removing an event would break chain verification
-  and authorization history. The table gets time and (action, object) indexes,
-  and :meth:`BusinessRetention.archive_audit_events` copies a bounded prefix to
-  a verified file for inspection or off-site backup without clearing it.
-  ``after_event_id`` continues a previous bounded copy instead of re-reading
-  its first prefix. Backing up the whole SQLite database remains the supported
+* Audit events: never deleted by retention. ``audit_events`` is an append-only
+  hash chain protected by triggers, and removing an event would break chain
+  verification and authorization history. The table gets time and
+  (action, object) indexes, and :meth:`BusinessRetention.archive_audit_events`
+  copies a bounded prefix to a verified file for inspection or off-site backup
+  without clearing it; each record keeps the full ``previous_hash`` and
+  ``event_hash`` chain values, and ``after_event_id`` continues a previous
+  bounded copy instead of re-reading its first prefix. The policy boundary is
+  explicit: automatic retention never rotates or truncates audit history;
+  operators must retain/back up the database or audit archives under their own
+  audited policy. Backing up the whole SQLite database remains the supported
   retention path for the chain.
 
 Bounded progression
@@ -114,6 +127,7 @@ RETENTION_ARCHIVE_FORMAT = 'graphiti-retention-archive.v1'
 DEFAULT_ARCHIVE_DIRNAME = 'business-retention-archive'
 DEFAULT_SESSION_RETENTION = timedelta(days=30)
 DEFAULT_JOB_EVENT_RETENTION = timedelta(days=90)
+DEFAULT_JOB_RETENTION = timedelta(days=90)
 DEFAULT_EXPORT_MANIFEST_RETENTION = timedelta(days=365)
 DEFAULT_BATCH_SIZE = 200
 DEFAULT_MAX_BATCHES = 5
@@ -129,7 +143,21 @@ MAX_ARCHIVE_MANIFEST_BYTES = 1024 * 1024
 TIMESTAMP_PREFILTER_SLACK = timedelta(days=1)
 SESSION_CANDIDATE_FACTOR = 8
 TERMINAL_JOB_STATUSES = ('succeeded', 'failed', 'cancelled')
-RETENTION_KINDS = ('sessions', 'job_events', 'export_manifests')
+RETENTION_KINDS = ('sessions', 'job_events', 'terminal_jobs', 'export_manifests')
+RETENTION_KIND_TABLES: dict[str, tuple[str, ...]] = {
+    'sessions': ('business_sessions',),
+    'job_events': ('business_jobs', 'business_job_events'),
+    'terminal_jobs': (
+        'business_jobs',
+        'business_job_events',
+        'business_job_idempotency_aliases',
+    ),
+    'export_manifests': (
+        'dataset_exports',
+        'business_retention_archives',
+        'dataset_export_manifest_tombstones',
+    ),
+}
 
 
 @dataclass(frozen=True)
@@ -141,12 +169,14 @@ class RetentionPolicy:
     export_manifest_retention: timedelta = DEFAULT_EXPORT_MANIFEST_RETENTION
     batch_size: int = DEFAULT_BATCH_SIZE
     max_batches: int = DEFAULT_MAX_BATCHES
+    job_retention: timedelta = DEFAULT_JOB_RETENTION
 
     def __post_init__(self) -> None:
         for name, value in (
             ('session_retention', self.session_retention),
             ('job_event_retention', self.job_event_retention),
             ('export_manifest_retention', self.export_manifest_retention),
+            ('job_retention', self.job_retention),
         ):
             if not isinstance(value, timedelta) or value <= timedelta(0):
                 raise ValueError(f'{name} must be a positive timedelta')
@@ -427,6 +457,39 @@ def _session_cursor(
     return cutoff, requested_cutoff, expires, revoked
 
 
+def _terminal_job_cursor(value: object) -> tuple[datetime | None, tuple[str, str] | None]:
+    if value is None:
+        return None, None
+    if not isinstance(value, dict):
+        raise ValueError('terminal_jobs cursor must be an object')
+    cutoff = _cursor_cutoff(value)
+    after = _cursor_pair(value.get('after'), 'terminal_jobs')
+    return cutoff, after
+
+
+def available_retention_kinds(repository: BusinessRepository) -> tuple[str, ...]:
+    """Return retention kinds whose required tables exist in this database.
+
+    The scheduled sweep starts before every lazy component (for example the
+    queue or identity store) may have created its tables. Missing tables mean
+    there is no data of that kind yet, not a retention failure; explicit CLI
+    runs still select whatever kinds the operator asked for.
+    """
+
+    with repository._lock:
+        existing = {
+            str(row[0])
+            for row in repository._connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+    return tuple(
+        kind
+        for kind in RETENTION_KINDS
+        if all(table in existing for table in RETENTION_KIND_TABLES[kind])
+    )
+
+
 class BusinessRetention:
     """Bounded maintenance over the business SQLite database.
 
@@ -484,6 +547,8 @@ class BusinessRetention:
                 results[kind] = self._run_sessions(current, dry_run=dry_run, cursor=cursor)
             elif kind == 'job_events':
                 results[kind] = self._run_job_events(current, dry_run=dry_run, cursor=cursor)
+            elif kind == 'terminal_jobs':
+                results[kind] = self._run_terminal_jobs(current, dry_run=dry_run, cursor=cursor)
             else:
                 results[kind] = self._run_export_manifests(current, dry_run=dry_run, cursor=cursor)
         return RetentionReport(now=current.isoformat(), dry_run=dry_run, results=results)
@@ -644,6 +709,8 @@ class BusinessRetention:
                 for record in records:
                     if kind == 'job_events':
                         self._restore_job_event(record, result)
+                    elif kind == 'terminal_jobs':
+                        self._restore_terminal_job(record, result)
                     elif kind == 'export_manifests':
                         self._restore_export_manifest(record, result, archive_id=archive_id)
                     else:
@@ -954,6 +1021,215 @@ class BusinessRetention:
                         ')',
                         (*event_ids, *TERMINAL_JOB_STATUSES),
                     )
+                    self._record_maintenance_audit(publication)
+                if not dry_run:
+                    commit_attempted = True
+                    self.connection.commit()
+                    committed = True
+                return outcome
+            except BaseException:
+                if not dry_run and self.connection.in_transaction:
+                    self.connection.rollback()
+                if (
+                    publication is not None
+                    and not committed
+                    and not commit_attempted
+                    and not self.connection.in_transaction
+                ):
+                    _remove_publication(publication)
+                raise
+
+    # ------------------------------------------------------------------
+    # Terminal jobs
+    # ------------------------------------------------------------------
+
+    def _run_terminal_jobs(
+        self, now: datetime, *, dry_run: bool, cursor: object = None
+    ) -> RetentionKindResult:
+        cutoff = now - self.policy.job_retention
+        result = RetentionKindResult(
+            kind='terminal_jobs', cutoff=_cutoff_text(cutoff), dry_run=dry_run
+        )
+        cursor_cutoff, after = _terminal_job_cursor(cursor)
+        if cursor_cutoff is not None and cursor_cutoff != cutoff:
+            raise ValueError(
+                'terminal_jobs cursor cutoff does not match this run; repeat the original --now'
+            )
+        for _ in range(self.policy.max_batches):
+            outcome = self._terminal_job_batch(cutoff, now=now, dry_run=dry_run, cursor=after)
+            result.batches += 1
+            result.archived += outcome.archived
+            result.cleared += outcome.cleared
+            result.skipped += outcome.skipped
+            result.deferred += outcome.deferred
+            result.archive_ids.extend(outcome.archive_ids)
+            after = outcome.cursor
+            if not outcome.has_more:
+                return result
+        result.has_more = True
+        result.next_cursor = {
+            'cutoff': _cutoff_text(cutoff),
+            'after': list(after) if after is not None else None,
+        }
+        return result
+
+    def _generation_job_is_retained_owner(self, row: sqlite3.Row) -> bool:
+        """Keep the newest generation job for a task that still owns samples.
+
+        Sample return/regeneration re-derives ownership from that job's result
+        and request identity, so archiving it while the task's samples remain
+        would make the active domain record unverifiable. Superseded terminal
+        generation jobs and task-less synthetic rows are still eligible.
+        """
+
+        if row['job_type'] != 'dataset_generation' or not isinstance(row['payload'], str):
+            return False
+        try:
+            payload = json.loads(row['payload'])
+        except (TypeError, ValueError):
+            return False
+        if not isinstance(payload, dict):
+            return False
+        task_id = payload.get('task_id')
+        if not isinstance(task_id, str) or not task_id:
+            return False
+        protected = self.connection.execute(
+            'SELECT 1 FROM dataset_tasks AS task '
+            'WHERE task.task_id = ? '
+            'AND EXISTS ('
+            '  SELECT 1 FROM dataset_samples AS sample WHERE sample.task_id = task.task_id'
+            ') '
+            'AND ? = ('
+            '  SELECT latest.job_id FROM business_jobs AS latest '
+            '  WHERE latest.job_type = ? '
+            '    AND CASE WHEN json_valid(latest.payload) THEN CASE WHEN '
+            "      json_type(latest.payload, '$.task_id') = 'text' THEN "
+            "      json_extract(latest.payload, '$.task_id') ELSE NULL END ELSE NULL END = ? "
+            '  ORDER BY latest.created_at DESC, latest.job_id DESC LIMIT 1'
+            ') LIMIT 1',
+            (task_id, row['job_id'], row['job_type'], task_id),
+        ).fetchone()
+        return protected is not None
+
+    def _terminal_job_batch(
+        self,
+        cutoff: datetime,
+        *,
+        now: datetime,
+        dry_run: bool,
+        cursor: tuple[str, str] | None,
+    ) -> _BatchOutcome:
+        prefilter = _prefilter_text(cutoff)
+        terminal_placeholders = ', '.join('?' for _ in TERMINAL_JOB_STATUSES)
+        where = (
+            f'status IN ({terminal_placeholders}) AND domain_reconciled = 1 '
+            'AND updated_at IS NOT NULL AND job_id IS NOT NULL AND updated_at <= ?'
+        )
+        parameters: list[object] = [*TERMINAL_JOB_STATUSES, prefilter]
+        if cursor is not None:
+            where += ' AND (updated_at, job_id) > (?, ?)'
+            parameters.extend(cursor)
+        parameters.append(self.policy.batch_size)
+        outcome = _BatchOutcome(cursor=cursor)
+        with self.repository._lock:
+            if not dry_run:
+                self.connection.execute('BEGIN IMMEDIATE')
+            publication: ArchivePublication | None = None
+            commit_attempted = False
+            committed = False
+            try:
+                rows = self.connection.execute(
+                    f'SELECT * FROM business_jobs WHERE {where} '
+                    'ORDER BY updated_at, job_id LIMIT ?',
+                    parameters,
+                )
+                archive_id = uuid4().hex
+                header = _json_bytes(_archive_header('terminal_jobs', cutoff, now, archive_id))
+                budget = _ArchiveBudget(archive_id=archive_id, used=len(header) + 1)
+                records: list[dict[str, Any]] = []
+                selected: list[tuple[str, str]] = []
+                examined = 0
+                stopped = False
+                last_key: tuple[str, str] | None = cursor
+                try:
+                    for row in rows:
+                        examined += 1
+                        job_id = row['job_id']
+                        updated_at = row['updated_at']
+                        key = (str(updated_at), str(job_id))
+                        previous_key, last_key = last_key, key
+                        parsed_updated_at = parse_timestamp(updated_at)
+                        if (
+                            parsed_updated_at is None
+                            or parsed_updated_at > cutoff
+                            or not isinstance(job_id, str)
+                            or not job_id
+                        ):
+                            outcome.skipped += 1
+                            continue
+                        if self._generation_job_is_retained_owner(row):
+                            outcome.skipped += 1
+                            continue
+                        event_rows = self.connection.execute(
+                            'SELECT event_id, job_id, event_type, status, stage, progress, '
+                            'attempt, detail, occurred_at FROM business_job_events '
+                            'WHERE job_id = ? ORDER BY event_id',
+                            (job_id,),
+                        ).fetchall()
+                        alias_rows = self.connection.execute(
+                            'SELECT idempotency_key, actor_subject, job_type, job_id, '
+                            'created_at FROM business_job_idempotency_aliases '
+                            'WHERE job_id = ? '
+                            'ORDER BY actor_subject, job_type, idempotency_key',
+                            (job_id,),
+                        ).fetchall()
+                        record = {
+                            'job': dict(row),
+                            'events': [dict(event) for event in event_rows],
+                            'idempotency_aliases': [dict(alias) for alias in alias_rows],
+                        }
+                        line = _json_bytes({'record': record})
+                        decision = budget.classify(line)
+                        if decision == 'fit':
+                            budget.take(line)
+                            records.append(record)
+                            selected.append((job_id, str(updated_at)))
+                        elif decision == 'defer':
+                            outcome.deferred += 1
+                        else:
+                            last_key = previous_key
+                            stopped = True
+                            break
+                finally:
+                    rows.close()
+                outcome.cursor = last_key
+                outcome.has_more = stopped or examined >= self.policy.batch_size
+                outcome.archived = outcome.cleared = len(records)
+                if records and not dry_run:
+                    publication = self._publish_archive(
+                        'terminal_jobs', cutoff, records, now, archive_id=archive_id
+                    )
+                    self._insert_archive_record(publication)
+                    outcome.archive_ids.append(publication.archive_id)
+                    for job_id, updated_at in selected:
+                        self.connection.execute(
+                            'DELETE FROM business_job_events WHERE job_id = ?',
+                            (job_id,),
+                        )
+                        self.connection.execute(
+                            'DELETE FROM business_job_idempotency_aliases WHERE job_id = ?',
+                            (job_id,),
+                        )
+                        deleted = self.connection.execute(
+                            'DELETE FROM business_jobs '
+                            f'WHERE job_id = ? AND updated_at = ? '
+                            f'AND status IN ({terminal_placeholders}) AND domain_reconciled = 1',
+                            (job_id, updated_at, *TERMINAL_JOB_STATUSES),
+                        )
+                        if deleted.rowcount != 1:
+                            raise RuntimeError(
+                                f'terminal job {job_id} changed before retention clear'
+                            )
                     self._record_maintenance_audit(publication)
                 if not dry_run:
                     commit_attempted = True
@@ -1372,6 +1648,109 @@ class BusinessRetention:
     # Restore helpers
     # ------------------------------------------------------------------
 
+    def _restore_terminal_job(self, record: dict[str, Any], result: RestoreResult) -> None:
+        job = record.get('job')
+        if not isinstance(job, dict):
+            raise ValueError('terminal job archive record is missing its job row')
+        job_id = job.get('job_id')
+        if not isinstance(job_id, str) or not job_id:
+            raise ValueError('terminal job archive record has an invalid job_id')
+        existing = self.connection.execute(
+            'SELECT * FROM business_jobs WHERE job_id = ?', (job_id,)
+        ).fetchone()
+        if existing is not None:
+            if dict(existing) != job:
+                raise ValueError(f'terminal job {job_id} exists with different content')
+            result.skipped_existing += 1
+        else:
+            table_columns = {
+                row['name']
+                for row in self.connection.execute('PRAGMA table_info(business_jobs)').fetchall()
+            }
+            columns = [column for column in job if column in table_columns]
+            if not columns:
+                raise ValueError('terminal job archive record has no restorable columns')
+            placeholders = ', '.join('?' for _ in columns)
+            try:
+                self.connection.execute(
+                    f'INSERT INTO business_jobs ({", ".join(columns)}) VALUES ({placeholders})',
+                    tuple(job[column] for column in columns),
+                )
+            except sqlite3.IntegrityError as error:
+                raise ValueError(
+                    f'terminal job {job_id} conflicts with an existing unique key'
+                ) from error
+            result.restored += 1
+
+        events = record.get('events', [])
+        if not isinstance(events, list):
+            raise ValueError('terminal job archive record has invalid events')
+        for event in events:
+            if not isinstance(event, dict) or event.get('job_id') != job_id:
+                raise ValueError('terminal job archive event does not match its job')
+            event_id = event.get('event_id')
+            existing_event = self.connection.execute(
+                'SELECT * FROM business_job_events WHERE event_id = ?', (event_id,)
+            ).fetchone()
+            if existing_event is not None:
+                if dict(existing_event) != event:
+                    raise ValueError(f'job event {event_id} exists with different content')
+                continue
+            self.connection.execute(
+                'INSERT INTO business_job_events '
+                '(event_id, job_id, event_type, status, stage, progress, attempt, detail, '
+                'occurred_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                (
+                    int(event['event_id']),
+                    job_id,
+                    event['event_type'],
+                    event['status'],
+                    event['stage'],
+                    int(event['progress']),
+                    int(event['attempt']),
+                    event['detail'],
+                    event['occurred_at'],
+                ),
+            )
+
+        aliases = record.get('idempotency_aliases', [])
+        if not isinstance(aliases, list):
+            raise ValueError('terminal job archive record has invalid idempotency aliases')
+        for alias in aliases:
+            if not isinstance(alias, dict) or alias.get('job_id') != job_id:
+                raise ValueError('terminal job archive alias does not match its job')
+            key = alias.get('idempotency_key')
+            if not isinstance(key, str) or not key:
+                raise ValueError('terminal job archive alias has an invalid key')
+            actor_subject = alias.get('actor_subject', job.get('actor_subject'))
+            job_type = alias.get('job_type', job.get('job_type'))
+            if actor_subject is not None and not isinstance(actor_subject, str):
+                raise ValueError('terminal job archive alias has an invalid actor_subject')
+            if not isinstance(job_type, str) or not job_type:
+                raise ValueError('terminal job archive alias has an invalid job_type')
+            existing_alias = self.connection.execute(
+                'SELECT * FROM business_job_idempotency_aliases '
+                'WHERE idempotency_key = ? AND job_type = ? AND actor_subject IS ?',
+                (key, job_type, actor_subject),
+            ).fetchone()
+            if existing_alias is not None:
+                if existing_alias['job_id'] != job_id:
+                    raise ValueError(
+                        f'idempotency alias {key} is bound to a different terminal job'
+                    )
+                continue
+            try:
+                self.connection.execute(
+                    'INSERT INTO business_job_idempotency_aliases '
+                    '(idempotency_key, actor_subject, job_type, job_id, created_at) '
+                    'VALUES (?, ?, ?, ?, ?)',
+                    (key, actor_subject, job_type, job_id, alias['created_at']),
+                )
+            except sqlite3.IntegrityError as error:
+                raise ValueError(
+                    f'idempotency alias {key} conflicts with an existing binding'
+                ) from error
+
     def _restore_job_event(self, record: dict[str, Any], result: RestoreResult) -> None:
         job_id = str(record['job_id'])
         parent = self.connection.execute(
@@ -1508,6 +1887,7 @@ def policy_from_settings(settings: Any) -> RetentionPolicy:
         ),
         batch_size=int(getattr(settings, 'business_retention_batch_size', DEFAULT_BATCH_SIZE)),
         max_batches=int(getattr(settings, 'business_retention_max_batches', DEFAULT_MAX_BATCHES)),
+        job_retention=_days('business_job_retention_days', DEFAULT_JOB_RETENTION),
     )
 
 
@@ -1525,7 +1905,8 @@ def _build_parser() -> argparse.ArgumentParser:
         prog='python -m graph_service.business.retention',
         description=(
             'Bounded retention, verified archival and restore for business sessions, '
-            'job events and export manifests.'
+            'job events, terminal jobs and export manifests. Audit events are never '
+            'deleted; archive-audit only copies verified records.'
         ),
     )
     location = argparse.ArgumentParser(add_help=False)
@@ -1610,6 +1991,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             export_manifest_retention=policy.export_manifest_retention,
             batch_size=getattr(args, 'batch_size', None) or policy.batch_size,
             max_batches=getattr(args, 'max_batches', None) or policy.max_batches,
+            job_retention=policy.job_retention,
         )
     repository = None
     if args.command in {'plan', 'read'}:
