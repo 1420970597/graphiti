@@ -9,10 +9,19 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from business_core.documents import EvidenceRef
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 
+from graph_service.business.graph_corrections import (
+    _require_scope,
+    correction_document_ids,
+    get_correction_history,
+)
 from graph_service.business.models import BusinessModel, utc_now
 from graph_service.business.repository import BusinessRepository
+
+
+def validate_decision_chain_graph_scope(value: Any) -> str:
+    return _require_scope(value)
 
 
 class DecisionChainStatus(StrEnum):
@@ -83,6 +92,11 @@ class DecisionChainData(BusinessModel):
     review_note: str = Field(default='', max_length=4000)
     created_by: str | None = Field(default=None, max_length=200)
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator('graph_scope')
+    @classmethod
+    def validate_graph_scope(cls, value: str) -> str:
+        return validate_decision_chain_graph_scope(value)
 
     @model_validator(mode='after')
     def validate_chain(self) -> DecisionChainData:
@@ -177,6 +191,10 @@ class DecisionChainCreate(DecisionChainData):
     chain_id: UUID | None = None
 
 
+class DecisionChainValidationError(ValueError):
+    """Raised for explicit decision-chain domain validation failures."""
+
+
 class DecisionChainVersionConflictError(ValueError):
     """Raised when a decision chain version changed since it was read."""
 
@@ -213,7 +231,9 @@ def _normalize_decision_chain_create_request(
 ) -> DecisionChainCreate:
     if request.status in (DecisionChainStatus.ACCEPTED, DecisionChainStatus.REJECTED):
         if not allow_review_state:
-            raise ValueError('decision chain review state cannot be created directly')
+            raise DecisionChainValidationError(
+                'decision chain review state cannot be created directly'
+            )
         return request
     if (
         request.reviewer is not None
@@ -262,7 +282,9 @@ def create_decision_chain_version(
     allow_review_state: bool = False,
 ) -> DecisionChain:
     if request.chain_id is not None and request.chain_id != chain_id:
-        raise ValueError('chain_id cannot be changed when creating a decision chain version')
+        raise DecisionChainValidationError(
+            'chain_id cannot be changed when creating a decision chain version'
+        )
     request = _normalize_decision_chain_create_request(
         request, allow_review_state=allow_review_state
     )
@@ -274,7 +296,7 @@ def create_decision_chain_version(
             if current is None:
                 raise KeyError('decision chain not found')
             if current.graph_scope != request.graph_scope:
-                raise ValueError(
+                raise DecisionChainValidationError(
                     'decision chain graph scope cannot change across versions'
                 )
             if expected_version is not None and current.version != expected_version:
@@ -397,11 +419,8 @@ def _read_scope_requested(
     resolved_scope = graph_scope if graph_scope is not None else scope
     cross = bool(allow_cross_scope or cross_scope or admin or allow_all_scopes)
     if resolved_scope is None and not cross:
-        raise ValueError('graph_scope is required for decision chain reads')
+        raise DecisionChainValidationError('graph_scope is required for decision chain reads')
     if resolved_scope is not None:
-        # validate
-        from graph_service.business.graph_corrections import _require_scope
-
         resolved_scope = _require_scope(resolved_scope)
     return resolved_scope, cross
 
@@ -675,10 +694,12 @@ def list_decision_chain_versions(repository, chain_id, **kwargs):
 
 def _decision_chain_review_request(chain, *, status, reviewer, note, reviewed_at):
     if reviewer is None or not str(reviewer).strip():
-        raise ValueError('reviewer must be nonblank')
+        raise DecisionChainValidationError('reviewer must be nonblank')
     fingerprint = decision_chain_evidence_fingerprint(chain)
     if status == DecisionChainStatus.REJECTED and not str(note or '').strip():
-        raise ValueError('a review note is required for rejected decision chains')
+        raise DecisionChainValidationError(
+            'a review note is required for rejected decision chains'
+        )
     return DecisionChainCreate(
         **chain.model_dump(
             exclude={
@@ -715,7 +736,9 @@ def review_decision_chain(
     if isinstance(status, str):
         status = DecisionChainStatus(status)
     if status not in (DecisionChainStatus.ACCEPTED, DecisionChainStatus.REJECTED):
-        raise ValueError('decision chain review status must be accepted or rejected')
+        raise DecisionChainValidationError(
+            'decision chain review status must be accepted or rejected'
+        )
     request = _decision_chain_review_request(
         chain,
         status=status,
@@ -792,11 +815,71 @@ def decision_chain_visible_document_ids(chain) -> set:
     return ids
 
 
-def _decision_chain_correction_dependencies_visible(chain, *, document_store=None, graph_scope=None, allowed_corpus_ids=None) -> bool:
+def _decision_chain_correction_dependency_document_ids(
+    chain, *, repository=None, graph_scope: str | None
+) -> set[str] | None:
+    dependencies = list(getattr(chain, 'correction_dependencies', None) or [])
+    for step in getattr(chain, 'steps', None) or []:
+        dependencies.extend(getattr(step, 'correction_dependencies', None) or [])
+    if not dependencies:
+        return set()
+    if repository is None:
+        return None
+    grouped: dict[tuple[str, str], set[int]] = {}
+    for dependency in dependencies:
+        dependency_scope = getattr(dependency, 'graph_scope', None)
+        edge_uuid = getattr(dependency, 'edge_uuid', None)
+        if (
+            not isinstance(graph_scope, str)
+            or not isinstance(dependency_scope, str)
+            or dependency_scope != graph_scope
+            or not isinstance(edge_uuid, str)
+            or not edge_uuid
+        ):
+            return None
+        revisions = grouped.setdefault((dependency_scope, edge_uuid), set())
+        revision = getattr(dependency, 'revision', 0)
+        revisions.add(revision if isinstance(revision, int) else 0)
+    document_ids: set[str] = set()
+    for (dependency_scope, edge_uuid), revisions in grouped.items():
+        try:
+            history = get_correction_history(repository, dependency_scope, edge_uuid)
+        except Exception:
+            return None
+        if not history:
+            continue
+        chosen = {history[0].revision: history[0]}
+        for revision in revisions:
+            if revision <= 0:
+                continue
+            match = next(
+                (correction for correction in history if correction.revision == revision),
+                None,
+            )
+            if match is not None:
+                chosen[match.revision] = match
+        for correction in chosen.values():
+            document_ids.update(correction_document_ids(correction))
+    return document_ids
+
+
+def _decision_chain_correction_dependencies_visible(
+    chain,
+    *,
+    repository=None,
+    document_store=None,
+    graph_scope=None,
+    allowed_corpus_ids=None,
+) -> bool:
     scope = graph_scope if graph_scope is not None else getattr(chain, 'graph_scope', None)
-    visible_ids = decision_chain_visible_document_ids(chain)
     if document_store is None:
         return allowed_corpus_ids is None
+    dependency_document_ids = _decision_chain_correction_dependency_document_ids(
+        chain, repository=repository, graph_scope=scope
+    )
+    if dependency_document_ids is None:
+        return False
+    visible_ids = decision_chain_visible_document_ids(chain) | dependency_document_ids
     for document_id in visible_ids:
         try:
             document = document_store.get(document_id)
@@ -819,12 +902,20 @@ def decision_chain_correction_dependencies_visible(chain, **kwargs):
     return _decision_chain_correction_dependencies_visible(chain, **kwargs)
 
 
-def filter_decision_chain_versions_by_visibility(versions, *, document_store=None, graph_scope=None, allowed_corpus_ids=None):
+def filter_decision_chain_versions_by_visibility(
+    versions,
+    *,
+    repository=None,
+    document_store=None,
+    graph_scope=None,
+    allowed_corpus_ids=None,
+):
     result = []
     for chain in versions:
         scope = graph_scope if graph_scope is not None else getattr(chain, 'graph_scope', None)
         if _decision_chain_correction_dependencies_visible(
             chain,
+            repository=repository,
             document_store=document_store,
             graph_scope=scope,
             allowed_corpus_ids=allowed_corpus_ids,
@@ -837,6 +928,7 @@ def get_decision_chain_review_history(repository, chain_id, *, graph_scope=None,
     versions = get_decision_chain_versions(repository, chain_id, graph_scope=graph_scope, scope=scope, **kwargs)
     return filter_decision_chain_versions_by_visibility(
         versions,
+        repository=repository,
         document_store=document_store,
         graph_scope=graph_scope if graph_scope is not None else scope,
         allowed_corpus_ids=allowed_corpus_ids,
@@ -874,13 +966,14 @@ def restore_decision_chain(repository, chain, *, target_version=None, actor='sys
 
 
 def split_decision_chain(repository, chain, *, step_id, actor='system', reason='split', expected_version=None, **_ignored):
-    removed_steps = [step for step in chain.steps if step.step_id == step_id]
+    ordered_steps = sorted(chain.steps, key=lambda step: step.order_index)
+    removed_steps = [step for step in ordered_steps if step.step_id == step_id]
     if not removed_steps:
-        raise ValueError(f'decision chain step not found: {step_id}')
+        raise DecisionChainValidationError(f'decision chain step not found: {step_id}')
     removed_step_ids = {step.step_id for step in removed_steps}
-    remaining_step_ids = {step.step_id for step in chain.steps if step.step_id != step_id}
+    remaining_step_ids = {step.step_id for step in ordered_steps if step.step_id != step_id}
     remaining_steps = []
-    for step in chain.steps:
+    for step in ordered_steps:
         if step.step_id == step_id:
             continue
         copied = step.model_copy(deep=True)
@@ -889,7 +982,7 @@ def split_decision_chain(repository, chain, *, step_id, actor='system', reason='
         ]
         remaining_steps.append(copied)
     removed_steps = []
-    for step in chain.steps:
+    for step in ordered_steps:
         if step.step_id != step_id:
             continue
         copied = step.model_copy(deep=True)
@@ -1108,11 +1201,11 @@ def merge_decision_chain(
     other_expected_version=None,
 ):
     if other_chain is None:
-        raise ValueError('decision chain merge requires another decision chain')
+        raise DecisionChainValidationError('decision chain merge requires another decision chain')
     if getattr(other_chain, 'chain_id', None) == getattr(chain, 'chain_id', None):
-        raise ValueError('decision chain cannot be merged with itself')
+        raise DecisionChainValidationError('decision chain cannot be merged with itself')
     if getattr(other_chain, 'graph_scope', None) != chain.graph_scope:
-        raise ValueError('decision chain graph scope mismatch during merge')
+        raise DecisionChainValidationError('decision chain graph scope mismatch during merge')
 
     donor_expected = (
         other_expected_version
@@ -1260,7 +1353,7 @@ def merge_decision_chain(
             if current_primary is None:
                 raise KeyError('decision chain not found')
             if current_primary.graph_scope != chain.graph_scope:
-                raise ValueError('decision chain graph scope mismatch during merge')
+                raise DecisionChainValidationError('decision chain graph scope mismatch during merge')
             if current_primary.version != primary_expected:
                 raise DecisionChainVersionConflictError(
                     f'decision chain changed from version {primary_expected} '
@@ -1271,7 +1364,7 @@ def merge_decision_chain(
             if current_donor is None:
                 raise KeyError('decision chain not found')
             if current_donor.graph_scope != other_chain.graph_scope:
-                raise ValueError('decision chain graph scope mismatch during merge')
+                raise DecisionChainValidationError('decision chain graph scope mismatch during merge')
             if current_donor.version != donor_expected:
                 raise DecisionChainVersionConflictError(
                     f'decision chain changed from version {donor_expected} '
