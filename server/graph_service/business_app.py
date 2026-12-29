@@ -10,7 +10,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from starlette.responses import Response
+from starlette.responses import PlainTextResponse, Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from graph_service.business.auth import get_business_user_store
@@ -349,6 +349,13 @@ def _is_business_api_path(path: str) -> bool:
     return path == '/api/v1' or path.startswith('/api/v1/')
 
 
+_BUSINESS_HEALTH_PATHS = frozenset({'/healthcheck', '/readyz'})
+
+
+def _is_business_response_path(path: str) -> bool:
+    return _is_business_api_path(path) or path in _BUSINESS_HEALTH_PATHS
+
+
 def _ensure_cache_control(headers: list[tuple[bytes, bytes]]) -> None:
     cache_control_indexes = [
         index for index, (name, _) in enumerate(headers) if name.lower() == b'cache-control'
@@ -372,18 +379,16 @@ def _ensure_cache_control(headers: list[tuple[bytes, bytes]]) -> None:
         headers[index] = (name, b'no-store')
 
 
-def _ensure_x_content_type_options(headers: list[tuple[bytes, bytes]]) -> None:
-    x_content_type_options_indexes = [
-        index
-        for index, (name, _) in enumerate(headers)
-        if name.lower() == b'x-content-type-options'
+def _set_single_header(headers: list[tuple[bytes, bytes]], name: bytes, value: bytes) -> None:
+    indexes = [
+        index for index, (header_name, _) in enumerate(headers) if header_name.lower() == name
     ]
-    if not x_content_type_options_indexes:
-        headers.append((b'x-content-type-options', b'nosniff'))
+    if not indexes:
+        headers.append((name, value))
         return
-    first_index = x_content_type_options_indexes[0]
-    headers[first_index] = (headers[first_index][0], b'nosniff')
-    for index in reversed(x_content_type_options_indexes[1:]):
+    first_index = indexes[0]
+    headers[first_index] = (headers[first_index][0], value)
+    for index in reversed(indexes[1:]):
         del headers[index]
 
 
@@ -391,27 +396,43 @@ def _apply_business_api_headers(message: Message) -> None:
     raw_headers = message.get('headers') or []
     headers = [(bytes(name), bytes(value)) for name, value in raw_headers]
     _ensure_cache_control(headers)
-    _ensure_x_content_type_options(headers)
+    _set_single_header(headers, b'x-content-type-options', b'nosniff')
+    _set_single_header(headers, b'referrer-policy', b'no-referrer')
+    _set_single_header(headers, b'x-frame-options', b'DENY')
     message['headers'] = headers
 
 
 class BusinessAPIResponseHeadersMiddleware:
-    """Apply uniform cache and content-sniffing headers to business API responses."""
+    """Apply uniform caching and security headers to business responses."""
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope.get('type') != 'http' or not _is_business_api_path(str(scope.get('path', ''))):
+        if scope.get('type') != 'http' or not _is_business_response_path(
+            str(scope.get('path', ''))
+        ):
             await self.app(scope, receive, send)
             return
 
+        response_started = False
+
         async def send_with_business_headers(message: Message) -> None:
+            nonlocal response_started
             if message.get('type') == 'http.response.start':
+                response_started = True
                 _apply_business_api_headers(message)
             await send(message)
 
-        await self.app(scope, receive, send_with_business_headers)
+        try:
+            await self.app(scope, receive, send_with_business_headers)
+        except Exception:
+            if response_started:
+                raise
+            logger.exception('unhandled exception while serving business response')
+            await PlainTextResponse('Internal Server Error', status_code=500)(
+                scope, receive, send_with_business_headers
+            )
 
 
 # Added after the audit middleware so it wraps audit-generated failures as well.

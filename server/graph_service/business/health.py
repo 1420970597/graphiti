@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import sqlite3
 import time
 import weakref
@@ -19,6 +20,8 @@ from graph_service.business.credential_validation import (
 
 SQLITE_READINESS_TIMEOUT_SECONDS = 1.0
 NEO4J_READINESS_TIMEOUT_SECONDS = 2.0
+FALKORDB_READINESS_TIMEOUT_SECONDS = 2.0
+READINESS_CACHE_TTL_SECONDS = 1.0
 WORKER_HEARTBEAT_INTERVAL_SECONDS = 10.0
 WORKER_HEARTBEAT_STALE_SECONDS = 30.0
 MAX_OUTSTANDING_PROBES_PER_DEPENDENCY = 1
@@ -250,8 +253,12 @@ async def check_sqlite_readiness(
     )
 
 
+def _uses_falkordb(settings: Any) -> bool:
+    return getattr(settings, 'db_backend', 'neo4j') == 'falkordb'
+
+
 def _neo4j_required(settings: Any) -> bool:
-    return getattr(settings, 'db_backend', 'neo4j') != 'falkordb'
+    return not _uses_falkordb(settings)
 
 
 def _neo4j_connection_args(settings: Any) -> tuple[str, str, str] | None:
@@ -267,6 +274,37 @@ def _neo4j_connection_args(settings: Any) -> tuple[str, str, str] | None:
     if is_published_placeholder(password):
         return None
     return uri, user, password
+
+
+def _falkordb_connection_args(settings: Any) -> tuple[str, int, str] | None:
+    host_value = getattr(settings, 'falkordb_host', None)
+    if host_value is None or host_value == '':
+        host = 'localhost'
+    elif isinstance(host_value, str):
+        host = host_value.strip() or 'localhost'
+    else:
+        return None
+
+    port_value = getattr(settings, 'falkordb_port', None)
+    if port_value is None or port_value == '':
+        port = 6379
+    elif (
+        isinstance(port_value, bool)
+        or not isinstance(port_value, int)
+        or not 1 <= port_value <= 65535
+    ):
+        return None
+    else:
+        port = port_value
+
+    database_value = getattr(settings, 'falkordb_database', None)
+    if database_value is None or database_value == '':
+        database = 'default_db'
+    elif not isinstance(database_value, str):
+        return None
+    else:
+        database = database_value.strip() or 'default_db'
+    return host, port, database
 
 
 def _create_neo4j_driver(settings: Any, timeout_seconds: float) -> Any:
@@ -322,10 +360,238 @@ async def check_neo4j_readiness(
     )
 
 
+class _FalkorQueryResult:
+    def __init__(self, records: list[dict[str, Any]]) -> None:
+        self.records = records
+
+
+class _FalkorReadinessDriver:
+    """Lightweight FalkorDB query driver that avoids index-creation side effects."""
+
+    def __init__(self, client: Any, database: str) -> None:
+        self._client = client
+        self._database = database
+
+    async def execute_query(self, query: str, **kwargs: Any) -> _FalkorQueryResult:
+        graph = self._client.select_graph(self._database)
+        result = await graph.query(query)
+        header = getattr(result, 'header', None)
+        rows = getattr(result, 'result_set', None)
+        records: list[dict[str, Any]] = []
+        if isinstance(header, list | tuple) and isinstance(rows, list | tuple):
+            columns: list[str] = []
+            for column in header:
+                if (
+                    isinstance(column, list | tuple)
+                    and len(column) >= 2
+                    and isinstance(column[1], str)
+                ):
+                    columns.append(column[1])
+            for row in rows:
+                if not isinstance(row, list | tuple):
+                    continue
+                records.append(
+                    {
+                        name: row[index] if index < len(row) else None
+                        for index, name in enumerate(columns)
+                    }
+                )
+        return _FalkorQueryResult(records=records)
+
+    async def close(self) -> None:
+        aclose = getattr(self._client, 'aclose', None)
+        if aclose is not None:
+            await aclose()
+            return
+        connection = getattr(self._client, 'connection', None)
+        for name in ('aclose', 'close'):
+            close = getattr(connection, name, None)
+            if close is None:
+                continue
+            close_result = close()
+            if hasattr(close_result, '__await__'):
+                await close_result
+            return
+
+
+def _create_falkordb_driver(settings: Any, timeout_seconds: float) -> Any:
+    from falkordb.asyncio import FalkorDB
+
+    args = _falkordb_connection_args(settings)
+    if args is None:
+        raise ValueError('FalkorDB connection settings are incomplete')
+    host, port, database = args
+    client = FalkorDB(
+        host=host,
+        port=port,
+        socket_timeout=timeout_seconds,
+        socket_connect_timeout=timeout_seconds,
+    )
+    return _FalkorReadinessDriver(client, database)
+
+
+async def _probe_falkordb(settings: Any, timeout_seconds: float) -> bool:
+    driver: Any = None
+    try:
+        if _falkordb_connection_args(settings) is None:
+            return False
+        driver = _create_falkordb_driver(settings, timeout_seconds)
+        result = await driver.execute_query('RETURN 1 AS ok')
+        records = getattr(result, 'records', None)
+        if records is None and isinstance(result, tuple) and result:
+            records = result[0]
+        elif records is None and isinstance(result, list):
+            records = result
+        if records is None:
+            return False
+        rows = list(records)
+        if not rows:
+            return False
+        first = rows[0]
+        if hasattr(first, 'get'):
+            return first.get('ok') == 1
+        return False
+    except Exception:
+        return False
+    finally:
+        if driver is not None:
+            with suppress(Exception):
+                await driver.close()
+
+
+async def check_falkordb_readiness(
+    settings: Any,
+    *,
+    timeout_seconds: float = FALKORDB_READINESS_TIMEOUT_SECONDS,
+) -> bool:
+    if timeout_seconds <= 0 or _falkordb_connection_args(settings) is None:
+        return False
+    return await _probe_gate('falkordb').run(
+        lambda: _probe_falkordb(settings, timeout_seconds),
+        timeout_seconds=timeout_seconds,
+        cancel_probe=True,
+    )
+
+
 async def _neo4j_status(settings: Any) -> str:
     if not _neo4j_required(settings):
         return CHECK_NOT_CONFIGURED
     return CHECK_READY if await check_neo4j_readiness(settings) else CHECK_UNAVAILABLE
+
+
+async def _falkordb_status(settings: Any) -> str:
+    if not _uses_falkordb(settings):
+        return CHECK_NOT_CONFIGURED
+    return CHECK_READY if await check_falkordb_readiness(settings) else CHECK_UNAVAILABLE
+
+
+@dataclass(frozen=True)
+class _DependencyReadiness:
+    sqlite_ready: bool
+    graph_status: str
+
+
+@dataclass(frozen=True)
+class _ReadinessCacheEntry:
+    value: _DependencyReadiness
+    expires_at: float
+
+
+class _ReadinessCache:
+    def __init__(self) -> None:
+        self.entries: dict[tuple[Any, ...], _ReadinessCacheEntry] = {}
+        self.locks: dict[tuple[Any, ...], asyncio.Lock] = {}
+
+
+_READINESS_CACHES: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _ReadinessCache] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _readiness_clock() -> float:
+    return time.monotonic()
+
+
+def _readiness_cache() -> _ReadinessCache:
+    loop = asyncio.get_running_loop()
+    cache = _READINESS_CACHES.get(loop)
+    if cache is None:
+        cache = _ReadinessCache()
+        _READINESS_CACHES[loop] = cache
+    return cache
+
+
+def clear_readiness_cache() -> None:
+    """Invalidate cached dependency probe results for tests and configuration changes."""
+    for cache in list(_READINESS_CACHES.values()):
+        cache.entries.clear()
+        cache.locks.clear()
+
+
+def _readiness_cache_key(
+    settings: Any,
+    database_path: str,
+    backend: str,
+) -> tuple[Any, ...]:
+    if backend == 'falkordb':
+        graph_key: Any = _falkordb_connection_args(settings)
+    else:
+        neo4j_args = _neo4j_connection_args(settings)
+        if neo4j_args is None:
+            graph_key = None
+        else:
+            uri, user, password = neo4j_args
+            graph_key = (
+                uri,
+                user,
+                hashlib.sha256(password.encode('utf-8')).digest(),
+            )
+    return database_path, backend, graph_key
+
+
+async def _probe_dependency_readiness(
+    settings: Any,
+    database_path: str,
+    backend: str,
+) -> _DependencyReadiness:
+    sqlite_ready, graph_status = await asyncio.gather(
+        check_sqlite_readiness(database_path),
+        _falkordb_status(settings) if backend == 'falkordb' else _neo4j_status(settings),
+    )
+    return _DependencyReadiness(sqlite_ready=sqlite_ready, graph_status=graph_status)
+
+
+async def _cached_dependency_readiness(
+    settings: Any,
+    database_path: str,
+    backend: str,
+) -> _DependencyReadiness:
+    cache = _readiness_cache()
+    key = _readiness_cache_key(settings, database_path, backend)
+    entry = cache.entries.get(key)
+    now = _readiness_clock()
+    if entry is not None and now < entry.expires_at:
+        return entry.value
+
+    lock = cache.locks.setdefault(key, asyncio.Lock())
+    async with lock:
+        entry = cache.entries.get(key)
+        now = _readiness_clock()
+        if entry is not None and now < entry.expires_at:
+            return entry.value
+        stale_keys = [stale for stale, item in cache.entries.items() if item.expires_at <= now]
+        for stale in stale_keys:
+            cache.entries.pop(stale, None)
+        value = await _probe_dependency_readiness(settings, database_path, backend)
+        ttl = float(READINESS_CACHE_TTL_SECONDS)
+        if ttl > 0:
+            cache.entries[key] = _ReadinessCacheEntry(
+                value=value,
+                expires_at=_readiness_clock() + ttl,
+            )
+        else:
+            cache.entries.pop(key, None)
+        return value
 
 
 def _llm_status(settings: Any) -> str:
@@ -362,13 +628,18 @@ async def check_readiness(
     database_path = getattr(settings, 'business_database_path', '')
     if not isinstance(database_path, str):
         database_path = ''
-    sqlite_ready, neo4j_status = await asyncio.gather(
-        check_sqlite_readiness(database_path),
-        _neo4j_status(settings),
-    )
+    backend = 'falkordb' if _uses_falkordb(settings) else 'neo4j'
+    dependency = await _cached_dependency_readiness(settings, database_path, backend)
+    if backend == 'falkordb':
+        graph_checks = {
+            'neo4j': CHECK_NOT_CONFIGURED,
+            'falkordb': dependency.graph_status,
+        }
+    else:
+        graph_checks = {'neo4j': dependency.graph_status}
     checks = {
-        'sqlite': CHECK_READY if sqlite_ready else CHECK_UNAVAILABLE,
-        'neo4j': neo4j_status,
+        'sqlite': CHECK_READY if dependency.sqlite_ready else CHECK_UNAVAILABLE,
+        **graph_checks,
         'llm': _llm_status(settings),
         'embedding': _embedding_status(settings),
     }

@@ -111,7 +111,9 @@ are in the browser. The production web container adds a Content-Security-Policy 
 `worker-src 'none'`, `frame-ancestors 'none'`), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
 `Referrer-Policy: no-referrer`, and a restrictive Permissions-Policy from
 [security-headers.conf](security-headers.conf); that file is included in every location that declares its own
-`add_header` because nginx 1.27 drops inherited headers at such levels. `'unsafe-inline'` styles remain because
+`add_header` because nginx 1.27 drops inherited headers at such levels. The business API sends the same framing,
+referrer, nosniff and cache headers on its own responses; the web proxy hides those upstream copies and emits
+the policy headers once. `'unsafe-inline'` styles remain because
 OpenUI and cytoscape inject `<style>` elements and Radix uses style attributes. The token stays in `sessionStorage`
 until the API can issue an `HttpOnly`, `Secure`, `SameSite` session cookie with CSRF protection, server-side
 logout/expiry, and a migration path for existing sessions; it survives reloads in one tab, is readable by any script
