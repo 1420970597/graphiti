@@ -163,6 +163,7 @@ from graph_service.business.sample_returns import (
     SampleReturnStore,
     build_return_input_manifest,
     freeze_return_manifest,
+    legacy_sample_return_request_key,
     new_sample_return_id,
     regeneration_idempotency_key,
     regeneration_task_id,
@@ -2224,7 +2225,7 @@ async def return_sample_for_regeneration(
         else None
     )
     legacy_request_key = (
-        sample_return_request_key(idempotency_key) if idempotency_key else None
+        legacy_sample_return_request_key(idempotency_key) if idempotency_key else None
     )
 
     database = business_repository._connection

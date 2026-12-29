@@ -527,18 +527,17 @@ def test_task_idempotency_key_is_scoped_by_actor(repository):
     assert replay.task_id == first.task_id
 
 
-def test_task_legacy_idempotency_key_does_not_replay_for_authenticated_actor(repository):
-    # Simulate an unattributed legacy row by inserting directly.
-    import sqlite3
-
+def test_task_legacy_idempotency_key_replays_only_when_same_compatible(repository):
     snapshot = _published_snapshot(repository)
+    other_snapshot = _published_snapshot(repository)
+    legacy_task_id = uuid4()
     repository._connection.execute(
         'INSERT INTO dataset_tasks '
         '(task_id, task_type, scenario_id, scenario_snapshot_version, graph_scope, '
         'status, progress, error, idempotency_key, idempotency_actor, created_at, updated_at) '
         'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
         (
-            str(uuid4()),
+            str(legacy_task_id),
             'synthetic_generation',
             str(snapshot.scenario_id),
             snapshot.snapshot_version,
@@ -554,8 +553,33 @@ def test_task_legacy_idempotency_key_does_not_replay_for_authenticated_actor(rep
     )
     repository._connection.commit()
 
-    created = repository.create_task(
+    replayed = repository.create_task(
         _task_request(snapshot, idempotency_key='legacy-task-shared-key'),
         actor_subject='carol',
     )
-    assert created.idempotency_key == 'legacy-task-shared-key'
+    assert replayed.task_id == legacy_task_id
+    legacy_row = repository._connection.execute(
+        'SELECT idempotency_actor FROM dataset_tasks WHERE task_id = ?',
+        (str(legacy_task_id),),
+    ).fetchone()
+    assert legacy_row['idempotency_actor'] is None
+
+    # A different operation or different task input is not proven compatible
+    # and remains a fixed conflict instead of replaying.
+    with pytest.raises(IdempotencyConflictError):
+        repository.create_task(
+            _task_request(
+                snapshot,
+                idempotency_key='legacy-task-shared-key',
+                task_type='answer_generation',
+            ),
+            actor_subject='carol',
+        )
+    with pytest.raises(IdempotencyConflictError):
+        repository.create_task(
+            _task_request(other_snapshot, idempotency_key='legacy-task-shared-key'),
+            actor_subject='dave',
+        )
+    assert repository._connection.execute(
+        'SELECT COUNT(*) FROM dataset_tasks WHERE task_id = ?', (str(legacy_task_id),)
+    ).fetchone()[0] == 1

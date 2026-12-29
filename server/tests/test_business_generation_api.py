@@ -3751,6 +3751,8 @@ async def test_job_list_endpoint_recovers_recent_scoped_jobs(client, api_app):
             'error': None,
             'result': None,
             'cancellation_requested': False,
+            'cancellation_effective': False,
+            'cancellation_reason': None,
             'page_numbers': [3, 8],
         }
     ]

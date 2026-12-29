@@ -726,14 +726,36 @@ class BusinessRepository:
                     self._connection.execute('DROP TABLE dataset_tasks_legacy_scope')
                     self._connection.execute('PRAGMA legacy_alter_table = OFF')
                     self._connection.execute(
-                        'CREATE UNIQUE INDEX IF NOT EXISTS dataset_tasks_idempotency_actor_scope '
-                        'ON dataset_tasks(COALESCE(idempotency_actor, \'\'), idempotency_key) '
-                        'WHERE idempotency_key IS NOT NULL'
-                    )
-                    self._connection.execute(
                         'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (10, ?)',
                         (utc_now().isoformat(),),
                     )
+
+                # Both the model-call and task actor-scope migrations rebuild
+                # their tables, dropping every index attached to the old table.
+                # Recreate every required index after migration for fresh and
+                # upgraded databases, and repair databases already on v9/v10.
+                self._connection.execute(
+                    'CREATE UNIQUE INDEX IF NOT EXISTS dataset_tasks_idempotency_actor_scope '
+                    'ON dataset_tasks(COALESCE(idempotency_actor, \'\'), idempotency_key) '
+                    'WHERE idempotency_key IS NOT NULL'
+                )
+                self._connection.execute(
+                    'CREATE INDEX IF NOT EXISTS business_model_call_admissions_running '
+                    'ON business_model_call_admissions(status, expires_at)'
+                )
+                self._connection.execute(
+                    'CREATE INDEX IF NOT EXISTS business_model_call_admissions_actor '
+                    'ON business_model_call_admissions(actor_subject, status)'
+                )
+                self._connection.execute(
+                    'CREATE INDEX IF NOT EXISTS business_model_call_admissions_updated '
+                    'ON business_model_call_admissions(updated_at)'
+                )
+                self._connection.execute(
+                    'CREATE UNIQUE INDEX IF NOT EXISTS business_model_call_admissions_actor_key_scope '
+                    'ON business_model_call_admissions(actor_subject, idempotency_key) '
+                    'WHERE idempotency_key IS NOT NULL'
+                )
 
                 self._connection.commit()
             except BaseException:
@@ -1721,6 +1743,15 @@ class BusinessRepository:
                             'AND idempotency_actor = ?',
                             (idempotency_key, actor_subject),
                         ).fetchone()
+                        if existing is None:
+                            # Discover unattributed legacy rows for compatibility
+                            # checks; operation and input must still match before
+                            # replaying the persisted task.
+                            existing = self._connection.execute(
+                                'SELECT task_id FROM dataset_tasks '
+                                'WHERE idempotency_key = ? AND idempotency_actor IS NULL',
+                                (idempotency_key,),
+                            ).fetchone()
                     if existing is not None:
                         task = self.get_task(UUID(existing['task_id']))
                         if task is None:

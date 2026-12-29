@@ -626,7 +626,7 @@ def test_legacy_snapshot_scope_migration_backfills_only_unique_task_scope(tmp_pa
     timestamp = uniquely_scoped.created_at.isoformat()
     for graph_scope in ('scope-three-a', 'scope-three-b'):
         repository._connection.execute(
-            'INSERT INTO dataset_tasks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            'INSERT INTO dataset_tasks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
             (
                 str(uuid4()),
                 'generation',
@@ -635,6 +635,7 @@ def test_legacy_snapshot_scope_migration_backfills_only_unique_task_scope(tmp_pa
                 graph_scope,
                 TaskStatus.QUEUED.value,
                 0,
+                None,
                 None,
                 None,
                 timestamp,

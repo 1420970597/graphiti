@@ -105,14 +105,33 @@ def _digest(value: Any) -> str:
 
 
 def sample_return_request_key(idempotency_key: str, *, actor: str | None = None) -> str:
-    """Hash a caller retry key; the raw key is never stored.
+    """Hash a caller retry key with an unambiguous canonical encoding.
 
     The key is scoped to the acting account so two accounts can reuse the same
-    client key without colliding or replaying each other's return receipt.
+    client key without colliding or replaying each other's return receipt. JSON
+    encoding keeps actor and key boundaries unambiguous even when either value
+    contains the delimiter characters used by the pre-actor legacy format.
     """
-    if actor is None:
-        return _sha256_text(f'{SAMPLE_RETURN_VERSION}:key:{idempotency_key}')
-    return _sha256_text(f'{SAMPLE_RETURN_VERSION}:key:{actor}:{idempotency_key}')
+    return _sha256_text(
+        _canonical_json(
+            {
+                'version': SAMPLE_RETURN_VERSION,
+                'kind': 'key',
+                'actor': actor,
+                'idempotency_key': idempotency_key,
+            }
+        )
+    )
+
+
+def legacy_sample_return_request_key(idempotency_key: str) -> str:
+    """Hash a pre-actor-scoped retry key for legacy receipt lookup only.
+
+    New rows always use :func:`sample_return_request_key`. This legacy digest
+    exists solely so a pre-upgrade return record can still be found and then
+    replayed only when its stored ``actor`` matches the caller.
+    """
+    return _sha256_text(f'{SAMPLE_RETURN_VERSION}:key:{idempotency_key}')
 
 
 def sample_return_request_sha256(
@@ -449,6 +468,7 @@ __all__ = [
     'canonical_return_manifest',
     'child_sample_id_for_return',
     'freeze_return_manifest',
+    'legacy_sample_return_request_key',
     'new_sample_return_id',
     'regeneration_idempotency_key',
     'regeneration_task_id',

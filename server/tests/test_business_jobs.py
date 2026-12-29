@@ -850,13 +850,163 @@ def test_idempotency_key_legacy_record_replays(tmp_path):
             'generation', {'task_id': 'task-1'}, idempotency_key='legacy-shared-key'
         )
         assert str(replay.job_id) == legacy_job_id
-        # An authenticated caller does not replay the unattributed legacy row.
-        isolated = reopened.enqueue(
-            'generation', {'task_id': 'task-1'}, idempotency_key='legacy-shared-key', quota_actor='carol'
+        # An authenticated caller replays the legacy row only for the exact
+        # same operation and request identity, without claiming the old row.
+        compatibly_replayed = reopened.enqueue(
+            'generation',
+            {'task_id': 'task-1'},
+            idempotency_key='legacy-shared-key',
+            quota_actor='carol',
         )
-        assert str(isolated.job_id) != legacy_job_id
+        assert str(compatibly_replayed.job_id) == legacy_job_id
+        legacy_row = reopened._connection.execute(
+            'SELECT actor_subject FROM business_jobs WHERE job_id = ?', (legacy_job_id,)
+        ).fetchone()
+        assert legacy_row['actor_subject'] is None
+        # A different operation or a different request cannot prove
+        # compatibility and remains a fixed conflict instead of replaying.
+        with pytest.raises(IdempotencyConflictError):
+            reopened.enqueue(
+                'scoring',
+                {'task_id': 'task-2'},
+                idempotency_key='legacy-shared-key',
+                quota_actor='carol',
+            )
+        with pytest.raises(IdempotencyConflictError):
+            reopened.enqueue(
+                'generation',
+                {'task_id': 'task-2'},
+                idempotency_key='legacy-shared-key',
+                quota_actor='dave',
+            )
     finally:
         reopened.close()
+
+
+def test_active_resource_is_not_rebound_or_replayed_across_actor_scopes(tmp_path):
+    queue = SQLiteJobQueue(str(tmp_path / 'jobs.db'))
+    try:
+        payload = {'document_id': 'doc-1', 'graph_scope': 'scope', 'corpus_id': 'corpus'}
+        resource_key = jobs_module.document_ingest_resource_key('doc-1')
+        alice = queue.enqueue(
+            'document_ingest',
+            payload,
+            resource_key=resource_key,
+            quota_actor='alice',
+        )
+        rebound = queue.enqueue(
+            'document_ingest',
+            payload,
+            resource_key=resource_key,
+            idempotency_key='alice-key',
+            quota_actor='alice',
+        )
+        assert rebound.job_id == alice.job_id
+        assert rebound.idempotency_key == 'alice-key'
+
+        # Neither a fresh key nor the same key from another actor may bind or
+        # replay alice's active resource.
+        for key in ('bob-key', 'alice-key', None):
+            with pytest.raises(ActiveResourceConflictError) as caught:
+                queue.enqueue(
+                    'document_ingest',
+                    payload,
+                    resource_key=resource_key,
+                    idempotency_key=key,
+                    quota_actor='bob',
+                )
+            assert caught.value.job_id == alice.job_id
+
+        stored = queue.get(alice.job_id)
+        assert stored.actor_subject == 'alice'
+        assert stored.idempotency_key == 'alice-key'
+        assert (
+            queue._connection.execute(
+                'SELECT COUNT(*) FROM business_job_idempotency_aliases WHERE actor_subject = ?',
+                ('bob',),
+            ).fetchone()[0]
+            == 0
+        )
+
+        # A legacy unattributed active resource is not adopted or bound to an
+        # authenticated caller either.
+        legacy_payload = {
+            'document_id': 'doc-legacy',
+            'graph_scope': 'scope',
+            'corpus_id': 'corpus',
+        }
+        legacy_resource_key = jobs_module.document_ingest_resource_key('doc-legacy')
+        legacy = queue.enqueue('document_ingest', legacy_payload, resource_key=legacy_resource_key)
+        with pytest.raises(ActiveResourceConflictError):
+            queue.enqueue(
+                'document_ingest',
+                legacy_payload,
+                resource_key=legacy_resource_key,
+                idempotency_key='legacy-bind-key',
+                quota_actor='alice',
+            )
+        legacy_row = queue._connection.execute(
+            'SELECT actor_subject, idempotency_key FROM business_jobs WHERE job_id = ?',
+            (str(legacy.job_id),),
+        ).fetchone()
+        assert legacy_row['actor_subject'] is None
+        assert legacy_row['idempotency_key'] is None
+        assert (
+            queue._connection.execute(
+                'SELECT COUNT(*) FROM business_job_idempotency_aliases WHERE job_id = ?',
+                (str(legacy.job_id),),
+            ).fetchone()[0]
+            == 0
+        )
+    finally:
+        queue.close()
+
+
+def test_initialization_enforces_foreign_keys_and_keeps_required_indexes(tmp_path):
+    required_indexes = {
+        'business_jobs_ready',
+        'business_jobs_expired_lease',
+        'business_jobs_active_resource',
+        'business_jobs_idempotency_actor_scope',
+        'business_job_idempotency_aliases_job',
+        'business_job_idempotency_aliases_actor_scope',
+    }
+    for database_path in (':memory:', str(tmp_path / 'jobs.db')):
+        queue = SQLiteJobQueue(database_path)
+        try:
+            assert queue._connection.execute('PRAGMA foreign_keys').fetchone()[0] == 1
+            indexes = {
+                row['name']
+                for row in queue._connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'index'"
+                )
+            }
+            assert required_indexes <= indexes
+            with pytest.raises(sqlite3.IntegrityError):
+                queue._connection.execute(
+                    'INSERT INTO business_job_idempotency_aliases '
+                    '(idempotency_key, actor_subject, job_id, created_at) '
+                    'VALUES (?, ?, ?, ?)',
+                    ('invalid-alias', 'alice', 'missing-job', '2099-01-01T00:00:00+00:00'),
+                )
+            with pytest.raises(sqlite3.IntegrityError):
+                queue._connection.execute(
+                    'INSERT INTO business_job_events '
+                    '(job_id, event_type, status, stage, progress, attempt, detail, occurred_at) '
+                    'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                    (
+                        'missing-job',
+                        'enqueued',
+                        'queued',
+                        None,
+                        0,
+                        0,
+                        None,
+                        '2099-01-01T00:00:00+00:00',
+                    ),
+                )
+        finally:
+            queue.close()
 
 
 def test_legacy_idempotency_schema_migrates_and_allows_actor_reuse(tmp_path):
@@ -915,6 +1065,20 @@ def test_legacy_idempotency_schema_migrates_and_allows_actor_reuse(tmp_path):
         assert queue._connection.execute(
             "SELECT 1 FROM business_job_queue_migrations WHERE migration='idempotency_actor_scope_v1'"
         ).fetchone() is not None
+        assert queue._connection.execute('PRAGMA foreign_keys').fetchone()[0] == 1
+        indexes = {
+            row['name']
+            for row in queue._connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index'"
+            )
+        }
+        assert {
+            'business_jobs_ready',
+            'business_jobs_expired_lease',
+            'business_job_idempotency_aliases_job',
+            'business_jobs_idempotency_actor_scope',
+            'business_job_idempotency_aliases_actor_scope',
+        } <= indexes
         # Legacy row preserved.
         job = queue.get('55555555-5555-5555-5555-555555555555')
         assert job is not None

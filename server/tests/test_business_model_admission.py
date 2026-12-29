@@ -478,6 +478,20 @@ def test_legacy_model_admission_schema_migrates(tmp_path):
         repository.close()
 
 
+def test_fresh_model_admission_indexes_exist(repository):
+    indexes = repository._connection.execute(
+        "SELECT name FROM sqlite_master WHERE type='index' "
+        "AND tbl_name='business_model_call_admissions'"
+    ).fetchall()
+    index_names = {row['name'] for row in indexes}
+    assert {
+        'business_model_call_admissions_running',
+        'business_model_call_admissions_actor',
+        'business_model_call_admissions_updated',
+        'business_model_call_admissions_actor_key_scope',
+    } <= index_names
+
+
 def test_legacy_model_admission_unique_index_survives_migration(tmp_path):
     import sqlite3
 
@@ -507,13 +521,18 @@ def test_legacy_model_admission_unique_index_survives_migration(tmp_path):
 
     repository = BusinessRepository(database_path)
     try:
-        # Fresh index exists after migration.
+        # Every supporting index exists after migration.
         indexes = repository._connection.execute(
             "SELECT name FROM sqlite_master WHERE type='index' "
             "AND tbl_name='business_model_call_admissions'"
         ).fetchall()
         index_names = {row['name'] for row in indexes}
-        assert 'business_model_call_admissions_actor_key_scope' in index_names
+        assert {
+            'business_model_call_admissions_running',
+            'business_model_call_admissions_actor',
+            'business_model_call_admissions_updated',
+            'business_model_call_admissions_actor_key_scope',
+        } <= index_names
 
         admission = ModelCallAdmission(repository)
         ticket = admission.admit(
