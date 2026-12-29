@@ -336,3 +336,20 @@ test('page image preview ignores stale responses after the page or region change
     globalThis.URL = previousURL
   }
 })
+
+test('document detail integrity report lists failed PDF pages', () => {
+  const document = detailDocument()
+  document.integrity_report = {
+    ...document.integrity_report,
+    algorithm_version: '3',
+    failed_pages: [2],
+    empty_text_pages: [2],
+  }
+  const html = renderToStaticMarkup(React.createElement(
+    DocumentDetailView,
+    detailProps({ document }),
+  ))
+  const text = html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ')
+  assert.match(text, /需要检查/)
+  assert.match(text, /解析失败页 2/)
+})

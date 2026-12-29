@@ -11,10 +11,15 @@ from business_core import parsers as parsers_module
 from business_core.documents import (
     CorpusScope,
     PageContent,
+    build_document_integrity_report,
     chunk_pages,
     source_blocks_from_pages,
 )
-from business_core.parsers import PdfEncryptionError, PyMuPdfPageParser
+from business_core.parsers import (
+    CallbackPageEnricher,
+    PdfEncryptionError,
+    PyMuPdfPageParser,
+)
 
 
 def _synthetic_pdf(*texts: str) -> bytes:
@@ -714,3 +719,141 @@ def test_resource_exhaustion_is_not_masked_as_a_page_placeholder(
             parser.parse_file(path, document_id='exhausted')
         else:
             parser.parse(content, document_id='exhausted')
+
+
+def _bad_startxref_pdf() -> bytes:
+    content = _synthetic_pdf('First page text.', 'Second page text.')
+    marker = content.rfind(b'startxref')
+    assert marker > 0
+    return content[:marker] + b'startxref\n999999\n%%EOF\n'
+
+
+@pytest.mark.parametrize('file_backed', [False, True])
+def test_truncated_pdf_marks_empty_trailing_page_failed(tmp_path: Path, file_backed: bool) -> None:
+    content = _synthetic_pdf('First page text.', 'Second page text.')
+    truncated = content[: len(content) // 2]
+    parser = PyMuPdfPageParser()
+
+    if file_backed:
+        path = tmp_path / 'truncated.pdf'
+        path.write_bytes(truncated)
+        pages = parser.parse_file(path, document_id='truncated')
+        declared_page_count = parser.declared_page_count_file(path)
+    else:
+        pages = parser.parse(truncated, document_id='truncated')
+        declared_page_count = parser.declared_page_count(truncated)
+
+    assert [page.page_number for page in pages] == [1, 2]
+    assert 'First page text' in pages[0].text
+    assert pages[0].ocr_status == 'not_required'
+    assert pages[1].text == ''
+    assert pages[1].ocr_status == 'failed'
+
+    report = build_document_integrity_report(declared_page_count, pages)
+    assert report.empty_text_pages == [2]
+    assert report.failed_pages == [2]
+    assert report.structure_complete is True
+
+
+def test_valid_pdf_blank_trailing_page_remains_pending() -> None:
+    content = _synthetic_pdf('First page text.', '')
+    pages = PyMuPdfPageParser().parse(content, document_id='valid-blank')
+
+    assert [page.page_number for page in pages] == [1, 2]
+    assert pages[1].text == ''
+    assert pages[1].ocr_status == 'pending'
+    report = build_document_integrity_report(2, pages)
+    assert report.empty_text_pages == [2]
+    assert report.failed_pages == []
+
+
+def test_valid_image_only_page_keeps_callback_ocr_behavior() -> None:
+    document = pymupdf.open()
+    page = document.new_page()
+    page.draw_line((72, 120), (220, 120))
+    content = document.tobytes()
+    document.close()
+    enricher = CallbackPageEnricher(ocr=lambda _png: ('Recognized scan text.', 0.88))
+
+    pages = PyMuPdfPageParser(enricher=enricher).parse(content, document_id='image-only')
+
+    assert pages[0].text == 'Recognized scan text.'
+    assert pages[0].ocr_status == 'completed'
+    assert pages[0].ocr_confidence == 0.88
+    assert build_document_integrity_report(1, pages).failed_pages == []
+
+
+@pytest.mark.parametrize('file_backed', [False, True])
+def test_pypdf_fallback_marks_empty_page_failed_when_strict_validation_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, file_backed: bool
+) -> None:
+    content = _synthetic_pdf('Alpha page.', 'Beta page.')
+    parser = PyMuPdfPageParser()
+    monkeypatch.setattr(parser, '_fitz', _FailingFitz())
+
+    import pypdf
+
+    calls: list[bool] = []
+
+    class _StrictRejectingReader:
+        is_encrypted = False
+        pages = [_FixedTextPage('Recovered first page.'), _FixedTextPage('')]
+
+    def fake_reader(source: object, *, strict: bool = False, **kwargs: object) -> object:
+        del source, kwargs
+        calls.append(strict)
+        if strict:
+            raise RuntimeError('synthetic strict validation failure')
+        return _StrictRejectingReader()
+
+    monkeypatch.setattr(pypdf, 'PdfReader', fake_reader)
+
+    if file_backed:
+        path = tmp_path / 'synthetic.pdf'
+        path.write_bytes(content)
+        pages = parser.parse_file(path, document_id='pypdf-damage')
+    else:
+        pages = parser.parse(content, document_id='pypdf-damage')
+
+    assert calls == [True, False]
+    assert [page.page_number for page in pages] == [1, 2]
+    assert pages[0].text == 'Recovered first page.'
+    assert pages[0].ocr_status == 'not_required'
+    assert pages[1].text == ''
+    assert pages[1].ocr_status == 'failed'
+
+
+@pytest.mark.parametrize('file_backed', [False, True])
+def test_pypdf_fallback_preserves_recoverable_startxref_pdf(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, file_backed: bool
+) -> None:
+    content = _bad_startxref_pdf()
+    parser = PyMuPdfPageParser()
+    monkeypatch.setattr(parser, '_fitz', _FailingFitz())
+
+    if file_backed:
+        path = tmp_path / 'recoverable.pdf'
+        path.write_bytes(content)
+        pages = parser.parse_file(path, document_id='recoverable')
+    else:
+        pages = parser.parse(content, document_id='recoverable')
+
+    assert [page.page_number for page in pages] == [1, 2]
+    assert 'First page text' in pages[0].text
+    assert 'Second page text' in pages[1].text
+    assert all(page.ocr_status == 'not_required' for page in pages)
+
+
+def test_pypdf_fallback_keeps_valid_blank_page_pending(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    content = _synthetic_pdf('Alpha page.', '')
+    parser = PyMuPdfPageParser()
+    monkeypatch.setattr(parser, '_fitz', _FailingFitz())
+
+    pages = parser.parse(content, document_id='pypdf-valid-blank')
+
+    assert [page.page_number for page in pages] == [1, 2]
+    assert pages[0].ocr_status == 'not_required'
+    assert pages[1].text == ''
+    assert pages[1].ocr_status == 'pending'

@@ -430,13 +430,14 @@ async def test_pdf_upload_preserves_pages_scope_and_chunks(client):
     assert document['chunk_count'] == 1
     assert document['unresolved_pages'] == []
     assert document['integrity_report'] == {
-        'algorithm_version': '2',
+        'algorithm_version': '3',
         'declared_page_count': 1,
         'declared_page_count_verified': True,
         'parsed_page_count': 1,
         'missing_pages': [],
         'duplicate_text_pages': [],
         'empty_text_pages': [],
+        'failed_pages': [],
         'visual_pages': [],
         'unresolved_visual_pages': [],
         'structure_complete': True,
@@ -452,6 +453,40 @@ async def test_pdf_upload_preserves_pages_scope_and_chunks(client):
     assert page_image.content.startswith(b'\x89PNG\r\n\x1a\n')
     missing_page = await client.get(f'/api/v1/documents/{document["document_id"]}/pages/2/image')
     assert missing_page.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_pdf_upload_marks_truncated_trailing_page_failed_and_reports_it(client):
+    content = _text_pdf_pages(2)
+    truncated = content[: len(content) // 2]
+    response = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Publicly available publication',
+        },
+        files={'file': ('truncated.pdf', truncated, 'application/pdf')},
+    )
+
+    assert response.status_code == 201, response.text
+    document = response.json()
+    assert document['parse_status'] == 'parsed'
+    assert document['page_count'] == 2
+    assert document['unresolved_pages'] == [2]
+    assert document['integrity_report']['empty_text_pages'] == [2]
+    assert document['integrity_report']['failed_pages'] == [2]
+    assert document['integrity_report']['missing_pages'] == []
+    assert document['integrity_report']['structure_complete'] is True
+
+    detail = await client.get(f'/api/v1/documents/{document["document_id"]}')
+    assert detail.status_code == 200, detail.text
+    pages = detail.json()['pages']
+    assert [page['page_number'] for page in pages] == [1, 2]
+    assert 'Public source text on page 1' in pages[0]['text']
+    assert pages[0]['ocr_status'] == 'not_required'
+    assert pages[1]['text'] == ''
+    assert pages[1]['ocr_status'] == 'failed'
 
 
 @pytest.mark.asyncio
@@ -2155,8 +2190,9 @@ def test_document_store_migrates_legacy_payloads_to_integrity_reports(tmp_path):
     migrated_watermark = migrated_store.get('old-watermark-report')
     assert migrated_watermark is not None
     assert migrated_watermark.integrity_report is not None
-    assert migrated_watermark.integrity_report.algorithm_version == '2'
+    assert migrated_watermark.integrity_report.algorithm_version == '3'
     assert migrated_watermark.integrity_report.duplicate_text_pages == []
+    assert migrated_watermark.integrity_report.failed_pages == []
     persisted_payload = json.loads(
         migrated_store._connection.execute(
             'SELECT payload FROM business_documents WHERE document_id = ?', ('legacy-book',)

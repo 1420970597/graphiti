@@ -6,7 +6,7 @@ import math
 import re
 import threading
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import AbstractContextManager, ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
@@ -28,6 +28,10 @@ PDF_HEADER_PROBE_BYTES = PDF_HEADER_SEARCH_BYTES + len(_PDF_HEADER_PREFIX) - 1
 # bordered table can have only a handful of text blocks and a single rule.
 _PDF_MIN_TABLE_BLOCKS = 2
 _PDF_MIN_TABLE_DRAWINGS = 1
+# MuPDF repairs damaged or truncated PDFs in memory. An empty page inside a
+# repaired document may therefore be missing content rather than intentionally
+# blank, so pypdf strict validation decides whether it can remain OCR-pending.
+_PDF_STRUCTURE_DAMAGED_WARNING = 'PDF structure is damaged; page text could not be extracted'
 
 
 class PdfEncryptionError(ValueError):
@@ -236,6 +240,7 @@ class _PageRecord:
     visual_content: bool | None = None
     page_png: bytes = b''
     render_error: PageRenderTooLargeError | None = None
+    parser_warning: str | None = None
     text_blocks: tuple[str, ...] = ()
     layout_items: tuple[PdfLayoutItem, ...] = ()
 
@@ -277,6 +282,7 @@ class PyMuPdfPageParser:
                             document,
                             document_id=document_id,
                             pypdf_reader_source=lambda: _pypdf_reader_from_bytes(pdf_bytes),
+                            repaired=bool(getattr(document, 'is_repaired', False)),
                         )
                     else:
                         failure = RuntimeError('PyMuPDF opened the PDF but reported zero pages')
@@ -308,6 +314,7 @@ class PyMuPdfPageParser:
                             document,
                             document_id=document_id,
                             pypdf_reader_source=lambda: _pypdf_reader_from_path(path),
+                            repaired=bool(getattr(document, 'is_repaired', False)),
                         )
                     else:
                         failure = RuntimeError('PyMuPDF opened the PDF but reported zero pages')
@@ -379,7 +386,8 @@ class PyMuPdfPageParser:
         document: Any,
         *,
         document_id: str,
-        pypdf_reader_source: Callable[[], AbstractContextManager[Any]],
+        pypdf_reader_source: Callable[[], AbstractContextManager[tuple[Any, bool]]],
+        repaired: bool = False,
     ) -> list[PageContent]:
         """Read and consume pages strictly in document order.
 
@@ -390,22 +398,34 @@ class PyMuPdfPageParser:
         pages: list[PageContent] = []
         with ExitStack() as stack:
             fallback_pages: Any = None
+            fallback_damaged = False
             fallback_unavailable = False
             for page_index in range(len(document)):
                 record = self._extract_page_record(document, page_index)
-                if record.text_error is not None and not fallback_unavailable:
+                if repaired and not record.text.strip():
+                    record.parser_warning = _PDF_STRUCTURE_DAMAGED_WARNING
+                if (
+                    record.text_error is not None or record.parser_warning is not None
+                ) and not fallback_unavailable:
                     if fallback_pages is None:
                         try:
                             # Resolve the lazy page collection once at this boundary:
                             # an unreadable container disables the fallback instead of
                             # being retried as if every page had failed on its own.
-                            fallback_pages = stack.enter_context(pypdf_reader_source()).pages
+                            fallback_reader, fallback_damaged = stack.enter_context(
+                                pypdf_reader_source()
+                            )
+                            fallback_pages = fallback_reader.pages
                         except MemoryError:
                             raise
                         except Exception:
                             fallback_unavailable = True
                     if fallback_pages is not None:
-                        self._apply_pypdf_record(fallback_pages, record)
+                        self._apply_pypdf_record(
+                            fallback_pages,
+                            record,
+                            fallback_structurally_damaged=fallback_damaged,
+                        )
                 pages.append(self._page_content_from_record(record, document_id=document_id))
                 record.page_png = b''
         return pages
@@ -453,7 +473,12 @@ class PyMuPdfPageParser:
         return record
 
     @staticmethod
-    def _apply_pypdf_record(reader_pages: Any, record: _PageRecord) -> None:
+    def _apply_pypdf_record(
+        reader_pages: Any,
+        record: _PageRecord,
+        *,
+        fallback_structurally_damaged: bool = False,
+    ) -> None:
         try:
             page = reader_pages[record.page_number - 1]
             text = page.extract_text() or ''
@@ -462,12 +487,27 @@ class PyMuPdfPageParser:
         except Exception:
             # Keep the recorded failure: the page stays present in order and is
             # reported as unparsed instead of being dropped from the document.
+            if fallback_structurally_damaged and record.parser_warning is None:
+                record.parser_warning = _PDF_STRUCTURE_DAMAGED_WARNING
             return
         record.text = text
         record.text_error = None
+        if text.strip() or not fallback_structurally_damaged:
+            # A non-empty result recovered the page; a clean strict pypdf read
+            # also proves an empty page is intentionally blank rather than damage.
+            record.parser_warning = None
+        else:
+            record.parser_warning = _PDF_STRUCTURE_DAMAGED_WARNING
         # pypdf cannot inspect embedded images or vector drawings reliably, so
-        # the visual state remains explicitly unknown rather than text-derived.
-        record.visual_content = None
+        # the visual state remains explicitly unknown rather than text-derived;
+        # a clean strict read of an already-inspected blank page can keep it.
+        preserve_blank_visual_state = (
+            not text.strip()
+            and not fallback_structurally_damaged
+            and record.visual_content is not None
+        )
+        if not preserve_blank_visual_state:
+            record.visual_content = None
         record.page_png = b''
         record.text_blocks, record.layout_items = _text_only_layout(text)
 
@@ -478,6 +518,7 @@ class PyMuPdfPageParser:
         # real page: it may only run without an image when there is text and no
         # visual content to describe.
         can_enrich = bool(record.page_png) or (has_text and visual_content is False)
+        structurally_damaged = record.parser_warning is not None
         if can_enrich:
             page_content = self._enricher.enrich(
                 document_id=document_id,
@@ -486,6 +527,8 @@ class PyMuPdfPageParser:
                 page_png=record.page_png,
                 has_embedded_images=(bool(visual_content) if visual_content is not None else True),
             )
+            if structurally_damaged and not page_content.text.strip():
+                page_content = page_content.model_copy(update={'ocr_status': 'failed'})
         else:
             render_failed = record.render_error is not None
             page_content = PageContent(
@@ -496,7 +539,7 @@ class PyMuPdfPageParser:
                     'not_required'
                     if has_text
                     else 'failed'
-                    if record.text_error is not None or render_failed
+                    if record.text_error is not None or render_failed or structurally_damaged
                     else 'pending'
                 ),
                 image_status=(
@@ -594,19 +637,35 @@ class PyMuPdfPageParser:
         matrix = self._fitz.Matrix(self._render_scale, self._render_scale)
         return page.get_pixmap(matrix=matrix, alpha=False).tobytes('png')  # type: ignore[union-attr]
 
-    def _parse_pypdf_reader(self, reader: Any, *, document_id: str) -> list[PageContent]:
+    def _parse_pypdf_reader(
+        self,
+        reader: Any,
+        *,
+        document_id: str,
+        structurally_damaged: bool = False,
+    ) -> list[PageContent]:
         # reader.pages is lazy: resolve the collection and its declared length once.
         # A container that cannot be read is a document-level failure, not one
         # failed page per entry, so it stays outside the per-page boundary.
         reader_pages = reader.pages
         page_count = len(reader_pages)
         return [
-            self._pypdf_page_content(reader_pages, page_index, document_id=document_id)
+            self._pypdf_page_content(
+                reader_pages,
+                page_index,
+                document_id=document_id,
+                structurally_damaged=structurally_damaged,
+            )
             for page_index in range(page_count)
         ]
 
     def _pypdf_page_content(
-        self, reader_pages: Any, page_index: int, *, document_id: str
+        self,
+        reader_pages: Any,
+        page_index: int,
+        *,
+        document_id: str,
+        structurally_damaged: bool = False,
     ) -> PageContent:
         """Turn one lazy pypdf page into content without letting it abort the rest."""
         page_number = page_index + 1
@@ -624,7 +683,11 @@ class PyMuPdfPageParser:
             document_id=document_id,
             page_number=page_number,
             text=text,
-            ocr_status=_pypdf_page_status(text, failed=failed),
+            ocr_status=_pypdf_page_status(
+                text,
+                failed=failed,
+                structurally_damaged=structurally_damaged,
+            ),
             # pypdf gives no reliable visual signal; keep the state unknown
             # instead of inferring embedded images from extracted text.
             image_status='unresolved',
@@ -636,9 +699,11 @@ class PyMuPdfPageParser:
         self, pdf_bytes: bytes, *, document_id: str, cause: Exception
     ) -> list[PageContent]:
         try:
+            reader, structurally_damaged = _open_pypdf_reader(BytesIO(pdf_bytes))
             pages = self._parse_pypdf_reader(
-                _open_pypdf_reader(BytesIO(pdf_bytes)),
+                reader,
                 document_id=document_id,
+                structurally_damaged=structurally_damaged,
             )
             if pages:
                 return pages
@@ -655,9 +720,11 @@ class PyMuPdfPageParser:
     ) -> list[PageContent]:
         try:
             with pdf_path.open('rb') as stream:
+                reader, structurally_damaged = _open_pypdf_reader(stream)
                 pages = self._parse_pypdf_reader(
-                    _open_pypdf_reader(stream),
+                    reader,
                     document_id=document_id,
+                    structurally_damaged=structurally_damaged,
                 )
             if pages:
                 return pages
@@ -672,7 +739,8 @@ class PyMuPdfPageParser:
     @staticmethod
     def _page_count_with_pypdf(pdf_bytes: bytes, *, cause: Exception) -> int:
         try:
-            count = len(_open_pypdf_reader(BytesIO(pdf_bytes)).pages)
+            reader, _ = _open_pypdf_reader(BytesIO(pdf_bytes))
+            count = len(reader.pages)
             if count:
                 return count
         except (PdfEncryptionError, MemoryError):
@@ -687,7 +755,8 @@ class PyMuPdfPageParser:
     def _page_count_with_pypdf_file(pdf_path: Path, *, cause: Exception) -> int:
         try:
             with pdf_path.open('rb') as stream:
-                count = len(_open_pypdf_reader(stream).pages)
+                reader, _ = _open_pypdf_reader(stream)
+                count = len(reader.pages)
             if count:
                 return count
         except (PdfEncryptionError, MemoryError):
@@ -699,9 +768,33 @@ class PyMuPdfPageParser:
         raise RuntimeError('PDF page count is zero in PyMuPDF and pypdf') from cause
 
 
-def _open_pypdf_reader(source: Any) -> Any:
+def _open_pypdf_reader(source: Any) -> tuple[Any, bool]:
     from pypdf import PdfReader
 
+    # Prefer strict validation so structural damage is not hidden as ordinary
+    # blank pages, while retaining lenient recovery for valid PDFs that only
+    # trigger non-fatal parser warnings (for example a recoverable startxref).
+    strict_reader: Any = None
+    try:
+        strict_reader = PdfReader(source, strict=True)
+        if getattr(strict_reader, 'is_encrypted', False):
+            raise PdfEncryptionError(PDF_ENCRYPTED_ERROR)
+        # Resolve the lazy page collection while still in strict mode.
+        for _page in strict_reader.pages:
+            pass
+        # Structural validation is complete; keep lenient extraction behaviour
+        # for individual page content streams on this recoverable document.
+        strict_reader.strict = False
+        return strict_reader, False
+    except MemoryError:
+        raise
+    except Exception as error:
+        if strict_reader is not None:
+            with suppress(Exception):
+                strict_reader.close()
+        if isinstance(error, PdfEncryptionError) or _is_encryption_error(error):
+            raise PdfEncryptionError(PDF_ENCRYPTED_ERROR) from None
+        _rewind_pypdf_source(source)
     try:
         reader = PdfReader(source, strict=False)
     except MemoryError:
@@ -712,16 +805,21 @@ def _open_pypdf_reader(source: Any) -> Any:
         raise
     if getattr(reader, 'is_encrypted', False):
         raise PdfEncryptionError(PDF_ENCRYPTED_ERROR)
-    return reader
+    return reader, True
+
+
+def _rewind_pypdf_source(source: Any) -> None:
+    with suppress(AttributeError, OSError):
+        source.seek(0)
 
 
 @contextmanager
-def _pypdf_reader_from_bytes(pdf_bytes: bytes) -> Iterator[Any]:
+def _pypdf_reader_from_bytes(pdf_bytes: bytes) -> Iterator[tuple[Any, bool]]:
     yield _open_pypdf_reader(BytesIO(pdf_bytes))
 
 
 @contextmanager
-def _pypdf_reader_from_path(path: Path) -> Iterator[Any]:
+def _pypdf_reader_from_path(path: Path) -> Iterator[tuple[Any, bool]]:
     # Keep #105's bounded live-file contract: pypdf reads through the open
     # binary handle instead of materializing the whole PDF as bytes.
     with path.open('rb') as stream:
@@ -733,8 +831,10 @@ def _is_encryption_error(error: Exception) -> bool:
     return 'encrypt' in detail or 'password' in detail or 'cryptography' in detail
 
 
-def _pypdf_page_status(text: str, *, failed: bool) -> Literal['not_required', 'failed', 'pending']:
-    if failed:
+def _pypdf_page_status(
+    text: str, *, failed: bool, structurally_damaged: bool = False
+) -> Literal['not_required', 'failed', 'pending']:
+    if failed or (structurally_damaged and not text.strip()):
         return 'failed'
     return 'not_required' if text.strip() else 'pending'
 
