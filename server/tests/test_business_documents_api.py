@@ -87,12 +87,32 @@ def job_queue(document_store):
     queue.close()
 
 
+def _client_settings() -> SimpleNamespace:
+    return SimpleNamespace(
+        openai_api_key='test-key',
+        openai_base_url=None,
+        model_name='test-model',
+        embedding_model_id=None,
+        embedding_api_key=None,
+        embedding_base_url=None,
+        graphiti_embedding_model='sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2',
+        business_worker_concurrency=1,
+        business_page_enrichment_concurrency=2,
+        business_model_call_concurrency=4,
+        business_model_call_actor_concurrency=1,
+        business_model_call_actor_window_limit=30,
+        business_model_call_actor_window_seconds=900,
+    )
+
+
 @pytest_asyncio.fixture
-async def client(document_store, repository, job_queue) -> AsyncIterator[AsyncClient]:
+async def client(document_store, repository, job_queue, monkeypatch) -> AsyncIterator[AsyncClient]:
+    monkeypatch.setattr(documents_router_module, 'get_settings', _client_settings)
     app.dependency_overrides[get_document_store] = lambda: document_store
     app.dependency_overrides[get_business_repository] = lambda: repository
     app.dependency_overrides[get_job_queue] = lambda: job_queue
     app.dependency_overrides[_get_document_store] = lambda: document_store
+    app.dependency_overrides[get_settings] = lambda: _client_settings()
     app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
         subject='test-admin', roles={BusinessRole.SYSTEM_ADMIN}
     )
@@ -102,6 +122,7 @@ async def client(document_store, repository, job_queue) -> AsyncIterator[AsyncCl
     app.dependency_overrides.pop(get_business_repository, None)
     app.dependency_overrides.pop(get_job_queue, None)
     app.dependency_overrides.pop(_get_document_store, None)
+    app.dependency_overrides.pop(get_settings, None)
     app.dependency_overrides.pop(get_business_principal, None)
 
 
@@ -782,9 +803,7 @@ async def test_page_enrichment_rejects_oversized_page_and_records_failure(
             model_name='vision-test-model', openai_api_key='test-key', openai_base_url=None
         ),
     )
-    monkeypatch.setattr(
-        documents_router_module, 'OpenAICompatiblePageEnricher', UncallableEnricher
-    )
+    monkeypatch.setattr(documents_router_module, 'OpenAICompatiblePageEnricher', UncallableEnricher)
     document_id = await _upload_pdf(client, _huge_page_pdf(), 'huge-enrichment.pdf')
 
     response = await client.post(f'/api/v1/documents/{document_id}/pages/1/enrich')
@@ -1401,9 +1420,7 @@ async def test_text_upload_records_actual_codec_and_preserves_original_bytes(
 
 
 @pytest.mark.asyncio
-async def test_text_upload_decodes_declared_cjk_charset_and_records_codec(
-    client, document_store
-):
+async def test_text_upload_decodes_declared_cjk_charset_and_records_codec(client, document_store):
     source_text = '日本語の資料です。'
     source = f'<meta charset="Shift_JIS"><p>{source_text}</p>'.encode('shift_jis')
     uploaded = await client.post(
@@ -1432,11 +1449,7 @@ async def test_text_upload_decodes_declared_cjk_charset_and_records_codec(
 
 @pytest.mark.asyncio
 async def test_text_upload_rejects_unknown_declared_charset(client):
-    source = (
-        b'<meta charset="x-user-defined"><p>'
-        + '公开资料段落。'.encode('gb18030')
-        + b'</p>'
-    )
+    source = b'<meta charset="x-user-defined"><p>' + '公开资料段落。'.encode('gb18030') + b'</p>'
     uploaded = await client.post(
         '/api/v1/documents',
         params={
