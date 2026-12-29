@@ -14,6 +14,7 @@ import { pageRangeLabel } from '../pagination.js'
 import { describeConversationHeader, describeConversationTurn } from '../multi-turn-conversation.js'
 import { STAGE_EVIDENCE_UNAVAILABLE, STAGE_EVIDENCE_UNRECORDED, resolveReviewStageEvidence } from '../review-stage-evidence.js'
 import { nextCandidateCompletionId } from '../scoring-candidates.js'
+import { formatUserFacingError } from '../user-facing-errors.js'
 
 function ConversationReviewBlock({ conversation }) {
   const header = describeConversationHeader(conversation)
@@ -142,7 +143,7 @@ export default function renderReviewPage(app) {
         </div>
         {batchReviewState.error && <Callout variant="danger" title="批量审核未开始" description={batchReviewState.error} />}
         {batchReviewState.summary && <Callout variant={batchReviewState.summary.unknown || batchReviewState.summary.unauthorized ? 'warning' : 'info'} title="批量审核结果" description={formatBatchReviewSummary(batchReviewState.summary)} />}
-        {batchReviewState.outcomes.length > 0 && <ul className="batch-review-outcomes" aria-label="批量审核逐条结果">{batchReviewState.outcomes.map((outcome) => <li key={outcome.sampleId}><code>{outcome.sampleId}</code><span>{formatBatchReviewOutcome(outcome)}</span>{outcome.result === 'completed' && outcome.reason && <span className="secondary-text">拒绝原因：{outcome.reason}</span>}{outcome.message && <span className="secondary-text">{outcome.message}</span>}</li>)}</ul>}
+        {batchReviewState.outcomes.length > 0 && <ul className="batch-review-outcomes" aria-label="批量审核逐条结果">{batchReviewState.outcomes.map((outcome) => <li key={outcome.sampleId}><code>{outcome.sampleId}</code><span>{formatBatchReviewOutcome(outcome)}</span>{outcome.result === 'completed' && outcome.reason && <span className="secondary-text">拒绝原因：{outcome.reason}</span>}{outcome.message && <span className="secondary-text">{formatUserFacingError(outcome.message)}</span>}</li>)}</ul>}
       </section>}
       <div className="review-queue-list" role="group" aria-label="待审核样本">
         {sampleState.loading && <div className="empty-state">正在读取样本…</div>}

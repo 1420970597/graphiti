@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from types import SimpleNamespace
@@ -24,7 +26,7 @@ from business_core.datasets import (
     read_grpo_parquet,
 )
 from business_core.documents import CHUNKING_STRATEGY_VERSION, EvidenceRef, SourceLocator
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from graphiti_core.errors import NodeNotFoundError
 from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
@@ -49,6 +51,7 @@ from graph_service.business.generation import (
     GenerationRequest,
     GenerationResult,
     GenerationService,
+    SampleReview,
     ScoreCandidatesRequest,
     ScoringCandidateInput,
     _candidate_attempt_limit,
@@ -79,6 +82,7 @@ from graph_service.business.generation_router import (
     _scenario_field_errors,
     _stage_source_validation_errors,
     get_dataset_sample_repository,
+    review_sample,
     router,
 )
 from graph_service.business.graph_review import (
@@ -156,7 +160,7 @@ def _review_source_reference(**updates: Any) -> EvidenceRef:
 def test_relation_review_requires_current_supporting_evidence(status, is_current, expected):
     source = _review_source_reference()
     fact = '实体甲与实体乙存在关系。'
-    relation_identity = {
+    relation_identity: dict[str, Any] = {
         'graph_scope': 'books-graph',
         'edge_uuid': 'edge-1',
         'edge_name': EDGE_NAME,
@@ -184,7 +188,7 @@ def test_relation_review_requires_current_supporting_evidence(status, is_current
 def test_relation_review_requires_human_reviewer(reviewer):
     source = _review_source_reference()
     fact = '实体甲与实体乙存在关系。'
-    relation_identity = {
+    relation_identity: dict[str, Any] = {
         'graph_scope': 'books-graph',
         'edge_uuid': 'edge-1',
         'edge_name': EDGE_NAME,
@@ -204,7 +208,7 @@ def test_relation_review_requires_human_reviewer(reviewer):
 def test_relation_review_fingerprint_binds_edge_type_endpoints_and_scope():
     source = _review_source_reference()
     fact = '实体甲与实体乙存在关系。'
-    relation_identity = {
+    relation_identity: dict[str, Any] = {
         'graph_scope': 'books-graph',
         'edge_uuid': 'edge-1',
         'edge_name': EDGE_NAME,
@@ -237,7 +241,7 @@ def test_relation_review_fingerprint_binds_edge_type_endpoints_and_scope():
 def test_relation_review_fingerprint_binds_fact_source_episode_and_fingerprints():
     source = _review_source_reference()
     fact = '实体甲与实体乙存在关系。'
-    relation_identity = {
+    relation_identity: dict[str, Any] = {
         'graph_scope': 'books-graph',
         'edge_uuid': 'edge-1',
         'edge_name': EDGE_NAME,
@@ -2742,6 +2746,9 @@ async def test_generation_reports_no_usable_questions_with_matched_and_unmatched
         'question_generation_call_count',
         'candidate_attempt_count',
         'candidate_attempt_limit',
+        'question_similarity',
+        'duplicate_report',
+        'termination',
     }
     assert set(dumped['coverage'][0]) == {
         'goal',
@@ -3578,7 +3585,17 @@ async def test_generation_endpoint_enqueues_scoped_single_turn_pipeline(client, 
     assert cancelled.status_code == 200
     assert cancelled.json()['status'] == 'cancelled'
     assert repository.get_task(task.task_id).status is TaskStatus.CANCELLED
-    assert api_app.state.job_queue.get(job_id).domain_reconciled is True
+    queue = api_app.state.job_queue
+    assert queue.get(job_id).domain_reconciled is True
+    job_events = queue.list_events(job_id)
+    assert job_events[-1].event_type == 'cancelled'
+    termination = job_events[-1].detail
+    assert termination is not None
+    assert termination['category'] == 'manual_stop'
+    assert termination['reason'] == 'manual_stop'
+    assert termination['manual_stop'] is True
+    assert termination['question_budget'] == 1
+    assert termination['max_rounds_per_goal'] == 1
 
 
 def enqueue_generation_for_task(queue: SQLiteJobQueue, task: Any) -> Any:
@@ -4397,6 +4414,187 @@ async def test_review_and_audit_roll_back_together_when_audit_write_fails(
         ).fetchone()
         is None
     )
+
+
+def _direct_review_call(
+    repository: DatasetSampleRepository,
+    business_repository: BusinessRepository,
+    sample_id: str,
+    *,
+    reason: str,
+) -> DatasetSample:
+    return asyncio.run(
+        review_sample(
+            sample_id,
+            SampleReview(status=DatasetStatus.REJECTED, reason=reason),
+            repository,
+            business_repository,
+            cast(Any, FakeDocumentStore()),
+            BusinessPrincipal(
+                subject='reviewer-1',
+                roles={BusinessRole.REVIEWER, BusinessRole.DATA_PREPARER},
+                graph_scopes={'books-graph'},
+                corpus_ids={'books'},
+            ),
+            cast(Any, FakeGraphiti()),
+            None,
+        )
+    )
+
+
+def test_concurrent_reviews_across_two_connections_serialize_and_audit_once(
+    tmp_path, monkeypatch
+):
+    database_path = str(tmp_path / 'concurrent-review-connections.db')
+    first_repository = BusinessRepository(database_path)
+    second_repository = BusinessRepository(database_path)
+    try:
+        snapshot, task = create_snapshot_and_task(first_repository)
+        sample = approved_sample(str(task.task_id), snapshot=snapshot).model_copy(
+            update={'status': DatasetStatus.NEEDS_REVIEW}
+        )
+        first_samples = DatasetSampleRepository(first_repository)
+        second_samples = DatasetSampleRepository(second_repository)
+        first_samples.create_many([sample])
+        verification_barrier = threading.Barrier(2)
+        original_verify_graph_edges = generation_router._verify_graph_edges
+
+        async def synchronize_verification(*args, **kwargs):
+            await original_verify_graph_edges(*args, **kwargs)
+            verification_barrier.wait(timeout=5)
+
+        monkeypatch.setattr(
+            generation_router, '_verify_graph_edges', synchronize_verification
+        )
+
+        def review(
+            repository: DatasetSampleRepository,
+            business: BusinessRepository,
+            reason: str,
+        ):
+            try:
+                return _direct_review_call(
+                    repository,
+                    business,
+                    sample.sample_id,
+                    reason=reason,
+                )
+            except Exception as error:
+                return error
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futures = [
+                executor.submit(
+                    review, first_samples, first_repository, '第一条驳回理由'
+                ),
+                executor.submit(
+                    review, second_samples, second_repository, '第二条驳回理由'
+                ),
+            ]
+            outcomes = [future.result(timeout=30) for future in futures]
+
+        successes = [outcome for outcome in outcomes if isinstance(outcome, DatasetSample)]
+        conflicts = [outcome for outcome in outcomes if isinstance(outcome, HTTPException)]
+        assert len(successes) == 1, outcomes
+        assert len(conflicts) == 1, outcomes
+        assert conflicts[0].status_code == 409
+        assert all(isinstance(outcome, (DatasetSample, HTTPException)) for outcome in outcomes)
+        stored = first_samples.get(sample.sample_id)
+        assert stored is not None
+        assert stored.status is DatasetStatus.REJECTED
+        assert stored.review_reason == successes[0].review_reason
+        audits = first_repository._connection.execute(
+            'SELECT action, details_json FROM audit_events WHERE object_ref = ?',
+            (sample.sample_id,),
+        ).fetchall()
+        assert len(audits) == 1
+        assert audits[0]['action'] == 'dataset_sample_review_rejected'
+        assert json.loads(audits[0]['details_json']) == {
+            'reason': stored.review_reason,
+            'status': DatasetStatus.REJECTED.value,
+        }
+        assert first_repository._connection.in_transaction is False
+        assert second_repository._connection.in_transaction is False
+    finally:
+        second_repository.close()
+        first_repository.close()
+
+
+def test_review_holds_shared_connection_lock_through_competing_write(app_state, monkeypatch):
+    repository, samples, snapshot, task = app_state
+    sample = approved_sample(str(task.task_id), snapshot=snapshot).model_copy(
+        update={'status': DatasetStatus.NEEDS_REVIEW}
+    )
+    samples.create_many([sample])
+    review_entered_transaction = threading.Event()
+    release_review = threading.Event()
+    original_record_audit = repository.record_audit
+
+    def blocking_record_audit(**kwargs):
+        if str(kwargs.get('action', '')).startswith('dataset_sample_review_'):
+            review_entered_transaction.set()
+            assert release_review.wait(timeout=10)
+        return original_record_audit(**kwargs)
+
+    monkeypatch.setattr(repository, 'record_audit', blocking_record_audit)
+    competing_started = threading.Event()
+    competing_finished = threading.Event()
+
+    def run_review():
+        return _direct_review_call(
+            samples,
+            repository,
+            sample.sample_id,
+            reason='并发审核理由',
+        )
+
+    def run_competing_write():
+        competing_started.set()
+        repository.record_audit(
+            actor='competing-writer',
+            action='synthetic_competing_write',
+            object_ref='synthetic-competing-object',
+            method='POST',
+            status_code=200,
+        )
+        competing_finished.set()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        review_future = executor.submit(run_review)
+        try:
+            assert review_entered_transaction.wait(timeout=5)
+            assert repository._connection.in_transaction is True
+            acquired = repository._lock.acquire(blocking=False)
+            if acquired:
+                repository._lock.release()
+            assert acquired is False
+            competing_future = executor.submit(run_competing_write)
+            assert competing_started.wait(timeout=5)
+            assert competing_finished.wait(timeout=0.5) is False
+        finally:
+            release_review.set()
+
+        persisted = review_future.result(timeout=30)
+        competing_future.result(timeout=30)
+
+    assert persisted.status is DatasetStatus.REJECTED
+    assert persisted.review_reason == '并发审核理由'
+    assert repository._connection.in_transaction is False
+    audits = repository._connection.execute(
+        'SELECT action, details_json FROM audit_events WHERE action IN (?, ?) ORDER BY event_id',
+        ('dataset_sample_review_rejected', 'synthetic_competing_write'),
+    ).fetchall()
+    assert [row['action'] for row in audits] == [
+        'dataset_sample_review_rejected',
+        'synthetic_competing_write',
+    ]
+    assert json.loads(audits[0]['details_json']) == {
+        'reason': '并发审核理由',
+        'status': DatasetStatus.REJECTED.value,
+    }
+    acquired = repository._lock.acquire(blocking=False)
+    assert acquired is True
+    repository._lock.release()
 
 
 @pytest.mark.asyncio
@@ -6969,6 +7167,7 @@ def test_generation_request_identity_omits_default_policy_and_binds_configured_p
     request = generation_request(snapshot)
     legacy_payload = generation_request_identity_payload(request)
     assert 'coverage_iteration' not in legacy_payload
+    assert 'question_similarity' not in legacy_payload
     assert 'output_mode' not in legacy_payload
     assert 'multi_turn_assistant_turns' not in legacy_payload
     assert 'clarification_enabled' not in legacy_payload
@@ -6979,6 +7178,7 @@ def test_generation_request_identity_omits_default_policy_and_binds_configured_p
         if key
         not in {
             'coverage_iteration',
+            'question_similarity',
             'output_mode',
             'multi_turn_assistant_turns',
             'clarification_enabled',
@@ -7047,6 +7247,9 @@ def test_stored_legacy_generation_result_defaults_iteration_fields():
     assert restored.coverage[0].generation_rounds == 0
     assert restored.coverage[0].candidate_attempt_count == 0
     assert restored.coverage[0].coverage_threshold_met is False
+    assert restored.question_similarity is None
+    assert restored.duplicate_report is None
+    assert restored.termination is None
 
 
 @pytest.mark.asyncio
@@ -7939,6 +8142,7 @@ async def test_generation_one_pass_keeps_historical_prompt_and_stage_metadata(ap
     request = generation_request(snapshot).model_copy(update={'question_count': 2})
     payload = generation_request_identity_payload(request)
     assert 'coverage_iteration' not in payload
+    assert 'question_similarity' not in payload
     assert 'output_mode' not in payload
     assert 'multi_turn_assistant_turns' not in payload
     assert 'clarification_enabled' not in payload
@@ -7949,6 +8153,7 @@ async def test_generation_one_pass_keeps_historical_prompt_and_stage_metadata(ap
         if key
         not in {
             'coverage_iteration',
+            'question_similarity',
             'output_mode',
             'multi_turn_assistant_turns',
             'clarification_enabled',
@@ -8043,3 +8248,69 @@ async def test_generation_policy_empty_replies_are_bounded_by_rounds(app_state):
     assert result.candidate_attempt_count == 0
     assert result.candidate_attempt_limit == 2
     assert samples.list(task_id=str(task.task_id)) == []
+
+
+def test_relation_review_requires_matching_correction_revision() -> None:
+    source = _review_source_reference()
+    fact = '实体甲与实体乙存在关系。'
+    relation_identity: dict[str, Any] = {
+        'graph_scope': 'books-graph',
+        'edge_uuid': 'edge-1',
+        'edge_name': EDGE_NAME,
+        'source_node_uuid': SOURCE_NODE_UUID,
+        'target_node_uuid': TARGET_NODE_UUID,
+    }
+    fingerprint = relation_evidence_hash(fact, [source], **relation_identity)
+    review = {
+        'status': 'supported',
+        'reviewer': 'test-reviewer',
+        'evidence_sha256': fingerprint,
+        'correction_revision': 1,
+    }
+    assert (
+        relation_review_blocks_evidence(
+            fact,
+            [source],
+            review,
+            **relation_identity,
+            expected_correction_revision=1,
+        )
+        is False
+    )
+    assert (
+        relation_review_blocks_evidence(
+            fact,
+            [source],
+            review,
+            **relation_identity,
+            expected_correction_revision=2,
+        )
+        is True
+    )
+    for invalid_revision in (None, True, '1', -1, 2):
+        invalid_review = {**review, 'correction_revision': invalid_revision}
+        assert (
+            relation_review_blocks_evidence(
+                fact,
+                [source],
+                invalid_review,
+                **relation_identity,
+                expected_correction_revision=1,
+            )
+            is True
+        )
+    legacy_review = {
+        'status': 'supported',
+        'reviewer': 'test-reviewer',
+        'evidence_sha256': fingerprint,
+    }
+    assert (
+        relation_review_blocks_evidence(
+            fact,
+            [source],
+            legacy_review,
+            **relation_identity,
+            expected_correction_revision=0,
+        )
+        is True
+    )

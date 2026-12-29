@@ -16,6 +16,7 @@ import {
   isCurrentRequest,
 } from '../src/request-state.js'
 import { PASSWORD_MAX_LENGTH, PASSWORD_MIN_LENGTH, textLimitError } from '../src/input-limits.js'
+import { formatUserFacingError } from '../src/user-facing-errors.js'
 
 const mainSource = readFileSync(new URL('../src/main.jsx', import.meta.url), 'utf8')
 
@@ -56,6 +57,7 @@ function createRevokeHarness() {
     'sessionEpoch', 'sessionAction', 'sessionActionOperation',
     'beginDialogOperation', 'isCurrentDialogOperation', 'settleDialogOperation',
     'setSessionAction', 'accountApi', 'logout', 'reloadSessions', 'notify',
+    'formatUserFacingError',
     `${body}\nreturn revokeOwnSession`,
   )(
     sessionEpoch,
@@ -69,6 +71,7 @@ function createRevokeHarness() {
     () => events.push('logout'),
     () => events.push('reload'),
     (variant, text) => events.push(`notify:${variant}:${text}`),
+    formatUserFacingError,
   )
   return {
     events,
@@ -113,7 +116,7 @@ function createPasswordHarness() {
   const changeOwnPassword = new Function(
     'sessionEpoch', 'passwordOperation', 'beginDialogOperation', 'isCurrentDialogOperation',
     'settleDialogOperation', 'setPasswordState', 'accountApi', 'reloadSessions', 'FormData',
-    'textLimitError', 'PASSWORD_MIN_LENGTH', 'PASSWORD_MAX_LENGTH',
+    'textLimitError', 'PASSWORD_MIN_LENGTH', 'PASSWORD_MAX_LENGTH', 'formatUserFacingError',
     `${body}\nreturn changeOwnPassword`,
   )(
     sessionEpoch,
@@ -128,6 +131,7 @@ function createPasswordHarness() {
     textLimitError,
     PASSWORD_MIN_LENGTH,
     PASSWORD_MAX_LENGTH,
+    formatUserFacingError,
   )
   const event = { preventDefault() {}, currentTarget: form }
   return {
@@ -157,6 +161,7 @@ function createSessionsReadHarness() {
     'sessionEpoch', 'sessionsRequest', 'pageRef', 'tokenPresent',
     'shouldLoadAccountSessions', 'beginRequest', 'isCurrentRequest', 'invalidateRequest',
     'setSessions', 'setSessionsState', 'normalizeSessionList', 'accountApi',
+    'formatUserFacingError',
     `${body}\nreturn reloadSessions`,
   )(
     sessionEpoch,
@@ -173,6 +178,7 @@ function createSessionsReadHarness() {
     },
     (value) => value.sessions,
     accountApi,
+    formatUserFacingError,
   )
   return {
     pageRef,
