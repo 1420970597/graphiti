@@ -134,9 +134,14 @@ async def test_rejected_ingest_enqueue_does_not_pin_extraction_profile(
         expected_version = created['profile_version']
         expected_hash = created['profile_hash']
 
-    job_queue.enqueue(
-        'page_enrichment',
-        {'document_id': document_id, 'synthetic_marker': True},
+    legacy_job = job_queue.enqueue(
+        'document_ingest',
+        {
+            'document_id': 'synthetic-other-document',
+            'graph_scope': SCOPE.group_id,
+            'corpus_id': SCOPE.corpus_id,
+            'synthetic_marker': True,
+        },
         idempotency_key='already-bound-key',
     )
     response = await client.post(
@@ -145,7 +150,9 @@ async def test_rejected_ingest_enqueue_does_not_pin_extraction_profile(
     )
 
     assert response.status_code == 409, response.text
-    assert job_queue.list_jobs(job_type='document_ingest') == []
+    assert [
+        job.job_id for job in job_queue.list_jobs(job_type='document_ingest')
+    ] == [legacy_job.job_id]
     state = document_store.get_graph_extraction_profile(SCOPE.group_id)
     assert state['pinned'] is False
     assert state['locked'] is False

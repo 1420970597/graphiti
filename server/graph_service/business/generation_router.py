@@ -163,6 +163,7 @@ from graph_service.business.sample_returns import (
     SampleReturnStore,
     build_return_input_manifest,
     freeze_return_manifest,
+    legacy_sample_return_request_key,
     new_sample_return_id,
     regeneration_idempotency_key,
     regeneration_task_id,
@@ -1556,13 +1557,12 @@ async def generate_task_samples(
             pre_insert_guard=validate_request_state,
         )
     except ActiveResourceConflictError as error:
-        raise HTTPException(
-            status_code=409,
-            detail={
-                'message': 'a different generation request is already active for this task',
-                'active_job_id': str(error.job_id),
-            },
-        ) from error
+        detail: dict[str, str] = {
+            'message': 'a different generation request is already active for this task'
+        }
+        if error.actor_subject == principal.subject:
+            detail['active_job_id'] = str(error.job_id)
+        raise HTTPException(status_code=409, detail=detail) from error
     except GenerationRequestConflictError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     except IdempotencyConflictError as error:
@@ -2218,7 +2218,14 @@ async def return_sample_for_regeneration(
     # when the SQLite rows and idempotency record are unchanged.
     await _verify_graph_edges(sample, graphiti, business_repository)
 
-    request_key = sample_return_request_key(idempotency_key) if idempotency_key else None
+    request_key = (
+        sample_return_request_key(idempotency_key, actor=principal.subject)
+        if idempotency_key
+        else None
+    )
+    legacy_request_key = (
+        legacy_sample_return_request_key(idempotency_key) if idempotency_key else None
+    )
 
     database = business_repository._connection
     with business_repository._lock:
@@ -2249,6 +2256,14 @@ async def return_sample_for_regeneration(
             # A concurrent identical retry may have committed while this
             # request waited for the write lock; replay it instead of writing.
             replay = return_store.find_by_request_key(request_key)
+            if (
+                replay is None
+                and legacy_request_key is not None
+                and legacy_request_key != request_key
+            ):
+                legacy_replay = return_store.find_by_request_key(legacy_request_key)
+                if legacy_replay is not None and legacy_replay.actor == principal.subject:
+                    replay = legacy_replay
             if replay is not None:
                 if replay.request_sha256 != request_sha256:
                     raise HTTPException(status_code=409, detail=SAMPLE_RETURN_KEY_REUSED_DETAIL)
