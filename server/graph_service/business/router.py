@@ -457,7 +457,7 @@ async def create_dataset_task(
             detail='task graph scope must match a scenario snapshot with an assigned graph scope',
         )
     try:
-        task = repository.create_task(request)
+        task = repository.create_task(request, actor_subject=principal.subject)
     except IdempotencyConflictError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     except ValueError as error:

@@ -138,18 +138,50 @@ def test_key_bound_to_different_request_is_a_conflict(repository):
     assert isinstance(ticket, ModelCallTicket)
     admission.complete(ticket, outcome='outcome-1')
 
-    with pytest.raises(ModelCallConflictError) as rejected:
-        _admit(admission, actor='bob', key='key-1')
-    assert str(rejected.value) == MODEL_CALL_CONFLICT_DETAIL
-    with pytest.raises(ModelCallConflictError) as rejected:
-        _admit(admission, operation='teacher_scoring', key='key-1')
-    assert str(rejected.value) == MODEL_CALL_CONFLICT_DETAIL
+    # A different account reusing the same client key is isolated: it does not
+    # collide with or replay the first account's admission.
+    cross_account = _admit(admission, actor='bob', key='key-1')
+    assert isinstance(cross_account, ModelCallTicket)
+    admission.fail(cross_account)
+    # A different operation is an independent namespace for the same actor.
+    other_operation = _admit(admission, operation='teacher_scoring', key='key-1')
+    assert isinstance(other_operation, ModelCallTicket)
+    admission.fail(other_operation)
     with pytest.raises(ModelCallConflictError) as rejected:
         _admit(admission, request_hash='b' * 64, key='key-1')
     assert str(rejected.value) == MODEL_CALL_CONFLICT_DETAIL
     with pytest.raises(ModelCallConflictError) as rejected:
         _admit(admission, resource='sample:s-1', key='key-1')
     assert str(rejected.value) == MODEL_CALL_CONFLICT_DETAIL
+
+
+def test_operation_namespaces_replay_exact_receipts_per_type(repository):
+    admission = _admission(repository)
+    document_ticket = _admit(
+        admission,
+        operation='document_page_enrichment',
+        key='shared-key',
+    )
+    assert isinstance(document_ticket, ModelCallTicket)
+    assert admission.complete(document_ticket, outcome='document-outcome')
+    teacher_ticket = _admit(
+        admission,
+        operation='teacher_scoring',
+        key='shared-key',
+    )
+    assert isinstance(teacher_ticket, ModelCallTicket)
+    assert admission.complete(teacher_ticket, outcome='teacher-outcome')
+
+    assert _admit(
+        admission,
+        operation='document_page_enrichment',
+        key='shared-key',
+    ) == ModelCallReplay(idempotency_key='shared-key', outcome='document-outcome')
+    assert _admit(
+        admission,
+        operation='teacher_scoring',
+        key='shared-key',
+    ) == ModelCallReplay(idempotency_key='shared-key', outcome='teacher-outcome')
 
 
 def test_identical_running_request_is_rejected_without_waiting(repository):
@@ -418,3 +450,215 @@ def test_content_digest_is_stable_for_reordered_mappings():
         {'a': [1, {'c': 3, 'd': 4}], 'b': 2}
     )
     assert content_digest({'a': 1}) != content_digest({'a': 2})
+
+
+def test_legacy_model_admission_schema_migrates(tmp_path):
+    import sqlite3
+
+    database_path = str(tmp_path / 'legacy-admission.db')
+    with sqlite3.connect(database_path) as legacy:
+        legacy.executescript(
+            """
+            CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+            INSERT INTO schema_migrations VALUES (8, '2026-01-01T00:00:00');
+            CREATE TABLE business_model_call_admissions (
+                admission_id TEXT PRIMARY KEY,
+                idempotency_key TEXT UNIQUE,
+                actor_subject TEXT NOT NULL,
+                operation TEXT NOT NULL,
+                request_hash TEXT NOT NULL,
+                resource_ref TEXT NOT NULL,
+                status TEXT NOT NULL,
+                outcome TEXT,
+                lease_token TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL
+            );
+            INSERT INTO business_model_call_admissions VALUES
+                ('adm-1', 'legacy-key', 'alice', 'document_page_enrichment', 'a'*64,
+                 'document:doc-1:page:1', 'completed', 'outcome-1', 'token-1',
+                 '2026-01-01T00:00:00', '2026-01-01T00:00:00', '2026-01-02T00:00:00');
+            """
+        )
+        legacy.commit()
+
+    repository = BusinessRepository(database_path)
+    try:
+        assert repository._connection.execute(
+            'SELECT 1 FROM schema_migrations WHERE version = 12'
+        ).fetchone() is not None
+        # Legacy row preserved.
+        row = repository._connection.execute(
+            "SELECT admission_id FROM business_model_call_admissions WHERE admission_id='adm-1'"
+        ).fetchone()
+        assert row is not None
+        # Global unique gone: same key by another actor or operation inserts.
+        repository._connection.execute(
+            'INSERT INTO business_model_call_admissions '
+            '(admission_id, idempotency_key, actor_subject, operation, request_hash, '
+            'resource_ref, status, outcome, lease_token, created_at, updated_at, expires_at) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            ('adm-2', 'legacy-key', 'bob', 'document_page_enrichment', 'b' * 64,
+             'document:doc-2:page:1', 'completed', 'outcome-2', 'token-2',
+             '2026-01-01T00:00:00', '2026-01-01T00:00:00', '2026-01-02T00:00:00'),
+        )
+        repository._connection.execute(
+            'INSERT INTO business_model_call_admissions '
+            '(admission_id, idempotency_key, actor_subject, operation, request_hash, '
+            'resource_ref, status, outcome, lease_token, created_at, updated_at, expires_at) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            ('adm-3', 'legacy-key', 'alice', 'teacher_scoring', 'c' * 64,
+             'sample:sample-1', 'completed', 'outcome-3', 'token-3',
+             '2026-01-01T00:00:00', '2026-01-01T00:00:00', '2026-01-02T00:00:00'),
+        )
+        repository._connection.commit()
+    finally:
+        repository.close()
+
+
+def test_existing_actor_key_index_is_expanded_to_operation_scope(tmp_path):
+    import sqlite3
+
+    database_path = str(tmp_path / 'existing-admission-index.db')
+    setup = BusinessRepository(database_path)
+    setup.close()
+    with sqlite3.connect(database_path) as legacy:
+        legacy.execute('DROP INDEX business_model_call_admissions_actor_key_scope')
+        legacy.execute(
+            'CREATE UNIQUE INDEX business_model_call_admissions_actor_key_scope '
+            'ON business_model_call_admissions(actor_subject, idempotency_key) '
+            'WHERE idempotency_key IS NOT NULL'
+        )
+        legacy.commit()
+
+    repository = BusinessRepository(database_path)
+    try:
+        index_sql = repository._connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' "
+            "AND name = 'business_model_call_admissions_actor_key_scope'"
+        ).fetchone()['sql']
+        assert 'operation' in index_sql.lower()
+        admission = ModelCallAdmission(repository)
+        document_ticket = admission.admit(
+            actor_subject='alice',
+            operation='document_page_enrichment',
+            request_hash='a' * 64,
+            resource_ref='document:doc-1:page:1',
+            idempotency_key='shared-key',
+        )
+        assert isinstance(document_ticket, ModelCallTicket)
+        admission.complete(document_ticket, outcome='document-outcome')
+        teacher_ticket = admission.admit(
+            actor_subject='alice',
+            operation='teacher_scoring',
+            request_hash='b' * 64,
+            resource_ref='sample:sample-1',
+            idempotency_key='shared-key',
+        )
+        assert isinstance(teacher_ticket, ModelCallTicket)
+        admission.complete(teacher_ticket, outcome='teacher-outcome')
+    finally:
+        repository.close()
+
+
+def test_fresh_model_admission_indexes_exist(repository):
+    indexes = repository._connection.execute(
+        "SELECT name FROM sqlite_master WHERE type='index' "
+        "AND tbl_name='business_model_call_admissions'"
+    ).fetchall()
+    index_names = {row['name'] for row in indexes}
+    assert {
+        'business_model_call_admissions_running',
+        'business_model_call_admissions_actor',
+        'business_model_call_admissions_updated',
+        'business_model_call_admissions_actor_key_scope',
+    } <= index_names
+
+
+def test_legacy_model_admission_unique_index_survives_migration(tmp_path):
+    import sqlite3
+
+    database_path = str(tmp_path / 'legacy-admission-unique.db')
+    with sqlite3.connect(database_path) as legacy:
+        legacy.executescript(
+            """
+            CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+            INSERT INTO schema_migrations VALUES (8, '2026-01-01T00:00:00');
+            CREATE TABLE business_model_call_admissions (
+                admission_id TEXT PRIMARY KEY,
+                idempotency_key TEXT UNIQUE,
+                actor_subject TEXT NOT NULL,
+                operation TEXT NOT NULL,
+                request_hash TEXT NOT NULL,
+                resource_ref TEXT NOT NULL,
+                status TEXT NOT NULL,
+                outcome TEXT,
+                lease_token TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL
+            );
+            """
+        )
+        legacy.commit()
+
+    repository = BusinessRepository(database_path)
+    try:
+        # Every supporting index exists after migration.
+        indexes = repository._connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='index' "
+            "AND tbl_name='business_model_call_admissions'"
+        ).fetchall()
+        index_names = {row['name'] for row in indexes}
+        assert {
+            'business_model_call_admissions_running',
+            'business_model_call_admissions_actor',
+            'business_model_call_admissions_updated',
+            'business_model_call_admissions_actor_key_scope',
+        } <= index_names
+
+        admission = ModelCallAdmission(repository)
+        ticket = admission.admit(
+            actor_subject='alice',
+            operation='document_page_enrichment',
+            request_hash='a' * 64,
+            resource_ref='document:doc-1:page:1',
+            idempotency_key='shared-key',
+        )
+        assert isinstance(ticket, ModelCallTicket)
+        admission.complete(ticket, outcome='outcome-1')
+
+        # Same actor + same key is a replay, not a new reservation.
+        replay = admission.admit(
+            actor_subject='alice',
+            operation='document_page_enrichment',
+            request_hash='a' * 64,
+            resource_ref='document:doc-1:page:1',
+            idempotency_key='shared-key',
+        )
+        assert isinstance(replay, ModelCallReplay)
+
+        # Different actor can reserve the same client key independently.
+        other = admission.admit(
+            actor_subject='bob',
+            operation='document_page_enrichment',
+            request_hash='b' * 64,
+            resource_ref='document:doc-2:page:1',
+            idempotency_key='shared-key',
+        )
+        assert isinstance(other, ModelCallTicket)
+        admission.fail(other)
+
+        # Same actor + same key + different operation is independent.
+        other_operation = admission.admit(
+            actor_subject='alice',
+            operation='teacher_scoring',
+            request_hash='c' * 64,
+            resource_ref='sample:sample-1',
+            idempotency_key='shared-key',
+        )
+        assert isinstance(other_operation, ModelCallTicket)
+        admission.fail(other_operation)
+    finally:
+        repository.close()

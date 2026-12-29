@@ -413,6 +413,7 @@ async def test_page_enrichment_legacy_key_replays_across_page_order_normalizatio
         'graph_scope': document.group_id,
         'corpus_id': document.corpus_id,
         'page_numbers': [2, 1],
+        'actor': ADMIN.subject,
     }
     legacy = harness.queue.enqueue(
         'page_enrichment',

@@ -1611,6 +1611,8 @@ def _http_health_response(status_code: int, payload: dict[str, Any]) -> bytes:
         f'Content-Length: {len(body)}\r\n'
         'Cache-Control: no-store\r\n'
         'X-Content-Type-Options: nosniff\r\n'
+        'Referrer-Policy: no-referrer\r\n'
+        'X-Frame-Options: DENY\r\n'
         'Connection: close\r\n'
         '\r\n'
     ).encode('ascii')

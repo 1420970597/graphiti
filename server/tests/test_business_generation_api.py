@@ -3817,6 +3817,38 @@ async def test_generation_idempotency_and_active_task_conflict(client, app_state
 
 
 @pytest.mark.asyncio
+async def test_generation_active_conflict_omits_other_actors_job_id(
+    client, app_state, api_app
+):
+    _, _, snapshot, task = app_state
+    owner_body = generation_request(snapshot).model_dump(mode='json')
+    other_body = (
+        generation_request(snapshot)
+        .model_copy(update={'question_count': 2})
+        .model_dump(mode='json')
+    )
+    url = f'/api/v1/tasks/{task.task_id}/generate'
+
+    first = await client.post(url, json=owner_body)
+    assert first.status_code == 202, first.text
+    job_id = first.json()['job_id']
+
+    api_app.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
+        subject='reviewer-2',
+        roles={BusinessRole.REVIEWER, BusinessRole.DATA_PREPARER},
+        graph_scopes={'books-graph'},
+        corpus_ids={'books'},
+    )
+    conflict = await client.post(url, json=other_body)
+
+    assert conflict.status_code == 409, conflict.text
+    assert conflict.json() == {
+        'detail': {'message': 'a different generation request is already active for this task'}
+    }
+    assert job_id not in conflict.text
+
+
+@pytest.mark.asyncio
 async def test_generation_and_sample_access_require_an_assigned_graph_scope(
     client, app_state, api_app, monkeypatch
 ):

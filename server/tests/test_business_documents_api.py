@@ -432,6 +432,9 @@ async def test_pdf_upload_preserves_pages_scope_and_chunks(client):
     assert page_image.status_code == 200
     assert page_image.headers['content-type'] == 'image/png'
     assert page_image.headers['cache-control'] == 'private, no-store'
+    assert page_image.headers['x-content-type-options'] == 'nosniff'
+    assert page_image.headers['referrer-policy'] == 'no-referrer'
+    assert page_image.headers['x-frame-options'] == 'DENY'
     assert page_image.content.startswith(b'\x89PNG\r\n\x1a\n')
     missing_page = await client.get(f'/api/v1/documents/{document["document_id"]}/pages/2/image')
     assert missing_page.status_code == 404
