@@ -73,6 +73,120 @@ async def test_combination_plan_api_scope_omission_rejected(
 
 
 @pytest.mark.asyncio
+async def test_combination_plan_api_create_requires_write_role(
+    client: AsyncClient, repository: BusinessRepository
+) -> None:
+    document, _ = make_source_fixture('doc-1', f'{CORPUS_ID}:doc-1:0', 'text')
+    configure_api(edges=[], episodes=[], documents=[document], roles={BusinessRole.DATA_ADMIN})
+    chain = _make_accepted_chain(repository, graph_scope=GRAPH_SCOPE)
+    snapshot = _make_snapshot(repository, graph_scope=GRAPH_SCOPE)
+    body = _plan_body(chain, snapshot)
+
+    for role in (BusinessRole.READ_ONLY, BusinessRole.REVIEWER):
+        set_principal(
+            {role},
+            subject=role.value,
+            graph_scopes={GRAPH_SCOPE},
+            corpus_ids={CORPUS_ID},
+        )
+        denied = await client.post(
+            '/api/v1/combination-plans', json=body, params={'graph_scope': GRAPH_SCOPE}
+        )
+        assert denied.status_code == 403, denied.text
+        assert denied.json() == {'detail': 'insufficient business role'}
+
+    assert (
+        repository._connection.execute('SELECT COUNT(*) FROM combination_plans').fetchone()[0]
+        == 0
+    )
+    assert (
+        repository._connection.execute('SELECT COUNT(*) FROM scenario_chain_pairs').fetchone()[0]
+        == 0
+    )
+    assert (
+        repository._connection.execute(
+            "SELECT COUNT(*) FROM audit_events WHERE action = 'combination_plan_created'"
+        ).fetchone()[0]
+        == 0
+    )
+
+    set_principal(
+        {BusinessRole.DATA_PREPARER},
+        subject='preparer',
+        graph_scopes={GRAPH_SCOPE},
+        corpus_ids={CORPUS_ID},
+    )
+    allowed = await client.post(
+        '/api/v1/combination-plans', json=body, params={'graph_scope': GRAPH_SCOPE}
+    )
+    assert allowed.status_code == 200, allowed.text
+    assert allowed.json()['schedulable_count'] == 1
+    assert (
+        repository._connection.execute('SELECT COUNT(*) FROM combination_plans').fetchone()[0]
+        == 1
+    )
+    assert (
+        repository._connection.execute(
+            "SELECT COUNT(*) FROM audit_events WHERE action = 'combination_plan_created'"
+        ).fetchone()[0]
+        == 1
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('invalid_scope', ['   ', ' graph-a ', 'bad\nscope'])
+async def test_combination_plan_api_reads_reject_invalid_graph_scope(
+    client: AsyncClient, repository: BusinessRepository, invalid_scope: str
+) -> None:
+    document, _ = make_source_fixture('doc-1', f'{CORPUS_ID}:doc-1:0', 'text')
+    configure_api(edges=[], episodes=[], documents=[document], roles={BusinessRole.DATA_ADMIN})
+    chain = _make_accepted_chain(repository, graph_scope=GRAPH_SCOPE)
+    snapshot = _make_snapshot(repository, graph_scope=GRAPH_SCOPE)
+    created = await client.post(
+        '/api/v1/combination-plans',
+        json=_plan_body(chain, snapshot),
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert created.status_code == 200, created.text
+    plan_id = created.json()['plan_id']
+    pair_id = created.json()['entries'][0]['pair_id']
+
+    for path in (
+        '/api/v1/combination-plans',
+        f'/api/v1/combination-plans/{plan_id}',
+        f'/api/v1/scenario-chain-pairs/{pair_id}',
+    ):
+        response = await client.get(path, params={'graph_scope': invalid_scope})
+        assert response.status_code == 422, (path, response.text)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('invalid_scope', ['   ', ' graph-a ', 'bad\nscope'])
+async def test_combination_plan_api_create_rejects_invalid_graph_scope(
+    client: AsyncClient, repository: BusinessRepository, invalid_scope: str
+) -> None:
+    document, _ = make_source_fixture('doc-1', f'{CORPUS_ID}:doc-1:0', 'text')
+    configure_api(edges=[], episodes=[], documents=[document], roles={BusinessRole.DATA_ADMIN})
+    chain = _make_accepted_chain(repository, graph_scope=GRAPH_SCOPE)
+    snapshot = _make_snapshot(repository, graph_scope=GRAPH_SCOPE)
+    response = await client.post(
+        '/api/v1/combination-plans',
+        json=_plan_body(chain, snapshot, graph_scope=invalid_scope),
+    )
+    assert response.status_code == 422, response.text
+    assert (
+        repository._connection.execute('SELECT COUNT(*) FROM combination_plans').fetchone()[0]
+        == 0
+    )
+    assert (
+        repository._connection.execute(
+            "SELECT COUNT(*) FROM audit_events WHERE action = 'combination_plan_created'"
+        ).fetchone()[0]
+        == 0
+    )
+
+
+@pytest.mark.asyncio
 async def test_combination_plan_api_scope_denial(
     client: AsyncClient, repository: BusinessRepository
 ) -> None:
@@ -126,7 +240,7 @@ async def test_combination_plan_api_corpus_visibility(
     # A non-admin caller with no assigned corpora cannot treat the chain's
     # correction/evidence document as visible.
     set_principal(
-        {BusinessRole.REVIEWER},
+        {BusinessRole.DATA_PREPARER},
         subject='limited',
         graph_scopes={GRAPH_SCOPE},
         corpus_ids=set(),
@@ -154,7 +268,7 @@ async def test_combination_plan_corpus_visibility_duplicate_and_get(
     body = _plan_body(chain, snapshot)
 
     set_principal(
-        {BusinessRole.REVIEWER},
+        {BusinessRole.DATA_PREPARER},
         subject='broad',
         graph_scopes={GRAPH_SCOPE},
         corpus_ids={CORPUS_ID},
@@ -168,7 +282,7 @@ async def test_combination_plan_corpus_visibility_duplicate_and_get(
     assert broad_response.json()['schedulable_count'] == 1
 
     set_principal(
-        {BusinessRole.REVIEWER},
+        {BusinessRole.DATA_PREPARER},
         subject='narrow',
         graph_scopes={GRAPH_SCOPE},
         corpus_ids=set(),
@@ -338,7 +452,7 @@ async def test_combination_plan_api_cross_user_idempotency_and_visibility(
 
     # Narrow caller creates its own ineligible plan first.
     set_principal(
-        {BusinessRole.REVIEWER},
+        {BusinessRole.DATA_PREPARER},
         subject='narrow',
         graph_scopes={GRAPH_SCOPE},
         corpus_ids={'other-corpus'},
@@ -354,7 +468,7 @@ async def test_combination_plan_api_cross_user_idempotency_and_visibility(
     # Broad caller must not reuse the narrow caller's ineligible plan even
     # though the request content and graph scope match.
     set_principal(
-        {BusinessRole.REVIEWER},
+        {BusinessRole.DATA_PREPARER},
         subject='broad',
         graph_scopes={GRAPH_SCOPE},
         corpus_ids={CORPUS_ID},
@@ -375,7 +489,7 @@ async def test_combination_plan_api_cross_user_idempotency_and_visibility(
     )
     assert broad_duplicate.json()['plan_id'] == broad_plan_id
     set_principal(
-        {BusinessRole.REVIEWER},
+        {BusinessRole.DATA_PREPARER},
         subject='narrow',
         graph_scopes={GRAPH_SCOPE},
         corpus_ids={'other-corpus'},
@@ -388,7 +502,7 @@ async def test_combination_plan_api_cross_user_idempotency_and_visibility(
     # A second principal with the same grants still owns its own idempotency
     # record and cannot reuse the first owner's output.
     set_principal(
-        {BusinessRole.REVIEWER},
+        {BusinessRole.DATA_PREPARER},
         subject='broad-2',
         graph_scopes={GRAPH_SCOPE},
         corpus_ids={CORPUS_ID},
@@ -439,7 +553,7 @@ async def test_combination_plan_api_pagination_with_mixed_visibility(
 
     narrow_plan_ids: list[str] = []
     set_principal(
-        {BusinessRole.REVIEWER},
+        {BusinessRole.DATA_PREPARER},
         subject='narrow',
         graph_scopes={GRAPH_SCOPE},
         corpus_ids={'other-corpus'},
@@ -455,7 +569,7 @@ async def test_combination_plan_api_pagination_with_mixed_visibility(
         await asyncio.sleep(0.01)
 
     set_principal(
-        {BusinessRole.REVIEWER},
+        {BusinessRole.DATA_PREPARER},
         subject='broad',
         graph_scopes={GRAPH_SCOPE},
         corpus_ids={CORPUS_ID},

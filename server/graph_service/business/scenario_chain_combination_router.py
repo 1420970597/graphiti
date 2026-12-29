@@ -8,8 +8,10 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from graph_service.business.auth import (
     BusinessPrincipalDep,
     get_business_principal,
+    require_roles,
 )
 from graph_service.business.documents_router import DocumentStoreDep
+from graph_service.business.graph_corrections import _require_scope
 from graph_service.business.router import BusinessRepositoryDep
 from graph_service.business.scenario_chain_pairs import (
     CombinationPlan,
@@ -26,6 +28,18 @@ router = APIRouter(
 )
 
 
+def _validate_graph_scope_query(
+    graph_scope: Annotated[str, Query(min_length=1, max_length=200)],
+) -> str:
+    try:
+        return _require_scope(graph_scope)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+GraphScopeQuery = Annotated[str, Depends(_validate_graph_scope_query)]
+
+
 def _plan_to_dict(plan: CombinationPlan) -> dict[str, Any]:
     return plan.model_dump(mode='json')
 
@@ -34,7 +48,10 @@ def _pair_to_dict(pair: ScenarioChainPair) -> dict[str, Any]:
     return pair.model_dump(mode='json')
 
 
-@router.post('/combination-plans')
+@router.post(
+    '/combination-plans',
+    dependencies=[Depends(require_roles('data_admin', 'data_preparer', 'system_admin'))],
+)
 async def create_combination_plan_endpoint(
     request: CombinationPlanCreate,
     repository: BusinessRepositoryDep,
@@ -64,7 +81,7 @@ async def get_combination_plan_endpoint(
     principal: BusinessPrincipalDep,
     document_store: DocumentStoreDep,
     plan_id: Annotated[UUID, Path(...)],
-    graph_scope: Annotated[str, Query(min_length=1, max_length=200)],
+    graph_scope: GraphScopeQuery,
 ) -> dict[str, Any]:
     plan = get_combination_plan(
         repository,
@@ -83,7 +100,7 @@ async def list_combination_plans_endpoint(
     repository: BusinessRepositoryDep,
     principal: BusinessPrincipalDep,
     document_store: DocumentStoreDep,
-    graph_scope: Annotated[str, Query(min_length=1, max_length=200)],
+    graph_scope: GraphScopeQuery,
     limit: Annotated[int, Query(ge=1, le=1000)] = 100,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> list[dict[str, Any]]:
@@ -104,7 +121,7 @@ async def get_scenario_chain_pair_endpoint(
     principal: BusinessPrincipalDep,
     document_store: DocumentStoreDep,
     pair_id: Annotated[UUID, Path(...)],
-    graph_scope: Annotated[str, Query(min_length=1, max_length=200)],
+    graph_scope: GraphScopeQuery,
     plan_id: Annotated[UUID | None, Query()] = None,
 ) -> dict[str, Any]:
     pair = get_scenario_chain_pair(
