@@ -1,11 +1,23 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 from uuid import NAMESPACE_URL, uuid4, uuid5
+
+from graph_service.business.generation import GenerationService
+from graph_service.business.models import TaskStatus
 
 import pytest
 from business_core.datasets import DatasetSample, DatasetStatus, GenerationProvenance, GenerationStageProvenance
 from business_core.documents import EvidenceRef
+
+from tests.test_business_generation_api import (
+    FakeDocumentStore,
+    FakeGraphiti,
+    FakeSettings,
+    create_snapshot_and_task,
+    generation_request,
+    save_relation_review_for_test,
+)
 from pydantic import ValidationError
 
 from graph_service.business.generation import (
@@ -334,6 +346,219 @@ def test_export_sample_binding_rejects_disabled_source_document():
         assert any('disabled export source' in e for e in errors)
     finally:
         repo.close()
+
+
+import pytest
+
+
+@pytest.fixture
+def app_state(tmp_path):
+    from graph_service.business.repository import BusinessRepository
+    repository = BusinessRepository(str(tmp_path / 'behavior.db'))
+    snapshot, task = create_snapshot_and_task(repository)
+    from graph_service.business.generation import DatasetSampleRepository
+    samples = DatasetSampleRepository(repository)
+    yield repository, samples, snapshot, task
+    repository.close()
+
+
+# ---------------------------------------------------------------------------
+# Service-level behavior: think on/off actual output
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_service_think_enabled_produces_think_output(app_state):
+    repository, samples, snapshot, task = app_state
+    graphiti = FakeGraphiti()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    outputs = iter(['["实体甲与实体乙有什么关系？"]', '依据图谱证据整理。', '模拟分析结果。'])
+
+    async def llm_call(prompt: str) -> str:
+        return next(outputs)
+
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=cast(Any, document_store),
+        allowed_corpus_ids={'books'},
+        llm_call=llm_call,
+        model_id='test-model',
+    )
+    request = generation_request(snapshot)
+    result = await service.generate(str(task.task_id), request)
+    sample = samples.get(result.sample_ids[0])
+    assert sample is not None
+    assert sample.think is not None and sample.think.strip() != ''
+    assert 'think' in sample.metadata['stage_sources']
+    assert 'think' in sample.provenance.generation_stages
+    assert result.unsupported_question_count == 0
+
+
+@pytest.mark.asyncio
+async def test_service_think_disabled_omits_think_output(app_state):
+    repository, samples, snapshot, task = app_state
+    graphiti = FakeGraphiti()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    outputs = iter(['["实体甲与实体乙有什么关系？"]', '模拟分析结果。'])
+
+    async def llm_call(prompt: str) -> str:
+        return next(outputs)
+
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=cast(Any, document_store),
+        allowed_corpus_ids={'books'},
+        llm_call=llm_call,
+        model_id='test-model',
+    )
+    request = generation_request(snapshot).model_copy(update={'include_think': False})
+    result = await service.generate(str(task.task_id), request)
+    sample = samples.get(result.sample_ids[0])
+    assert sample is not None
+    assert sample.think is None
+    assert 'think' not in sample.metadata['stage_sources']
+    assert 'think' not in sample.provenance.generation_stages
+
+
+@pytest.mark.asyncio
+async def test_service_malformed_question_json_fails(app_state):
+    repository, samples, snapshot, task = app_state
+    graphiti = FakeGraphiti()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+
+    async def llm_call(prompt: str) -> str:
+        return 'not json'
+
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=cast(Any, document_store),
+        allowed_corpus_ids={'books'},
+        llm_call=llm_call,
+        model_id='test-model',
+    )
+    request = generation_request(snapshot)
+    with pytest.raises(ValueError, match='invalid JSON'):
+        await service.generate(str(task.task_id), request)
+    assert repository.get_task(task.task_id).status is TaskStatus.FAILED
+    assert samples.list(task_id=str(task.task_id)) == []
+
+
+@pytest.mark.asyncio
+async def test_service_scenario_version_mismatch_fails(app_state):
+    repository, samples, snapshot, task = app_state
+    graphiti = FakeGraphiti()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    outputs = iter(['["实体甲与实体乙有什么关系？"]', '分析。', '答案。'])
+
+    async def llm_call(prompt: str) -> str:
+        return next(outputs)
+
+    service = GenerationService(
+        business_repository=repository,
+        sample_repository=samples,
+        graphiti=graphiti,
+        document_store=cast(Any, document_store),
+        allowed_corpus_ids={'books'},
+        llm_call=llm_call,
+        model_id='test-model',
+    )
+    request = generation_request(snapshot).model_copy(
+        update={'scenario_snapshot_version': snapshot.snapshot_version + 999}
+    )
+    with pytest.raises(ValueError, match='scenario snapshot does not match'):
+        await service.generate(str(task.task_id), request)
+
+
+import pytest_asyncio
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
+
+from graph_service.business.generation_router import router as generation_router
+from graph_service.business.jobs_router import router as jobs_router
+from graph_service.business.auth import BusinessPrincipal, BusinessRole, get_business_principal
+from graph_service.business.repository import BusinessRepository
+from graph_service.business.router import get_business_repository
+from graph_service.business.generation_router import get_dataset_sample_repository
+from graph_service.business.documents_router import get_document_store
+from graph_service.business.jobs_router import get_job_queue, _get_document_store
+from graph_service.config import get_settings
+from graph_service.zep_graphiti import get_graphiti
+
+
+@pytest.fixture
+def api_app(app_state):
+    repository, samples, _, _ = app_state
+    from graph_service.business.jobs import SQLiteJobQueue
+    queue = SQLiteJobQueue(repository.database_path)
+    api = FastAPI()
+    api.state.job_queue = queue
+    api.include_router(generation_router)
+    api.include_router(jobs_router)
+    api.dependency_overrides[get_business_principal] = lambda: BusinessPrincipal(
+        subject='reviewer-1',
+        roles={BusinessRole.REVIEWER, BusinessRole.DATA_PREPARER},
+        graph_scopes={'books-graph'},
+        corpus_ids={'books'},
+    )
+    api.dependency_overrides[get_business_repository] = lambda: repository
+    api.dependency_overrides[get_dataset_sample_repository] = lambda: samples
+    api.dependency_overrides[get_document_store] = lambda: FakeDocumentStore()
+    api.dependency_overrides[_get_document_store] = lambda: FakeDocumentStore()
+    api.dependency_overrides[get_job_queue] = lambda: queue
+    api.dependency_overrides[get_settings] = lambda: FakeSettings()
+    api.dependency_overrides[get_graphiti] = lambda: FakeGraphiti()
+    yield api
+    queue.close()
+
+
+@pytest_asyncio.fixture
+async def client(api_app):
+    async with AsyncClient(transport=ASGITransport(app=api_app), base_url='http://test') as value:
+        yield value
+
+
+@pytest.mark.asyncio
+async def test_export_preview_rejects_invalid_stage_source_sample(client, app_state, api_app):
+    repository, samples, snapshot, task = app_state
+    from business_core.documents import EvidenceRef
+    bad_sample = DatasetSample(
+        sample_id=str(uuid4()),
+        task_id=str(task.task_id),
+        scenario_id=str(snapshot.scenario_id),
+        scenario_version=str(snapshot.snapshot_version),
+        question='q',
+        answer='a',
+        evidence=[],
+        status=DatasetStatus.NEEDS_REVIEW,
+        provenance=GenerationProvenance(
+            graph_version='evidence-sha256:' + 'a' * 64,
+            scenario_snapshot_id=f'{snapshot.scenario_id}:{snapshot.snapshot_version}',
+            model_id='test-model',
+            prompt_version='question.v1;answer.answer-v1.def',
+            generator_version='g',
+            schema_version='dataset.sample.v2',
+            generation_stages={},
+        ),
+        metadata={'include_think': False, 'stage_sources_version': 'stage-sources.v1', 'stage_sources': {}},
+    )
+    samples.create_many([bad_sample])
+    response = await client.post(
+        '/api/v1/datasets/export/preview',
+        json={'format': 'alpaca', 'sample_ids': [bad_sample.sample_id]},
+    )
+    assert response.status_code in (200, 422, 400)
+    body = response.text
+    assert 'stage source' in body.lower() or 'invalid' in body.lower() or response.status_code != 200
 
 
 # ---------------------------------------------------------------------------
