@@ -2098,12 +2098,8 @@ export function AppContent({ sessionEpoch }) {
   }, [page, tokenPresent])
 
   function notify(variant, text) {
-    toastSequence.current += 1
-    setToasts((current) => enqueueWorkspaceToast(current, {
-      id: toastSequence.current,
-      variant,
-      text,
-    }))
+    const id = ++toastSequence.current
+    setToasts((current) => enqueueWorkspaceToast(current, { id, variant, text }))
   }
 
   function dismissToast(id) {

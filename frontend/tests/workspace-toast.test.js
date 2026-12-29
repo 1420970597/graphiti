@@ -247,6 +247,38 @@ test('workspace notifications use the bounded queue with one timer per transient
   assert.doesNotMatch(mainSource, /\bsetToast\(/)
 })
 
+test('notifications batched in one update keep distinct stable ids', () => {
+  const notifyMatch = mainSource.match(/  function notify\(variant, text\) \{[\s\S]*?\n  \}/)
+  assert.ok(notifyMatch, 'AppContent should define notify')
+  const createNotify = new Function(
+    'toastSequence',
+    'setToasts',
+    'enqueueWorkspaceToast',
+    `${notifyMatch[0]}\nreturn notify`,
+  )
+  const toastSequence = { current: 0 }
+  const pendingUpdates = []
+  const notify = createNotify(
+    toastSequence,
+    (update) => pendingUpdates.push(update),
+    enqueueWorkspaceToast,
+  )
+
+  // React may defer functional state updaters until after multiple notify
+  // calls in the same event; the id must be captured when notify is called.
+  notify('danger', '图谱入库失败：服务端拒绝了请求')
+  notify('success', '文档内容已写入图谱')
+  notify('info', '文档图谱入库已取消')
+  assert.equal(pendingUpdates.length, 3)
+
+  let toasts = []
+  for (const update of pendingUpdates) toasts = update(toasts)
+  assert.deepEqual(toasts.map((toast) => toast.id), [1, 2, 3])
+  assert.deepEqual(toasts.map((toast) => toast.variant), ['danger', 'success', 'info'])
+  assert.equal(new Set(toasts.map((toast) => toast.id)).size, toasts.length)
+  assert.equal(toastSequence.current, 3)
+})
+
 test('toast severity is explicit at every entry point instead of inferred from Chinese copy', () => {
   assert.doesNotMatch(mainSource, /toast\.includes\('失败'\)/)
   assert.doesNotMatch(mainSource, /includes\('失败'\) \? 'danger'/)
