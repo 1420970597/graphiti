@@ -1094,10 +1094,10 @@ export function AppContent({ sessionEpoch }) {
   }
   pageRef.current = page
   const [tokenPresent, setTokenPresent] = useState(false)
-  const [authChecking, setAuthChecking] = useState(() => Boolean(sessionStorage.getItem(SESSION_TOKEN_KEY)))
+  const [authChecking, setAuthChecking] = useState(true)
   const [authVerificationError, setAuthVerificationError] = useState('')
   const [identity, setIdentity] = useState(null)
-  const [loginOpen, setLoginOpen] = useState(() => !sessionStorage.getItem(SESSION_TOKEN_KEY))
+  const [loginOpen, setLoginOpen] = useState(false)
   const [toast, setToast] = useState(null)
   const toastSequence = useRef(0)
   const [scenarios, setScenarios] = useState([])
@@ -1421,18 +1421,11 @@ export function AppContent({ sessionEpoch }) {
 
   useEffect(() => {
     clearLegacyJobStorage()
-    const savedToken = sessionStorage.getItem(SESSION_TOKEN_KEY)
-    if (!savedToken) {
-      setAuthChecking(false)
-      setAuthVerificationError('')
-      retrySessionVerificationRef.current = () => {}
-      return undefined
-    }
+    clearSessionBrowserData(undefined, sessionStorage)
     let active = true
     const epoch = sessionEpoch.current
     const verify = () => {
       if (!active || sessionEpoch.current !== epoch) return
-      if (sessionStorage.getItem(SESSION_TOKEN_KEY) !== savedToken) return
       const requestId = authVerificationRequest.current + 1
       authVerificationRequest.current = requestId
       setAuthChecking(true)
@@ -1440,7 +1433,6 @@ export function AppContent({ sessionEpoch }) {
       authApi.me().then((result) => {
         if (!active || sessionEpoch.current !== epoch) return
         if (authVerificationRequest.current !== requestId) return
-        if (sessionStorage.getItem(SESSION_TOKEN_KEY) !== savedToken) return
         if (!isVerifiedSessionIdentity(result)) {
           setAuthChecking(false)
           setTokenPresent(false)
@@ -1457,10 +1449,8 @@ export function AppContent({ sessionEpoch }) {
       }).catch((error) => {
         if (!active || sessionEpoch.current !== epoch) return
         if (authVerificationRequest.current !== requestId) return
-        if (sessionStorage.getItem(SESSION_TOKEN_KEY) !== savedToken) return
         setAuthChecking(false)
         if (isSessionCredentialRejection(error)) {
-          clearSessionBrowserData(undefined, sessionStorage)
           resetPrivateWorkspaceState()
           retrySessionVerificationRef.current = () => {}
           setTokenPresent(false)

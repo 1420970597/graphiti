@@ -18,7 +18,7 @@
 
 ## 0.3 存储、文件/对象、队列与密钥
 
-**状态**：元数据、队列、审计哈希链与导出 BLOB 存于 SQLite `business.db`。原始文档存本地 `/data/documents` 持久卷，图谱存 Neo4j 5.26 Community 卷。队列为单写 SQLite 状态机（queued/running/retry_wait/succeeded/failed/cancelled），支持幂等键（≤200，按 `job_type` 与 payload 哈希绑定）、`resource_key` 活动互斥（生成按 `task_id`，文档入图按文档，页增强按文档与规范化页码集合）、原子认领、租约续期与过期回收、陈旧围栏和取消，默认 `max_attempts=3`。worker 并发 1–16，默认 4；页级并发 1–4，默认 2。429/5xx 可重试，遵循 `Retry-After` 或线性退避，上限 60 秒。
+**状态**：元数据、队列、审计哈希链与导出 BLOB 存于 SQLite `business.db`。原始文档存本地 `/data/documents` 持久卷，图谱存 Neo4j 5.26 Community 卷。队列为单写 SQLite 状态机（queued/running/retry_wait/succeeded/failed/cancelled），支持幂等键（≤200，按 `job_type` 与 payload 哈希绑定）、`resource_key` 活动互斥（生成按 `task_id`，文档入图按文档，页增强按文档与规范化页码集合）、原子认领、按 actor_subject 轮转的公平认领（账号内保持 created_at/job_id FIFO）、租约续期与过期回收、陈旧围栏和取消，默认 `max_attempts=3`。worker 并发 1–16，默认 4；页级并发 1–4，默认 2。429/5xx 可重试，遵循 `Retry-After` 或线性退避，上限 60 秒。
 
 **启动与迁移**：各模块在 SQLite 本地事务中初始化或迁移 schema，例如 `BusinessRepository.initialize()` 和 `SQLiteJobQueue._initialize()` 使用 `BEGIN IMMEDIATE`。队列与身份存储启用 WAL、`busy_timeout` 和锁冲突重试。`test_business_concurrent_startup.py` 覆盖单节点 API 与 worker 并发冷启动及旧库迁移；这是单节点回归，不是多副本并发迁移或生产恢复/容灾演练。这些仍是模块内的局部事务和局部迁移：仓储、队列、身份、文档、来源策略各自建表或升级，尚无覆盖全部模块的统一迁移协调器、全局迁移锁或跨模块版本编排。Compose 启动顺序是编排措施，不是唯一保护，也不能据此认定多副本或任意并发迁移已安全。
 

@@ -17,6 +17,7 @@ from graph_service.business.auth import (
 from graph_service.business.document_store import INGESTION_CANCELLED_ERROR
 from graph_service.business.jobs import (
     MAX_IDEMPOTENCY_KEY_LENGTH,
+    _FINAL_STAGES,
     Job,
     JobEvent,
     JobNotFoundError,
@@ -73,6 +74,8 @@ class JobResponse(BaseModel):
     error: str | None = None
     result: dict[str, Any] | None = None
     cancellation_requested: bool = False
+    cancellation_effective: bool = False
+    cancellation_reason: str | None = None
     page_numbers: list[int] | None = None
     # Server record version: the queue persists it inside the write lock on
     # every state change, so clients can order responses by it instead of by
@@ -225,7 +228,8 @@ async def cancel_job(
             JobStatus.FAILED,
             JobStatus.CANCELLED,
         }
-        cancelled = queue.request_cancel(job_id)
+        outcome = queue.request_cancel_with_outcome(job_id)
+        cancelled = outcome.job
         if cancelled.status is JobStatus.CANCELLED:
             # The same atomic path as the worker: it re-checks the task and job
             # ownership in one repository transaction and preserves committed
@@ -249,7 +253,11 @@ async def cancel_job(
                 )
             if not cancelled.domain_reconciled:
                 queue.mark_domain_reconciled(job_id)
-        return job_response(cancelled)
+        return job_response(
+            cancelled,
+            cancellation_effective=outcome.effective,
+            cancellation_reason=outcome.reason,
+        )
     except JobNotFoundError as error:
         raise HTTPException(status_code=404, detail='job not found') from error
 
@@ -310,4 +318,18 @@ def job_response(job: Job, **overrides: Any) -> JobResponse:
         'updated_at': job.updated_at,
     }
     fields.update(overrides)
+    if 'cancellation_effective' not in fields:
+        if job.status is JobStatus.CANCELLED:
+            fields['cancellation_effective'] = True
+        elif job.cancellation_requested and job.stage not in _FINAL_STAGES:
+            fields['cancellation_effective'] = True
+        else:
+            fields['cancellation_effective'] = False
+    if 'cancellation_reason' not in fields:
+        if job.status is JobStatus.CANCELLED:
+            fields['cancellation_reason'] = 'cancelled'
+        elif job.cancellation_requested and job.stage not in _FINAL_STAGES:
+            fields['cancellation_reason'] = 'cancellation_requested'
+        else:
+            fields['cancellation_reason'] = None
     return JobResponse(**fields)

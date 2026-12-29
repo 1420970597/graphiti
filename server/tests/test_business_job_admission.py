@@ -415,15 +415,15 @@ def test_queue_depth_aggregates_statuses_and_actor_usage(tmp_path) -> None:
     try:
         running = queue.enqueue('document_ingest', {'document_id': 'doc-1'}, quota_actor='alice')
         retrying = queue.enqueue('document_ingest', {'document_id': 'doc-2'}, quota_actor='alice')
-        queue.enqueue('document_ingest', {'document_id': 'doc-3'}, quota_actor='bob')
+        bob_job = queue.enqueue('document_ingest', {'document_id': 'doc-3'}, quota_actor='bob')
         claimed_running = queue.claim_next('worker-1')
         assert claimed_running is not None and claimed_running.job_id == running.job_id
-        claimed_retrying = queue.claim_next('worker-2')
-        assert claimed_retrying is not None and claimed_retrying.job_id == retrying.job_id
-        assert claimed_retrying.lease_token is not None
+        claimed_bob = queue.claim_next('worker-2')
+        assert claimed_bob is not None and claimed_bob.job_id == bob_job.job_id
+        assert claimed_bob.lease_token is not None
         queue.fail(
-            retrying.job_id,
-            claimed_retrying.lease_token,
+            claimed_bob.job_id,
+            claimed_bob.lease_token,
             'transient provider failure',
             retryable=True,
         )

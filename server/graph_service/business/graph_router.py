@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import math
+from collections.abc import AsyncIterator
 from typing import Annotated, Any, Literal
+from weakref import WeakKeyDictionary
 
 from business_core.documents import EvidenceRef, SourceLocator
 from fastapi import APIRouter, Depends, HTTPException, Path, Query
@@ -49,6 +52,77 @@ router = APIRouter(prefix='/api/v1', tags=['graph'], dependencies=[Depends(get_b
 _EPISODE_LOOKUP_BATCH_SIZE = 64
 _EPISODE_LOOKUP_MAX_WINDOW_EDGES = 64
 _ENTITY_LOOKUP_BATCH_SIZE = 25
+
+# Authenticated business graph search is a read path, but each request can create
+# a graph client with a live database driver and repeatedly expand candidate
+# rounds. Keep that work bounded per process so low-privilege traffic cannot
+# amplify into saturated graph queries.
+MAX_CONCURRENT_GRAPH_SEARCHES = 4
+GRAPH_SEARCH_CONCURRENCY_LIMIT = MAX_CONCURRENT_GRAPH_SEARCHES
+GRAPH_SEARCH_TIMEOUT_SECONDS = 15.0
+GRAPH_SEARCH_ADMISSION_RETRY_AFTER_SECONDS = 5
+GRAPH_SEARCH_CAPACITY_DETAIL = 'graph search capacity is at capacity; retry later'
+GRAPH_SEARCH_TIMEOUT_DETAIL = 'graph search timed out; retry later'
+
+_GRAPH_SEARCH_ADMISSION_LOCKS: WeakKeyDictionary[Any, asyncio.Lock] = WeakKeyDictionary()
+_GRAPH_SEARCH_ADMISSION_ACTIVE: dict[int, int] = {}
+
+
+def _graph_search_concurrency_limit() -> int:
+    for name in (
+        'MAX_CONCURRENT_GRAPH_SEARCHES',
+        'GRAPH_SEARCH_CONCURRENCY_LIMIT',
+        'BUSINESS_GRAPH_SEARCH_CONCURRENCY',
+    ):
+        value = globals().get(name)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 1:
+            return value
+    return MAX_CONCURRENT_GRAPH_SEARCHES
+
+
+def _graph_search_timeout_seconds() -> float:
+    for name in (
+        'GRAPH_SEARCH_TIMEOUT_SECONDS',
+        'BUSINESS_GRAPH_SEARCH_TIMEOUT_SECONDS',
+    ):
+        value = globals().get(name)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+            return float(value)
+    return GRAPH_SEARCH_TIMEOUT_SECONDS
+
+
+async def admit_graph_search(principal: BusinessPrincipalDep) -> AsyncIterator[None]:
+    """Bound concurrent authenticated graph searches for one API process."""
+
+    loop = asyncio.get_running_loop()
+    lock = _GRAPH_SEARCH_ADMISSION_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _GRAPH_SEARCH_ADMISSION_LOCKS[loop] = lock
+
+    limit = _graph_search_concurrency_limit()
+    async with lock:
+        active = _GRAPH_SEARCH_ADMISSION_ACTIVE.get(id(loop), 0)
+        if active >= limit:
+            raise HTTPException(
+                status_code=503,
+                detail=GRAPH_SEARCH_CAPACITY_DETAIL,
+                headers={'Retry-After': str(GRAPH_SEARCH_ADMISSION_RETRY_AFTER_SECONDS)},
+            )
+        _GRAPH_SEARCH_ADMISSION_ACTIVE[id(loop)] = active + 1
+
+    try:
+        yield
+    finally:
+        async with lock:
+            active = _GRAPH_SEARCH_ADMISSION_ACTIVE.get(id(loop), 0)
+            if active > 0:
+                _GRAPH_SEARCH_ADMISSION_ACTIVE[id(loop)] = active - 1
+            if _GRAPH_SEARCH_ADMISSION_ACTIVE.get(id(loop), 0) == 0:
+                _GRAPH_SEARCH_ADMISSION_ACTIVE.pop(id(loop), None)
+
+
+GraphSearchAdmissionDep = Annotated[None, Depends(admit_graph_search)]
 
 
 class GraphEntity(BaseModel):
@@ -897,6 +971,7 @@ def _extraction_profile_response(value: GraphExtractionProfileState) -> dict[str
 @router.get('/graph/search', response_model=GraphSearchResult)
 async def search_graph(
     graph_scope: Annotated[str, Depends(authorize_graph_scope)],
+    graph_search_admission: GraphSearchAdmissionDep,
     graphiti: ZepGraphitiDep,
     document_store: DocumentStoreDep,
     repository: BusinessRepositoryDep,
@@ -911,25 +986,26 @@ async def search_graph(
     ] = None,
 ) -> GraphSearchResult:
     try:
-        (
-            _,
-            entities,
-            relations,
-            relation_fingerprints,
-            unverified_source_count,
-            candidate_limit_reached,
-            search_candidate_limit,
-        ) = await _search_verified_relations(
-            graphiti=graphiti,
-            document_store=document_store,
-            repository=repository,
-            principal=principal,
-            graph_scope=graph_scope,
-            query=query,
-            limit=limit,
-            entity_uuid=entity_uuid,
-            relation_type=relation_type,
-        )
+        async with asyncio.timeout(_graph_search_timeout_seconds()):
+            (
+                _,
+                entities,
+                relations,
+                relation_fingerprints,
+                unverified_source_count,
+                candidate_limit_reached,
+                search_candidate_limit,
+            ) = await _search_verified_relations(
+                graphiti=graphiti,
+                document_store=document_store,
+                repository=repository,
+                principal=principal,
+                graph_scope=graph_scope,
+                query=query,
+                limit=limit,
+                entity_uuid=entity_uuid,
+                relation_type=relation_type,
+            )
         allowed_corpus_ids = (
             None if principal.can_access_all_scopes else principal.corpus_ids or set()
         )
@@ -972,6 +1048,8 @@ async def search_graph(
                     ],
                 }
             )
+    except TimeoutError as error:
+        raise HTTPException(status_code=504, detail=GRAPH_SEARCH_TIMEOUT_DETAIL) from error
     except Exception as error:
         raise HTTPException(status_code=502, detail='graph search failed') from error
 
