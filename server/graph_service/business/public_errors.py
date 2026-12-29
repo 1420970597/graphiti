@@ -19,7 +19,7 @@ from __future__ import annotations
 import re
 
 import httpx
-from business_core.document_formats import DocumentParseError
+from business_core.document_formats import EMPTY_DOCUMENT_ERROR, DocumentParseError
 from fastapi import HTTPException
 
 from graph_service.business.document_store import INGESTION_CANCELLED_ERROR
@@ -141,6 +141,7 @@ DOCUMENT_PARSE_PUBLIC_MESSAGES = frozenset(
         'ZIP archive content cannot be parsed as a text document',
         'binary container content cannot be parsed as a text document',
         'binary content cannot be parsed as a text document',
+        EMPTY_DOCUMENT_ERROR,
         'text document is empty',
         'text is not valid UTF-8 or GB18030; strict Windows-1252 decoding also failed',
         'text contains NUL characters and may be a binary file',

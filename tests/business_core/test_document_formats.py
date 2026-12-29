@@ -12,7 +12,9 @@ import pytest
 
 from business_core import document_formats
 from business_core.document_formats import (
+    EMPTY_DOCUMENT_ERROR,
     DocumentParseError,
+    EmptyDocumentError,
     ParsedTextDocument,
     parse_text_document,
     register_document_format_adapter,
@@ -1587,13 +1589,59 @@ def test_html_blank_whitespace_and_hidden_only_documents_are_rejected() -> None:
     for payload in (
         b'',
         b'   \n\t',
+        b'<html><body></body></html>',
+        b'<html><body> \n\t </body></html>',
+        b'<p>&nbsp;</p>',
         b'<!-- comment only -->',
         b'<title>Title only</title>',
         b'<script>secret()</script><style>.x{}</style>',
         b'<div hidden>Hidden only</div>',
     ):
-        with pytest.raises(DocumentParseError):
+        with pytest.raises(EmptyDocumentError) as exc_info:
             parse_text_document('blank.html', payload, document_id='book')
+        assert str(exc_info.value) == EMPTY_DOCUMENT_ERROR
+
+
+@pytest.mark.parametrize('file_name', ['blank.txt', 'blank.md', 'blank.html', 'blank.htm'])
+@pytest.mark.parametrize(
+    'payload',
+    [
+        b'',
+        b'\xef\xbb\xbf',
+        b' \t\r\n',
+        '\u00a0\u2003\u3000\n'.encode(),
+    ],
+    ids=['zero-bytes', 'bom-only', 'ascii-whitespace', 'unicode-whitespace'],
+)
+def test_empty_and_whitespace_documents_use_one_shared_parse_error(
+    file_name: str,
+    payload: bytes,
+) -> None:
+    with pytest.raises(EmptyDocumentError) as exc_info:
+        parse_text_document(file_name, payload, document_id='book')
+
+    assert isinstance(exc_info.value, DocumentParseError)
+    assert str(exc_info.value) == EMPTY_DOCUMENT_ERROR
+
+
+def test_docx_without_extractable_text_is_rejected() -> None:
+    for content in (
+        _docx_with_body(''),
+        _docx_with_body(_docx_paragraph(' \t\u3000 ')),
+    ):
+        with pytest.raises(EmptyDocumentError) as exc_info:
+            parse_text_document('blank.docx', content, document_id='book')
+        assert str(exc_info.value) == EMPTY_DOCUMENT_ERROR
+
+
+def test_minimal_text_markdown_and_html_documents_still_parse() -> None:
+    parsed_text = parse_text_document('minimal.txt', b'A', document_id='book')
+    parsed_markdown = parse_text_document('minimal.md', b'A', document_id='book')
+    parsed_html = parse_text_document('minimal.html', b'<p>A</p>', document_id='book')
+
+    assert [block.text for block in parsed_text.source_blocks] == ['A']
+    assert [block.text for block in parsed_markdown.source_blocks] == ['A']
+    assert [block.text for block in parsed_html.source_blocks] == ['A']
 
 
 def test_html_malformed_and_unclosed_markup_preserves_extractable_order() -> None:
@@ -4037,6 +4085,24 @@ def test_legacy_doc_rejects_non_ole_and_missing_converter(monkeypatch) -> None:
         )
 
 
+def test_legacy_doc_with_no_extractable_text_uses_shared_empty_error(monkeypatch) -> None:
+    monkeypatch.setattr(
+        'business_core.document_formats.shutil.which', lambda _: '/usr/bin/antiword'
+    )
+    monkeypatch.setattr(
+        document_formats,
+        '_run_antiword',
+        lambda _executable, _path: (' \t\r\n\u3000'.encode(), b'', 0),
+    )
+
+    with pytest.raises(EmptyDocumentError) as exc_info:
+        parse_text_document(
+            'source.doc', bytes.fromhex('D0CF11E0A1B11AE1') + b'content', document_id='book'
+        )
+
+    assert str(exc_info.value) == EMPTY_DOCUMENT_ERROR
+
+
 def test_unknown_extension_is_rejected() -> None:
     with pytest.raises(DocumentParseError, match='unsupported document extension'):
         parse_text_document('source.rtf', b'text', document_id='book')
@@ -4052,6 +4118,16 @@ def test_document_format_registry_drives_dynamic_dispatch_and_upload_allowlist(m
             source_format='custom',
             content_type='application/x-custom',
             parser_version='custom-format-v1',
+            source_blocks=(
+                DocumentSourceBlock(
+                    block_id='book:custom:0',
+                    document_id='book',
+                    block_type='paragraph',
+                    text='Custom paragraph.',
+                    sequence=0,
+                    locator=SourceLocator(kind='paragraph', block_start=0, block_end=0),
+                ),
+            ),
         )
 
     register_document_format_adapter(' .custom ', parse_custom)
@@ -4076,6 +4152,24 @@ def test_document_format_registry_drives_dynamic_dispatch_and_upload_allowlist(m
         register_document_format_adapter('.pdf', parse_custom)
     with pytest.raises(ValueError, match='dotted suffix'):
         register_document_format_adapter('custom', parse_custom)
+
+
+def test_custom_adapter_cannot_return_empty_source_blocks(monkeypatch) -> None:
+    monkeypatch.setattr(document_formats, 'DOCUMENT_FORMAT_ADAPTERS', {})
+
+    def parse_custom(content: bytes, document_id: str) -> ParsedTextDocument:
+        del content, document_id
+        return ParsedTextDocument(
+            source_format='custom',
+            content_type='application/x-custom',
+            parser_version='custom-format-v1',
+        )
+
+    register_document_format_adapter('.custom', parse_custom)
+
+    with pytest.raises(EmptyDocumentError) as exc_info:
+        parse_text_document('source.custom', b'custom content', document_id='book')
+    assert str(exc_info.value) == EMPTY_DOCUMENT_ERROR
 
 
 @pytest.mark.parametrize(

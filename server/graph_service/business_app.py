@@ -37,7 +37,11 @@ from graph_service.business.health import (
 )
 from graph_service.business.jobs_router import router as jobs_router
 from graph_service.business.repository import BusinessRepository
-from graph_service.business.request_body_limit import BusinessRequestBodyLimitMiddleware
+from graph_service.business.request_body_limit import (
+    BusinessDocumentRegistrationAuthMiddleware,
+    BusinessRequestBodyLimitMiddleware,
+    DocumentRegistrationAdmissionMiddleware,
+)
 from graph_service.business.request_limits import BUSINESS_REQUEST_LIMIT_ERROR_TYPE
 from graph_service.business.retention import (
     BusinessRetention,
@@ -223,11 +227,16 @@ app.include_router(graph_router)
 app.include_router(source_policy_router)
 app.include_router(source_deletion_router)
 
-# The body limit is registered before the audit middleware so the audit (and
-# the framework's body parsing inside it) wraps it: an oversized body then
-# raises a normal HTTPException that the framework renders as the fixed 413
-# instead of wrapping it in a generic 400. The header middleware is added last
-# so it stays outermost and decorates the 413 as well.
+# Starlette wraps middleware in reverse registration order: the body limit is
+# registered after auth/admission so it stays outside both. Declared oversized
+# requests are rejected with 413 before authentication or a semaphore wait, and
+# unauthenticated uploads are rejected with 401 before admission or multipart
+# spooling. The audit middleware is added after these so it wraps them, letting
+# the framework render body-limit rejections as the fixed 413 instead of a
+# generic 400. The header middleware is added last so it stays outermost and
+# decorates every rejection.
+app.add_middleware(DocumentRegistrationAdmissionMiddleware)
+app.add_middleware(BusinessDocumentRegistrationAuthMiddleware)
 app.add_middleware(BusinessRequestBodyLimitMiddleware)
 
 
