@@ -483,10 +483,16 @@
       "id": "FR-17",
       "type": "functional",
       "title": "多轮对话与工具交互样本",
-      "status": "planned",
-      "implementation": [],
-      "tests": [],
-      "gaps": "尚未实现 conversation/turn schema、多轮编排、工具 schema/模拟 provenance、澄清开关与轮次级生成/校验/导出（TODO 6.9-6.13）；仅单轮样本已交付。"
+      "status": "partial",
+      "implementation": [
+        "business_core/datasets.py",
+        "server/graph_service/business/generation.py"
+      ],
+      "tests": [
+        "tests/business_core/test_dataset_conversation.py",
+        "server/tests/test_business_multiturn_generation.py"
+      ],
+      "gaps": "已实现 conversation.multi-turn.v1 单/多轮样本契约、默认无用户追加输入的多轮 assistant 编排、同范围上下文重检索、场景快照/图谱范围一致性、逐回合 think/answer/evidence provenance、clarification_enabled 记录且不虚构 user 回合以及单轮导出器显式拒绝多轮样本（TODO 6.9/6.10 部分）；仍缺结构化工具调用/响应与工具 schema/模拟 provenance（6.11）、实际/合成澄清 user 回合及来源记录（6.12）、轮次级生成/校验/导出与多轮导出 reader（6.13、8.13、8.14）。"
     },
     {
       "id": "FR-18",
@@ -788,12 +794,14 @@
         "frontend/src/main.jsx"
       ],
       "tests": [
+        "tests/business_core/test_dataset_conversation.py",
+        "tests/business_core/test_datasets.py",
+        "server/tests/test_business_multiturn_generation.py",
         "server/tests/test_business_generation_api.py",
         "server/tests/test_business_export_integrity.py",
-        "server/tests/test_business_export_boundaries.py",
-        "tests/business_core/test_datasets.py"
+        "server/tests/test_business_export_boundaries.py"
       ],
-      "gaps": "单轮样本导出已实现；多轮/工具交互/澄清回合 schema、生成与导出 reader 支持规划中，尚未实现（TODO 6.9-6.13）。"
+      "gaps": "单轮样本导出已实现；多轮 conversation/turn 契约与默认 assistant 编排已实现（TODO 6.9/6.10 部分），现有单轮格式在导出前显式拒绝多轮样本而非静默丢弃；仍缺多轮/工具/澄清导出 schema 扩展与向后兼容 reader（TODO 6.13、8.13、8.14）及工具/澄清回合实际内容。"
     },
     {
       "id": "AC-12",
@@ -960,19 +968,31 @@
       "id": "AC-17",
       "type": "acceptance",
       "title": "默认 agent 式多轮样本",
-      "status": "planned",
-      "implementation": [],
-      "tests": [],
-      "gaps": "尚未实现多轮编排、轮次级 think/answer 与导出（TODO 6.9-6.13）；仅单轮已交付。"
+      "status": "partial",
+      "implementation": [
+        "business_core/datasets.py",
+        "server/graph_service/business/generation.py"
+      ],
+      "tests": [
+        "tests/business_core/test_dataset_conversation.py",
+        "server/tests/test_business_multiturn_generation.py"
+      ],
+      "gaps": "默认 agent 式多轮可从初始 user 问题生成有序 assistant 中间/最终回合，携带上下文、同范围重检索并固定场景快照与图谱范围，逐回合保存 think/answer/evidence/provenance；仍缺逐轮审核/校验/导出、结构化工具交互、澄清 user 回合及多轮导出 reader（TODO 6.11-6.13、8.13、8.14）。"
     },
     {
       "id": "AC-18",
       "type": "acceptance",
       "title": "澄清/需求确认开关",
-      "status": "planned",
-      "implementation": [],
-      "tests": [],
-      "gaps": "尚未实现澄清开关、标记 user 回合与来源记录（TODO 6.12）。"
+      "status": "partial",
+      "implementation": [
+        "business_core/datasets.py",
+        "server/graph_service/business/generation.py"
+      ],
+      "tests": [
+        "tests/business_core/test_dataset_conversation.py",
+        "server/tests/test_business_multiturn_generation.py"
+      ],
+      "gaps": "已实现独立 clarification_enabled 请求/会话/元数据开关，关闭时严格拒绝额外 user 回合，开启时默认多轮编排仍确定性不虚构 user 回合；实际/合成澄清 user 回合触发规则、内容来源记录、上下文更新与逐轮校验尚未实现（TODO 6.12、6.13）。"
     },
     {
       "id": "AC-19",

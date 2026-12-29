@@ -6704,10 +6704,19 @@ def test_generation_request_identity_omits_default_policy_and_binds_configured_p
     request = generation_request(snapshot)
     legacy_payload = generation_request_identity_payload(request)
     assert 'coverage_iteration' not in legacy_payload
+    assert 'output_mode' not in legacy_payload
+    assert 'multi_turn_assistant_turns' not in legacy_payload
+    assert 'clarification_enabled' not in legacy_payload
     assert legacy_payload == {
         key: value
         for key, value in request.model_dump(mode='json').items()
-        if key != 'coverage_iteration'
+        if key
+        not in {
+            'coverage_iteration',
+            'output_mode',
+            'multi_turn_assistant_turns',
+            'clarification_enabled',
+        }
     }
 
     configured = request.model_copy(
@@ -7656,10 +7665,19 @@ async def test_generation_one_pass_keeps_historical_prompt_and_stage_metadata(ap
     request = generation_request(snapshot).model_copy(update={'question_count': 2})
     payload = generation_request_identity_payload(request)
     assert 'coverage_iteration' not in payload
+    assert 'output_mode' not in payload
+    assert 'multi_turn_assistant_turns' not in payload
+    assert 'clarification_enabled' not in payload
     assert payload == {
         key: value
         for key, value in request.model_dump(mode='json').items()
-        if key != 'coverage_iteration'
+        if key
+        not in {
+            'coverage_iteration',
+            'output_mode',
+            'multi_turn_assistant_turns',
+            'clarification_enabled',
+        }
     }
 
     result = await service.generate(str(task.task_id), request)
