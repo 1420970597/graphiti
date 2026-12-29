@@ -491,6 +491,83 @@ class ChunkDiagnostics(BaseModel):
         return self
 
 
+class SourceProvenance(BaseModel):
+    """One verified document/page/chunk source backing a graph fact.
+
+    A fact can be supported by several sources (for example the same statement in
+    two documents, or in separate chunks of one document). This contract is
+    intentionally independent of storage order: callers canonicalize and
+    de-duplicate sources before constructing it, and older single-source records
+    can be lifted into this shape without inventing missing locations.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    episode_id: str | None = Field(default=None, max_length=300)
+    document_id: str | None = Field(default=None, max_length=200)
+    source_title: str | None = Field(default=None, max_length=500)
+    file_sha256: str | None = Field(default=None, pattern=r'^[0-9a-f]{64}$')
+    page_start: int | None = Field(default=None, ge=1)
+    page_end: int | None = Field(default=None, ge=1)
+    source_locators: tuple[SourceLocator, ...] = ()
+    parser_version: str | None = Field(default=None, max_length=100)
+    chunking_strategy_version: str = Field(
+        default=LEGACY_CHUNKING_STRATEGY_VERSION, min_length=1, max_length=100
+    )
+    enrichment_model_ids: tuple[str, ...] = ()
+    ingest_job_id: str | None = Field(default=None, max_length=300)
+    author: str = Field(default='', max_length=500)
+    source_url: str = Field(default='', max_length=2_000)
+    authorization_note: str = Field(default='', max_length=2_000)
+    usage_note: str = Field(default='', max_length=2_000)
+    excerpt: str = Field(default='', max_length=10_000)
+    chunk_id: str | None = Field(default=None, max_length=300)
+    chunk_sha256: str | None = Field(default=None, pattern=r'^[0-9a-f]{64}$')
+
+    @model_validator(mode='after')
+    def validate_source_reference(self) -> SourceProvenance:
+        identifiers = (
+            self.episode_id,
+            self.document_id,
+            self.chunk_id,
+        )
+        if not any(
+            isinstance(identifier, str) and identifier.strip() for identifier in identifiers
+        ):
+            raise ValueError('source provenance requires an episode, document, or chunk id')
+        for field_name in ('episode_id', 'document_id', 'chunk_id'):
+            value = getattr(self, field_name)
+            if value is not None and (not value.strip() or value != value.strip()):
+                raise ValueError(f'{field_name} must be a non-blank trimmed identifier')
+        if (self.page_start is None) != (self.page_end is None):
+            raise ValueError('page_start and page_end must be provided together')
+        if self.page_start is not None and self.document_id is None:
+            raise ValueError('page references require a document_id')
+        if (
+            self.page_start is not None
+            and self.page_end is not None
+            and self.page_end < self.page_start
+        ):
+            raise ValueError('page_end must be greater than or equal to page_start')
+        return self
+
+
+class RelationProvenance(BaseModel):
+    """Deterministic multi-source provenance for one relation/fact."""
+
+    model_config = ConfigDict(frozen=True)
+
+    version: Literal[1] = 1
+    sources: tuple[SourceProvenance, ...] = ()
+    source_count: int = Field(default=0, ge=0)
+
+    @model_validator(mode='after')
+    def validate_source_count(self) -> RelationProvenance:
+        if self.source_count != len(self.sources):
+            raise ValueError('source_count must match the number of provenance sources')
+        return self
+
+
 class EvidenceRef(BaseModel):
     """A source reference that can be attached to graph facts and generated data."""
 

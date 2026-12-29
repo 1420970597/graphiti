@@ -115,6 +115,7 @@ from graph_service.business.models import (
 )
 from graph_service.business.provenance import (
     EVIDENCE_DECLARATION_FIELDS,
+    normalize_episode_ids,
     verified_episode_reference,
     verified_stored_episode_reference_for_document,
 )
@@ -4513,7 +4514,11 @@ class GenerationService:
             if episode_id not in episode_references:
                 episode_references[episode_id] = self._verified_episode_reference(episode, group_id)
         relation_episode_ids = list(
-            dict.fromkeys(episode_id for edge in scoped_edges for episode_id in edge.episodes or [])
+            dict.fromkeys(
+                episode_id
+                for edge in scoped_edges
+                for episode_id in normalize_episode_ids(edge.episodes)
+            )
         )
         missing_episode_ids = [
             episode_id
@@ -4545,7 +4550,7 @@ class GenerationService:
         for edge in scoped_edges:
             if len(accepted_edge_ids) >= limit:
                 break
-            episode_ids = edge.episodes or []
+            episode_ids = normalize_episode_ids(edge.episodes)
             if not episode_ids or any(episode_id not in verified for episode_id in episode_ids):
                 continue
             source_refs = [verified[episode_id] for episode_id in episode_ids]
@@ -4636,7 +4641,9 @@ class GenerationService:
             evidence.extend(source_refs)
             accepted_edge_ids.add(edge.uuid)
         connected_episode_ids.update(
-            episode_id for edge in scoped_edges for episode_id in edge.episodes or []
+            episode_id
+            for edge in scoped_edges
+            for episode_id in normalize_episode_ids(edge.episodes)
         )
         standalone_episode_count = 0
         seen_standalone_episode_ids: set[str] = set()
