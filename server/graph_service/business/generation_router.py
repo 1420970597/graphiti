@@ -856,6 +856,10 @@ def _conversation_turn_validation_errors(sample: DatasetSample) -> list[str]:
                 stored_evaluations = {
                     evaluation.trigger_id: evaluation for evaluation in parsed_evaluations
                 }
+                if parsed_evaluations and not stored_triggers:
+                    errors.append(
+                        'clarification_evaluations require stored clarification_triggers metadata'
+                    )
                 if any(
                     evaluation.trigger_id not in stored_triggers and stored_triggers
                     for evaluation in parsed_evaluations
@@ -882,6 +886,71 @@ def _conversation_turn_validation_errors(sample: DatasetSample) -> list[str]:
                 }
             except ValueError:
                 errors.append('clarification trigger evaluation could not be verified')
+    if stored_triggers:
+        for trigger_id in stored_triggers:
+            recomputed_evaluation = recomputed_evaluations.get(trigger_id)
+            evaluation = stored_evaluations.get(trigger_id)
+            if evaluation is None:
+                errors.append(
+                    f'clarification_evaluations metadata is missing trigger {trigger_id!r}'
+                )
+                continue
+            if recomputed_evaluation is not None and (
+                evaluation.trigger_id != recomputed_evaluation.trigger_id
+                or evaluation.kind is not recomputed_evaluation.kind
+                or evaluation.matched is not recomputed_evaluation.matched
+                or evaluation.predicate is not recomputed_evaluation.predicate
+                or evaluation.field_path != recomputed_evaluation.field_path
+                or evaluation.matched_terms != recomputed_evaluation.matched_terms
+            ):
+                errors.append(
+                    f'clarification_evaluations metadata for {trigger_id!r} does not match '
+                    'deterministic evaluation'
+                )
+        expected_matched_triggers = [
+            trigger_id
+            for trigger_id in stored_triggers
+            if (
+                recomputed_evaluations.get(trigger_id) is not None
+                and recomputed_evaluations[trigger_id].matched
+            )
+        ]
+        actual_request_triggers = [
+            turn.clarification_trigger_id
+            for turn in conversation.turns
+            if turn.role is ConversationTurnRole.ASSISTANT
+            and turn.clarification_trigger_id is not None
+        ]
+        actual_user_triggers = [
+            turn.clarification_trigger_id
+            for turn in conversation.turns
+            if turn.role is ConversationTurnRole.USER and turn.clarification is not None
+        ]
+        if (
+            actual_request_triggers != expected_matched_triggers
+            or actual_user_triggers != expected_matched_triggers
+        ):
+            errors.append('clarification turns must match matched deterministic triggers in order')
+        for position, turn in enumerate(conversation.turns):
+            if (
+                turn.role is ConversationTurnRole.ASSISTANT
+                and turn.clarification_trigger_id is not None
+            ):
+                next_turn = (
+                    conversation.turns[position + 1]
+                    if position + 1 < len(conversation.turns)
+                    else None
+                )
+                if (
+                    next_turn is None
+                    or next_turn.role is not ConversationTurnRole.USER
+                    or next_turn.clarification is None
+                    or next_turn.clarification_trigger_id != turn.clarification_trigger_id
+                ):
+                    errors.append(
+                        'matched clarification trigger requires an assistant request and '
+                        'matching user clarification turn pair'
+                    )
     if conversation.clarification_enabled and conversation.turns:
         has_extra_user_turn = any(
             turn.role is ConversationTurnRole.USER and turn.clarification is not None
@@ -1009,18 +1078,6 @@ def _conversation_turn_validation_errors(sample: DatasetSample) -> list[str]:
                 errors.append(
                     f'clarification user turn {turn.turn_id} lacks a matched deterministic trigger'
                 )
-            elif recomputed_evaluation is not None and (
-                evaluation.trigger_id != recomputed_evaluation.trigger_id
-                or evaluation.kind is not recomputed_evaluation.kind
-                or evaluation.matched is not recomputed_evaluation.matched
-                or evaluation.predicate is not recomputed_evaluation.predicate
-                or evaluation.field_path != recomputed_evaluation.field_path
-                or evaluation.matched_terms != recomputed_evaluation.matched_terms
-            ):
-                errors.append(
-                    f'clarification_evaluations metadata for {context.trigger_id!r} does not '
-                    'match deterministic evaluation'
-                )
             elif not evaluation.matched or (
                 evaluation.kind is not context.kind
                 or evaluation.predicate is not context.predicate
@@ -1044,23 +1101,7 @@ def _conversation_turn_validation_errors(sample: DatasetSample) -> list[str]:
                 errors.append(
                     f'clarification request turn {turn.turn_id} lacks a matched deterministic trigger'
                 )
-            if evaluation is None:
-                errors.append(
-                    f'clarification request turn {turn.turn_id} lacks a matched deterministic trigger'
-                )
-            elif recomputed_evaluation is not None and (
-                evaluation.trigger_id != recomputed_evaluation.trigger_id
-                or evaluation.kind is not recomputed_evaluation.kind
-                or evaluation.matched is not recomputed_evaluation.matched
-                or evaluation.predicate is not recomputed_evaluation.predicate
-                or evaluation.field_path != recomputed_evaluation.field_path
-                or evaluation.matched_terms != recomputed_evaluation.matched_terms
-            ):
-                errors.append(
-                    f'clarification_evaluations metadata for {turn.clarification_trigger_id!r} '
-                    'does not match deterministic evaluation'
-                )
-            elif not evaluation.matched:
+            if evaluation is None or not evaluation.matched:
                 errors.append(
                     f'clarification request turn {turn.turn_id} lacks a matched deterministic trigger'
                 )

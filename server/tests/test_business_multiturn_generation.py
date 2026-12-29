@@ -1394,6 +1394,97 @@ async def test_clarification_stage_validation_rejects_tampered_context_update(st
     )
 
 
+def _unmatched_clarification_trigger() -> dict[str, Any]:
+    return _clarification_trigger(
+        trigger_id='confirm-area',
+        kind='requirement_confirmation',
+        reason='确认已配置的区域。',
+        pending_fields=['area'],
+        predicate='scenario_field_present',
+        field_path='/initial_situation/missing-field',
+    )
+
+
+async def _generate_unmatched_clarification_sample(stage_state):
+    repository, samples, snapshot, task = stage_state
+    graphiti = RecordingGraphiti()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    outputs = iter(['["实体甲与实体乙有什么关系？"]', '最终回答。'])
+
+    async def llm_call(prompt: str) -> str:
+        return next(outputs)
+
+    service = _service(repository, samples, graphiti, document_store, llm_call)
+    payload = _request_payload(
+        snapshot,
+        include_think=False,
+        multi_turn_assistant_turns=1,
+        clarification_enabled=True,
+        clarification_triggers=[_unmatched_clarification_trigger()],
+    )
+    payload.pop('think_template', None)
+    payload.pop('think_template_version', None)
+    request = GenerationRequest.model_validate(payload)
+    result = await service.generate(str(task.task_id), request)
+    sample = samples.get(result.sample_ids[0])
+    assert sample is not None
+    return sample
+
+
+@pytest.mark.asyncio
+async def test_clarification_stage_validation_rejects_forged_match_for_unmatched_trigger(
+    stage_state,
+):
+    sample = await _generate_unmatched_clarification_sample(stage_state)
+    assert _stage_source_validation_errors(sample) == []
+    tampered = sample.model_copy(deep=True)
+    tampered.metadata['clarification_evaluations'][0]['matched'] = True
+    persisted = DatasetSample.model_validate_json(tampered.model_dump_json())
+    errors = _stage_source_validation_errors(persisted)
+    assert any(
+        "clarification_evaluations metadata for 'confirm-area' does not match deterministic evaluation"
+        in error
+        for error in errors
+    )
+
+
+@pytest.mark.asyncio
+async def test_clarification_stage_validation_requires_turn_pair_for_matched_trigger(
+    stage_state,
+):
+    sample = await _generate_unmatched_clarification_sample(stage_state)
+    tampered = sample.model_copy(deep=True)
+    tampered.metadata['clarification_triggers'][0]['field_path'] = '/initial_situation/area'
+    tampered.metadata['clarification_evaluations'][0]['field_path'] = '/initial_situation/area'
+    tampered.metadata['clarification_evaluations'][0]['matched'] = True
+    persisted = DatasetSample.model_validate_json(tampered.model_dump_json())
+    errors = _stage_source_validation_errors(persisted)
+    assert any(
+        'clarification turns must match matched deterministic triggers in order' in error
+        for error in errors
+    )
+
+
+@pytest.mark.asyncio
+async def test_clarification_stage_validation_rejects_turns_for_unmatched_trigger(stage_state):
+    sample = await _generate_user_clarification_sample(stage_state)
+    tampered = sample.model_copy(deep=True)
+    assert tampered.conversation is not None
+    user_turn = tampered.conversation.turns[2]
+    assert user_turn.clarification is not None
+    tampered.metadata['clarification_triggers'][0]['field_path'] = '/initial_situation/area'
+    tampered.metadata['clarification_evaluations'][0]['field_path'] = '/initial_situation/area'
+    tampered.metadata['clarification_evaluations'][0]['matched'] = False
+    user_turn.clarification.field_path = '/initial_situation/area'
+    persisted = DatasetSample.model_validate_json(tampered.model_dump_json())
+    errors = _stage_source_validation_errors(persisted)
+    assert any(
+        'clarification turns must match matched deterministic triggers in order' in error
+        for error in errors
+    )
+
+
 @pytest.mark.asyncio
 async def test_clarification_user_provided_turn_records_trigger_source_and_bindings(
     stage_state,
