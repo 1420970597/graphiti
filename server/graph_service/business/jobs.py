@@ -23,6 +23,10 @@ logger = logging.getLogger(__name__)
 _FINAL_STAGES = frozenset({'review', 'completed'})
 _WAL_RETRY_INTERVAL_SECONDS = 0.01
 _MALFORMED_RECONCILIATION_LOG_INTERVAL_SECONDS = 60.0
+_MALFORMED_LIST_LOG_INTERVAL_SECONDS = 60.0
+# Fixed, sanitized error stored on a quarantined job record. It deliberately
+# carries no row content, payload, UUID, timestamp, or secret material.
+MALFORMED_JOB_QUARANTINE_ERROR = 'job record is malformed and was quarantined'
 MAX_IDEMPOTENCY_KEY_LENGTH = 200
 MAX_IDEMPOTENCY_ALIASES_PER_JOB = 8
 DOCUMENT_INGEST_JOB_TYPE = 'document_ingest'
@@ -298,6 +302,7 @@ class SQLiteJobQueue:
         self._lock = threading.RLock()
         self._busy_timeout_ms = busy_timeout_ms
         self._malformed_reconciliation_logged_at: float | None = None
+        self._malformed_list_logged_at: float | None = None
         self._connection = sqlite3.connect(
             database_path,
             timeout=busy_timeout_ms / 1000,
@@ -1155,15 +1160,53 @@ class SQLiteJobQueue:
                 + ' THEN 1 ELSE 0 END ELSE 0 END = 1'
             )
         where = f' WHERE {" AND ".join(clauses)}' if clauses else ''
-        parameters.append(limit)
-        parameters.append(offset)
+        filter_parameters = list(parameters)
+        jobs: list[Job] = []
+        malformed_count = 0
+        malformed_errors: dict[str, int] = {}
+        first_malformed_rowid: int | None = None
+        last_malformed_rowid: int | None = None
+        skipped_valid = 0
+        raw_offset = 0
+        chunk_size = max(limit, 100)
         with self._lock:
-            rows = self._connection.execute(
-                'SELECT * FROM business_jobs'
-                f'{where} ORDER BY updated_at DESC, job_id DESC LIMIT ? OFFSET ?',
-                parameters,
-            ).fetchall()
-        return [self._job_from_row(row) for row in rows]
+            while len(jobs) < limit:
+                rows = self._connection.execute(
+                    'SELECT rowid AS list_rowid, * FROM business_jobs'
+                    f'{where} ORDER BY updated_at DESC, job_id DESC LIMIT ? OFFSET ?',
+                    (*filter_parameters, chunk_size, raw_offset),
+                ).fetchall()
+                if not rows:
+                    break
+                raw_offset += len(rows)
+                for row in rows:
+                    try:
+                        job = self._job_from_row(row)
+                    except (AttributeError, TypeError, ValueError) as error:
+                        malformed_count += 1
+                        error_name = type(error).__name__
+                        malformed_errors[error_name] = malformed_errors.get(error_name, 0) + 1
+                        rowid = row['list_rowid']
+                        if first_malformed_rowid is None:
+                            first_malformed_rowid = rowid
+                        last_malformed_rowid = rowid
+                        continue
+                    if skipped_valid < offset:
+                        skipped_valid += 1
+                        continue
+                    jobs.append(job)
+                    if len(jobs) >= limit:
+                        break
+                if len(rows) < chunk_size:
+                    break
+        if malformed_count:
+            self._log_malformed_list_summary(
+                malformed_count,
+                malformed_errors,
+                first_malformed_rowid,
+                last_malformed_rowid,
+            )
+        return jobs
 
     def queue_depth(self, *, now: datetime | None = None) -> QueueDepth:
         """Return aggregate active-work counters without user or scope identifiers.
@@ -1344,23 +1387,19 @@ class SQLiteJobQueue:
                             now=current,
                         )
 
-            # Fair scheduling: each eligible actor gets at most one candidate
-            # (its oldest claimable job, preserving FIFO inside the account),
-            # then actors rotate from the last served key. The cursor lives in
-            # SQLite inside this write transaction, so multiple worker
-            # connections and restarts observe the same rotation.
-            candidate_rows = connection.execute(
-                'SELECT * FROM ('
-                'SELECT *, ROW_NUMBER() OVER ('
-                "PARTITION BY COALESCE(actor_subject, '') "
-                'ORDER BY created_at, job_id'
-                ') AS actor_rank '
-                'FROM business_jobs WHERE cancellation_requested = 0 AND '
+            quarantined_count = 0
+            quarantined_errors: dict[str, int] = {}
+            first_quarantined_rowid: int | None = None
+            last_quarantined_rowid: int | None = None
+
+            eligible_rows = connection.execute(
+                'SELECT rowid AS queue_rowid, * FROM business_jobs '
+                'WHERE cancellation_requested = 0 AND '
                 '((status IN (?, ?) AND available_at <= ?) OR '
                 '(status = ? AND lease_expires_at <= ? AND attempt < max_attempts) OR '
                 '(status = ? AND lease_expires_at <= ? AND job_type = ? '
-                'AND attempt >= max_attempts))'
-                ') WHERE actor_rank = 1',
+                'AND attempt >= max_attempts)) '
+                'ORDER BY created_at, job_id',
                 (
                     JobStatus.QUEUED.value,
                     JobStatus.RETRY_WAIT.value,
@@ -1372,12 +1411,53 @@ class SQLiteJobQueue:
                     'dataset_generation',
                 ),
             ).fetchall()
-            if not candidate_rows:
-                return None
+
+            valid_rows = []
+            for eligible_row in eligible_rows:
+                try:
+                    self._job_from_row(eligible_row)
+                except (AttributeError, TypeError, ValueError) as error:
+                    quarantined_count += 1
+                    error_name = type(error).__name__
+                    quarantined_errors[error_name] = quarantined_errors.get(error_name, 0) + 1
+                    rowid = eligible_row['queue_rowid']
+                    if first_quarantined_rowid is None:
+                        first_quarantined_rowid = rowid
+                    last_quarantined_rowid = rowid
+                    self._quarantine_malformed_row(connection, eligible_row, error, now=current)
+                    continue
+                valid_rows.append(eligible_row)
+
+            # Fair scheduling: each eligible actor gets at most one candidate
+            # (its oldest claimable job, preserving FIFO inside the account),
+            # then actors rotate from the last served key. Malformed rows have
+            # already been quarantined above, so they cannot be selected or
+            # starve a valid job.
+            candidates_by_actor: dict[str, sqlite3.Row] = {}
+            for valid_row in valid_rows:
+                actor_key = _rotation_actor_key(valid_row['actor_subject'])
+                if actor_key not in candidates_by_actor:
+                    candidates_by_actor[actor_key] = valid_row
             ordered_candidates = sorted(
-                candidate_rows,
+                candidates_by_actor.values(),
                 key=lambda candidate: _rotation_actor_key(candidate['actor_subject']),
             )
+            if not ordered_candidates:
+                if quarantined_count:
+                    logger.warning(
+                        'quarantined malformed queued job rows during claim: '
+                        '%d row(s) transitioned to failed for operator repair '
+                        '(error classes: %s; rowid span: %s-%s)',
+                        quarantined_count,
+                        ', '.join(
+                            f'{name}={quarantined_errors[name]}'
+                            for name in sorted(quarantined_errors)
+                        ),
+                        first_quarantined_rowid,
+                        last_quarantined_rowid,
+                    )
+                return None
+
             rotation = connection.execute(
                 'SELECT last_actor_key FROM business_job_queue_rotation WHERE singleton = 1'
             ).fetchone()
@@ -1398,9 +1478,24 @@ class SQLiteJobQueue:
                 (chosen_actor_key,),
             )
 
+            if quarantined_count:
+                logger.warning(
+                    'quarantined malformed queued job rows during claim: '
+                    '%d row(s) transitioned to failed for operator repair '
+                    '(error classes: %s; rowid span: %s-%s)',
+                    quarantined_count,
+                    ', '.join(
+                        f'{name}={quarantined_errors[name]}'
+                        for name in sorted(quarantined_errors)
+                    ),
+                    first_quarantined_rowid,
+                    last_quarantined_rowid,
+                )
+
             previous_status = JobStatus(row['status'])
             final_recovery = (
-                previous_status is JobStatus.RUNNING and row['attempt'] >= row['max_attempts']
+                previous_status is JobStatus.RUNNING
+                and row['attempt'] >= row['max_attempts']
             )
             lease_token = str(uuid4())
             next_attempt = row['attempt'] if final_recovery else row['attempt'] + 1
@@ -1846,6 +1941,89 @@ class SQLiteJobQueue:
                 last_malformed_rowid,
             )
         return jobs
+
+    @staticmethod
+    def _quarantine_malformed_row(
+        connection: sqlite3.Connection,
+        row: sqlite3.Row,
+        error: BaseException,
+        *,
+        now: str,
+    ) -> None:
+        """Transition one malformed queued row to an explicit terminal failure.
+
+        The update and audit event are written in the caller's transaction. The
+        rowid is used for the update so a missing or non-UUID job identifier
+        cannot prevent the transition. No row content, payload, UUID, timestamp
+        or secret material is copied into the error text or audit detail.
+        """
+        rowid = row['queue_rowid']
+        connection.execute(
+            'UPDATE business_jobs SET status = ?, error = ?, domain_reconciled = 0, '
+            'lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL, '
+            'cancellation_requested = 0, updated_at = ? WHERE rowid = ?',
+            (JobStatus.FAILED.value, MALFORMED_JOB_QUARANTINE_ERROR, now, rowid),
+        )
+        updated = connection.execute(
+            'SELECT * FROM business_jobs WHERE rowid = ?', (rowid,)
+        ).fetchone()
+        if updated is None:
+            return
+        job_id = updated['job_id']
+        if not isinstance(job_id, str) or not job_id:
+            return
+        stage = updated['stage'] if isinstance(updated['stage'], str) else None
+        progress = updated['progress']
+        if not isinstance(progress, int) or isinstance(progress, bool) or progress < 0 or progress > 100:
+            progress = 0
+        attempt = updated['attempt']
+        if not isinstance(attempt, int) or isinstance(attempt, bool) or attempt < 0:
+            attempt = 0
+        detail_json = _canonical_json(
+            {'reason': 'malformed_job_record', 'error_class': type(error).__name__}
+        )
+        connection.execute(
+            'INSERT INTO business_job_events '
+            '(job_id, event_type, status, stage, progress, attempt, detail, occurred_at) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+            (
+                job_id,
+                'quarantined',
+                JobStatus.FAILED.value,
+                stage,
+                progress,
+                attempt,
+                detail_json,
+                now,
+            ),
+        )
+
+    def _log_malformed_list_summary(
+        self,
+        count: int,
+        error_counts: dict[str, int],
+        first_rowid: int | None,
+        last_rowid: int | None,
+    ) -> None:
+        now = _monotonic()
+        with self._lock:
+            if (
+                self._malformed_list_logged_at is not None
+                and now - self._malformed_list_logged_at
+                < _MALFORMED_LIST_LOG_INTERVAL_SECONDS
+            ):
+                return
+            self._malformed_list_logged_at = now
+        error_summary = ', '.join(f'{name}={error_counts[name]}' for name in sorted(error_counts))
+        logger.warning(
+            'skipping malformed job rows during list_jobs: '
+            '%d row(s) omitted from results '
+            '(error classes: %s; rowid span: %s-%s)',
+            count,
+            error_summary,
+            first_rowid,
+            last_rowid,
+        )
 
     def _log_malformed_reconciliation_summary(
         self,

@@ -200,18 +200,15 @@ async def test_empty_scope_in_form_is_rejected(client, document_store):
 
 
 @pytest.mark.asyncio
-async def test_empty_scope_string_is_rejected_while_whitespace_is_stored_as_sent(
-    client, document_store
-):
+async def test_empty_and_whitespace_scope_strings_are_rejected(client, document_store):
     response = await client.post(
         '/api/v1/documents',
         params={'corpus_id': '   ', 'group_id': GRAPH},
         files=_text_file('blank-query-scope.md'),
     )
 
-    assert response.status_code == 201, response.text
-    # The server does not trim caller values; a blank-but-nonempty scope is stored as sent.
-    assert document_store.get(response.json()['document_id']).corpus_id == '   '
+    assert response.status_code == 422, response.text
+    assert document_store.list() == []
 
     response = await client.post(
         '/api/v1/documents',
@@ -219,7 +216,7 @@ async def test_empty_scope_string_is_rejected_while_whitespace_is_stored_as_sent
         files=_text_file('empty-query-scope.md'),
     )
     assert response.status_code == 422, response.text
-    assert len(document_store.list()) == 1
+    assert document_store.list() == []
 
 
 @pytest.mark.asyncio
@@ -336,3 +333,37 @@ async def test_multipart_file_name_keeps_the_existing_storage_boundary(client, d
     assert sorted(path.name for path in document_store.storage_path.iterdir()) == [
         stored.storage_key
     ]
+
+
+@pytest.mark.asyncio
+async def test_scope_identifiers_reject_control_and_edge_whitespace(client, document_store):
+    for invalid in ('bad\x00scope', 'bad\nscope', ' badscope', 'badscope '):
+        response = await client.post(
+            '/api/v1/documents',
+            data={'corpus_id': invalid, 'group_id': GRAPH},
+            files=_text_file('invalid-scope.md'),
+        )
+        assert response.status_code == 422, response.text
+        assert document_store.list() == []
+
+    for invalid in ('bad\x00scope', 'bad\nscope', ' badscope', 'badscope '):
+        response = await client.post(
+            '/api/v1/documents',
+            data={'corpus_id': CORPUS, 'group_id': invalid},
+            files=_text_file('invalid-scope.md'),
+        )
+        assert response.status_code == 422, response.text
+        assert document_store.list() == []
+
+
+@pytest.mark.asyncio
+async def test_scope_identifiers_accept_valid_unicode(client, document_store):
+    response = await client.post(
+        '/api/v1/documents',
+        data={'corpus_id': 'corpus-甲', 'group_id': 'graph-Ω'},
+        files=_text_file('unicode-scope.md'),
+    )
+    assert response.status_code == 201, response.text
+    stored = document_store.get(response.json()['document_id'])
+    assert stored is not None
+    assert (stored.corpus_id, stored.group_id) == ('corpus-甲', 'graph-Ω')
