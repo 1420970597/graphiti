@@ -39,6 +39,7 @@ from graph_service.business.health import (
     check_readiness,
 )
 from graph_service.business.jobs_router import router as jobs_router
+from graph_service.business.quality_router import router as quality_router
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.request_body_limit import BusinessRequestBodyLimitMiddleware
 from graph_service.business.request_limits import BUSINESS_REQUEST_LIMIT_ERROR_TYPE
@@ -135,6 +136,7 @@ app.include_router(jobs_router)
 app.include_router(decision_chain_router)
 app.include_router(chain_rubric_router)
 app.include_router(grpo_reward_router)
+app.include_router(quality_router)
 app.include_router(graph_router)
 app.include_router(source_policy_router)
 app.include_router(source_deletion_router)

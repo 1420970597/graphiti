@@ -510,7 +510,10 @@
         "server/graph_service/business/generation_router.py",
         "business_core/datasets.py",
         "server/graph_service/business/grpo_rewards.py",
-        "server/graph_service/business/grpo_reward_router.py"
+        "server/graph_service/business/grpo_reward_router.py",
+        "business_core/dataset_quality.py",
+        "server/graph_service/business/dataset_quality.py",
+        "server/graph_service/business/quality_router.py"
       ],
       "tests": [
         "server/tests/test_business_chain_rubrics.py",
@@ -518,9 +521,11 @@
         "server/tests/test_business_generation_api.py",
         "tests/business_core/test_datasets.py",
         "server/tests/test_business_grpo_rewards.py",
-        "server/tests/test_business_grpo_reward_api.py"
+        "server/tests/test_business_grpo_reward_api.py",
+        "tests/business_core/test_dataset_quality.py",
+        "server/tests/test_business_dataset_quality.py"
       ],
-      "gaps": "已实现链路派生版本化 rubric 契约、步骤/依赖/任务目标维度映射、图谱/语料范围、provenance、复核/失效、稳定指纹、校验与 SQLite 不可变持久化（TODO 7.9 契约与持久化范围）；TODO 7.10 实现同一 prompt 多候选 completion 的教师评分、不可变接受 rubric 版本绑定、question/sample/scenario snapshot/graph scope/evidence fingerprint/candidate pairing、逐维分数与理由、加权总分、教师模型与提示版本、显式 valid/invalid 与 needs_review/accepted/rejected 审核状态、缺失/格式错误/证据不足不产生有效零分、拒绝不匹配绑定、append-only 版本化持久化、审核门禁与作用域隔离（仅覆盖当前基线已有单轮 sample/completion 字段）；仍缺多轮 conversation/工具/澄清候选评分扩展（待 6.9-6.13 合入）、教师评分校准与人工一致性评测（TODO 7.11）、per-completion GRPO 导出与格式读取器验证（TODO 8.15）及前端。"
+      "gaps": "已实现链路派生版本化 rubric 契约、步骤/依赖/任务目标维度映射、图谱/语料范围、provenance、复核/失效、稳定指纹、校验与 SQLite 不可变持久化（TODO 7.9 契约与持久化范围）；TODO 7.10 实现同一 prompt 多候选 completion 的教师评分、不可变接受 rubric 版本绑定、question/sample/scenario snapshot/graph scope/evidence fingerprint/candidate pairing、逐维分数与理由、加权总分、教师模型与提示版本、显式 valid/invalid 与 needs_review/accepted/rejected 审核状态、缺失/格式错误/证据不足不产生有效零分、拒绝不匹配绑定、append-only 版本化持久化、审核门禁与作用域隔离（仅覆盖当前基线已有单轮 sample/completion 字段）；TODO 10.2 仅新增跨样本确定性只读指标切片（覆盖、按显式格式投影的重复、可配置类别/来源分布、证据引用与 provenance 校验通过率及状态分布），无文档来源样本仅在未受语料约束且图谱范围获授权的查询中按图谱范围计入、受语料约束时排除，已授权来源的声明/定位/chunk 校验失败保留在分母并计为失败而越界来源排除，空/未定义输入与零分开，未配置业务阈值、未改变审核/导出闸门、不含教师校准或人工一致性；仍缺多轮 conversation/工具/澄清候选评分扩展（待 6.9-6.13 合入）、教师评分校准与人工一致性评测（TODO 7.11）、per-completion GRPO 导出与格式读取器验证（TODO 8.15）及前端。"
     },
     {
       "id": "AC-01",
@@ -1010,16 +1015,21 @@
         "server/graph_service/business/generation.py",
         "server/graph_service/business/generation_router.py",
         "server/graph_service/business/grpo_rewards.py",
-        "server/graph_service/business/grpo_reward_router.py"
+        "server/graph_service/business/grpo_reward_router.py",
+        "business_core/dataset_quality.py",
+        "server/graph_service/business/dataset_quality.py",
+        "server/graph_service/business/quality_router.py"
       ],
       "tests": [
         "server/tests/test_business_chain_rubrics.py",
         "server/tests/test_business_chain_rubric_api.py",
         "server/tests/test_business_generation_api.py",
         "server/tests/test_business_grpo_rewards.py",
-        "server/tests/test_business_grpo_reward_api.py"
+        "server/tests/test_business_grpo_reward_api.py",
+        "tests/business_core/test_dataset_quality.py",
+        "server/tests/test_business_dataset_quality.py"
       ],
-      "gaps": "已实现链路派生 rubric 的可判定步骤/依赖映射、范围隔离、provenance、复核/失效、校验与不可变持久化（TODO 7.9）及 GRPO 多候选 completion 教师 reward 契约/持久化/审核/绑定拒绝（TODO 7.10，当前基线单轮样本字段）；每个有效 reward 已关联候选 completion、rubric 版本与教师评分 provenance 且无效评分不表示为零分，但 per-completion GRPO 导出与目标读取器验证仍待 TODO 8.15，校准待 7.11，多轮候选扩展待 6.9-6.13。"
+      "gaps": "已实现链路派生 rubric 的可判定步骤/依赖映射、范围隔离、provenance、复核/失效、校验与不可变持久化（TODO 7.9）及 GRPO 多候选 completion 教师 reward 契约/持久化/审核/绑定拒绝（TODO 7.10，当前基线单轮样本字段）；每个有效 reward 已关联候选 completion、rubric 版本与教师评分 provenance 且无效评分不表示为零分；TODO 10.2 仅新增跨样本确定性只读指标切片（不设阈值、不改变审核/导出闸门、不包含教师校准或人工一致性，无文档来源样本仅在未受语料约束且图谱范围获授权时计入、受语料约束时排除，已授权来源的校验失败保留在分母、越界来源排除，待 10.1/10.4-10.6）；per-completion GRPO 导出与目标读取器验证仍待 TODO 8.15，校准待 7.11，多轮候选扩展待 6.9-6.13。"
     }
   ]
 }
