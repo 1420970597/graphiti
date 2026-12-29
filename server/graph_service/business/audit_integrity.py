@@ -113,6 +113,28 @@ def _json_bytes(value: object) -> bytes:
     )
 
 
+def ensure_distinct_audit_output_path(database_path: str | Path, output_path: str | Path) -> None:
+    """Refuse an output path that resolves to the SQLite source database.
+
+    Compare fully resolved paths so relative segments and symlink aliases cannot
+    make a checkpoint or export replace the database through ``os.replace``.
+    """
+
+    if str(database_path) == ':memory:':
+        return
+    database = Path(database_path).expanduser().resolve()
+    output = Path(output_path).expanduser().resolve()
+    if output == database:
+        raise ValueError('audit output path must differ from the business database path')
+    try:
+        if output.exists() and database.exists() and os.path.samefile(database, output):
+            raise ValueError('audit output path must differ from the business database path')
+    except OSError:
+        # Resolved paths above already reject lexical and symlink aliases; a
+        # stat race or permission failure must not block a distinct output.
+        pass
+
+
 def _fsync_directory(directory: Path) -> None:
     descriptor = os.open(directory, os.O_RDONLY)
     try:
@@ -176,7 +198,9 @@ def _parse_audit_record(
         'details_json',
     ):
         if not isinstance(record.get(field), str):
-            issues.append(_issue('malformed_event_record', f'audit {field} must be a string', event_id))
+            issues.append(
+                _issue('malformed_event_record', f'audit {field} must be a string', event_id)
+            )
     status_code = record.get('status_code')
     if not isinstance(status_code, int) or isinstance(status_code, bool):
         issues.append(
@@ -475,10 +499,7 @@ class AuditChainVerifier:
                     )
                 )
         else:
-            adjacent = (
-                self._last_event_id is not None
-                and event_id == self._last_event_id + 1
-            )
+            adjacent = self._last_event_id is not None and event_id == self._last_event_id + 1
             if (
                 not (self._allow_event_id_gaps and not adjacent)
                 and previous_hash != self._last_event_hash
@@ -645,8 +666,7 @@ def _has_audit_table(connection: sqlite3.Connection) -> bool:
 
 def _audit_schema_issues(connection: sqlite3.Connection) -> list[dict[str, Any]]:
     columns = {
-        str(row[1])
-        for row in connection.execute('PRAGMA table_info(audit_events)').fetchall()
+        str(row[1]) for row in connection.execute('PRAGMA table_info(audit_events)').fetchall()
     }
     missing = sorted(field for field in AUDIT_RECORD_FIELDS if field not in columns)
     if missing:
@@ -694,9 +714,7 @@ def verify_audit_connection(
         for issue in schema_issues:
             verifier.add_error(str(issue['code']), str(issue['message']))
         return verifier.finish()
-    rows = connection.execute(
-        f'SELECT {AUDIT_SELECT_COLUMNS} FROM audit_events ORDER BY event_id'
-    )
+    rows = connection.execute(f'SELECT {AUDIT_SELECT_COLUMNS} FROM audit_events ORDER BY event_id')
     try:
         for row in rows:
             verifier.observe({field: row[field] for field in AUDIT_RECORD_FIELDS})
@@ -729,9 +747,8 @@ def verify_audit_database(
         connection.close()
 
 
-def write_audit_checkpoint(
-    database_path: str | Path, output_path: str | Path
-) -> dict[str, Any]:
+def write_audit_checkpoint(database_path: str | Path, output_path: str | Path) -> dict[str, Any]:
+    ensure_distinct_audit_output_path(database_path, output_path)
     report = verify_audit_database(database_path)
     if not report['valid']:
         raise AuditChainVerificationError('audit chain verification failed', report)
@@ -822,10 +839,7 @@ def export_audit_connection(
         }
         trailer_line = _json_bytes(trailer)
         total_bytes += len(trailer_line) + 1
-        if (
-            len(trailer_line) > MAX_AUDIT_EXPORT_LINE_BYTES
-            or total_bytes > MAX_AUDIT_EXPORT_BYTES
-        ):
+        if len(trailer_line) > MAX_AUDIT_EXPORT_LINE_BYTES or total_bytes > MAX_AUDIT_EXPORT_BYTES:
             raise ValueError('audit export exceeds the size bound')
         handle.write(trailer_line)
         handle.write(b'\n')
@@ -858,6 +872,7 @@ def export_audit_database(
     path = Path(database_path).expanduser().resolve()
     if not path.is_file():
         raise FileNotFoundError(f'business database not found: {database_path}')
+    ensure_distinct_audit_output_path(path, output_path)
     connection = sqlite3.connect(f'{path.as_uri()}?mode=ro', uri=True)
     connection.row_factory = sqlite3.Row
     try:
@@ -876,9 +891,7 @@ def export_audit_database(
         connection.close()
 
 
-def _checkpoint_matches_head(
-    checkpoint: Mapping[str, Any], report: Mapping[str, Any]
-) -> bool:
+def _checkpoint_matches_head(checkpoint: Mapping[str, Any], report: Mapping[str, Any]) -> bool:
     return (
         checkpoint.get('event_count') == report.get('event_count')
         and checkpoint.get('first_event_id') == report.get('first_event_id')

@@ -12,6 +12,7 @@ from uuid import UUID, uuid4
 from graph_service.business.audit_integrity import (
     canonical_audit_event_hash,
     checkpoint_from_report,
+    ensure_distinct_audit_output_path,
     export_audit_connection,
     verify_audit_connection,
     write_audit_checkpoint_file,
@@ -986,6 +987,8 @@ class BusinessRepository:
         self, output_path: str | Path | None = None
     ) -> dict[str, Any]:
         with self._lock:
+            if output_path is not None:
+                ensure_distinct_audit_output_path(self.database_path, output_path)
             report = verify_audit_connection(self._connection)
             checkpoint = checkpoint_from_report(report)
             if output_path is not None:
@@ -996,6 +999,7 @@ class BusinessRepository:
         self, output_path: str | Path, *, checkpoint: object | None = None
     ) -> dict[str, Any]:
         with self._lock:
+            ensure_distinct_audit_output_path(self.database_path, output_path)
             return export_audit_connection(
                 self._connection, output_path, checkpoint=checkpoint
             )

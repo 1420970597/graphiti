@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import sqlite3
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -63,9 +64,7 @@ def _tamper_event_details(
     repository.initialize()
 
 
-def _rewrite_entire_chain(
-    repository: BusinessRepository, *, mutate_event_id: int = 1
-) -> None:
+def _rewrite_entire_chain(repository: BusinessRepository, *, mutate_event_id: int = 1) -> None:
     connection = repository._connection
     connection.execute('BEGIN IMMEDIATE')
     _drop_audit_triggers(connection)
@@ -165,9 +164,7 @@ def test_verify_audit_chain_detects_content_json_and_deletion_tampering(tmp_path
         connection = malformed_repository._connection
         connection.execute('BEGIN IMMEDIATE')
         _drop_audit_triggers(connection)
-        connection.execute(
-            "UPDATE audit_events SET details_json = 'not-json' WHERE event_id = 1"
-        )
+        connection.execute("UPDATE audit_events SET details_json = 'not-json' WHERE event_id = 1")
         connection.commit()
         malformed_repository.initialize()
         report = malformed_repository.verify_audit_chain()
@@ -204,9 +201,7 @@ def test_verify_audit_chain_detects_dropped_or_altered_triggers(tmp_path) -> Non
         assert report['append_only_triggers_valid'] is False
         assert 'missing_append_only_trigger' in _error_codes(report)
         assert report['event_count'] == 2
-        assert {'event_hash_mismatch', 'previous_hash_mismatch'}.isdisjoint(
-            _error_codes(report)
-        )
+        assert {'event_hash_mismatch', 'previous_hash_mismatch'}.isdisjoint(_error_codes(report))
 
         repository.initialize()
         repository._connection.execute('DROP TRIGGER audit_events_no_update')
@@ -442,12 +437,15 @@ def test_retention_audit_archive_rejects_tampered_source_and_archived_record(tmp
         retention = BusinessRetention(repository, archive_dir=archive_dir)
         with pytest.raises(ValueError, match='integrity validation'):
             retention.archive_audit_events(limit=5)
-        assert repository._connection.execute(
-            'SELECT COUNT(*) FROM audit_events'
-        ).fetchone()[0] == 2
-        assert repository._connection.execute(
-            'SELECT COUNT(*) FROM business_retention_archives'
-        ).fetchone()[0] == 0
+        assert (
+            repository._connection.execute('SELECT COUNT(*) FROM audit_events').fetchone()[0] == 2
+        )
+        assert (
+            repository._connection.execute(
+                'SELECT COUNT(*) FROM business_retention_archives'
+            ).fetchone()[0]
+            == 0
+        )
         assert not archive_dir.exists() or not list(archive_dir.glob('*'))
     finally:
         repository.close()
@@ -486,6 +484,97 @@ def test_retention_audit_archive_rejects_tampered_source_and_archived_record(tmp
         archive_repository.close()
 
 
+@pytest.mark.parametrize('wrapper', [export_audit_database, write_audit_checkpoint])
+@pytest.mark.parametrize(
+    'alias_kind', ['direct', 'relative', 'dotdot', 'symlink', 'symlink_dir', 'hardlink']
+)
+def test_audit_database_wrappers_refuse_source_path_aliases(
+    tmp_path,
+    alias_kind: str,
+    wrapper: Callable[[str | Path, str | Path], object],
+) -> None:
+    database_path = tmp_path / 'audit-alias.db'
+    repository = BusinessRepository(str(database_path))
+    try:
+        _record(repository, 0)
+    finally:
+        repository.close()
+    original_bytes = database_path.read_bytes()
+
+    output_path: str | Path
+    if alias_kind == 'direct':
+        output_path = database_path
+    elif alias_kind == 'relative':
+        output_path = os.path.relpath(database_path, Path.cwd())
+    elif alias_kind == 'dotdot':
+        subdir = tmp_path / 'subdir'
+        subdir.mkdir()
+        output_path = subdir / '..' / database_path.name
+    elif alias_kind == 'symlink':
+        symlink_path = tmp_path / 'audit-alias-link.sqlite'
+        symlink_path.symlink_to(database_path.name)
+        output_path = symlink_path
+    elif alias_kind == 'symlink_dir':
+        linked_dir = tmp_path / 'linked-dir'
+        linked_dir.symlink_to(tmp_path, target_is_directory=True)
+        output_path = linked_dir / database_path.name
+    else:
+        hardlink_path = tmp_path / 'audit-alias-hardlink.sqlite'
+        os.link(database_path, hardlink_path)
+        output_path = hardlink_path
+
+    with pytest.raises(ValueError, match='must differ from the business database path'):
+        wrapper(database_path, output_path)
+    assert database_path.read_bytes() == original_bytes
+    assert not list(tmp_path.glob('*.partial'))
+
+
+def test_repository_audit_outputs_refuse_database_path_aliases(tmp_path) -> None:
+    database_path = tmp_path / 'repository-alias.db'
+    repository = BusinessRepository(str(database_path))
+    try:
+        _record(repository, 0)
+        original_bytes = database_path.read_bytes()
+        alias_path = tmp_path / 'repository-alias-link.sqlite'
+        alias_path.symlink_to(database_path.name)
+        for output_path in (database_path, alias_path):
+            with pytest.raises(ValueError, match='must differ from the business database path'):
+                repository.export_audit_chain(output_path)
+            with pytest.raises(ValueError, match='must differ from the business database path'):
+                repository.create_audit_checkpoint(output_path)
+            assert database_path.read_bytes() == original_bytes
+        assert not list(tmp_path.glob('*.partial'))
+    finally:
+        repository.close()
+
+
+def test_audit_cli_refuses_output_aliasing_database(tmp_path) -> None:
+    database_path = tmp_path / 'audit-cli-alias.db'
+    repository = BusinessRepository(str(database_path))
+    try:
+        _record(repository, 0)
+    finally:
+        repository.close()
+    original_bytes = database_path.read_bytes()
+    symlink_path = tmp_path / 'audit-cli-alias-link.sqlite'
+    symlink_path.symlink_to(database_path.name)
+    for argv in (
+        ['export', '--database', str(database_path), '--output', str(symlink_path)],
+        ['checkpoint', '--database', str(database_path), '--output', str(symlink_path)],
+    ):
+        with pytest.raises(SystemExit) as error:
+            audit_module.main(argv)
+        assert error.value.code == 2
+    for command in ('export-audit', 'checkpoint-audit'):
+        with pytest.raises(SystemExit) as error:
+            retention_module.main(
+                [command, '--database', str(database_path), '--output', str(database_path)]
+            )
+        assert error.value.code == 2
+    assert database_path.read_bytes() == original_bytes
+    assert not list(tmp_path.glob('*.partial'))
+
+
 def test_audit_integrity_cli_reports_valid_and_invalid_chains(
     tmp_path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -499,28 +588,37 @@ def test_audit_integrity_cli_reports_valid_and_invalid_chains(
 
         assert audit_module.main(['verify', '--database', database_path]) == 0
         assert json.loads(capsys.readouterr().out)['valid'] is True
-        assert audit_module.main(
-            ['checkpoint', '--database', database_path, '--output', str(checkpoint_path)]
-        ) == 0
+        assert (
+            audit_module.main(
+                ['checkpoint', '--database', database_path, '--output', str(checkpoint_path)]
+            )
+            == 0
+        )
         checkpoint = json.loads(capsys.readouterr().out)
         assert checkpoint['format'] == AUDIT_CHECKPOINT_FORMAT
         assert audit_module.main(['verify-checkpoint', '--input', str(checkpoint_path)]) == 0
         assert json.loads(capsys.readouterr().out)['valid'] is True
-        assert audit_module.main(
-            [
-                'export',
-                '--database',
-                database_path,
-                '--output',
-                str(export_path),
-                '--checkpoint',
-                str(checkpoint_path),
-            ]
-        ) == 0
+        assert (
+            audit_module.main(
+                [
+                    'export',
+                    '--database',
+                    database_path,
+                    '--output',
+                    str(export_path),
+                    '--checkpoint',
+                    str(checkpoint_path),
+                ]
+            )
+            == 0
+        )
         assert json.loads(capsys.readouterr().out)['valid'] is True
-        assert audit_module.main(
-            ['verify-export', '--input', str(export_path), '--checkpoint', str(checkpoint_path)]
-        ) == 0
+        assert (
+            audit_module.main(
+                ['verify-export', '--input', str(export_path), '--checkpoint', str(checkpoint_path)]
+            )
+            == 0
+        )
         assert json.loads(capsys.readouterr().out)['valid'] is True
 
         # The retention CLI exposes the same read-only verification entrypoint
