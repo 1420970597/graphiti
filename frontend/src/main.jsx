@@ -74,7 +74,7 @@ import { buildScenarioInstanceRequest, canInstantiateScenario, createScenarioIns
 import { canIngestDocument, countPendingReviewStatusCounts, documentDisplayStatus, isActionableIngestFailure, summarizeOverviewWork } from './overview-work-queue.js'
 import { DEFAULT_PAGE_SIZE, EXPORT_HISTORY_PAGE_SIZE, mergeTaskSampleCounts, pageRangeLabel, pageRequestKey, previousPageOffset, probePageSize, splitProbedPage } from './pagination.js'
 import { JOB_EVENTS_PAGE_SIZE, JOB_HISTORY_PAGE_SIZE, mergeJobEvents, readJobEventsMetadata, readJobListMetadata } from './job-pagination.js'
-import { GENERATION_UNAVAILABLE_TEXT, buildCoverageIterationRequest, buildGenerationTaskRequest, describeGenerationCoverageInventory, describeGenerationUncoveredCoverageUnits, resolveGenerationRestoreAction, shouldLoadGenerationInstantiation } from './generation-results-state.js'
+import { GENERATION_UNAVAILABLE_TEXT, buildCoverageIterationRequest, buildGenerationTaskRequest, describeGenerationCoverageInventory, describeGenerationUncoveredCoverageUnits, parseMultiTurnJsonField, resolveGenerationRestoreAction, shouldLoadGenerationInstantiation } from './generation-results-state.js'
 
 export { clearSessionBrowserData }
 export { createJobSession }
@@ -1303,6 +1303,7 @@ export function AppContent({ sessionEpoch }) {
   const [generationInstantiationState, setGenerationInstantiationState] = useState({ loading: false, error: '' })
   const [generationIncludeThink, setGenerationIncludeThink] = useState(true)
   const [generationCoverageIteration, setGenerationCoverageIteration] = useState(false)
+  const [generationMultiTurn, setGenerationMultiTurn] = useState(false)
   const [scenarioInstanceFormState, setScenarioInstanceFormState] = useState(() => createScenarioInstanceFormState())
   const [generationTab, setGenerationTab] = useState('configure')
   const [jobs, setJobs] = useState([])
@@ -4049,6 +4050,26 @@ export function AppContent({ sessionEpoch }) {
         return
       }
     }
+    let multiTurnSteps = []
+    let multiTurnTools = []
+    let multiTurnAssistantTurns = 2
+    const decisionChainId = String(form.get('decision_chain_id') ?? '').trim()
+    const decisionChainVersion = String(form.get('decision_chain_version') ?? '').trim()
+    const scenarioChainPairId = String(form.get('scenario_chain_pair_id') ?? '').trim()
+    if (generationMultiTurn) {
+      try {
+        multiTurnAssistantTurns = Number(form.get('multi_turn_assistant_turns') ?? 2)
+        multiTurnSteps = parseMultiTurnJsonField(form.get('multi_turn_steps'), {
+          label: '多轮步骤 JSON',
+        })
+        multiTurnTools = parseMultiTurnJsonField(form.get('multi_turn_tools'), {
+          label: '模拟工具声明 JSON',
+        })
+      } catch (error) {
+        setGenerationError(error.message)
+        return
+      }
+    }
     try {
       generationRequest = buildGenerationTaskRequest({
         questionCount,
@@ -4060,13 +4081,21 @@ export function AppContent({ sessionEpoch }) {
         instruction: String(form.get('instruction') ?? '').trim(),
         includeThink: includeThinkValue,
         coverageIteration,
+        outputMode: generationMultiTurn ? 'multi_turn' : 'single_turn',
+        multiTurnAssistantTurns,
+        multiTurnSteps,
+        multiTurnTools,
+        decisionChainId,
+        decisionChainVersion: decisionChainVersion === '' ? null : decisionChainVersion,
+        scenarioChainPairId,
       })
     } catch (error) {
       setGenerationError(error.message)
       return
     }
+    const modeDescription = generationMultiTurn ? '多轮训练样本' : '单轮训练样本'
     if (!window.confirm(
-      `即将基于已发布的场景「${template.name} v${template.version}」创建不可变快照，并在图谱范围「${graphScope}」内调用已配置的外部模型生成 ${questionCount} 条单轮训练样本。` +
+      `即将基于已发布的场景「${template.name} v${template.version}」创建不可变快照，并在图谱范围「${graphScope}」内调用已配置的外部模型生成 ${questionCount} 条${modeDescription}。` +
       (scenarioInstanceChanges.length ? `\n\n实例将保存 ${scenarioInstanceChanges.length} 项字段差异。` : '') +
       '\n\n请确认所选场景和图谱范围正确。',
     )) return
@@ -5100,6 +5129,8 @@ export function AppContent({ sessionEpoch }) {
     setGenerationSnapshotState({ loading: false, error: '' })
     setGenerationInstantiationState({ loading: false, error: '' })
     setGenerationIncludeThink(true)
+    setGenerationCoverageIteration(false)
+    setGenerationMultiTurn(false)
     setScenarioInstanceFormState(createScenarioInstanceFormState())
     setGenerationTab('configure')
     setSampleFilter('')
@@ -5481,7 +5512,7 @@ export function AppContent({ sessionEpoch }) {
             <li>图谱、来源、样本和导出均按账户范围隔离，并保留来源页码及版本记录。</li>
             <li>场景、态势和兵力字段按版本管理，并固定在任务快照中。</li>
             <li>覆盖报告受证据、配置目标和任务预算约束，不能据此宣称穷尽整个图谱。</li>
-            <li>当前支持单轮生成。多轮对话生成和数据集整体质量评测列入后续计划。</li>
+            <li>当前支持单轮生成以及多轮 assistant/system/工具调用配置；澄清/确认 user 回合（TODO 6.12）和多轮导出 schema（TODO 6.13、8.13/8.14）尚未实现，数据集整体质量评测列入后续计划。</li>
           </ul>
         </section>
       </div>
@@ -5633,6 +5664,7 @@ export function AppContent({ sessionEpoch }) {
     generationFailure,
     generationIncludeThink,
     generationInstantiationState,
+    generationMultiTurn,
     generationResult,
     generationSaving,
     generationSnapshotPanelState,
@@ -5661,6 +5693,7 @@ export function AppContent({ sessionEpoch }) {
     selectedGenerationTemplateKey,
     setGenerationCoverageIteration,
     setGenerationIncludeThink,
+    setGenerationMultiTurn,
     setGenerationTab,
     setGenerationTemplateKey,
     setScenarioInstanceFormState,

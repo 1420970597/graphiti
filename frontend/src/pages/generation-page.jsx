@@ -27,6 +27,7 @@ export default function renderGenerationPage(app) {
     generationFailure,
     generationIncludeThink,
     generationInstantiationState,
+    generationMultiTurn,
     generationResult,
     generationSaving,
     generationSnapshotState,
@@ -52,6 +53,7 @@ export default function renderGenerationPage(app) {
     selectedGenerationTemplateKey,
     setGenerationCoverageIteration,
     setGenerationIncludeThink,
+    setGenerationMultiTurn,
     setGenerationTab,
     setGenerationTemplateKey,
     setScenarioInstanceFormState,
@@ -96,7 +98,7 @@ export default function renderGenerationPage(app) {
       </TabsList>
       <TabsContent value="configure" forceMount>
         <section className="panel">
-          <div className="panel-heading"><div><h2>创建单轮生成任务</h2></div><Tag size="sm" variant="neutral" text="服务端模型配置" /></div>
+          <div className="panel-heading"><div><h2>创建生成任务</h2></div><Tag size="sm" variant="neutral" text="服务端模型配置" /></div>
           {!capabilities.documentWrites && <Callout variant="info" title="只读任务视图" description="当前账号仅可查看生成结果与任务历史，不能创建生成任务。" />}
           {capabilities.documentWrites && templatePanelState === 'loading' && <div className="loading-state">正在读取已发布的场景版本…</div>}
           {capabilities.documentWrites && templatePanelState === 'error' && <div className="detail-error-row"><Callout variant="danger" title="场景模板读取失败" description={templateState.error} /><Button variant="secondary" size="small" onClick={reloadGenerationTemplates}>重试读取模板</Button></div>}
@@ -130,6 +132,20 @@ export default function renderGenerationPage(app) {
             </div></details>
             <label className="checkbox-row"><input name="include_think" type="checkbox" checked={generationIncludeThink} onChange={(event) => setGenerationIncludeThink(event.target.checked)} />在本批生成样本中保留模板生成的 think 字段</label>
             {!generationIncludeThink && <p className="secondary-text">已关闭 think 生成：思维过程模板与版本已禁用，请求不会提交这两个字段。</p>}
+            <label className="checkbox-row"><input name="multi_turn_enabled" type="checkbox" checked={generationMultiTurn} onChange={(event) => setGenerationMultiTurn(event.target.checked)} />生成多轮对话样本（默认不追加用户输入）</label>
+            {generationMultiTurn && <div className="form-grid">
+              <Field label="默认 assistant 回合数（1–8）" hint="未提供显式多轮步骤 JSON 时按此数量生成 assistant 回合。"><Input name="multi_turn_assistant_turns" type="number" min="1" max="8" step="1" defaultValue="2" required /></Field>
+              <div className="form-two-col">
+                <Field label="隐式决策链路 ID（可选）"><Input name="decision_chain_id" maxLength={200} placeholder="可留空；填写时须同时填写版本" /></Field>
+                <Field label="决策链路版本（可选）"><Input name="decision_chain_version" type="number" min="1" step="1" placeholder="正整数" /></Field>
+              </div>
+              <Field label="链路—场景组合 ID（可选）"><Input name="scenario_chain_pair_id" maxLength={300} placeholder="可留空；用于保留样本与隐式组合的关联" /></Field>
+              <details className="advanced-fields"><summary>配置多轮步骤与模拟工具 JSON</summary><div className="form-grid">
+                <Field label="多轮步骤 JSON（可选）" hint="留空使用默认 assistant 回合；提供时按有序步骤执行 system、assistant、tool_call，每步保存目的/上下文/证据要求/继续与终止条件。"><TextArea name="multi_turn_steps" rows={5} maxLength={100000} placeholder='例如 [{"step_id":"s1","kind":"assistant","purpose":"整理证据"}]' /></Field>
+                <Field label="模拟工具声明 JSON（可选）" hint="仅生成和校验训练对话，不执行外部业务系统；工具必须声明 name、schema_version、parameters_schema、response_schema、simulated_response 与 response_source。"><TextArea name="multi_turn_tools" rows={5} maxLength={100000} placeholder='例如 [{"name":"lookup","schema_version":"lookup.v1","parameters_schema":{"type":"object","properties":{}},"response_schema":{"type":"object"},"simulated_response":{},"response_source":{"kind":"controlled_simulation","source_ref":"fixture-1"}}]' /></Field>
+              </div></details>
+              <p className="secondary-text">工具调用/响应与 system 交互均由显式配置驱动；工具结果来自声明的受控模拟、用户提供或已批准只读快照并标明来源，系统不会执行外部业务工具。澄清/确认 user 回合尚未实现（TODO 6.12）。</p>
+            </div>}
             <label className="checkbox-row"><input name="coverage_iteration_enabled" type="checkbox" checked={generationCoverageIteration} onChange={(event) => setGenerationCoverageIteration(event.target.checked)} />启用有界覆盖缺口迭代（默认关闭，保持单轮生成）</label>
             {generationCoverageIteration && <div className="form-grid">
               <div className="form-two-col">

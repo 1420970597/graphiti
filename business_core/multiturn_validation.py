@@ -287,6 +287,20 @@ def _normalize_tools(raw_tools: Any) -> list[Any]:
 
 def _normalize_role_and_fields(raw_turn: dict[str, Any]) -> Any:
     item = dict(raw_turn)
+    # Canonical DatasetConversationTurn dumps carry optional fields that are
+    # absent from this export-boundary schema until their dedicated slice lands;
+    # drop only their empty defaults.
+    for optional_key in (
+        'step_id',
+        'tool_name',
+        'schema_version',
+        'call_index',
+        'tool_result_source',
+    ):
+        if optional_key in item and item[optional_key] is None:
+            item.pop(optional_key)
+    if item.get('decision_chain_step_ids') == []:
+        item.pop('decision_chain_step_ids')
     role = _take_alias(item, ('role', 'from', 'speaker', 'author', 'role_name'))
     if role is not _MISSING:
         role_map = {'human': 'user', 'gpt': 'assistant'}
@@ -401,6 +415,18 @@ def _normalize_payload(payload: Any) -> tuple[dict[str, Any], bool]:
         if not isinstance(conversation_raw, dict):
             raise MultiTurnValidationError('conversation must be an object')
         wrapper = dict(conversation_raw)
+        # Canonical DatasetConversation dumps include optional fields that are
+        # absent from this export-boundary schema until their dedicated slice
+        # lands; drop only their empty defaults so existing payload validation
+        # stays unchanged.
+        for optional_key in (
+            'decision_chain_id',
+            'decision_chain_version',
+            'scenario_chain_pair_id',
+            'steps',
+        ):
+            if optional_key in wrapper and wrapper[optional_key] in (None, []):
+                wrapper.pop(optional_key)
         outer_status = _take_alias(data, ('status', 'review_status', 'approval_status'))
         if outer_status is _MISSING:
             outer_status = _metadata_value(metadata, ('status', 'review_status', 'approval_status'))
@@ -765,8 +791,13 @@ def _validate_tool_provenance(turn: Turn, *, require_provenance: bool) -> None:
         )
 
 
-def _base_turn_payload(turn: Turn) -> dict[str, Any]:
-    return {
+def _base_turn_payload(
+    turn: Turn,
+    *,
+    tool_call_name: str | None = None,
+    tool_call_index: int = 0,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
         'turn_index': turn.turn_index,
         'turn_id': turn.turn_id,
         'role': turn.role,
@@ -787,6 +818,41 @@ def _base_turn_payload(turn: Turn) -> dict[str, Any]:
             else None
         ),
     }
+    if turn.role is ConversationTurnRole.TOOL:
+        # This export-boundary model normalizes legacy tool payloads that predate
+        # the canonical conversation.multi-turn.v1 pairing fields. Tool call
+        # pairing, schema, and response validation stay in this module; the
+        # canonical turn model only needs a structurally complete tool turn here.
+        provenance = turn.provenance if isinstance(turn.provenance, dict) else {}
+        origin = provenance.get('origin')
+        source_kind = {
+            'approved_read_only_source': 'approved_read_only',
+            'user_provided': 'user_provided',
+            'controlled_simulation': 'controlled_simulation',
+        }.get(origin, 'controlled_simulation')
+        source_ref: Any = (
+            provenance.get('source_id')
+            or provenance.get('source_ref')
+            or provenance.get('origin')
+            or 'export-provenance'
+        )
+        if not isinstance(source_ref, str) or not source_ref.strip():
+            source_ref = 'export-provenance'
+        tool_call_id = (
+            turn.tool_call_id
+            if isinstance(turn.tool_call_id, str) and turn.tool_call_id.strip()
+            else 'export-tool-call'
+        )
+        payload.update(
+            {
+                'tool_call_id': tool_call_id,
+                'tool_name': tool_call_name or 'export-tool',
+                'schema_version': 'export.v1',
+                'call_index': tool_call_index,
+                'tool_result_source': {'kind': source_kind, 'source_ref': source_ref},
+            }
+        )
+    return payload
 
 
 def _validate_conversation(conv: MultiTurnConversation, *, require_provenance: bool) -> None:
@@ -815,6 +881,15 @@ def _validate_conversation(conv: MultiTurnConversation, *, require_provenance: b
         _validate_tool_schema_definition(tool)
         tools_by_name[tool.name] = tool
 
+    tool_call_names: dict[str, str] = {}
+    tool_call_indices: dict[str, int] = {}
+    for turn in conv.turns:
+        if turn.role is not ConversationTurnRole.ASSISTANT:
+            continue
+        for call in turn.tool_calls:
+            if call.id not in tool_call_names:
+                tool_call_indices[call.id] = len(tool_call_names)
+                tool_call_names[call.id] = call.name
     seen_turn_ids: set[str] = set()
     for position, turn in enumerate(conv.turns):
         if not turn.turn_id.strip():
@@ -834,8 +909,15 @@ def _validate_conversation(conv: MultiTurnConversation, *, require_provenance: b
             raise MultiTurnValidationError(
                 'conversation turn must depend on the immediately preceding turn'
             )
+        call_id = turn.tool_call_id if turn.role is ConversationTurnRole.TOOL else None
         try:
-            DatasetConversationTurn.model_validate(_base_turn_payload(turn))
+            DatasetConversationTurn.model_validate(
+                _base_turn_payload(
+                    turn,
+                    tool_call_name=tool_call_names.get(call_id or ''),
+                    tool_call_index=tool_call_indices.get(call_id or '', 0),
+                )
+            )
         except ValidationError as exc:
             raise MultiTurnValidationError(str(exc)) from exc
 

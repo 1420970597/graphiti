@@ -3818,9 +3818,7 @@ async def test_generation_idempotency_and_active_task_conflict(client, app_state
 
 
 @pytest.mark.asyncio
-async def test_generation_active_conflict_omits_other_actors_job_id(
-    client, app_state, api_app
-):
+async def test_generation_active_conflict_omits_other_actors_job_id(client, app_state, api_app):
     _, _, snapshot, task = app_state
     owner_body = generation_request(snapshot).model_dump(mode='json')
     other_body = (
@@ -6973,6 +6971,11 @@ def test_generation_request_identity_omits_default_policy_and_binds_configured_p
             'output_mode',
             'multi_turn_assistant_turns',
             'clarification_enabled',
+            'multi_turn_steps',
+            'multi_turn_tools',
+            'decision_chain_id',
+            'decision_chain_version',
+            'scenario_chain_pair_id',
         }
     }
 
@@ -7934,6 +7937,11 @@ async def test_generation_one_pass_keeps_historical_prompt_and_stage_metadata(ap
             'output_mode',
             'multi_turn_assistant_turns',
             'clarification_enabled',
+            'multi_turn_steps',
+            'multi_turn_tools',
+            'decision_chain_id',
+            'decision_chain_version',
+            'scenario_chain_pair_id',
         }
     }
 

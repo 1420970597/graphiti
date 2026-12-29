@@ -11,8 +11,29 @@ import { MAX_BATCH_REVIEW_SELECTION, formatBatchReviewOutcome, formatBatchReview
 import { GraphEvidenceSourceMeta } from '../GraphEvidenceSource.jsx'
 import { CANDIDATE_ANSWER_MAX_LENGTH, CANDIDATE_ID_MAX_LENGTH, RUBRIC_VERSION_MAX_LENGTH, SAMPLE_SEARCH_MAX_LENGTH, nativeMaxLength, rubricHint } from '../input-limits.js'
 import { pageRangeLabel } from '../pagination.js'
+import { describeConversationHeader, describeConversationTurn } from '../multi-turn-conversation.js'
 import { STAGE_EVIDENCE_UNAVAILABLE, STAGE_EVIDENCE_UNRECORDED, resolveReviewStageEvidence } from '../review-stage-evidence.js'
 import { nextCandidateCompletionId } from '../scoring-candidates.js'
+
+function ConversationReviewBlock({ conversation }) {
+  const header = describeConversationHeader(conversation)
+  if (header.status !== 'available') {
+    return <div className="detail-block"><h3>多轮对话回合</h3><p className="muted-copy">会话未记录可展示的回合。</p></div>
+  }
+  return <div className="detail-block multi-turn-conversation">
+    <h3>多轮对话回合</h3>
+    {header.lines.map((line, index) => <div className="provenance-line" key={`conversation-header-${index}`}>{line}</div>)}
+    {conversation.turns.map((turn, index) => {
+      const info = describeConversationTurn(turn)
+      return <article className="evidence-item" key={turn?.turn_id || `turn-${index}`}>
+        <div><strong>{info.heading}</strong></div>
+        {info.lines.map((line, lineIndex) => <p className="review-evidence-excerpt" key={`${index}-line-${lineIndex}`}>{line}</p>)}
+        {info.toolCalls.map((call) => <p className="review-evidence-excerpt" key={call.key}>{call.label} · 参数：{call.arguments || '未记录'}</p>)}
+        {info.toolResult && <p className="review-evidence-excerpt">{info.toolResult.label}{!info.toolResult.sourceAvailable ? '（来源不可用）' : ''}</p>}
+      </article>
+    })}
+  </div>
+}
 
 export default function renderReviewPage(app) {
   const {
@@ -167,6 +188,7 @@ export default function renderReviewPage(app) {
           <div className="detail-block"><h3>场景上下文</h3><pre>{selectedSample.scenario_context || '样本未返回场景上下文'}</pre></div>
           {selectedSample.think && !thinkDisabled && <div className="detail-block"><h3>模板生成的 think</h3><pre>{selectedSample.think}</pre></div>}
           <div className="detail-block"><h3>答案</h3><pre>{selectedSample.answer || '尚无最终答案'}</pre></div>
+          {selectedSample.conversation && <ConversationReviewBlock conversation={selectedSample.conversation} />}
           <div className="detail-block review-stage-evidence">
             <h3>阶段输入证据</h3>
             {stageEvidence?.status === 'unrecorded' && <p className="muted-copy">{STAGE_EVIDENCE_UNRECORDED}</p>}
