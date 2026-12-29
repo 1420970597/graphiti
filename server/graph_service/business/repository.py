@@ -668,6 +668,12 @@ class BusinessRepository:
                     self._connection.execute(
                         'DROP TABLE business_model_call_admissions_legacy_scope'
                     )
+                    self._connection.execute('PRAGMA legacy_alter_table = OFF')
+                    self._connection.execute(
+                        'CREATE UNIQUE INDEX IF NOT EXISTS business_model_call_admissions_actor_key_scope '
+                        'ON business_model_call_admissions(actor_subject, idempotency_key) '
+                        'WHERE idempotency_key IS NOT NULL'
+                    )
                     self._connection.execute(
                         'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (9, ?)',
                         (utc_now().isoformat(),),
