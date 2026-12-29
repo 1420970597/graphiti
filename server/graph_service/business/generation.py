@@ -937,6 +937,12 @@ class ExportRequest(BaseModel):
     # the metadata-rich canonical artifact stays the default.
     trainer_only: bool = False
     sample_ids: list[str] = Field(default_factory=list, max_length=500)
+    sample_id_start: str | None = None
+    sample_id_end: str | None = None
+    # Export is always approved-only. The explicit filter exists so callers can
+    # select the effective review status, but any non-approved value is rejected
+    # rather than widening the selection to draft, needs_review, or rejected rows.
+    review_status: DatasetStatus | None = None
     scenario_id: UUID | None = None
     scenario_snapshot_version: int | None = Field(default=None, ge=1)
     coverage_units: list[str] = Field(default_factory=list, max_length=100)
@@ -950,13 +956,34 @@ class ExportRequest(BaseModel):
             raise ValueError('instruction must not be blank')
         return value
 
+    @field_validator('review_status')
+    @classmethod
+    def validate_review_status(cls, value: DatasetStatus | None) -> DatasetStatus | None:
+        if value is not None and value is not DatasetStatus.APPROVED:
+            raise ValueError(
+                'only approved samples can be exported; review_status must be approved'
+            )
+        return value
+
+    @field_validator('sample_id_start', 'sample_id_end')
+    @classmethod
+    def normalize_sample_range_endpoint(cls, value: str | None, info: ValidationInfo) -> str | None:
+        if value is None:
+            return None
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError(f'{info.field_name} must not be blank')
+        return normalized
+
     @field_validator('sample_ids', 'coverage_units', 'corpus_ids', 'graph_scopes')
     @classmethod
     def normalize_filter_values(cls, value: list[str]) -> list[str]:
         normalized = [item.strip() for item in value if item.strip()]
         if len(normalized) != len(set(normalized)):
             raise ValueError('export filter values must be unique')
-        return normalized
+        # Filter lists are sets of values. Canonical ordering makes the manifest
+        # filters and the idempotent export identity independent of input order.
+        return sorted(normalized)
 
     @model_validator(mode='after')
     def validate_filter_limits(self) -> ExportRequest:
@@ -989,6 +1016,22 @@ class ExportRequest(BaseModel):
                 max_entry_length=MAX_EXPORT_FILTER_ENTRY_LENGTH,
                 max_bytes=MAX_EXPORT_FILTER_BYTES,
             )
+        for field_name in ('sample_id_start', 'sample_id_end'):
+            value = getattr(self, field_name)
+            if value is not None:
+                validate_text_list(
+                    [value],
+                    field_name=field_name,
+                    max_entries=1,
+                    max_entry_length=MAX_EXPORT_FILTER_ENTRY_LENGTH,
+                    max_bytes=MAX_EXPORT_FILTER_BYTES,
+                )
+        if (
+            self.sample_id_start is not None
+            and self.sample_id_end is not None
+            and self.sample_id_start > self.sample_id_end
+        ):
+            raise ValueError('sample_id_start must not be greater than sample_id_end')
         return self
 
 
@@ -1309,6 +1352,8 @@ class DatasetSampleRepository:
         task_id: str | None = None,
         status: DatasetStatus | None = None,
         sample_ids: list[str] | None = None,
+        sample_id_start: str | None = None,
+        sample_id_end: str | None = None,
         scenario_id: str | None = None,
         scenario_version: str | None = None,
         coverage_units: set[str] | None = None,
@@ -1331,6 +1376,12 @@ class DatasetSampleRepository:
             return ' WHERE 0', []
         if allowed_graph_scopes is not None and not allowed_graph_scopes:
             return ' WHERE 0', []
+        if (
+            sample_id_start is not None
+            and sample_id_end is not None
+            and sample_id_start > sample_id_end
+        ):
+            return ' WHERE 0', []
 
         clauses: list[str] = []
         values: list[Any] = []
@@ -1343,6 +1394,12 @@ class DatasetSampleRepository:
         if sample_ids is not None:
             clauses.append('sample_id IN (SELECT value FROM json_each(?))')
             values.append(json.dumps(sample_ids))
+        if sample_id_start is not None:
+            clauses.append('sample_id COLLATE BINARY >= ?')
+            values.append(sample_id_start)
+        if sample_id_end is not None:
+            clauses.append('sample_id COLLATE BINARY <= ?')
+            values.append(sample_id_end)
 
         json_conditions: list[str] = []
         json_values: list[Any] = []
@@ -1731,6 +1788,8 @@ class DatasetSampleRepository:
         task_id: str | None = None,
         status: DatasetStatus | None = None,
         sample_ids: list[str] | None = None,
+        sample_id_start: str | None = None,
+        sample_id_end: str | None = None,
         scenario_id: str | None = None,
         scenario_version: str | None = None,
         coverage_units: set[str] | None = None,
@@ -1755,6 +1814,8 @@ class DatasetSampleRepository:
             task_id=task_id,
             status=status,
             sample_ids=sample_ids,
+            sample_id_start=sample_id_start,
+            sample_id_end=sample_id_end,
             scenario_id=scenario_id,
             scenario_version=scenario_version,
             coverage_units=coverage_units,
@@ -1834,6 +1895,8 @@ class DatasetSampleRepository:
         task_id: str | None = None,
         status: DatasetStatus | None = None,
         sample_ids: list[str] | None = None,
+        sample_id_start: str | None = None,
+        sample_id_end: str | None = None,
         scenario_id: str | None = None,
         scenario_version: str | None = None,
         coverage_units: set[str] | None = None,
@@ -1874,6 +1937,12 @@ class DatasetSampleRepository:
             return
         if allowed_graph_scopes is not None and not allowed_graph_scopes:
             return
+        if (
+            sample_id_start is not None
+            and sample_id_end is not None
+            and sample_id_start > sample_id_end
+        ):
+            return
 
         last_created_at: str | None = None
         last_sample_id: str | None = None
@@ -1883,6 +1952,8 @@ class DatasetSampleRepository:
                 task_id=task_id,
                 status=status,
                 sample_ids=sample_ids,
+                sample_id_start=sample_id_start,
+                sample_id_end=sample_id_end,
                 scenario_id=scenario_id,
                 scenario_version=scenario_version,
                 coverage_units=coverage_units,

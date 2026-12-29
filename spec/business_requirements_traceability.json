@@ -297,7 +297,7 @@
         "frontend/tests/export-filters.test.js",
         "frontend/tests/document-deletion-request.test.js"
       ],
-      "gaps": "已有审核筛选、导出预检、来源策略、manifest、到期/撤销归档与修订依赖校验；LLaMA-Factory SFT/DPO v2 包装仅含 `data.jsonl` 与 `dataset_info.json`，`metadata_json` 保存导出元数据白名单追溯列且不入训练，旧 `data.json` 包可由项目读取器回读；独立离线容器以合成夹具经 LLaMA-Factory 0.9.5 官方接口实读分词 SFT/DPO 与 think 开/关四组通过（v1 异构同键元数据在官方加载 Arrow 转换失败），正式训练规模与真实已审批样本未验收；已补合成导出边界回归（空集、批次/工作集/产物字节上限与 UTF-8 计量、六格式中文/emoji 往返、单轮/think 开关、审核过滤与证据/provenance，见 `server/tests/test_business_export_boundaries.py`）；仍缺批量审核、正式规模导出及正式审批责任人验收，需业务方指定审批责任人。退回重生成已实现两层后端：不可变退回锚点与强修订，以及由退回记录派生的有界专用任务/单个作业、冻结清单逐字节复核、只重生成 think/answer 的 worker、最终事务内子样本与子血统/结果/审计提交；真实 ASGI/SQLite 回归见 `server/tests/test_business_sample_regeneration.py`，OpenUI、批量审核与运维重试界面仍未实现。"
+      "gaps": "已有审核筛选、导出预检、来源策略、manifest、到期/撤销归档与修订依赖校验；服务端导出筛选按任务、样本 ID 与闭区间、场景快照、覆盖单元、语料库、图谱范围和显式 `review_status` 组合，列表规范化排序并写入 manifest，`review_status` 仅接受 `approved` 且选择层与持久化前复核固定 approved，交集、无匹配、非法状态与跨语料拒绝回归见 `server/tests/test_business_export_integrity.py` 与 `server/tests/test_business_generation_api.py`；前端审核状态选择与样本 ID 范围输入仍待补齐；LLaMA-Factory SFT/DPO v2 包装仅含 `data.jsonl` 与 `dataset_info.json`，`metadata_json` 保存导出元数据白名单追溯列且不入训练，旧 `data.json` 包可由项目读取器回读；独立离线容器以合成夹具经 LLaMA-Factory 0.9.5 官方接口实读分词 SFT/DPO 与 think 开/关四组通过（v1 异构同键元数据在官方加载 Arrow 转换失败），正式训练规模与真实已审批样本未验收；已补合成导出边界回归（空集、批次/工作集/产物字节上限与 UTF-8 计量、六格式中文/emoji 往返、单轮/think 开关、审核过滤与证据/provenance，见 `server/tests/test_business_export_boundaries.py`）；仍缺批量审核、正式规模导出及正式审批责任人验收，需业务方指定审批责任人。退回重生成已实现两层后端：不可变退回锚点与强修订，以及由退回记录派生的有界专用任务/单个作业、冻结清单逐字节复核、只重生成 think/answer 的 worker、最终事务内子样本与子血统/结果/审计提交；真实 ASGI/SQLite 回归见 `server/tests/test_business_sample_regeneration.py`，OpenUI、批量审核与运维重试界面仍未实现。"
     },
     {
       "id": "FR-11",
@@ -817,7 +817,7 @@
         "server/tests/test_business_corrected_evidence.py",
         "server/tests/test_business_graph_review_history_scope.py"
       ],
-      "gaps": "已有审核状态、证据/关系复核指纹与修订号、来源声明与禁用来源校验；预检与正式导出重验样本证据、复核及修订依赖，已存归档下载仅检查归档范围、禁用来源、撤销/到期与文件哈希，并支持归档撤销；空证据/无定位/空白 source_id 与空白 provenance/阶段 provenance 的占位校验及审核状态过滤边界回归见 `server/tests/test_business_export_boundaries.py`；仍缺正式审批责任人流程，需业务方指定审批责任人并确认。"
+      "gaps": "已有审核状态、证据/关系复核指纹与修订号、来源声明与禁用来源校验；预检与正式导出重验样本证据、复核及修订依赖，导出选择层与持久化前复核固定 approved，显式 `review_status` 仅接受 approved 且非 approved/未知值返回 422，已存归档下载仅检查归档范围、禁用来源、撤销/到期与文件哈希，并支持归档撤销；空证据/无定位/空白 source_id 与空白 provenance/阶段 provenance 的占位校验及审核状态过滤边界回归见 `server/tests/test_business_export_boundaries.py`，显式审核状态与筛选交集/跨语料拒绝回归见 `server/tests/test_business_export_integrity.py` 与 `server/tests/test_business_generation_api.py`；仍缺正式审批责任人流程，需业务方指定审批责任人并确认。"
     },
     {
       "id": "AC-13",
