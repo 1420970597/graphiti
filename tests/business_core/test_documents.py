@@ -1471,6 +1471,68 @@ def test_rendered_section_prefix_keeps_historical_versions_replayable() -> None:
     assert rendered_section_prefix(overlong, 256, 'recursive-boundaries-v2') == ''
 
 
+def test_chunk_source_blocks_diagnoses_and_excludes_overlong_heading_metadata() -> None:
+    scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
+    heading = ('Long-heading-segment-' * 30)[:509]
+    body = 'Body sentence. ' * 100
+    parsed = parse_text_document(
+        'book.md',
+        f'# {heading}\n\n{body}'.encode(),
+        document_id='book',
+    )
+    blocks = list(parsed.source_blocks)
+    heading_block, body_block = blocks
+    assert heading_block.block_type == 'heading'
+    assert heading_block.text == heading
+
+    chunks = chunk_source_blocks(
+        blocks,
+        scope=scope,
+        parser_version=parsed.parser_version,
+        max_characters=300,
+        overlap_characters=30,
+    )
+    diagnostics = build_chunk_diagnostics(
+        blocks,
+        chunks,
+        min_characters=0,
+        max_characters=300,
+        overlap_characters=30,
+    )
+
+    assert len(chunks) > 1
+    assert all(0 < len(chunk.text) <= 300 for chunk in chunks)
+    assert all(chunk.section_path == (heading,) for chunk in chunks)
+    for chunk in chunks:
+        assert heading not in chunk.text
+        assert [
+            locator.kind for locator in chunk.source_locators if locator.kind == 'heading'
+        ] == []
+        assert all(
+            locator.block_start == body_block.locator.block_start
+            for locator in chunk.source_locators
+        )
+        recovered = [
+            _recover_locator_fragment(body_block, locator) for locator in chunk.source_locators
+        ]
+        assert all(fragment for fragment in recovered)
+        assert '\n'.join(recovered) == chunk.text
+
+    assert diagnostics.dropped_header_only_block_count == 1
+    dropped = diagnostics.dropped_header_only_blocks[0]
+    assert (
+        dropped.document_id,
+        dropped.sequence,
+        dropped.block_start,
+        dropped.block_end,
+        dropped.kind,
+        dropped.char_start,
+        dropped.char_end,
+        dropped.length,
+        dropped.reason,
+    ) == ('book', 0, 0, 0, 'heading', 0, len(heading), len(heading), 'size_limit')
+
+
 def test_chunk_source_blocks_prefers_full_nested_section_prefix() -> None:
     scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
     section_path = ('Fleet doctrine', 'Operations', 'Night watch')
