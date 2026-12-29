@@ -110,7 +110,7 @@ test('system settings page exposes the four-eyes toggle with its risk indication
   assert.ok(loadCall - loadGuard < 1600)
 
   const saveStart = mainSource.indexOf('  async function saveScenarioReviewSeparation(')
-  const saveEnd = mainSource.indexOf('  function reloadSessions()', saveStart)
+  const saveEnd = mainSource.indexOf('  async function reloadGenerationTemplates()', saveStart)
   assert.ok(saveStart >= 0 && saveEnd > saveStart)
   const save = mainSource.slice(saveStart, saveEnd)
   const permissionGuard = save.indexOf("resolveSettingsAccess(identity) !== 'granted'")

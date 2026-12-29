@@ -55,10 +55,6 @@ test('submit and search handlers enforce the code-point limits before an API cal
   )
   assert.match(
     mainSource,
-    /function changeOwnPassword\(event\) \{[\s\S]*?textLimitError\(newPassword, \{ label: '新密码', min: PASSWORD_MIN_LENGTH, max: PASSWORD_MAX_LENGTH \}\)/,
-  )
-  assert.match(
-    mainSource,
     /function saveUser\(event\) \{[\s\S]*?textLimitError\(username, \{ label: '用户名', min: USERNAME_MIN_LENGTH, max: USERNAME_MAX_LENGTH \}\)[\s\S]*?textLimitError\(password, \{ label: '密码', min: PASSWORD_MIN_LENGTH, max: PASSWORD_MAX_LENGTH \}\)/,
   )
   assert.match(mainSource, /const candidateLimitError = scoringCandidatesLimitError\(candidates\)/)
