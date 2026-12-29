@@ -288,6 +288,7 @@ def render_markdown(matrix: dict[str, Any]) -> str:
                 'models.py',
                 'scenario_schema.py',
                 'repository.py',
+                'chain_rubrics.py',
                 'jobs.py',
                 'generation.py',
                 'exports.py',
