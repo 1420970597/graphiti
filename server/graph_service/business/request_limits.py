@@ -13,7 +13,8 @@ Per-field/per-entry bounds (Unicode code points, like the other Pydantic
   scoring candidate answer/think bound.
 - ``ExportRequest`` filter lists (``sample_ids``, ``coverage_units``,
   ``corpus_ids``, ``graph_scopes``): 500 characters per entry and 1 MiB of
-  UTF-8 text per list; ``task_id`` is limited to 200 characters.
+  UTF-8 text per list; ``sample_id_start`` and ``sample_id_end`` are limited to
+  500 characters each; ``task_id`` is limited to 200 characters.
 - Scenario text lists (``objectives``, ``constraints``): 100 entries,
   2,000 characters per entry, 64 KiB of UTF-8 text in total.
 - Scenario ``forces``: 100 entries, 1 MiB of UTF-8 JSON in total.
