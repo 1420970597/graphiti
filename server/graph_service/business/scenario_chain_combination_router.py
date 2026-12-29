@@ -4,7 +4,6 @@ from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query
-from pydantic import BaseModel
 
 from graph_service.business.auth import (
     BusinessPrincipalDep,
@@ -27,10 +26,6 @@ router = APIRouter(
 )
 
 
-class CombinationPlanReadRequest(BaseModel):
-    model_config = {'extra': 'forbid'}
-
-
 def _plan_to_dict(plan: CombinationPlan) -> dict[str, Any]:
     return plan.model_dump(mode='json')
 
@@ -46,6 +41,9 @@ async def create_combination_plan_endpoint(
     document_store: DocumentStoreDep,
     principal: BusinessPrincipalDep,
 ) -> dict[str, Any]:
+    allowed_corpus_ids = (
+        None if principal.can_access_all_scopes else set(principal.corpus_ids or set())
+    )
     try:
         plan = create_combination_plan(
             repository,
@@ -53,6 +51,7 @@ async def create_combination_plan_endpoint(
             document_store=document_store,
             principal=principal,
             actor=getattr(principal, 'subject', 'system'),
+            allowed_corpus_ids=allowed_corpus_ids,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -63,14 +62,16 @@ async def create_combination_plan_endpoint(
 async def get_combination_plan_endpoint(
     repository: BusinessRepositoryDep,
     principal: BusinessPrincipalDep,
+    document_store: DocumentStoreDep,
     plan_id: Annotated[UUID, Path(...)],
-    graph_scope: Annotated[str | None, Query(default=None)],
+    graph_scope: Annotated[str, Query(min_length=1, max_length=200)],
 ) -> dict[str, Any]:
     plan = get_combination_plan(
         repository,
         plan_id,
         graph_scope=graph_scope,
         principal=principal,
+        document_store=document_store,
     )
     if plan is None:
         raise HTTPException(status_code=404, detail='combination plan not found')
@@ -81,14 +82,16 @@ async def get_combination_plan_endpoint(
 async def list_combination_plans_endpoint(
     repository: BusinessRepositoryDep,
     principal: BusinessPrincipalDep,
-    graph_scope: Annotated[str | None, Query(default=None)],
-    limit: Annotated[int, Query(default=100, ge=1, le=1000)],
-    offset: Annotated[int, Query(default=0, ge=0)],
+    document_store: DocumentStoreDep,
+    graph_scope: Annotated[str, Query(min_length=1, max_length=200)],
+    limit: Annotated[int, Query(ge=1, le=1000)] = 100,
+    offset: Annotated[int, Query(ge=0)] = 0,
 ) -> list[dict[str, Any]]:
     plans = list_combination_plans(
         repository,
         graph_scope=graph_scope,
         principal=principal,
+        document_store=document_store,
         limit=limit,
         offset=offset,
     )
@@ -99,14 +102,18 @@ async def list_combination_plans_endpoint(
 async def get_scenario_chain_pair_endpoint(
     repository: BusinessRepositoryDep,
     principal: BusinessPrincipalDep,
+    document_store: DocumentStoreDep,
     pair_id: Annotated[UUID, Path(...)],
-    graph_scope: Annotated[str | None, Query(default=None)],
+    graph_scope: Annotated[str, Query(min_length=1, max_length=200)],
+    plan_id: Annotated[UUID | None, Query()] = None,
 ) -> dict[str, Any]:
     pair = get_scenario_chain_pair(
         repository,
         pair_id,
+        plan_id=plan_id,
         graph_scope=graph_scope,
         principal=principal,
+        document_store=document_store,
     )
     if pair is None:
         raise HTTPException(status_code=404, detail='scenario chain pair not found')
