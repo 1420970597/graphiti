@@ -13,7 +13,7 @@ import pymupdf as fitz
 import pytest
 import pytest_asyncio
 from business_core import document_formats
-from business_core.document_formats import ParsedTextDocument
+from business_core.document_formats import EMPTY_DOCUMENT_ERROR, ParsedTextDocument
 from business_core.documents import (
     CHUNKING_STRATEGY_VERSION,
     LEGACY_CHUNKING_STRATEGY_VERSION,
@@ -41,7 +41,11 @@ from graph_service.business.auth import (
     get_business_principal,
     get_business_user_store,
 )
-from graph_service.business.document_store import DocumentStore, StoredDocument
+from graph_service.business.document_store import (
+    DocumentIngestionPreconditionError,
+    DocumentStore,
+    StoredDocument,
+)
 from graph_service.business.documents_router import (
     DocumentIngestionResult,
     get_document_store,
@@ -214,6 +218,16 @@ def _docx_package(entries: list[tuple[str, bytes]]) -> bytes:
 
 def _synthetic_docx() -> bytes:
     return _docx_package([('word/document.xml', _synthetic_docx_xml())])
+
+
+def _empty_body_docx() -> bytes:
+    document_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        '<w:body><w:p><w:r><w:t> \t\u3000 </w:t></w:r></w:p>'
+        '<w:sectPr/></w:body></w:document>'
+    ).encode()
+    return _docx_package([('word/document.xml', document_xml)])
 
 
 def _text_pdf() -> bytes:
@@ -438,6 +452,150 @@ async def test_pdf_upload_preserves_pages_scope_and_chunks(client):
     assert page_image.content.startswith(b'\x89PNG\r\n\x1a\n')
     missing_page = await client.get(f'/api/v1/documents/{document["document_id"]}/pages/2/image')
     assert missing_page.status_code == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('file_name', 'content', 'content_type'),
+    [
+        ('empty.txt', b'', 'text/plain'),
+        ('spaces.txt', b' \t\r\n', 'text/plain'),
+        ('unicode-whitespace.md', '\u00a0\u2003\u3000\n'.encode(), 'text/markdown'),
+        ('empty-body.html', b'<html><body></body></html>', 'text/html'),
+        ('blank.html', b' \n\t ', 'text/html'),
+        (
+            'empty-body.docx',
+            _empty_body_docx(),
+            'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        ),
+    ],
+    ids=[
+        'zero-bytes',
+        'ascii-whitespace',
+        'unicode-whitespace',
+        'empty-html-body',
+        'ascii-html-whitespace',
+        'empty-docx-body',
+    ],
+)
+async def test_document_registration_rejects_empty_text_documents(
+    client, document_store, job_queue, file_name, content, content_type
+):
+    response = await client.post(
+        '/api/v1/documents',
+        params={'corpus_id': 'public-books', 'group_id': 'public-books-graph'},
+        files={'file': (file_name, content, content_type)},
+    )
+
+    assert response.status_code == 422, response.text
+    assert response.json() == {'detail': EMPTY_DOCUMENT_ERROR}
+    assert document_store.list() == []
+    assert list(document_store.storage_path.iterdir()) == []
+    assert job_queue.list_jobs(job_type='document_ingest') == []
+
+
+@pytest.mark.asyncio
+async def test_minimal_text_html_and_pdf_uploads_preserve_content_metadata_and_scope(
+    client, document_store
+):
+    uploads = (
+        (
+            'minimal.txt',
+            b'A',
+            'text/plain',
+            'txt',
+            0,
+        ),
+        (
+            'minimal.md',
+            b'B',
+            'text/markdown',
+            'md',
+            0,
+        ),
+        (
+            'minimal.html',
+            b'<p>C</p>',
+            'text/html',
+            'html',
+            0,
+        ),
+        (
+            'minimal.pdf',
+            _text_pdf(),
+            'application/pdf',
+            'pdf',
+            1,
+        ),
+    )
+    for index, (file_name, content, content_type, source_format, page_count) in enumerate(uploads):
+        response = await client.post(
+            '/api/v1/documents',
+            params={
+                'corpus_id': 'public-books',
+                'group_id': 'public-books-graph',
+                'title': f'Minimal source {index}',
+                'author': 'Synthetic author',
+                'source_url': f'https://sources.example/{file_name}',
+                'authorization_note': 'Synthetic authorization',
+                'usage_note': 'Synthetic usage',
+            },
+            files={'file': (file_name, content, content_type)},
+        )
+
+        assert response.status_code == 201, response.text
+        summary = response.json()
+        assert summary['source_format'] == source_format
+        assert summary['page_count'] == page_count
+        assert summary['source_block_count'] >= 1
+        assert summary['chunk_count'] >= 1
+        assert summary['title'] == f'Minimal source {index}'
+        assert summary['author'] == 'Synthetic author'
+        assert summary['source_url'] == f'https://sources.example/{file_name}'
+        assert summary['authorization_note'] == 'Synthetic authorization'
+        assert summary['usage_note'] == 'Synthetic usage'
+        assert summary['corpus_id'] == 'public-books'
+        assert summary['group_id'] == 'public-books-graph'
+        stored = document_store.get(summary['document_id'])
+        assert stored is not None
+        assert document_store.read_original(stored.document_id) == content
+        assert stored.chunks
+        assert stored.source_blocks
+
+
+@pytest.mark.asyncio
+async def test_zero_chunk_image_only_pdf_remains_registrable_but_cannot_ingest(
+    client, document_store, job_queue
+):
+    uploaded = await client.post(
+        '/api/v1/documents',
+        params={
+            'corpus_id': 'public-books',
+            'group_id': 'public-books-graph',
+            'authorization_note': 'Image-only PDF remains reviewable',
+        },
+        files={'file': ('image-only.pdf', _blank_pdf(), 'application/pdf')},
+    )
+
+    assert uploaded.status_code == 201, uploaded.text
+    summary = uploaded.json()
+    assert summary['source_format'] == 'pdf'
+    assert summary['page_count'] == 1
+    assert summary['source_block_count'] == 0
+    assert summary['chunk_count'] == 0
+    stored = document_store.get(summary['document_id'])
+    assert stored is not None
+    assert stored.chunks == []
+
+    denied = await client.post(f'/api/v1/documents/{summary["document_id"]}/ingest')
+    assert denied.status_code == 422
+    assert denied.json() == {'detail': 'document has no extractable text chunks'}
+    assert job_queue.list_jobs(job_type='document_ingest') == []
+
+    with pytest.raises(DocumentIngestionPreconditionError) as exc_info:
+        document_store.claim_ingestion(summary['document_id'], allow_unresolved_pages=False)
+    assert exc_info.value.status_code == 422
+    assert 'no extractable text chunks' in str(exc_info.value)
 
 
 @pytest.mark.asyncio

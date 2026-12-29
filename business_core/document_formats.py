@@ -187,8 +187,48 @@ class ParsedTextDocument(BaseModel):
         return self
 
 
+EMPTY_DOCUMENT_ERROR = 'document contains no extractable text'
+
+
 class DocumentParseError(ValueError):
     """Raised when a supported source file cannot be read without data loss."""
+
+
+class EmptyDocumentError(DocumentParseError):
+    """Raised when a supported document has no extractable text content."""
+
+    def __init__(self) -> None:
+        super().__init__(EMPTY_DOCUMENT_ERROR)
+
+
+def _require_parsed_blocks(document: ParsedTextDocument) -> ParsedTextDocument:
+    if not document.source_blocks:
+        raise EmptyDocumentError()
+    return document
+
+
+def _build_parsed_text_document(
+    *,
+    source_format: SourceFormat,
+    content_type: str,
+    parser_version: str,
+    source_blocks: list[DocumentSourceBlock] | tuple[DocumentSourceBlock, ...],
+    text_encoding: str | None = None,
+) -> ParsedTextDocument:
+    return _require_parsed_blocks(
+        ParsedTextDocument(
+            source_format=source_format,
+            content_type=content_type,
+            text_encoding=text_encoding,
+            parser_version=parser_version,
+            source_blocks=tuple(source_blocks),
+        )
+    )
+
+
+def _require_nonempty_content(content: bytes) -> None:
+    if not content:
+        raise EmptyDocumentError()
 
 
 TextDocumentParser = Callable[[bytes, str], ParsedTextDocument]
@@ -251,18 +291,24 @@ def parse_text_document(
     documented in ``_decode_text``: strict BOMs, conservative ASCII-dominant
     BOM-less UTF-16, bounded allowlisted HTML charset declarations, then strict
     UTF-8, GB18030 and CP1252. It does not claim universal encoding detection.
+
+    Empty bytes, whitespace-only content, and adapter output with no source
+    blocks are rejected with :class:`EmptyDocumentError` before callers can
+    chunk or ingest a silently empty document.
     """
 
     extension = Path(file_name).suffix.lower()
     adapter = DOCUMENT_FORMAT_ADAPTERS.get(extension)
     if adapter is None:
         raise DocumentParseError(f'unsupported document extension: {extension or "(none)"}')
+    _require_nonempty_content(content)
     try:
-        return adapter(content, document_id)
+        parsed = adapter(content, document_id)
     except ValidationError as error:
         raise DocumentParseError(
             'document parser returned an invalid format or source locator'
         ) from error
+    return _require_parsed_blocks(parsed)
 
 
 def parse_text_document_file(
@@ -276,7 +322,8 @@ def parse_text_document_file(
     DOCX and legacy DOC adapters read the source path directly. Text, HTML, Markdown,
     and byte-only custom adapters materialize the file bytes inside the caller's bounded
     worker because those parsers decode normalized text or consume the existing byte
-    interface in memory.
+    interface in memory. Empty files and adapter output with no source blocks fail with
+    :class:`EmptyDocumentError`.
     """
 
     extension = Path(file_name).suffix.lower()
@@ -284,15 +331,19 @@ def parse_text_document_file(
     if adapter is None:
         raise DocumentParseError(f'unsupported document extension: {extension or "(none)"}')
     path = Path(file_path)
+    if path.stat().st_size == 0:
+        raise EmptyDocumentError()
     file_adapter = DOCUMENT_FORMAT_FILE_ADAPTERS.get(extension)
     try:
         if file_adapter is not None:
-            return file_adapter(path, document_id)
-        return adapter(path.read_bytes(), document_id)
+            parsed = file_adapter(path, document_id)
+        else:
+            parsed = adapter(path.read_bytes(), document_id)
     except ValidationError as error:
         raise DocumentParseError(
             'document parser returned an invalid format or source locator'
         ) from error
+    return _require_parsed_blocks(parsed)
 
 
 class _HtmlLinkFrame:
@@ -1442,9 +1493,9 @@ def _decode_text(content: bytes, *, allow_html_charset: bool = False) -> tuple[s
 
     This uses an explicit precedence rather than universal encoding detection:
 
-    1. Empty input and recognized binary/container signatures (PDF, ZIP, OLE,
-       PNG, JPEG, plausible GIF headers, GZIP, ELF) are rejected when
-       mislabeled as text.
+    1. Empty input is rejected by the shared empty-document contract, and
+       recognized binary/container signatures (PDF, ZIP, OLE, PNG, JPEG,
+       plausible GIF headers, GZIP, ELF) are rejected when mislabeled as text.
     2. A leading UTF-32, UTF-16, or UTF-8 BOM is honored strictly in that order
        because the UTF-32 LE BOM starts with the UTF-16 LE BOM. BOM decoding
        never falls back to another codec and strips only the leading BOM.
@@ -1469,8 +1520,7 @@ def _decode_text(content: bytes, *, allow_html_charset: bool = False) -> tuple[s
     claimed as universally auto-detected.
     """
 
-    if not content:
-        raise DocumentParseError('text document is empty')
+    _require_nonempty_content(content)
     _reject_binary_content(content)
 
     text: str | None = None
@@ -2720,11 +2770,11 @@ def _parse_docx_archive(archive: zipfile.ZipFile, *, document_id: str) -> Parsed
             blocks=blocks,
             table_index=table_index,
         )
-    return ParsedTextDocument(
+    return _build_parsed_text_document(
         source_format='docx',
         content_type='application/vnd.openxmlformats-officedocument.wordprocessingml.document',
         parser_version='docx-structure-v2',
-        source_blocks=tuple(blocks),
+        source_blocks=blocks,
     )
 
 
@@ -3053,12 +3103,12 @@ def _parsed_doc_output(
     except UnicodeDecodeError:
         raise DocumentParseError('antiword did not return valid UTF-8 text') from None
     blocks = _blocks_from_paragraphs(text, document_id=document_id, source_format='doc')
-    return ParsedTextDocument(
+    return _build_parsed_text_document(
         source_format='doc',
         content_type='application/msword',
         text_encoding='utf-8',
         parser_version='antiword-utf8-structure-v1',
-        source_blocks=tuple(blocks),
+        source_blocks=blocks,
     )
 
 
@@ -3199,37 +3249,34 @@ def _parse_html_adapter(content: bytes, document_id: str) -> ParsedTextDocument:
     parser = _StructuredHtmlParser(document_id=document_id)
     parser.feed(text)
     parser.close()
-    blocks = parser.result()
-    if not blocks:
-        raise DocumentParseError('HTML document contains no extractable text')
-    return ParsedTextDocument(
+    return _build_parsed_text_document(
         source_format='html',
         content_type='text/html',
         text_encoding=encoding,
         parser_version='html-structure-v3',
-        source_blocks=tuple(blocks),
+        source_blocks=parser.result(),
     )
 
 
 def _parse_markdown_adapter(content: bytes, document_id: str) -> ParsedTextDocument:
     text, encoding = _decode_text(content)
-    return ParsedTextDocument(
+    return _build_parsed_text_document(
         source_format='md',
         content_type='text/markdown',
         text_encoding=encoding,
         parser_version='markdown-structure-v4',
-        source_blocks=tuple(_parse_markdown(text, document_id=document_id)),
+        source_blocks=_parse_markdown(text, document_id=document_id),
     )
 
 
 def _parse_plain_text_adapter(content: bytes, document_id: str) -> ParsedTextDocument:
     text, encoding = _decode_text(content)
-    return ParsedTextDocument(
+    return _build_parsed_text_document(
         source_format='txt',
         content_type='text/plain',
         text_encoding=encoding,
         parser_version='plain-text-structure-v1',
-        source_blocks=tuple(_parse_plain_text(text, document_id=document_id)),
+        source_blocks=_parse_plain_text(text, document_id=document_id),
     )
 
 
