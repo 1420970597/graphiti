@@ -14,6 +14,7 @@ export class FakeXMLHttpRequest {
     this.body = null
     this.status = 0
     this.responseText = ''
+    this.timeout = 0
     this.aborted = false
     this.sent = false
     this.upload = {}
@@ -56,5 +57,9 @@ export class FakeXMLHttpRequest {
 
   fail() {
     this.onerror?.({})
+  }
+
+  emitTimeout() {
+    this.ontimeout?.({})
   }
 }

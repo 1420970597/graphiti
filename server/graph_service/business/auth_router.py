@@ -325,7 +325,7 @@ async def logout(
 ):
     token = getattr(request.state, 'business_session_token', None)
     if token is not None:
-        user_store.revoke_session(token)
+        await run_in_threadpool(user_store.revoke_session, token)
     settings = get_settings()
     for cookie_name in (settings.business_session_cookie_name, settings.business_csrf_cookie_name):
         response.delete_cookie(
