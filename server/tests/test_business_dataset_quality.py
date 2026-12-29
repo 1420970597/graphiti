@@ -176,6 +176,8 @@ def _sample_for_document(
     status: DatasetStatus,
     question: str,
     category: str | None = None,
+    split: str | None = None,
+    answer: str | None = None,
 ) -> DatasetSample:
     chunk = document.chunks[0]
     evidence = EvidenceRef(
@@ -196,13 +198,15 @@ def _sample_for_document(
     metadata: dict[str, Any] = {'graph_scope': document.group_id}
     if category is not None:
         metadata['category'] = category
+    if split is not None:
+        metadata['split'] = split
     return DatasetSample(
         sample_id=sample_id,
         task_id='quality-task-1',
         scenario_id='quality-scenario-1',
         scenario_version='1',
         question=question,
-        answer=f'Answer for {sample_id}',
+        answer=f'Answer for {sample_id}' if answer is None else answer,
         evidence=[evidence],
         coverage_units=[f'coverage:{sample_id}'],
         status=status,
@@ -485,6 +489,93 @@ def test_shared_database_quality_scope_includes_no_evidence_and_preserves_corpus
         repository.close()
 
 
+def test_quality_leakage_preserves_scope_isolation_without_cross_scope_content(
+    quality_state,
+) -> None:
+    repository, samples, documents = quality_state
+    samples.create_many(
+        [
+            _sample_for_document(
+                documents.documents['doc-a'],
+                sample_id='scope-a-train',
+                status=DatasetStatus.APPROVED,
+                question='PRIVATE-LEAK-QUESTION-A?',
+                answer='PRIVATE-LEAK-ANSWER-A.',
+                split='train',
+            ),
+            _sample_for_document(
+                documents.documents['doc-a'],
+                sample_id='scope-a-validation',
+                status=DatasetStatus.APPROVED,
+                question='PRIVATE-LEAK-QUESTION-A?',
+                answer='PRIVATE-LEAK-ANSWER-A.',
+                split='validation',
+            ),
+            _sample_for_document(
+                documents.documents['doc-b'],
+                sample_id='scope-b-train',
+                status=DatasetStatus.APPROVED,
+                question='PRIVATE-LEAK-QUESTION-B?',
+                answer='PRIVATE-LEAK-ANSWER-B.',
+                split='train',
+            ),
+            _sample_for_document(
+                documents.documents['doc-b'],
+                sample_id='scope-b-test',
+                status=DatasetStatus.APPROVED,
+                question='PRIVATE-LEAK-QUESTION-B?',
+                answer='PRIVATE-LEAK-ANSWER-B.',
+                split='test',
+            ),
+        ]
+    )
+    scoped_principal = BusinessPrincipal(
+        subject='quality-scope-leakage-reader',
+        roles={BusinessRole.DATA_PREPARER},
+        corpus_ids={CORPUS_A},
+        graph_scopes={GRAPH_A},
+    )
+    scoped_report = evaluate_dataset_quality(
+        DatasetQualityScopeRequest(duplicate_format='alpaca'),
+        repository=samples,
+        business_repository=repository,
+        document_store=documents,  # type: ignore[arg-type]
+        principal=scoped_principal,
+    )
+    assert scoped_report.leakage.assigned_sample_count == 2
+    assert scoped_report.leakage.unassigned_sample_count == 1
+    assert scoped_report.leakage.exact_match_count == 1
+    match = scoped_report.leakage.exact_matches[0]
+    assert (match.split_a, match.split_b) == ('train', 'validation')
+    assert match.split_a_sample_ids == ['scope-a-train']
+    assert match.split_b_sample_ids == ['scope-a-validation']
+    serialized = scoped_report.model_dump_json()
+    assert 'PRIVATE-LEAK-QUESTION' not in serialized
+    assert 'PRIVATE-LEAK-ANSWER' not in serialized
+    assert 'PRIVATE-SAMPLE-EVIDENCE' not in serialized
+    assert 'scope-b-train' not in serialized
+    assert 'scope-b-test' not in serialized
+
+    admin_report = evaluate_dataset_quality(
+        DatasetQualityScopeRequest(duplicate_format='alpaca'),
+        repository=samples,
+        business_repository=repository,
+        document_store=documents,  # type: ignore[arg-type]
+        principal=BusinessPrincipal(subject='quality-admin', roles={BusinessRole.DATA_ADMIN}),
+    )
+    assert admin_report.leakage.exact_match_count == 2
+    admin_matches = {
+        (match.split_a, match.split_b, tuple(match.split_a_sample_ids)): match
+        for match in admin_report.leakage.exact_matches
+    }
+    assert ('train', 'validation', ('scope-a-train',)) in admin_matches
+    assert ('train', 'test', ('scope-b-train',)) in admin_matches
+    assert all(
+        match.split_b_sample_ids in (['scope-a-validation'], ['scope-b-test'])
+        for match in admin_report.leakage.exact_matches
+    )
+
+
 @pytest.mark.asyncio
 async def test_quality_metrics_api_enforces_auth_and_returns_metrics(quality_state) -> None:
     repository, _samples, documents = quality_state
@@ -514,8 +605,17 @@ async def test_quality_metrics_api_enforces_auth_and_returns_metrics(quality_sta
             assert response.status_code == 200, response.text
             payload = response.json()
             assert payload['sample_count'] == 1
+            assert payload['schema_version'] == 'dataset.quality.v2'
             assert payload['category_distribution']['counts'] == {'alpha': 1}
+            assert payload['leakage']['split_metadata_key'] == 'split'
+            assert payload['leakage']['assigned_sample_count'] == 0
+            assert payload['leakage']['unassigned_sample_count'] == 1
+            assert payload['leakage']['near_duplicate_threshold'] == 0.8
+            assert payload['leakage']['exact_matches'] == []
+            assert payload['leakage']['near_duplicate_matches'] == []
             assert payload['policy']['thresholds_applied'] is False
+            assert payload['policy']['leakage_detection_included'] is True
+            assert payload['policy']['sample_content_returned'] is False
             assert 'PRIVATE-QUESTION-A' not in response.text
             assert 'PRIVATE-SAMPLE-EVIDENCE-A' not in response.text
 
@@ -538,6 +638,21 @@ async def test_quality_metrics_api_enforces_auth_and_returns_metrics(quality_sta
             )
             assert invalid_projection.status_code == 422
             assert invalid_projection.json() == {'detail': METRICS_INVALID_SCOPE_DETAIL}
+
+            for invalid_payload in (
+                {'near_duplicate_threshold': 0},
+                {'near_duplicate_threshold': 1.01},
+                {'near_duplicate_threshold': True},
+                {'max_leakage_comparisons': 0},
+                {'max_leakage_comparisons': 100_001},
+                {'max_leakage_comparisons': True},
+                {'split_metadata_key': '   '},
+            ):
+                invalid_leakage = await client.post(
+                    '/api/v1/datasets/quality/metrics',
+                    json=invalid_payload,
+                )
+                assert invalid_leakage.status_code == 422, invalid_payload
     finally:
         for key in overrides:
             app.dependency_overrides.pop(key, None)

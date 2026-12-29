@@ -1,11 +1,24 @@
 """Deterministic cross-sample dataset quality metrics.
 
-This first slice of TODO 10.2 computes descriptive metrics over samples supplied
-by the caller: coverage-unit coverage, duplicate training content, configured
-category distribution, source distribution, deterministic evidence/provenance
-support, and human review status mix. It deliberately does not apply business
-thresholds, call models, calibrate teacher rewards, certify semantic evidence
-support, or change sample-review and export gates.
+TODO 10.2 computes descriptive metrics over samples supplied by the caller:
+coverage-unit coverage, duplicate training content, configured category
+distribution, source distribution, deterministic evidence/provenance support,
+and human review status mix.
+
+TODO 10.3 adds a read-only cross-split leakage slice for train, validation, and
+test samples. Split labels come from a configured sample metadata key and are
+matched only for the normalized labels ``train``, ``validation``, and ``test``;
+missing or unrecognized labels are omitted from leakage comparisons and counted
+as unassigned. Exact cross-split matches reuse the format-specific training
+content digest. Near-duplicate matches compare lexical token sets after
+deterministic NFKC, casefold, and whitespace normalization using Jaccard
+similarity at an inclusive configured threshold, with bounded cross-split
+comparisons. The report contains sample IDs, split pairs, digests, and
+similarities, never sample text or cross-scope samples.
+
+This module deliberately does not apply business blocking thresholds, call
+models, calibrate teacher rewards, certify semantic evidence support, or change
+sample-review and export gates.
 
 Every rate is ``None`` when its denominator is zero or the input is unavailable;
 a defined zero rate is ``0.0``.
@@ -14,9 +27,11 @@ a defined zero rate is ``0.0``.
 from __future__ import annotations
 
 import math
+import re
+import unicodedata
 from collections import Counter
-from collections.abc import Collection, Sequence
-from typing import Literal
+from collections.abc import Collection, Iterator, Mapping, Sequence
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -28,10 +43,28 @@ from business_core.datasets import (
     DatasetValidationError,
     _validate_evidence_reference_payload,
     duplicate_training_content_groups,
+    training_content_projection,
 )
 
-DATASET_QUALITY_SCHEMA_VERSION = 'dataset.quality.v1'
+DATASET_QUALITY_SCHEMA_VERSION = 'dataset.quality.v2'
 CATEGORY_METADATA_KEY_NOT_CONFIGURED = 'category_metadata_key_not_configured'
+
+LEAKAGE_ALGORITHM_VERSION = 'cross-split-leakage.v1'
+LEAKAGE_NORMALIZATION = 'nfkc_casefold_token_jaccard.v1'
+DEFAULT_SPLIT_METADATA_KEY = 'split'
+DEFAULT_NEAR_DUPLICATE_THRESHOLD = 0.8
+DEFAULT_MAX_LEAKAGE_COMPARISONS = 10_000
+MAX_LEAKAGE_COMPARISONS_LIMIT = 100_000
+LeakageSplit = Literal['train', 'validation', 'test']
+LEAKAGE_SPLITS: tuple[LeakageSplit, ...] = ('train', 'validation', 'test')
+LEAKAGE_SPLIT_PAIRS: tuple[tuple[LeakageSplit, LeakageSplit], ...] = (
+    ('train', 'validation'),
+    ('train', 'test'),
+    ('validation', 'test'),
+)
+_SPLIT_ORDER: dict[LeakageSplit, int] = {split: index for index, split in enumerate(LEAKAGE_SPLITS)}
+_SPLIT_VALUES: dict[str, LeakageSplit] = {split: split for split in LEAKAGE_SPLITS}
+_TOKEN_PATTERN = re.compile(r'[^\W_]+', re.UNICODE)
 
 
 class DatasetQualityMetricError(ValueError):
@@ -79,6 +112,9 @@ class DatasetQualityConfiguration(BaseModel):
     include_think: bool
     instruction_override_configured: bool
     category_metadata_key: str | None = None
+    split_metadata_key: str = DEFAULT_SPLIT_METADATA_KEY
+    near_duplicate_threshold: float = Field(gt=0, le=1)
+    max_leakage_comparisons: int = Field(ge=1, le=MAX_LEAKAGE_COMPARISONS_LIMIT)
 
 
 class DuplicateGroup(BaseModel):
@@ -103,6 +139,71 @@ class DuplicateMetrics(BaseModel):
     duplicate_sample_rate: QualityRatio
     duplicate_group_count: int = Field(ge=0)
     duplicate_groups: list[DuplicateGroup] = Field(default_factory=list)
+
+
+class ExactCrossSplitLeakageMatch(BaseModel):
+    """One exact training-content group that spans two canonical splits."""
+
+    model_config = ConfigDict(extra='forbid', frozen=True)
+
+    content_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
+    split_a: LeakageSplit
+    split_b: LeakageSplit
+    split_a_sample_ids: list[str] = Field(min_length=1)
+    split_b_sample_ids: list[str] = Field(min_length=1)
+
+
+class NearDuplicateCrossSplitLeakageMatch(BaseModel):
+    """One bounded near-duplicate comparison across two different splits."""
+
+    model_config = ConfigDict(extra='forbid', frozen=True)
+
+    split_a: LeakageSplit
+    split_b: LeakageSplit
+    sample_id_a: str = Field(min_length=1)
+    sample_id_b: str = Field(min_length=1)
+    similarity: float = Field(ge=0, le=1)
+
+
+class DatasetLeakageMetrics(BaseModel):
+    model_config = ConfigDict(extra='forbid', frozen=True)
+
+    algorithm_version: Literal['cross-split-leakage.v1'] = LEAKAGE_ALGORITHM_VERSION
+    normalization: Literal['nfkc_casefold_token_jaccard.v1'] = LEAKAGE_NORMALIZATION
+    split_metadata_key: str = Field(min_length=1)
+    near_duplicate_threshold: float = Field(gt=0, le=1)
+    comparison_limit: int = Field(ge=1)
+    total_candidate_comparisons: int = Field(ge=0)
+    performed_comparisons: int = Field(ge=0)
+    skipped_comparisons: int = Field(ge=0)
+    comparison_limit_reached: bool
+    split_sample_counts: dict[str, int] = Field(default_factory=dict)
+    assigned_sample_count: int = Field(ge=0)
+    unassigned_sample_count: int = Field(ge=0)
+    exact_match_count: int = Field(ge=0)
+    near_duplicate_match_count: int = Field(ge=0)
+    exact_matches: list[ExactCrossSplitLeakageMatch] = Field(default_factory=list)
+    near_duplicate_matches: list[NearDuplicateCrossSplitLeakageMatch] = Field(default_factory=list)
+
+    @model_validator(mode='after')
+    def validate_counts(self) -> DatasetLeakageMetrics:
+        if self.performed_comparisons > self.total_candidate_comparisons:
+            raise ValueError('performed comparisons must not exceed candidate comparisons')
+        if self.performed_comparisons + self.skipped_comparisons != (
+            self.total_candidate_comparisons
+        ):
+            raise ValueError('performed and skipped comparisons must sum to total candidates')
+        if self.comparison_limit_reached != (self.skipped_comparisons > 0):
+            raise ValueError('comparison_limit_reached must match skipped comparisons')
+        if set(self.split_sample_counts) != set(LEAKAGE_SPLITS):
+            raise ValueError('split_sample_counts must include train, validation, and test')
+        if sum(self.split_sample_counts.values()) != self.assigned_sample_count:
+            raise ValueError('split_sample_counts must sum to assigned_sample_count')
+        if self.exact_match_count != len(self.exact_matches):
+            raise ValueError('exact_match_count must equal exact_matches length')
+        if self.near_duplicate_match_count != len(self.near_duplicate_matches):
+            raise ValueError('near_duplicate_match_count must equal near_duplicate_matches length')
+        return self
 
 
 class CategoryDistributionMetrics(BaseModel):
@@ -184,16 +285,19 @@ class DatasetQualityPolicy(BaseModel):
     model_calls_performed: Literal[False] = False
     teacher_calibration_included: Literal[False] = False
     semantic_support_claimed: Literal[False] = False
+    leakage_detection_included: Literal[True] = True
+    sample_content_returned: Literal[False] = False
 
 
 class DatasetQualityMetrics(BaseModel):
     model_config = ConfigDict(extra='forbid', frozen=True)
 
-    schema_version: Literal['dataset.quality.v1'] = DATASET_QUALITY_SCHEMA_VERSION
+    schema_version: Literal['dataset.quality.v2'] = DATASET_QUALITY_SCHEMA_VERSION
     sample_count: int = Field(ge=0)
     configuration: DatasetQualityConfiguration
     coverage: CoverageMetrics
     duplicates: DuplicateMetrics
+    leakage: DatasetLeakageMetrics
     category_distribution: CategoryDistributionMetrics
     source_distribution: SourceDistributionMetrics
     evidence_support: EvidenceSupportMetrics
@@ -218,12 +322,254 @@ def _evidence_and_provenance_valid(sample: DatasetSample) -> bool:
     return True
 
 
+def _validate_near_duplicate_threshold(value: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise DatasetQualityMetricError('near_duplicate_threshold must be a finite number')
+    threshold = float(value)
+    if not math.isfinite(threshold) or not 0 < threshold <= 1:
+        raise DatasetQualityMetricError(
+            'near_duplicate_threshold must be finite and in the interval (0, 1]'
+        )
+    return threshold
+
+
+def _validate_max_leakage_comparisons(value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise DatasetQualityMetricError('max_leakage_comparisons must be an integer')
+    if not 1 <= value <= MAX_LEAKAGE_COMPARISONS_LIMIT:
+        raise DatasetQualityMetricError(
+            f'max_leakage_comparisons must be between 1 and {MAX_LEAKAGE_COMPARISONS_LIMIT}'
+        )
+    return value
+
+
+def _validate_split_metadata_key(value: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise DatasetQualityMetricError('split_metadata_key must not be blank')
+    return value
+
+
+def _sample_split(sample: DatasetSample, split_metadata_key: str) -> LeakageSplit | None:
+    value = sample.metadata.get(split_metadata_key)
+    if not isinstance(value, str):
+        return None
+    normalized = value.strip().casefold()
+    return _SPLIT_VALUES.get(normalized)
+
+
+def _projection_text_fragments(value: Any) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, Mapping):
+        fragments: list[str] = []
+        for key in sorted(value, key=str):
+            fragments.extend(_projection_text_fragments(value[key]))
+        return fragments
+    if isinstance(value, (list, tuple)):
+        fragments = []
+        for item in value:
+            fragments.extend(_projection_text_fragments(item))
+        return fragments
+    return []
+
+
+def _is_cjk_ideograph(character: str) -> bool:
+    code_point = ord(character)
+    return (
+        0x3400 <= code_point <= 0x4DBF
+        or 0x4E00 <= code_point <= 0x9FFF
+        or 0xF900 <= code_point <= 0xFAFF
+        or 0x20000 <= code_point <= 0x2A6DF
+        or 0x2A700 <= code_point <= 0x2B73F
+        or 0x2B740 <= code_point <= 0x2B81F
+        or 0x2B820 <= code_point <= 0x2CEAF
+        or 0x2CEB0 <= code_point <= 0x2EBEF
+    )
+
+
+def _leakage_tokens(projection: Any) -> frozenset[str]:
+    """Return normalized lexical tokens for a training-content projection.
+
+    Normalization is NFKC, Unicode casefold, and whitespace collapse. Tokens
+    are Unicode alphanumeric runs; CJK ideographs are separate tokens so
+    languages without word spacing still compare deterministically. Punctuation
+    and non-string projection fields (for example numeric rubric weights) do
+    not affect the token set.
+    """
+
+    raw_text = ' '.join(_projection_text_fragments(projection))
+    normalized = ' '.join(unicodedata.normalize('NFKC', raw_text).casefold().split())
+    tokens: set[str] = set()
+    for match in _TOKEN_PATTERN.finditer(normalized):
+        word = match.group(0)
+        buffer: list[str] = []
+        for character in word:
+            if _is_cjk_ideograph(character):
+                if buffer:
+                    tokens.add(''.join(buffer))
+                    buffer.clear()
+                tokens.add(character)
+            else:
+                buffer.append(character)
+        if buffer:
+            tokens.add(''.join(buffer))
+    return frozenset(tokens)
+
+
+def _jaccard_similarity(left: frozenset[str], right: frozenset[str]) -> float:
+    union = left | right
+    if not union:
+        return 0.0
+    return len(left & right) / len(union)
+
+
+def _iter_cross_split_pairs(
+    split_samples: Mapping[str, Sequence[DatasetSample]],
+) -> Iterator[tuple[LeakageSplit, LeakageSplit, DatasetSample, DatasetSample]]:
+    for split_a, split_b in LEAKAGE_SPLIT_PAIRS:
+        for sample_a in split_samples[split_a]:
+            for sample_b in split_samples[split_b]:
+                yield split_a, split_b, sample_a, sample_b
+
+
+def _compute_leakage_metrics(
+    sample_list: Sequence[DatasetSample],
+    *,
+    raw_duplicate_groups: Sequence[tuple[str, Sequence[str]]],
+    configuration: DatasetQualityConfiguration,
+    duplicate_format: str,
+    include_think: bool,
+    instruction: str | None,
+) -> DatasetLeakageMetrics:
+    split_samples: dict[str, list[DatasetSample]] = {split: [] for split in LEAKAGE_SPLITS}
+    unassigned_sample_count = 0
+    for sample in sample_list:
+        split = _sample_split(sample, configuration.split_metadata_key)
+        if split is None:
+            unassigned_sample_count += 1
+            continue
+        split_samples[split].append(sample)
+    for split in LEAKAGE_SPLITS:
+        split_samples[split].sort(key=lambda sample: sample.sample_id)
+    split_sample_counts = {split: len(split_samples[split]) for split in LEAKAGE_SPLITS}
+    assigned_sample_count = sum(split_sample_counts.values())
+
+    split_by_sample_id = {
+        sample.sample_id: split for split in LEAKAGE_SPLITS for sample in split_samples[split]
+    }
+    digest_by_sample_id: dict[str, str] = {}
+    exact_matches: list[ExactCrossSplitLeakageMatch] = []
+    for digest, group_sample_ids in raw_duplicate_groups:
+        ids_by_split: dict[str, list[str]] = {split: [] for split in LEAKAGE_SPLITS}
+        for sample_id in set(group_sample_ids):
+            split = split_by_sample_id.get(sample_id)
+            if split is None:
+                continue
+            digest_by_sample_id[sample_id] = digest
+            ids_by_split[split].append(sample_id)
+        for split_a, split_b in LEAKAGE_SPLIT_PAIRS:
+            if not ids_by_split[split_a] or not ids_by_split[split_b]:
+                continue
+            exact_matches.append(
+                ExactCrossSplitLeakageMatch(
+                    content_sha256=digest,
+                    split_a=split_a,
+                    split_b=split_b,
+                    split_a_sample_ids=sorted(ids_by_split[split_a]),
+                    split_b_sample_ids=sorted(ids_by_split[split_b]),
+                )
+            )
+    exact_matches.sort(
+        key=lambda match: (
+            match.content_sha256,
+            _SPLIT_ORDER[match.split_a],
+            _SPLIT_ORDER[match.split_b],
+        )
+    )
+
+    total_candidate_comparisons = sum(
+        len(split_samples[split_a]) * len(split_samples[split_b])
+        for split_a, split_b in LEAKAGE_SPLIT_PAIRS
+    )
+    tokens_by_sample_id: dict[str, frozenset[str]] = {}
+    near_duplicate_matches: list[NearDuplicateCrossSplitLeakageMatch] = []
+    performed_comparisons = 0
+    for split_a, split_b, sample_a, sample_b in _iter_cross_split_pairs(split_samples):
+        if performed_comparisons >= configuration.max_leakage_comparisons:
+            break
+        performed_comparisons += 1
+        digest_a = digest_by_sample_id.get(sample_a.sample_id)
+        if digest_a is not None and digest_a == digest_by_sample_id.get(sample_b.sample_id):
+            continue
+        tokens_a = tokens_by_sample_id.get(sample_a.sample_id)
+        if tokens_a is None:
+            tokens_a = _leakage_tokens(
+                training_content_projection(
+                    sample_a,
+                    format_name=duplicate_format,
+                    include_think=include_think,
+                    instruction=instruction,
+                )
+            )
+            tokens_by_sample_id[sample_a.sample_id] = tokens_a
+        tokens_b = tokens_by_sample_id.get(sample_b.sample_id)
+        if tokens_b is None:
+            tokens_b = _leakage_tokens(
+                training_content_projection(
+                    sample_b,
+                    format_name=duplicate_format,
+                    include_think=include_think,
+                    instruction=instruction,
+                )
+            )
+            tokens_by_sample_id[sample_b.sample_id] = tokens_b
+        similarity = _jaccard_similarity(tokens_a, tokens_b)
+        if similarity >= configuration.near_duplicate_threshold:
+            near_duplicate_matches.append(
+                NearDuplicateCrossSplitLeakageMatch(
+                    split_a=split_a,
+                    split_b=split_b,
+                    sample_id_a=sample_a.sample_id,
+                    sample_id_b=sample_b.sample_id,
+                    similarity=similarity,
+                )
+            )
+    near_duplicate_matches.sort(
+        key=lambda match: (
+            _SPLIT_ORDER[match.split_a],
+            _SPLIT_ORDER[match.split_b],
+            match.sample_id_a,
+            match.sample_id_b,
+        )
+    )
+    skipped_comparisons = total_candidate_comparisons - performed_comparisons
+    return DatasetLeakageMetrics(
+        split_metadata_key=configuration.split_metadata_key,
+        near_duplicate_threshold=configuration.near_duplicate_threshold,
+        comparison_limit=configuration.max_leakage_comparisons,
+        total_candidate_comparisons=total_candidate_comparisons,
+        performed_comparisons=performed_comparisons,
+        skipped_comparisons=skipped_comparisons,
+        comparison_limit_reached=skipped_comparisons > 0,
+        split_sample_counts=split_sample_counts,
+        assigned_sample_count=assigned_sample_count,
+        unassigned_sample_count=unassigned_sample_count,
+        exact_match_count=len(exact_matches),
+        near_duplicate_match_count=len(near_duplicate_matches),
+        exact_matches=exact_matches,
+        near_duplicate_matches=near_duplicate_matches,
+    )
+
+
 def _validate_configuration(
     *,
     duplicate_format: str,
     include_think: bool,
     instruction: str | None,
     category_metadata_key: str | None,
+    split_metadata_key: str,
+    near_duplicate_threshold: float,
+    max_leakage_comparisons: int,
 ) -> DatasetQualityConfiguration:
     if duplicate_format not in TRAINING_CONTENT_FORMATS:
         raise DatasetQualityMetricError(
@@ -243,6 +589,9 @@ def _validate_configuration(
         include_think=include_think,
         instruction_override_configured=instruction is not None,
         category_metadata_key=category_metadata_key,
+        split_metadata_key=_validate_split_metadata_key(split_metadata_key),
+        near_duplicate_threshold=_validate_near_duplicate_threshold(near_duplicate_threshold),
+        max_leakage_comparisons=_validate_max_leakage_comparisons(max_leakage_comparisons),
     )
 
 
@@ -253,6 +602,9 @@ def compute_dataset_quality_metrics(
     include_think: bool = True,
     instruction: str | None = None,
     category_metadata_key: str | None = None,
+    split_metadata_key: str = DEFAULT_SPLIT_METADATA_KEY,
+    near_duplicate_threshold: float = DEFAULT_NEAR_DUPLICATE_THRESHOLD,
+    max_leakage_comparisons: int = DEFAULT_MAX_LEAKAGE_COMPARISONS,
     evidence_validation_failed_sample_ids: Collection[str] = (),
 ) -> DatasetQualityMetrics:
     """Compute descriptive quality metrics over an already scoped sample sequence.
@@ -262,6 +614,11 @@ def compute_dataset_quality_metrics(
     document-store context report document-bound evidence/provenance validation
     failures (for example, an authorized document with an invalid page or block
     locator) without removing those samples from the evidence denominator.
+    ``split_metadata_key`` selects the sample metadata key that assigns each
+    sample to ``train``, ``validation`` or ``test`` for cross-split leakage
+    detection; samples without a recognized label are reported as unassigned
+    and omitted from leakage comparisons. Near-duplicate comparisons are
+    bounded by ``max_leakage_comparisons`` and deterministic sample-ID order.
     Ordering of input samples does not affect the metric values or mapping-key
     order.
     """
@@ -273,6 +630,9 @@ def compute_dataset_quality_metrics(
         include_think=include_think,
         instruction=instruction,
         category_metadata_key=category_metadata_key,
+        split_metadata_key=split_metadata_key,
+        near_duplicate_threshold=near_duplicate_threshold,
+        max_leakage_comparisons=max_leakage_comparisons,
     )
     sample_count = len(sample_list)
 
@@ -311,6 +671,14 @@ def compute_dataset_quality_metrics(
         duplicate_sample_rate=_ratio(duplicate_sample_count, sample_count),
         duplicate_group_count=len(duplicate_groups),
         duplicate_groups=duplicate_groups,
+    )
+    leakage = _compute_leakage_metrics(
+        sample_list,
+        raw_duplicate_groups=raw_duplicate_groups,
+        configuration=configuration,
+        duplicate_format=duplicate_format,
+        include_think=include_think,
+        instruction=instruction,
     )
 
     if category_metadata_key is None:
@@ -397,6 +765,7 @@ def compute_dataset_quality_metrics(
         configuration=configuration,
         coverage=coverage,
         duplicates=duplicates,
+        leakage=leakage,
         category_distribution=category_distribution,
         source_distribution=source_distribution,
         evidence_support=evidence_support,
@@ -407,8 +776,17 @@ def compute_dataset_quality_metrics(
 __all__ = [
     'CATEGORY_METADATA_KEY_NOT_CONFIGURED',
     'DATASET_QUALITY_SCHEMA_VERSION',
+    'DEFAULT_MAX_LEAKAGE_COMPARISONS',
+    'DEFAULT_NEAR_DUPLICATE_THRESHOLD',
+    'DEFAULT_SPLIT_METADATA_KEY',
+    'LEAKAGE_ALGORITHM_VERSION',
+    'LEAKAGE_NORMALIZATION',
+    'LEAKAGE_SPLITS',
+    'LEAKAGE_SPLIT_PAIRS',
+    'MAX_LEAKAGE_COMPARISONS_LIMIT',
     'CategoryDistributionMetrics',
     'CoverageMetrics',
+    'DatasetLeakageMetrics',
     'DatasetQualityConfiguration',
     'DatasetQualityMetricError',
     'DatasetQualityMetrics',
@@ -416,7 +794,9 @@ __all__ = [
     'DuplicateGroup',
     'DuplicateMetrics',
     'EvidenceSupportMetrics',
+    'ExactCrossSplitLeakageMatch',
     'HumanApprovalMetrics',
+    'NearDuplicateCrossSplitLeakageMatch',
     'QualityRatio',
     'SourceDistributionMetrics',
     'compute_dataset_quality_metrics',

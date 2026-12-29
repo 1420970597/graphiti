@@ -22,9 +22,14 @@ of silently dropping the sample.
 
 from __future__ import annotations
 
+import math
 from uuid import UUID
 
 from business_core.dataset_quality import (
+    DEFAULT_MAX_LEAKAGE_COMPARISONS,
+    DEFAULT_NEAR_DUPLICATE_THRESHOLD,
+    DEFAULT_SPLIT_METADATA_KEY,
+    MAX_LEAKAGE_COMPARISONS_LIMIT,
     DatasetQualityMetrics,
     compute_dataset_quality_metrics,
 )
@@ -80,6 +85,20 @@ class DatasetQualityScopeRequest(BaseModel):
     include_think: bool = True
     instruction: str | None = Field(default=None, max_length=5_000)
     category_metadata_key: str | None = Field(default=None, max_length=100)
+    split_metadata_key: str = Field(
+        default=DEFAULT_SPLIT_METADATA_KEY,
+        max_length=100,
+    )
+    near_duplicate_threshold: float = Field(
+        default=DEFAULT_NEAR_DUPLICATE_THRESHOLD,
+        gt=0,
+        le=1,
+    )
+    max_leakage_comparisons: int = Field(
+        default=DEFAULT_MAX_LEAKAGE_COMPARISONS,
+        ge=1,
+        le=MAX_LEAKAGE_COMPARISONS_LIMIT,
+    )
 
     @field_validator('duplicate_format')
     @classmethod
@@ -101,6 +120,34 @@ class DatasetQualityScopeRequest(BaseModel):
     def validate_category_metadata_key(cls, value: str | None) -> str | None:
         if value is not None and not value.strip():
             raise ValueError('category_metadata_key must not be blank')
+        return value
+
+    @field_validator('split_metadata_key')
+    @classmethod
+    def validate_split_metadata_key(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError('split_metadata_key must not be blank')
+        return value
+
+    @field_validator('near_duplicate_threshold', mode='before')
+    @classmethod
+    def reject_bool_near_duplicate_threshold(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError('near_duplicate_threshold must be finite and in the interval (0, 1]')
+        return value
+
+    @field_validator('near_duplicate_threshold')
+    @classmethod
+    def validate_near_duplicate_threshold(cls, value: float) -> float:
+        if not math.isfinite(value) or not 0 < value <= 1:
+            raise ValueError('near_duplicate_threshold must be finite and in the interval (0, 1]')
+        return value
+
+    @field_validator('max_leakage_comparisons', mode='before')
+    @classmethod
+    def validate_max_leakage_comparisons_type(cls, value: object) -> object:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError('max_leakage_comparisons must be an integer')
         return value
 
     @field_validator('sample_ids', 'coverage_units', 'corpus_ids', 'graph_scopes')
@@ -287,5 +334,8 @@ def evaluate_dataset_quality(
         include_think=scope.include_think,
         instruction=scope.instruction,
         category_metadata_key=scope.category_metadata_key,
+        split_metadata_key=scope.split_metadata_key,
+        near_duplicate_threshold=scope.near_duplicate_threshold,
+        max_leakage_comparisons=scope.max_leakage_comparisons,
         evidence_validation_failed_sample_ids=evidence_validation_failed_sample_ids,
     )
