@@ -321,8 +321,19 @@ def _dedup_evidence(refs: Sequence[EvidenceRef]) -> list[EvidenceRef]:
 def _bounded_evidence(
     refs: Sequence[EvidenceRef], limit: int = MAX_CHAIN_RUBRIC_DIMENSION_EVIDENCE
 ) -> list[EvidenceRef]:
-    """Select deterministic leading unique evidence refs for a bounded dimension."""
-    return _dedup_evidence(refs)[:limit]
+    """Return all unique applicable evidence, failing closed above the contract limit.
+
+    Derivation must never silently truncate applicable evidence: a truncated
+    criterion would look complete while omitting evidence that supports it.
+    """
+
+    unique = _dedup_evidence(refs)
+    if len(unique) > limit:
+        raise ChainRubricValidationError(
+            f'rubric dimension applicable evidence exceeds the {limit}-reference limit; '
+            'refusing to truncate evidence'
+        )
+    return unique
 
 
 def chain_rubric_evidence_sha256(dimensions: Sequence[DerivedRubricDimension]) -> str:

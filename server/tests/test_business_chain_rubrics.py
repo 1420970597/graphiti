@@ -1060,6 +1060,46 @@ def test_stale_correction_revision_rejected_at_persistence(tmp_path) -> None:
         repository.close()
 
 
+def test_derivation_never_truncates_evidence_above_dimension_limit() -> None:
+    repository = BusinessRepository(':memory:')
+    try:
+        step_one = [_evidence('doc-1', f'step-one-{index}') for index in range(256)]
+        step_two = [_evidence('doc-1', f'step-two-{index}') for index in range(256)]
+        boundary_payload = _chain_payload(title='Boundary evidence')
+        boundary_payload['steps'][0]['evidence'] = step_one
+        boundary_payload['steps'][1]['evidence'] = step_two
+        boundary_payload['evidence'] = []
+        boundary_chain = _accepted_chain(
+            repository,
+            title='Boundary evidence',
+            steps=boundary_payload['steps'],
+            evidence=[],
+        )
+        derived = derive_chain_rubric(boundary_chain, corpus_scope=[CORPUS_A])
+        by_name = {dimension.name: dimension for dimension in derived.dimensions}
+        assert len(by_name['evidence_support'].evidence) == 512
+        assert len(by_name['dependency:1'].evidence) == 512
+        assert len(by_name['step:s1'].evidence) == 256
+        assert len(by_name['step:s2'].evidence) == 256
+
+        extra_ref = _evidence('doc-1', 'overflow-extra')
+        overflow_payload = _chain_payload(title='Overflow evidence')
+        overflow_payload['steps'][0]['evidence'] = step_one
+        overflow_payload['steps'][1]['evidence'] = step_two
+        overflow_payload['evidence'] = [extra_ref]
+        overflow_chain = _accepted_chain(
+            repository,
+            title='Overflow evidence',
+            steps=overflow_payload['steps'],
+            evidence=[extra_ref],
+        )
+        with pytest.raises(ChainRubricValidationError, match='exceeds the 512-reference limit'):
+            derive_chain_rubric(overflow_chain, corpus_scope=[CORPUS_A])
+        assert _rubric_persistence_state(repository) == (0, 0, [])
+    finally:
+        repository.close()
+
+
 def test_migration_from_legacy_database_creates_rubric_schema(tmp_path) -> None:
     database_path = tmp_path / 'legacy.db'
     connection = sqlite3.connect(database_path)

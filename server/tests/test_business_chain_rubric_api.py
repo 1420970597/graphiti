@@ -766,6 +766,42 @@ async def test_unverifiable_evidence_fails_closed_for_all_principals(
 
 
 @pytest.mark.asyncio
+async def test_overflowing_evidence_derivation_fails_closed_without_mutation(
+    client: AsyncClient,
+    repository: BusinessRepository,
+    document_store: FakeDocumentStore,
+) -> None:
+    step_one = [_evidence('doc-1', f'overflow-step-one-{index}') for index in range(256)]
+    step_two = [_evidence('doc-1', f'overflow-step-two-{index}') for index in range(256)]
+    extra_ref = _evidence('doc-1', 'overflow-extra-top-level')
+    payload = _chain_payload(title='Overflow evidence chain')
+    payload['steps'][0]['evidence'] = step_one
+    payload['steps'][1]['evidence'] = step_two
+    payload['evidence'] = [extra_ref]
+    overflow_chain = _accepted_chain(
+        repository,
+        title='Overflow evidence chain',
+        steps=payload['steps'],
+        evidence=[extra_ref],
+    )
+    initial_state = _rubric_state(repository)
+    _set_principal(
+        {BusinessRole.DATA_ADMIN},
+        subject='admin-1',
+        graph_scopes={GRAPH_SCOPE},
+        corpus_ids=None,
+    )
+    response = await client.post(
+        f'/api/v1/decision-chains/{overflow_chain.chain_id}/rubrics',
+        json={'corpus_scope': []},
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert response.status_code == 422
+    assert response.json() == {'detail': 'chain rubric derivation request is invalid'}
+    assert _rubric_state(repository) == initial_state
+
+
+@pytest.mark.asyncio
 async def test_hidden_snapshot_and_generation_template_lifecycle(
     client: AsyncClient,
     repository: BusinessRepository,
