@@ -37,7 +37,10 @@ from graph_service.business.health import (
 )
 from graph_service.business.jobs_router import router as jobs_router
 from graph_service.business.repository import BusinessRepository
-from graph_service.business.request_body_limit import BusinessRequestBodyLimitMiddleware
+from graph_service.business.request_body_limit import (
+    BusinessRequestBodyLimitMiddleware,
+    DocumentRegistrationAdmissionMiddleware,
+)
 from graph_service.business.request_limits import BUSINESS_REQUEST_LIMIT_ERROR_TYPE
 from graph_service.business.router import get_business_repository
 from graph_service.business.router import router as business_router
@@ -139,6 +142,7 @@ app.include_router(source_deletion_router)
 # instead of wrapping it in a generic 400. The header middleware is added last
 # so it stays outermost and decorates the 413 as well.
 app.add_middleware(BusinessRequestBodyLimitMiddleware)
+app.add_middleware(DocumentRegistrationAdmissionMiddleware)
 
 
 @app.exception_handler(RequestValidationError)

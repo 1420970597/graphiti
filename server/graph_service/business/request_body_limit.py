@@ -20,6 +20,7 @@ with the normal business API security headers.
 
 from __future__ import annotations
 
+import asyncio
 import json
 
 from starlette.exceptions import HTTPException
@@ -119,16 +120,25 @@ def _declared_content_length(scope: Scope) -> int | None:
     return int(raw)
 
 
-async def _send_json_error(send: Send, *, status_code: int, detail: str) -> None:
+async def _send_json_error(
+    send: Send,
+    *,
+    status_code: int,
+    detail: str,
+    headers: list[tuple[bytes, bytes]] | None = None,
+) -> None:
     body = json.dumps({'detail': detail}, separators=(',', ':')).encode('utf-8')
+    response_headers = [
+        (b'content-type', b'application/json'),
+        (b'content-length', str(len(body)).encode('ascii')),
+    ]
+    if headers:
+        response_headers.extend(headers)
     await send(
         {
             'type': 'http.response.start',
             'status': status_code,
-            'headers': [
-                (b'content-type', b'application/json'),
-                (b'content-length', str(len(body)).encode('ascii')),
-            ],
+            'headers': response_headers,
         }
     )
     await send({'type': 'http.response.body', 'body': body})
@@ -218,3 +228,71 @@ class BusinessRequestBodyLimitMiddleware:
             # second response after a committed one.
             if response_started:
                 raise
+
+
+# Bounded wait for an upload admission slot before returning an overload
+# response. The wait is intentionally short so an overloaded request is rejected
+# promptly instead of holding a connection and (potentially) spooling a body.
+DOCUMENT_REGISTRATION_ADMISSION_WAIT_SECONDS = 0.1
+DOCUMENT_REGISTRATION_CAPACITY_DETAIL = 'document registration is at capacity; retry later'
+DOCUMENT_REGISTRATION_RETRY_AFTER_SECONDS = 1
+
+
+class DocumentRegistrationAdmissionMiddleware:
+    """Admit document uploads before Starlette spools their multipart body.
+
+    Starlette parses multipart uploads before the route handler runs, so the
+    per-process registration semaphore in ``documents_router`` is acquired too
+    late to prevent several large uploads from being spooled to ``/tmp`` at
+    once. This middleware acquires the same semaphore before calling the
+    downstream application and returns a bounded overload response when no slot
+    becomes available in time. The downstream handler observes the admission
+    marker on ``request.state`` and does not acquire the semaphore again.
+    """
+
+    def __init__(
+        self,
+        app: ASGIApp,
+        wait_seconds: float = DOCUMENT_REGISTRATION_ADMISSION_WAIT_SECONDS,
+        retry_after_seconds: int = DOCUMENT_REGISTRATION_RETRY_AFTER_SECONDS,
+    ) -> None:
+        if wait_seconds < 0:
+            raise ValueError('wait_seconds must be non-negative')
+        if retry_after_seconds < 1:
+            raise ValueError('retry_after_seconds must be positive')
+        self.app = app
+        self.wait_seconds = wait_seconds
+        self.retry_after_seconds = retry_after_seconds
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if not _is_document_registration(scope):
+            await self.app(scope, receive, send)
+            return
+
+        from graph_service.business.documents_router import _registration_semaphore
+
+        semaphore = _registration_semaphore()
+        acquired = False
+        try:
+            try:
+                await asyncio.wait_for(semaphore.acquire(), timeout=self.wait_seconds)
+                acquired = True
+            except (asyncio.TimeoutError, TimeoutError):
+                await _send_json_error(
+                    send,
+                    status_code=429,
+                    detail=DOCUMENT_REGISTRATION_CAPACITY_DETAIL,
+                    headers=[
+                        (
+                            b'retry-after',
+                            str(DOCUMENT_REGISTRATION_RETRY_AFTER_SECONDS).encode('ascii'),
+                        )
+                    ],
+                )
+                return
+            if acquired:
+                scope.setdefault('state', {})['document_registration_admitted'] = True
+                await self.app(scope, receive, send)
+        finally:
+            if acquired:
+                semaphore.release()

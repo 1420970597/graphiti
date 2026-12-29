@@ -8,7 +8,7 @@ import re
 import sqlite3
 import tempfile
 from collections.abc import Callable
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from functools import lru_cache
 from hashlib import sha256
@@ -58,6 +58,7 @@ from fastapi import (
     Header,
     HTTPException,
     Query,
+    Request,
     Response,
     UploadFile,
     status,
@@ -239,6 +240,27 @@ def _registration_semaphore() -> asyncio.Semaphore:
         _registration_semaphores[loop] = (limit, semaphore)
         return semaphore
     return entry[1]
+
+
+@asynccontextmanager
+async def _document_registration_admission(request: Request | None = None):
+    """Hold the process upload slot unless middleware already admitted it.
+
+    FastAPI/Starlette parses multipart uploads before route dependencies run, so
+    the admission middleware acquires this semaphore before the body is read and
+    marks the request as admitted. Direct handler callers (tests) do not carry
+    that marker and therefore acquire the slot here.
+    """
+
+    admitted_by_middleware = bool(
+        request is not None
+        and getattr(getattr(request, 'state', None), 'document_registration_admitted', False)
+    )
+    if admitted_by_middleware:
+        yield
+        return
+    async with _registration_semaphore():
+        yield
 
 
 def _write_staging_chunk(stream: BinaryIO, chunk: bytes) -> None:
@@ -851,6 +873,7 @@ async def register_document(
     query_fields: Annotated[DocumentRegistrationFields, Query()],
     repository: DocumentStoreDep,
     principal: BusinessPrincipalDep,
+    request: Request = None,  # type: ignore[assignment]
 ) -> DocumentSummary:
     file = form.file
     metadata = merge_document_registration_fields(form, query_fields)
@@ -880,7 +903,7 @@ async def register_document(
     ):
         raise HTTPException(status_code=413, detail=DOCUMENT_UPLOAD_LIMIT_DETAIL)
 
-    async with _registration_semaphore():
+    async with _document_registration_admission(request):
         staged: _StagedDocumentUpload | None = None
         published_path: Path | None = None
         try:
@@ -1000,7 +1023,9 @@ async def register_document(
                 ),
             )
             try:
-                saved, created = repository.save(document)
+                saved, created = await _await_owned_work(
+                    run_in_threadpool(repository.save, document)
+                )
             except DocumentScopeConflictError as error:
                 raise HTTPException(status_code=409, detail=str(error)) from error
             if not created:
