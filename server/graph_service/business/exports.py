@@ -421,12 +421,32 @@ class DatasetExportRepository:
         limit: int | None = None,
         offset: int = 0,
     ) -> list[DatasetExportManifest]:
+        with self.business_repository._lock:
+            self.purge_expired()
+            return self.list_manifests(
+                can_access_all_scopes=can_access_all_scopes,
+                graph_scopes=graph_scopes,
+                corpus_ids=corpus_ids,
+                limit=limit,
+                offset=offset,
+            )
+
+    def list_manifests(
+        self,
+        *,
+        can_access_all_scopes: bool = True,
+        graph_scopes: set[str] | None = None,
+        corpus_ids: set[str] | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[DatasetExportManifest]:
+        """Read export manifests without expiring or purging any stored row."""
+
         if limit is not None and limit < 1:
             raise ValueError('limit must be positive')
         if offset < 0:
             raise ValueError('offset must be non-negative')
         with self.business_repository._lock:
-            self.purge_expired()
             if not can_access_all_scopes and (not graph_scopes or not corpus_ids):
                 return []
             clauses: list[str] = []

@@ -63,6 +63,7 @@ jobs:
             "graphiti-business-backend-ci:${GITHUB_SHA}" sh -ec '
               cd /workspace
               /opt/venv/bin/python scripts/check_business_traceability.py
+              /opt/venv/bin/python scripts/check_business_decision_records.py
               report="$(mktemp)"
               /opt/venv/bin/python scripts/check_business_traceability.py --write "$report"
               diff -u spec/business_requirements_traceability.md "$report"
