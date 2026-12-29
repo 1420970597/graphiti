@@ -296,9 +296,29 @@ def _normalize_role_and_fields(raw_turn: dict[str, Any]) -> Any:
         'schema_version',
         'call_index',
         'tool_result_source',
+        'clarification_trigger_id',
     ):
         if optional_key in item and item[optional_key] is None:
             item.pop(optional_key)
+    if 'clarification_trigger_id' in item:
+        item.pop('clarification_trigger_id')
+    clarification = item.get('clarification')
+    if 'clarification' in item and clarification is None:
+        item.pop('clarification')
+    elif isinstance(clarification, dict):
+        item['clarification'] = True
+    user_source = item.pop('user_source', _MISSING)
+    if isinstance(user_source, dict):
+        source_kind = user_source.get('kind')
+        mapped_source = {
+            'user_provided': 'user',
+            'synthetic_user_simulator': 'synthetic_user',
+            'scenario_field': 'scenario_field',
+        }.get(source_kind, source_kind)
+        if item.get('response_source') is None:
+            item['response_source'] = mapped_source
+    elif user_source is not _MISSING and user_source is not None:
+        raise MultiTurnValidationError('user_source must be an object or null')
     if item.get('decision_chain_step_ids') == []:
         item.pop('decision_chain_step_ids')
     role = _take_alias(item, ('role', 'from', 'speaker', 'author', 'role_name'))

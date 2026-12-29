@@ -9,6 +9,16 @@ from contextlib import suppress
 from typing import Annotated, Any, Literal, TypeGuard
 from uuid import UUID
 
+from business_core.clarification import (
+    CLARIFICATION_CONTRACT_VERSION,
+    ClarificationEvaluation,
+    ClarificationTrigger,
+    UserTurnSourceKind,
+    clarification_context_update,
+    evaluate_clarification_trigger,
+    resolve_scenario_field_path,
+    scenario_field_text,
+)
 from business_core.datasets import (
     LLAMAFACTORY_TRAINER_PROJECTION_SCHEMA_VERSION,
     MULTI_TURN_STEP_SCHEMA_VERSION,
@@ -804,6 +814,297 @@ def _conversation_turn_validation_errors(sample: DatasetSample) -> list[str]:
         )
     errors.extend(conversation_metadata_validation_errors(sample))
     step_by_id = {step.step_id: step for step in conversation.steps} if conversation.steps else {}
+    stored_triggers: dict[str, ClarificationTrigger] = {}
+    stored_evaluations: dict[str, ClarificationEvaluation] = {}
+    raw_triggers = metadata.get('clarification_triggers')
+    if raw_triggers is not None:
+        if not isinstance(raw_triggers, list):
+            errors.append('clarification_triggers metadata must be a list')
+        else:
+            try:
+                parsed_triggers = [
+                    ClarificationTrigger.model_validate(item) for item in raw_triggers
+                ]
+            except ValidationError:
+                errors.append('clarification_triggers metadata is invalid')
+            else:
+                trigger_ids = [trigger.trigger_id for trigger in parsed_triggers]
+                if len(set(trigger_ids)) != len(trigger_ids):
+                    errors.append('clarification_triggers metadata ids must be unique')
+                stored_triggers = {trigger.trigger_id: trigger for trigger in parsed_triggers}
+    if 'clarification_contract_version' in metadata and (
+        metadata.get('clarification_contract_version') != CLARIFICATION_CONTRACT_VERSION
+    ):
+        errors.append('clarification_contract_version metadata is unsupported')
+    raw_evaluations = metadata.get('clarification_evaluations')
+    if raw_evaluations is not None:
+        if not isinstance(raw_evaluations, list):
+            errors.append('clarification_evaluations metadata must be a list')
+        else:
+            try:
+                parsed_evaluations = [
+                    ClarificationEvaluation.model_validate(item) for item in raw_evaluations
+                ]
+            except ValidationError:
+                errors.append('clarification_evaluations metadata is invalid')
+            else:
+                evaluation_ids = [evaluation.trigger_id for evaluation in parsed_evaluations]
+                if stored_triggers and evaluation_ids != list(stored_triggers):
+                    errors.append(
+                        'clarification_evaluations metadata must match configured triggers in order'
+                    )
+                stored_evaluations = {
+                    evaluation.trigger_id: evaluation for evaluation in parsed_evaluations
+                }
+                if parsed_evaluations and not stored_triggers:
+                    errors.append(
+                        'clarification_evaluations require stored clarification_triggers metadata'
+                    )
+                if any(
+                    evaluation.trigger_id not in stored_triggers and stored_triggers
+                    for evaluation in parsed_evaluations
+                ):
+                    errors.append('clarification_evaluations references an unknown trigger')
+    recomputed_evaluations: dict[str, ClarificationEvaluation] = {}
+    clarification_scenario_data: Any = None
+    clarification_scenario_ready = False
+    if stored_triggers:
+        try:
+            clarification_scenario_data = json.loads(sample.scenario_context)
+            clarification_scenario_ready = True
+        except (TypeError, ValueError):
+            errors.append('clarification scenario context must be valid JSON')
+        if clarification_scenario_ready:
+            try:
+                recomputed_evaluations = {
+                    trigger_id: evaluate_clarification_trigger(
+                        trigger,
+                        question=sample.question,
+                        scenario_data=clarification_scenario_data,
+                    )
+                    for trigger_id, trigger in stored_triggers.items()
+                }
+            except ValueError:
+                errors.append('clarification trigger evaluation could not be verified')
+    if stored_triggers:
+        for trigger_id in stored_triggers:
+            recomputed_evaluation = recomputed_evaluations.get(trigger_id)
+            evaluation = stored_evaluations.get(trigger_id)
+            if evaluation is None:
+                errors.append(
+                    f'clarification_evaluations metadata is missing trigger {trigger_id!r}'
+                )
+                continue
+            if recomputed_evaluation is not None and (
+                evaluation.trigger_id != recomputed_evaluation.trigger_id
+                or evaluation.kind is not recomputed_evaluation.kind
+                or evaluation.matched is not recomputed_evaluation.matched
+                or evaluation.predicate is not recomputed_evaluation.predicate
+                or evaluation.field_path != recomputed_evaluation.field_path
+                or evaluation.matched_terms != recomputed_evaluation.matched_terms
+            ):
+                errors.append(
+                    f'clarification_evaluations metadata for {trigger_id!r} does not match '
+                    'deterministic evaluation'
+                )
+        expected_matched_triggers = [
+            trigger_id
+            for trigger_id in stored_triggers
+            if (
+                recomputed_evaluations.get(trigger_id) is not None
+                and recomputed_evaluations[trigger_id].matched
+            )
+        ]
+        actual_request_triggers = [
+            turn.clarification_trigger_id
+            for turn in conversation.turns
+            if turn.role is ConversationTurnRole.ASSISTANT
+            and turn.clarification_trigger_id is not None
+        ]
+        actual_user_triggers = [
+            turn.clarification_trigger_id
+            for turn in conversation.turns
+            if turn.role is ConversationTurnRole.USER and turn.clarification is not None
+        ]
+        if (
+            actual_request_triggers != expected_matched_triggers
+            or actual_user_triggers != expected_matched_triggers
+        ):
+            errors.append('clarification turns must match matched deterministic triggers in order')
+        for position, turn in enumerate(conversation.turns):
+            if (
+                turn.role is ConversationTurnRole.ASSISTANT
+                and turn.clarification_trigger_id is not None
+            ):
+                next_turn = (
+                    conversation.turns[position + 1]
+                    if position + 1 < len(conversation.turns)
+                    else None
+                )
+                if (
+                    next_turn is None
+                    or next_turn.role is not ConversationTurnRole.USER
+                    or next_turn.clarification is None
+                    or next_turn.clarification_trigger_id != turn.clarification_trigger_id
+                ):
+                    errors.append(
+                        'matched clarification trigger requires an assistant request and '
+                        'matching user clarification turn pair'
+                    )
+    if conversation.clarification_enabled and conversation.turns:
+        has_extra_user_turn = any(
+            turn.role is ConversationTurnRole.USER and turn.clarification is not None
+            for turn in conversation.turns[1:]
+        )
+        if has_extra_user_turn and not stored_triggers:
+            errors.append('clarification user turn requires stored clarification_triggers metadata')
+    for turn in conversation.turns:
+        if turn.role is ConversationTurnRole.USER and turn.clarification is not None:
+            context = turn.clarification
+            trigger = stored_triggers.get(context.trigger_id)
+            evaluation = stored_evaluations.get(context.trigger_id)
+            if trigger is None:
+                errors.append(
+                    f'clarification user turn {turn.turn_id} references an unknown trigger'
+                )
+            else:
+                if (
+                    context.kind is not trigger.kind
+                    or context.reason != trigger.reason
+                    or context.pending_fields != trigger.pending_fields
+                    or context.predicate is not trigger.predicate
+                    or context.field_path != trigger.field_path
+                ):
+                    errors.append(
+                        f'clarification user turn {turn.turn_id} does not match its stored trigger'
+                    )
+                if turn.user_source is None:
+                    errors.append(f'clarification user turn {turn.turn_id} is missing user source')
+                else:
+                    source = turn.user_source
+                    response = trigger.response
+                    if source.kind is not response.kind or (
+                        source.kind is not UserTurnSourceKind.SCENARIO_FIELD
+                        and source.source_ref != response.source_ref
+                    ):
+                        errors.append(
+                            f'clarification user turn {turn.turn_id} source does not match its trigger'
+                        )
+                    elif source.kind is UserTurnSourceKind.USER_PROVIDED:
+                        if turn.question != (response.content or '').strip():
+                            errors.append(
+                                f'clarification user turn {turn.turn_id} does not match '
+                                'user_provided content'
+                            )
+                    elif source.kind is UserTurnSourceKind.SCENARIO_FIELD:
+                        source_path = source.scenario_field_path
+                        if not source_path or source_path != response.scenario_field_path:
+                            errors.append(
+                                f'clarification user turn {turn.turn_id} scenario field path '
+                                'does not match its trigger'
+                            )
+                        else:
+                            evidence_matches = any(
+                                reference.kind == 'scenario_field'
+                                and reference.source_id == source.source_ref
+                                and reference.field_path == source_path
+                                for reference in turn.evidence
+                            )
+                            if not evidence_matches:
+                                errors.append(
+                                    f'clarification user turn {turn.turn_id} scenario field '
+                                    'evidence binding is missing'
+                                )
+                            found = False
+                            rendered = ''
+                            try:
+                                if clarification_scenario_data is None:
+                                    clarification_scenario_data = json.loads(
+                                        sample.scenario_context
+                                    )
+                                found, value = resolve_scenario_field_path(
+                                    clarification_scenario_data, source_path
+                                )
+                                rendered = scenario_field_text(value) if found else ''
+                            except (TypeError, ValueError):
+                                pass
+                            if not found or rendered != turn.question:
+                                errors.append(
+                                    f'clarification user turn {turn.turn_id} does not match '
+                                    'its scenario field value'
+                                )
+                    elif source.kind is UserTurnSourceKind.SYNTHETIC_USER_SIMULATOR:
+                        simulator_version = response.simulator_prompt_version or ''
+                        if (
+                            source.model_id != sample.provenance.model_id
+                            or not source.prompt_version
+                            or not source.prompt_version.startswith(f'{simulator_version}.')
+                            or source.prompt_version == f'{simulator_version}.'
+                        ):
+                            errors.append(
+                                f'clarification user turn {turn.turn_id} synthetic simulator '
+                                'provenance is invalid'
+                            )
+                        authoritative_stage = sample.provenance.generation_stages.get('answer')
+                        if (
+                            authoritative_stage is None
+                            or source.parameters != authoritative_stage.parameters
+                        ):
+                            errors.append(
+                                f'clarification user turn {turn.turn_id} synthetic simulator '
+                                'parameters do not match generation provenance'
+                            )
+                    if context.context_update != clarification_context_update(trigger, source.kind):
+                        errors.append(
+                            f'clarification user turn {turn.turn_id} context_update does not match '
+                            'its deterministic trigger and source'
+                        )
+            recomputed_evaluation = recomputed_evaluations.get(context.trigger_id)
+            if recomputed_evaluation is None or not recomputed_evaluation.matched:
+                errors.append(
+                    f'clarification user turn {turn.turn_id} lacks a matched deterministic trigger'
+                )
+            elif (
+                context.kind is not recomputed_evaluation.kind
+                or context.predicate is not recomputed_evaluation.predicate
+                or context.field_path != recomputed_evaluation.field_path
+                or context.matched_terms != recomputed_evaluation.matched_terms
+            ):
+                errors.append(
+                    f'clarification user turn {turn.turn_id} does not match deterministic '
+                    'trigger evaluation'
+                )
+            if evaluation is None:
+                errors.append(
+                    f'clarification user turn {turn.turn_id} lacks a matched deterministic trigger'
+                )
+            elif not evaluation.matched or (
+                evaluation.kind is not context.kind
+                or evaluation.predicate is not context.predicate
+                or evaluation.field_path != context.field_path
+                or evaluation.matched_terms != context.matched_terms
+            ):
+                errors.append(
+                    f'clarification user turn {turn.turn_id} does not match trigger evaluation'
+                )
+        elif turn.role is ConversationTurnRole.ASSISTANT and (
+            turn.clarification_trigger_id is not None
+        ):
+            trigger = stored_triggers.get(turn.clarification_trigger_id)
+            evaluation = stored_evaluations.get(turn.clarification_trigger_id)
+            recomputed_evaluation = recomputed_evaluations.get(turn.clarification_trigger_id)
+            if trigger is None:
+                errors.append(
+                    f'clarification request turn {turn.turn_id} references an unknown trigger'
+                )
+            if recomputed_evaluation is None or not recomputed_evaluation.matched:
+                errors.append(
+                    f'clarification request turn {turn.turn_id} lacks a matched deterministic trigger'
+                )
+            if evaluation is None or not evaluation.matched:
+                errors.append(
+                    f'clarification request turn {turn.turn_id} lacks a matched deterministic trigger'
+                )
     tools_by_name = {tool.name: tool for tool in conversation.tools}
     for turn in conversation.turns:
         step = step_by_id.get(turn.step_id or '')

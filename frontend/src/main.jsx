@@ -1304,6 +1304,7 @@ export function AppContent({ sessionEpoch }) {
   const [generationIncludeThink, setGenerationIncludeThink] = useState(true)
   const [generationCoverageIteration, setGenerationCoverageIteration] = useState(false)
   const [generationMultiTurn, setGenerationMultiTurn] = useState(false)
+  const [generationClarification, setGenerationClarification] = useState(false)
   const [scenarioInstanceFormState, setScenarioInstanceFormState] = useState(() => createScenarioInstanceFormState())
   const [generationTab, setGenerationTab] = useState('configure')
   const [jobs, setJobs] = useState([])
@@ -4053,6 +4054,7 @@ export function AppContent({ sessionEpoch }) {
     let multiTurnSteps = []
     let multiTurnTools = []
     let multiTurnAssistantTurns = 2
+    let clarificationTriggers = []
     const decisionChainId = String(form.get('decision_chain_id') ?? '').trim()
     const decisionChainVersion = String(form.get('decision_chain_version') ?? '').trim()
     const scenarioChainPairId = String(form.get('scenario_chain_pair_id') ?? '').trim()
@@ -4065,6 +4067,11 @@ export function AppContent({ sessionEpoch }) {
         multiTurnTools = parseMultiTurnJsonField(form.get('multi_turn_tools'), {
           label: '模拟工具声明 JSON',
         })
+        if (generationClarification) {
+          clarificationTriggers = parseMultiTurnJsonField(form.get('clarification_triggers'), {
+            label: '澄清触发规则 JSON',
+          })
+        }
       } catch (error) {
         setGenerationError(error.message)
         return
@@ -4083,6 +4090,8 @@ export function AppContent({ sessionEpoch }) {
         coverageIteration,
         outputMode: generationMultiTurn ? 'multi_turn' : 'single_turn',
         multiTurnAssistantTurns,
+        clarificationEnabled: generationMultiTurn && generationClarification,
+        clarificationTriggers,
         multiTurnSteps,
         multiTurnTools,
         decisionChainId,
@@ -5659,6 +5668,7 @@ export function AppContent({ sessionEpoch }) {
     cancelJob,
     closeGenerationTaskDetails,
     createGenerationTask,
+    generationClarification,
     generationCoverageIteration,
     generationError,
     generationFailure,
@@ -5691,6 +5701,7 @@ export function AppContent({ sessionEpoch }) {
     scenarioInstanceFormState,
     selectedGenerationTemplate,
     selectedGenerationTemplateKey,
+    setGenerationClarification,
     setGenerationCoverageIteration,
     setGenerationIncludeThink,
     setGenerationMultiTurn,

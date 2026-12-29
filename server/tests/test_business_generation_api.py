@@ -4807,11 +4807,16 @@ async def test_teacher_scoring_uses_weighted_rubric_and_keeps_sample_in_review(
     assert scored['completions'][0]['reward']['completion_id'] == 'candidate-a'
     assert scored['completions'][1]['reward']['completion_id'] == 'candidate-b'
     assert scored['completions'][0]['reward']['prompt_id'] == sample.sample_id
-    assert scored['completions'][0]['reward']['prompt'] == scored['completions'][1]['reward']['prompt']
+    assert (
+        scored['completions'][0]['reward']['prompt'] == scored['completions'][1]['reward']['prompt']
+    )
     assert scored['completions'][0]['reward']['rubric_id'] == 'rubric-v2'
     assert scored['completions'][0]['reward']['rubric_version'] == 'rubric-v2'
     assert len(scored['completions'][0]['reward']['rubric_hash']) == 64
-    assert scored['completions'][0]['reward']['teacher_scoring'] == scored['metadata']['teacher_scoring']
+    assert (
+        scored['completions'][0]['reward']['teacher_scoring']
+        == scored['metadata']['teacher_scoring']
+    )
     assert scored['completions'][0]['reward']['status'] == 'valid'
     assert scored['completions'][0]['reward_status'] == 'valid'
     assert scored['metadata']['teacher_scoring']['actor'] == 'reviewer-1'
@@ -4884,10 +4889,15 @@ async def test_teacher_scoring_uses_weighted_rubric_and_keeps_sample_in_review(
         'evidence': 0.9,
         'format': 0.8,
     }
-    assert approved_payload['completions'][0]['reward']['teacher_scoring'] == metadata['teacher_scoring']
+    assert (
+        approved_payload['completions'][0]['reward']['teacher_scoring']
+        == metadata['teacher_scoring']
+    )
     exported_row = GrpoExporter.to_rows([DatasetSample.model_validate(approved_payload)])[0]
     assert exported_row['completions'][0]['reward']['completion_id'] == 'candidate-a'
-    assert exported_row['completions'][0]['reward']['teacher_scoring'] == metadata['teacher_scoring']
+    assert (
+        exported_row['completions'][0]['reward']['teacher_scoring'] == metadata['teacher_scoring']
+    )
 
 
 @pytest.mark.asyncio
@@ -6962,6 +6972,7 @@ def test_generation_request_identity_omits_default_policy_and_binds_configured_p
     assert 'output_mode' not in legacy_payload
     assert 'multi_turn_assistant_turns' not in legacy_payload
     assert 'clarification_enabled' not in legacy_payload
+    assert 'clarification_triggers' not in legacy_payload
     assert legacy_payload == {
         key: value
         for key, value in request.model_dump(mode='json').items()
@@ -6971,6 +6982,7 @@ def test_generation_request_identity_omits_default_policy_and_binds_configured_p
             'output_mode',
             'multi_turn_assistant_turns',
             'clarification_enabled',
+            'clarification_triggers',
             'multi_turn_steps',
             'multi_turn_tools',
             'decision_chain_id',
@@ -7928,6 +7940,7 @@ async def test_generation_one_pass_keeps_historical_prompt_and_stage_metadata(ap
     assert 'output_mode' not in payload
     assert 'multi_turn_assistant_turns' not in payload
     assert 'clarification_enabled' not in payload
+    assert 'clarification_triggers' not in payload
     assert payload == {
         key: value
         for key, value in request.model_dump(mode='json').items()
@@ -7937,6 +7950,7 @@ async def test_generation_one_pass_keeps_historical_prompt_and_stage_metadata(ap
             'output_mode',
             'multi_turn_assistant_turns',
             'clarification_enabled',
+            'clarification_triggers',
             'multi_turn_steps',
             'multi_turn_tools',
             'decision_chain_id',

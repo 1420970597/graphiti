@@ -498,6 +498,7 @@
       "status": "partial",
       "implementation": [
         "business_core/datasets.py",
+        "business_core/clarification.py",
         "business_core/tool_schemas.py",
         "server/graph_service/business/generation.py",
         "server/graph_service/business/generation_router.py",
@@ -515,7 +516,7 @@
         "frontend/tests/generation-results-state.test.js",
         "frontend/tests/multi-turn-conversation.test.js"
       ],
-      "gaps": "已实现 conversation.multi-turn.v1 单/多轮样本契约、默认无用户追加输入的多轮 assistant 编排、同范围上下文重检索、场景快照/图谱范围一致性、逐回合 think/answer/evidence provenance、clarification_enabled 记录且不虚构 user 回合，以及 TODO 6.11 工具声明/schema 版本、有界正则与整数语义的参数/响应 JSON schema 校验、结构化 tool_calls/tool 结果回合与连续调用顺序/配对/步骤/决策链/固定参数绑定校验、工具响应来源（user_provided/controlled_simulation/approved_read_only）、完整归一化步骤与工具 schema 元数据一致性/导出边界对齐、本地 LocalSimulatedToolExecutor（不访问网络或执行外部业务系统）、配置步骤 evidence_required 与 available_context 一致性及空证据集运行时/持久化校验（true 拒绝、false 允许省略）；另新增 business_core/multiturn_validation.py 导出边界校验切片，覆盖工具 schema/调用响应配对/工具结果来源 allowlist、澄清 response_source、审批默认门禁、别名冲突与严格 JSONL 规范回读（TODO 8.14 部分）。仍缺实际/合成澄清 user 回合及来源记录（TODO 6.12）、轮次级生成/校验/导出与多轮/工具导出 reader 及导出器接线（TODO 6.13、8.13、8.14）。"
+      "gaps": "已实现 conversation.multi-turn.v1 单/多轮样本契约、默认无用户追加输入的多轮 assistant 编排、同范围上下文重检索、场景快照/图谱范围一致性、逐回合 think/answer/evidence provenance、clarification_enabled 记录且不虚构 user 回合，以及 TODO 6.11 工具声明/schema 版本、有界正则与整数语义的参数/响应 JSON schema 校验、结构化 tool_calls/tool 结果回合与连续调用顺序/配对/步骤/决策链/固定参数绑定校验、工具响应来源（user_provided/controlled_simulation/approved_read_only）、完整归一化步骤与工具 schema 元数据一致性/导出边界对齐、本地 LocalSimulatedToolExecutor（不访问网络或执行外部业务系统）、配置步骤 evidence_required 与 available_context 一致性及空证据集运行时/持久化校验（true 拒绝、false 允许省略）；另新增 business_core/multiturn_validation.py 导出边界校验切片，覆盖工具 schema/调用响应配对/工具结果来源 allowlist、澄清 response_source、审批默认门禁、别名冲突与严格 JSONL 规范回读（TODO 8.14 部分）。TODO 6.12 独立 clarification_enabled 开关、确定性缺失/歧义/确认触发判定（场景字段路径与问题词项）、实际 user_provided 与显式 synthetic_user_simulator（模型/提示版本）或 scenario_field 来源 provenance、待澄清字段/上下文更新/前后 assistant 回合关联、场景字段证据绑定与关闭时拒绝额外 user 回合已实现；仍缺轮次级生成/校验/导出与多轮/工具/澄清导出 reader 及导出器接线（TODO 6.13、8.13、8.14）。"
     },
     {
       "id": "FR-18",
@@ -824,6 +825,7 @@
       "title": "单轮样本导出与多轮/工具/澄清支持",
       "status": "partial",
       "implementation": [
+        "business_core/clarification.py",
         "business_core/datasets.py",
         "business_core/tool_schemas.py",
         "server/graph_service/business/generation.py",
@@ -841,9 +843,10 @@
         "server/tests/test_business_generation_api.py",
         "server/tests/test_business_export_integrity.py",
         "server/tests/test_business_export_boundaries.py",
-        "frontend/tests/generation-results-state.test.js"
+        "frontend/tests/generation-results-state.test.js",
+        "frontend/tests/multi-turn-conversation.test.js"
       ],
-      "gaps": "单轮样本导出已实现；多轮 conversation/turn 契约、默认 assistant 编排及工具 schema/结构化工具调用与受控模拟 provenance（TODO 6.11）已实现，现有单轮格式在导出前显式拒绝多轮样本而非静默丢弃；另新增聚焦多轮/工具/澄清导出校验与严格 JSONL 规范 reader（TODO 8.14 部分，且对齐 conversation.multi-turn.v1）。仍缺多轮/工具/澄清导出 schema 扩展到各目标格式与向后兼容 reader（TODO 6.13、8.13、8.14）及澄清回合实际内容（6.12）。"
+      "gaps": "单轮样本导出已实现；多轮 conversation/turn 契约、默认 assistant 编排及工具 schema/结构化工具调用与受控模拟 provenance（TODO 6.11）已实现，现有单轮格式在导出前显式拒绝多轮样本而非静默丢弃；另新增聚焦多轮/工具/澄清导出校验与严格 JSONL 规范 reader（TODO 8.14 部分，且对齐 conversation.multi-turn.v1）。TODO 6.12 澄清/确认 user 回合开关、确定性触发与来源 provenance 已实现；仍缺多轮/工具/澄清导出 schema 扩展到各目标格式与向后兼容 reader（TODO 6.13、8.13、8.14）。"
     },
     {
       "id": "AC-12",
@@ -1016,6 +1019,7 @@
       "status": "partial",
       "implementation": [
         "business_core/datasets.py",
+        "business_core/clarification.py",
         "business_core/tool_schemas.py",
         "server/graph_service/business/generation.py",
         "server/graph_service/business/generation_router.py",
@@ -1029,7 +1033,7 @@
         "server/tests/test_business_multiturn_generation.py",
         "frontend/tests/multi-turn-conversation.test.js"
       ],
-      "gaps": "默认 agent 式多轮可从初始 user 问题生成有序 assistant 中间/最终回合，携带上下文、同范围重检索并固定场景快照与图谱范围，逐回合保存 think/answer/evidence/provenance；已支持显式配置 system/assistant/tool_call 步骤、结构化工具调用/结果配对与受控模拟响应来源、本地模拟执行器（不访问外部业务系统）、回合/步骤/决策链步骤关联及步骤 evidence_required 空证据集生成/持久化校验（true 拒绝、false 允许省略）；另新增 conversation.multi-turn.v1 聚焦导出校验与确定性 JSONL 规范回读，覆盖工具调用配对与工具结果来源 allowlist（TODO 8.14 部分）。仍缺逐轮审核/导出器接线、澄清 user 回合及多轮导出 reader（TODO 6.12-6.13、8.13、8.14）。"
+      "gaps": "默认 agent 式多轮可从初始 user 问题生成有序 assistant 中间/最终回合，携带上下文、同范围重检索并固定场景快照与图谱范围，逐回合保存 think/answer/evidence/provenance；已支持显式配置 system/assistant/tool_call 步骤、结构化工具调用/结果配对与受控模拟响应来源、本地模拟执行器（不访问外部业务系统）、回合/步骤/决策链步骤关联及步骤 evidence_required 空证据集生成/持久化校验（true 拒绝、false 允许省略）；另新增 conversation.multi-turn.v1 聚焦导出校验与确定性 JSONL 规范回读，覆盖工具调用配对与工具结果来源 allowlist（TODO 8.14 部分）。已支持澄清/确认 user 回合（TODO 6.12）；仍缺逐轮审核/导出器接线与多轮导出 reader（TODO 6.13、8.13、8.14）。"
     },
     {
       "id": "AC-18",
@@ -1039,14 +1043,23 @@
       "implementation": [
         "business_core/datasets.py",
         "server/graph_service/business/generation.py",
-        "business_core/multiturn_validation.py"
+        "business_core/multiturn_validation.py",
+        "business_core/clarification.py",
+        "server/graph_service/business/generation_router.py",
+        "frontend/src/generation-results-state.js",
+        "frontend/src/pages/generation-page.jsx",
+        "frontend/src/multi-turn-conversation.js",
+        "frontend/src/pages/review-page.jsx",
+        "frontend/src/main.jsx"
       ],
       "tests": [
         "tests/business_core/test_dataset_conversation.py",
         "server/tests/test_business_multiturn_generation.py",
-        "tests/business_core/test_multiturn_validation.py"
+        "tests/business_core/test_multiturn_validation.py",
+        "frontend/tests/generation-results-state.test.js",
+        "frontend/tests/multi-turn-conversation.test.js"
       ],
-      "gaps": "已实现独立 clarification_enabled 请求/会话/元数据开关，关闭时严格拒绝额外 user 回合，开启时默认多轮编排仍确定性不虚构 user 回合；聚焦导出校验要求额外 user 回合跟随 assistant 且携带非空 allowlist response_source（TODO 8.14 部分）。实际/合成澄清 user 回合生成触发规则、内容来源记录、上下文更新及生成阶段集成仍未实现（TODO 6.12、6.13、8.13、8.14）。"
+      "gaps": "已实现独立 clarification_enabled 请求/会话/元数据/前端开关，关闭时严格拒绝额外 user 回合；启用且显式配置确定性缺失/歧义/确认触发规则时生成带明确标记的前置 assistant 澄清提问与 user 回合，记录触发原因/待澄清字段/场景字段或问题词项判定、实际 user_provided 与显式 synthetic_user_simulator（模型/提示版本）或 scenario_field 来源、上下文更新、前后 assistant 回合关联及证据/场景/图谱范围绑定，并在未配置来源或无触发命中时不虚构额外 user 回合；前端配置与审核展示已有单测。聚焦导出校验要求额外 user 回合跟随 assistant 且携带非空 allowlist response_source（TODO 8.14 部分）。仍缺多轮/澄清导出与 reader（TODO 6.13、8.13、8.14）和真实浏览器端到端验收。"
     },
     {
       "id": "AC-19",
