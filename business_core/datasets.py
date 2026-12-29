@@ -21,6 +21,10 @@ from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, LargeZipFile, ZipFile,
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
 
+from business_core.clarification import (
+    ClarificationTurnContext,
+    UserTurnSource,
+)
 from business_core.documents import EvidenceRef, SourceLocator
 from business_core.tool_schemas import (
     MAX_TOOL_SCHEMA_BYTES,
@@ -1630,12 +1634,22 @@ class DatasetConversationTurn(BaseModel):
     schema_version: str | None = Field(default=None, max_length=100)
     call_index: int | None = Field(default=None, ge=0)
     tool_result_source: ToolResultSource | None = None
+    clarification_trigger_id: str | None = Field(default=None, max_length=200)
+    clarification: ClarificationTurnContext | None = None
+    user_source: UserTurnSource | None = None
 
     @field_validator('step_id')
     @classmethod
     def validate_step_id(cls, value: str | None) -> str | None:
         if value is not None:
             _require_nonblank(value, field='conversation turn step_id')
+        return value
+
+    @field_validator('clarification_trigger_id')
+    @classmethod
+    def validate_clarification_trigger_id(cls, value: str | None) -> str | None:
+        if value is not None:
+            _require_nonblank(value, field='conversation turn clarification_trigger_id')
         return value
 
     @field_validator('decision_chain_step_ids')
@@ -1670,6 +1684,14 @@ class DatasetConversationTurn(BaseModel):
             raise ValueError('only tool turns may include tool result fields')
         if role is not ConversationTurnRole.ASSISTANT and self.tool_calls:
             raise ValueError('only assistant turns may include tool_calls')
+        if role not in (ConversationTurnRole.USER, ConversationTurnRole.ASSISTANT) and (
+            self.clarification_trigger_id is not None
+        ):
+            raise ValueError('only assistant or user turns may include clarification_trigger_id')
+        if role is not ConversationTurnRole.USER and (
+            self.clarification is not None or self.user_source is not None
+        ):
+            raise ValueError('only user turns may include clarification context or user source')
 
         if role is ConversationTurnRole.USER:
             if not _is_nonblank(self.question):
@@ -1680,7 +1702,25 @@ class DatasetConversationTurn(BaseModel):
                 raise ValueError('user turn must not include generation provenance')
             if not self.evidence:
                 raise ValueError('user turn requires at least one evidence reference')
+            clarification_values = (
+                self.clarification is not None,
+                self.user_source is not None,
+                self.clarification_trigger_id is not None,
+            )
+            if any(clarification_values) and not all(clarification_values):
+                raise ValueError(
+                    'clarification user turn requires clarification, user_source and '
+                    'clarification_trigger_id together'
+                )
+            if self.clarification is not None and (
+                self.clarification.trigger_id != self.clarification_trigger_id
+            ):
+                raise ValueError(
+                    'clarification user turn trigger id must match clarification_trigger_id'
+                )
         elif role is ConversationTurnRole.ASSISTANT:
+            if self.clarification_trigger_id is not None and self.tool_calls:
+                raise ValueError('clarification request turn must not include tool_calls')
             if self.tool_calls:
                 if self.answer is not None and not self.answer.strip():
                     raise ValueError('assistant turn answer must not be blank when provided')
@@ -1896,6 +1936,13 @@ class DatasetConversation(BaseModel):
         user_positions = [
             index for index, role in enumerate(roles) if role is ConversationTurnRole.USER
         ]
+        initial_user_turn = self.turns[first_dialogue_position]
+        if (
+            initial_user_turn.clarification is not None
+            or initial_user_turn.user_source is not None
+            or initial_user_turn.clarification_trigger_id is not None
+        ):
+            raise ValueError('initial user turn must not include clarification metadata')
         if not self.clarification_enabled:
             if len(user_positions) != 1 or user_positions[0] != first_dialogue_position:
                 raise ValueError(
@@ -1907,8 +1954,39 @@ class DatasetConversation(BaseModel):
                     continue
                 if position == 0 or roles[position - 1] is not ConversationTurnRole.ASSISTANT:
                     raise ValueError('clarification user turn must follow an assistant turn')
-        for position, role in enumerate(roles):
-            if role is ConversationTurnRole.TOOL and (
+                turn = self.turns[position]
+                if (
+                    turn.clarification is None
+                    or turn.user_source is None
+                    or turn.clarification_trigger_id is None
+                ):
+                    raise ValueError(
+                        'clarification user turn requires explicit trigger and source metadata'
+                    )
+                previous_turn = self.turns[position - 1]
+                if (
+                    previous_turn.clarification_trigger_id != turn.clarification_trigger_id
+                    or previous_turn.clarification_trigger_id != turn.clarification.trigger_id
+                ):
+                    raise ValueError(
+                        'clarification user turn must match the preceding assistant trigger'
+                    )
+        for position, turn in enumerate(self.turns):
+            if turn.role is ConversationTurnRole.ASSISTANT and (
+                turn.clarification_trigger_id is not None
+            ):
+                if position + 1 >= len(self.turns):
+                    raise ValueError('clarification request turn must be followed by a user turn')
+                next_turn = self.turns[position + 1]
+                if (
+                    next_turn.role is not ConversationTurnRole.USER
+                    or next_turn.clarification is None
+                    or next_turn.clarification.trigger_id != turn.clarification_trigger_id
+                ):
+                    raise ValueError(
+                        'clarification request turn must be followed by its matching user turn'
+                    )
+            if turn.role is ConversationTurnRole.TOOL and (
                 position == 0
                 or roles[position - 1]
                 not in (ConversationTurnRole.ASSISTANT, ConversationTurnRole.TOOL)
@@ -2027,6 +2105,13 @@ class DatasetConversation(BaseModel):
                         and turn.role is ConversationTurnRole.USER
                     ):
                         continue
+                    if turn.role is ConversationTurnRole.USER and turn.clarification is not None:
+                        continue
+                    if (
+                        turn.role is ConversationTurnRole.ASSISTANT
+                        and turn.clarification_trigger_id is not None
+                    ):
+                        continue
                     raise ValueError('conversation turn requires a configured step_id')
                 if turn.step_id not in step_index_by_id:
                     raise ValueError(
@@ -2104,6 +2189,12 @@ def conversation_metadata_validation_errors(sample: Any) -> list[str]:
         return []
     metadata = sample.metadata if isinstance(sample.metadata, Mapping) else {}
     errors: list[str] = []
+    metadata_clarification = metadata.get('clarification_enabled')
+    if metadata_clarification is not None:
+        if not isinstance(metadata_clarification, bool):
+            errors.append('multi_turn sample metadata clarification_enabled must be boolean')
+        elif metadata_clarification != conversation.clarification_enabled:
+            errors.append('conversation clarification_enabled must match sample metadata')
     for field_name in ('decision_chain_id', 'decision_chain_version', 'scenario_chain_pair_id'):
         metadata_value = metadata.get(field_name)
         conversation_value = getattr(conversation, field_name)

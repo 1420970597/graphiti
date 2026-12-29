@@ -270,6 +270,8 @@ export function buildGenerationTaskRequest({
   coverageIteration = null,
   outputMode = 'single_turn',
   multiTurnAssistantTurns = 2,
+  clarificationEnabled = false,
+  clarificationTriggers = null,
   multiTurnSteps = null,
   multiTurnTools = null,
   decisionChainId = '',
@@ -325,6 +327,19 @@ export function buildGenerationTaskRequest({
     request.decision_chain_version = normalizedChainVersion
   }
   if (trimmedPairId) request.scenario_chain_pair_id = trimmedPairId
+  const hasClarificationTriggers = Array.isArray(clarificationTriggers)
+    ? clarificationTriggers.length > 0
+    : clarificationTriggers !== null && clarificationTriggers !== undefined
+  if (outputMode !== 'multi_turn' && (clarificationEnabled || hasClarificationTriggers)) {
+    throw new Error('澄清/需求确认开关与触发规则仅在多轮模式下可用。')
+  }
+  if (clarificationEnabled && clarificationTriggers !== null
+    && clarificationTriggers !== undefined && !Array.isArray(clarificationTriggers)) {
+    throw new Error('澄清触发规则必须是数组。')
+  }
+  if (hasClarificationTriggers && !clarificationEnabled) {
+    throw new Error('启用澄清开关后才能配置澄清触发规则。')
+  }
   if (outputMode === 'multi_turn') {
     request.output_mode = 'multi_turn'
     if (
@@ -336,6 +351,12 @@ export function buildGenerationTaskRequest({
     }
     if (multiTurnAssistantTurns !== 2) {
       request.multi_turn_assistant_turns = multiTurnAssistantTurns
+    }
+    if (clarificationEnabled) {
+      request.clarification_enabled = true
+    }
+    if (hasClarificationTriggers) {
+      request.clarification_triggers = cloneJsonValue(clarificationTriggers, '澄清触发规则')
     }
     if (Array.isArray(multiTurnSteps) && multiTurnSteps.length) {
       request.multi_turn_steps = cloneJsonValue(multiTurnSteps, '多轮步骤')

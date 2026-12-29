@@ -612,6 +612,7 @@ test('generation payload keeps single-turn default and adds explicit multi-turn 
   })
   assert.equal('output_mode' in single, false)
   assert.equal('clarification_enabled' in single, false)
+  assert.equal('clarification_triggers' in single, false)
   assert.equal('multi_turn_steps' in single, false)
 
   const steps = [{
@@ -627,10 +628,25 @@ test('generation payload keeps single-turn default and adds explicit multi-turn 
     simulated_response: {},
     response_source: { kind: 'controlled_simulation', source_ref: 'fixture-1' },
   }]
+  const triggers = [{
+    trigger_id: 'clarify-scope',
+    kind: 'missing_requirement',
+    reason: '缺少作用范围。',
+    pending_fields: ['scope'],
+    predicate: 'scenario_field_missing_or_blank',
+    field_path: '/initial_situation/scope',
+    response: {
+      kind: 'user_provided',
+      source_ref: 'operator:clarification-1',
+      content: '东区。',
+    },
+  }]
   const multi = buildGenerationTaskRequest({
     ...base,
     outputMode: 'multi_turn',
     multiTurnAssistantTurns: 3,
+    clarificationEnabled: true,
+    clarificationTriggers: triggers,
     multiTurnSteps: steps,
     multiTurnTools: tools,
     decisionChainId: 'chain-1',
@@ -639,8 +655,12 @@ test('generation payload keeps single-turn default and adds explicit multi-turn 
   })
   assert.equal(multi.output_mode, 'multi_turn')
   assert.equal(multi.multi_turn_assistant_turns, 3)
+  assert.equal(multi.clarification_enabled, true)
+  assert.deepEqual(multi.clarification_triggers, triggers)
   assert.deepEqual(multi.multi_turn_steps, steps)
   assert.deepEqual(multi.multi_turn_tools, tools)
+  triggers[0].reason = 'changed'
+  assert.equal(multi.clarification_triggers[0].reason, '缺少作用范围。')
   assert.equal(multi.decision_chain_id, 'chain-1')
   assert.equal(multi.decision_chain_version, 2)
   assert.equal(multi.scenario_chain_pair_id, 'pair-1')
@@ -670,4 +690,37 @@ test('generation payload keeps single-turn default and adds explicit multi-turn 
     () => buildGenerationTaskRequest({ ...base, outputMode: 'single_turn', scenarioChainPairId: 'pair-1' }),
     /仅支持多轮模式/,
   )
+  assert.throws(
+    () => buildGenerationTaskRequest({
+      ...base,
+      outputMode: 'single_turn',
+      clarificationEnabled: true,
+    }),
+    /仅在多轮模式下可用/,
+  )
+  assert.throws(
+    () => buildGenerationTaskRequest({
+      ...base,
+      outputMode: 'multi_turn',
+      clarificationEnabled: false,
+      clarificationTriggers: triggers,
+    }),
+    /启用澄清开关/,
+  )
+  assert.throws(
+    () => buildGenerationTaskRequest({
+      ...base,
+      outputMode: 'multi_turn',
+      clarificationEnabled: true,
+      clarificationTriggers: {},
+    }),
+    /必须是数组/,
+  )
+  const clarificationOnly = buildGenerationTaskRequest({
+    ...base,
+    outputMode: 'multi_turn',
+    clarificationEnabled: true,
+  })
+  assert.equal(clarificationOnly.clarification_enabled, true)
+  assert.equal('clarification_triggers' in clarificationOnly, false)
 })

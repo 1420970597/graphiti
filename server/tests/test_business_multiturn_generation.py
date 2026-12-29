@@ -1153,3 +1153,572 @@ def test_single_turn_request_rejects_decision_chain_fields_and_bounds_config(sta
             }
         )
     assert MAX_MULTI_TURN_CONFIG_BYTES == 256 * 1024
+
+
+def _clarification_trigger(
+    *, trigger_id: str = 'clarify-scope', **overrides: Any
+) -> dict[str, Any]:
+    value: dict[str, Any] = {
+        'trigger_id': trigger_id,
+        'kind': 'missing_requirement',
+        'reason': '问题缺少明确的作用范围。',
+        'pending_fields': ['scope', 'time_window'],
+        'predicate': 'scenario_field_missing_or_blank',
+        'field_path': '/initial_situation/scope',
+        'response': {
+            'kind': 'user_provided',
+            'source_ref': 'operator:clarification-1',
+            'content': '范围限定在东区，时间范围两小时。',
+        },
+    }
+    value.update(overrides)
+    return value
+
+
+@pytest.mark.asyncio
+async def test_clarification_user_provided_turn_records_trigger_source_and_bindings(
+    stage_state,
+):
+    repository, samples, snapshot, task = stage_state
+    graphiti = RecordingGraphiti()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    outputs = iter(
+        [
+            '["实体甲与实体乙有什么关系？"]',
+            '澄清提问推理。',
+            '请补充作用范围和时间范围？',
+            '最终推理。',
+            '最终回答。',
+        ]
+    )
+    prompts: list[str] = []
+
+    async def llm_call(prompt: str) -> str:
+        prompts.append(prompt)
+        return next(outputs)
+
+    service = _service(repository, samples, graphiti, document_store, llm_call)
+    request = GenerationRequest.model_validate(
+        _request_payload(
+            snapshot,
+            multi_turn_assistant_turns=1,
+            clarification_enabled=True,
+            clarification_triggers=[_clarification_trigger()],
+        )
+    )
+    identity = generation_request_identity_payload(request)
+    assert identity['clarification_enabled'] is True
+    assert identity['clarification_triggers'][0]['trigger_id'] == 'clarify-scope'
+
+    result = await service.generate(str(task.task_id), request)
+    sample = samples.get(result.sample_ids[0])
+
+    assert result.question_count == 1
+    assert sample is not None
+    assert sample.conversation is not None
+    assert sample.metadata['clarification_enabled'] is True
+    assert sample.metadata['clarification_contract_version'] == 'clarification-contract.v1'
+    assert len(sample.metadata['clarification_triggers']) == 1
+    evaluation = sample.metadata['clarification_evaluations'][0]
+    assert evaluation['trigger_id'] == 'clarify-scope'
+    assert evaluation['matched'] is True
+    assert evaluation['predicate'] == 'scenario_field_missing_or_blank'
+    assert evaluation['field_path'] == '/initial_situation/scope'
+
+    conversation = sample.conversation
+    assert conversation.clarification_enabled is True
+    assert conversation.scenario_snapshot_id == sample.provenance.scenario_snapshot_id
+    assert conversation.graph_scope == 'books-graph'
+    assert [turn.role.value for turn in conversation.turns] == [
+        'user',
+        'assistant',
+        'user',
+        'assistant',
+    ]
+    assert [turn.turn_index for turn in conversation.turns] == [0, 1, 2, 3]
+    assert [turn.depends_on for turn in conversation.turns] == [
+        [],
+        [0],
+        [0, 1],
+        [0, 1, 2],
+    ]
+    initial_user, request_turn, clarification_user, final_turn = conversation.turns
+    assert initial_user.question == sample.question
+    assert initial_user.clarification is None
+    assert initial_user.user_source is None
+
+    assert request_turn.answer == '请补充作用范围和时间范围？'
+    assert request_turn.think == '澄清提问推理。'
+    assert request_turn.clarification_trigger_id == 'clarify-scope'
+    assert request_turn.answer_provenance is not None
+    assert request_turn.answer_provenance.model_id == 'test-model'
+    assert request_turn.answer_provenance.prompt_version.startswith('answer-v1.')
+    assert request_turn.think_provenance is not None
+    assert request_turn.think_provenance.prompt_version.startswith('think-v1.')
+    assert 'clarify-scope' in prompts[1]
+    assert '待澄清字段' in prompts[1]
+    assert '澄清/确认提问' in prompts[1]
+    assert 'clarify-scope' in prompts[2]
+    assert '请补充作用范围和时间范围？' not in prompts[2]
+
+    assert clarification_user.question == '范围限定在东区，时间范围两小时。'
+    assert clarification_user.clarification_trigger_id == 'clarify-scope'
+    assert clarification_user.user_source is not None
+    assert clarification_user.user_source.kind.value == 'user_provided'
+    assert clarification_user.user_source.source_ref == 'operator:clarification-1'
+    assert clarification_user.user_source.model_id is None
+    assert clarification_user.user_source.prompt_version is None
+    assert clarification_user.clarification is not None
+    assert clarification_user.clarification.schema_version == 'clarification-contract.v1'
+    assert clarification_user.clarification.trigger_id == 'clarify-scope'
+    assert clarification_user.clarification.kind.value == 'missing_requirement'
+    assert clarification_user.clarification.reason == '问题缺少明确的作用范围。'
+    assert clarification_user.clarification.pending_fields == ['scope', 'time_window']
+    assert clarification_user.clarification.predicate.value == 'scenario_field_missing_or_blank'
+    assert clarification_user.clarification.field_path == '/initial_situation/scope'
+    assert 'scope' in clarification_user.clarification.context_update
+    assert 'user_provided' in clarification_user.clarification.context_update
+    assert final_turn.answer == sample.answer == '最终回答。'
+    assert '范围限定在东区，时间范围两小时。' in prompts[3]
+
+    for turn in conversation.turns:
+        assert turn.evidence
+        assert all(reference in sample.evidence for reference in turn.evidence)
+        assert any(reference.kind == 'scenario_field' for reference in turn.evidence)
+    assert any(reference.kind == 'graph_edge' for reference in sample.evidence)
+    # One goal-evidence retrieval, one answer-evidence retrieval, and one
+    # clarification-response re-retrieval, all inside the same graph scope.
+    assert graphiti.group_ids == [['books-graph']] * 3
+    assert graphiti.queries[-1] == ('实体甲与实体乙有什么关系？\n范围限定在东区，时间范围两小时。')
+    assert len(prompts) == 5
+    validate_sample(sample, require_approved=False)
+    assert _stage_source_validation_errors(sample) == []
+    assert repository.get_task(task.task_id).status is TaskStatus.REVIEW
+
+    tampered = sample.model_copy(deep=True)
+    assert tampered.conversation is not None
+    tampered.conversation.turns[2].question = '被篡改的实际用户回应。'
+    tampered_errors = _stage_source_validation_errors(tampered)
+    assert any('does not match user_provided content' in error for error in tampered_errors)
+    tampered = sample.model_copy(deep=True)
+    assert tampered.conversation is not None
+    tampered_user_turn = tampered.conversation.turns[2]
+    assert tampered_user_turn.user_source is not None
+    tampered_user_turn.user_source.source_ref = 'operator:forged'
+    source_errors = _stage_source_validation_errors(tampered)
+    assert any('source does not match its trigger' in error for error in source_errors)
+
+
+@pytest.mark.asyncio
+async def test_clarification_trigger_not_matched_preserves_no_user_follow_up(stage_state):
+    repository, samples, snapshot, task = stage_state
+    graphiti = RecordingGraphiti()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    outputs = iter(['["实体甲与实体乙有什么关系？"]', '最终回答。'])
+    prompts: list[str] = []
+
+    async def llm_call(prompt: str) -> str:
+        prompts.append(prompt)
+        return next(outputs)
+
+    service = _service(repository, samples, graphiti, document_store, llm_call)
+    payload = _request_payload(
+        snapshot,
+        include_think=False,
+        multi_turn_assistant_turns=1,
+        clarification_enabled=True,
+        clarification_triggers=[
+            _clarification_trigger(
+                trigger_id='confirm-area',
+                kind='requirement_confirmation',
+                reason='确认已配置的区域。',
+                pending_fields=['area'],
+                predicate='scenario_field_present',
+                field_path='/initial_situation/missing-field',
+            )
+        ],
+    )
+    payload.pop('think_template', None)
+    payload.pop('think_template_version', None)
+    request = GenerationRequest.model_validate(payload)
+
+    result = await service.generate(str(task.task_id), request)
+    sample = samples.get(result.sample_ids[0])
+
+    assert sample is not None
+    assert sample.conversation is not None
+    assert [turn.role.value for turn in sample.conversation.turns] == ['user', 'assistant']
+    assert sample.conversation.clarification_enabled is True
+    assert sample.metadata['clarification_evaluations'][0]['matched'] is False
+    assert 'clarification_triggers' in sample.metadata
+    assert len(prompts) == 2
+    validate_sample(sample, require_approved=False)
+    assert _stage_source_validation_errors(sample) == []
+
+
+@pytest.mark.asyncio
+async def test_clarification_synthetic_simulator_records_model_and_prompt_provenance(
+    stage_state,
+):
+    repository, samples, snapshot, task = stage_state
+    graphiti = RecordingGraphiti()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    outputs = iter(
+        [
+            '["实体甲与实体乙有什么关系？"]',
+            '请确认目标范围？',
+            '合成确认：目标范围是东区。',
+            '最终回答。',
+        ]
+    )
+    prompts: list[str] = []
+
+    async def llm_call(prompt: str) -> str:
+        prompts.append(prompt)
+        return next(outputs)
+
+    service = _service(repository, samples, graphiti, document_store, llm_call)
+    payload = _request_payload(
+        snapshot,
+        include_think=False,
+        multi_turn_assistant_turns=1,
+        clarification_enabled=True,
+        clarification_triggers=[
+            _clarification_trigger(
+                trigger_id='clarify-question',
+                kind='ambiguous_requirement',
+                reason='问题表述存在歧义。',
+                pending_fields=['target_scope'],
+                predicate='question_contains_any',
+                field_path=None,
+                match_terms=['实体甲'],
+                response={
+                    'kind': 'synthetic_user_simulator',
+                    'source_ref': 'simulator:fixture-1',
+                    'note': '明确标记的合成用户模拟器',
+                    'simulator_prompt': '根据触发条件与先前对话生成简短的合成用户确认。',
+                    'simulator_prompt_version': 'clarification-simulator.v1',
+                },
+            )
+        ],
+    )
+    payload.pop('think_template', None)
+    payload.pop('think_template_version', None)
+    request = GenerationRequest.model_validate(payload)
+
+    result = await service.generate(str(task.task_id), request)
+    sample = samples.get(result.sample_ids[0])
+
+    assert sample is not None
+    assert sample.conversation is not None
+    conversation = sample.conversation
+    assert [turn.role.value for turn in conversation.turns] == [
+        'user',
+        'assistant',
+        'user',
+        'assistant',
+    ]
+    user_turn = conversation.turns[2]
+    assert user_turn.question == '合成确认：目标范围是东区。'
+    assert user_turn.user_source is not None
+    source = user_turn.user_source
+    assert source.kind.value == 'synthetic_user_simulator'
+    assert source.source_ref == 'simulator:fixture-1'
+    assert source.model_id == 'test-model'
+    assert source.prompt_version is not None
+    assert source.prompt_version.startswith('clarification-simulator.v1.')
+    assert len(source.prompt_version.split('.')[-1]) == 64
+    assert source.parameters == {'temperature': 0.2}
+    assert user_turn.clarification is not None
+    assert user_turn.clarification.kind.value == 'ambiguous_requirement'
+    assert user_turn.clarification.matched_terms == ['实体甲']
+    assert user_turn.clarification.predicate.value == 'question_contains_any'
+    assert 'synthetic_user_simulator' in user_turn.clarification.context_update
+    # Question -> clarification request -> synthetic simulator -> final answer.
+    assert len(prompts) == 4
+    assert '合成用户模拟器' in prompts[2]
+    assert '不是实际用户' in prompts[2]
+    assert 'clarify-question' in prompts[2]
+    assert 'target_scope' in prompts[2]
+    assert '请确认目标范围？' in prompts[2]
+    validate_sample(sample, require_approved=False)
+    assert _stage_source_validation_errors(sample) == []
+
+    tampered = sample.model_copy(deep=True)
+    assert tampered.conversation is not None
+    tampered_user_turn = tampered.conversation.turns[2]
+    assert tampered_user_turn.user_source is not None
+    tampered_user_turn.user_source.model_id = 'spoofed-model'
+    errors = _stage_source_validation_errors(tampered)
+    assert any('synthetic simulator provenance is invalid' in error for error in errors)
+
+
+@pytest.mark.asyncio
+async def test_clarification_scenario_field_source_preserves_evidence_binding(stage_state):
+    repository, samples, snapshot, task = stage_state
+    graphiti = RecordingGraphiti()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    outputs = iter(
+        [
+            '["实体甲与实体乙有什么关系？"]',
+            '请确认当前区域是否正确？',
+            '最终回答。',
+        ]
+    )
+    prompts: list[str] = []
+
+    async def llm_call(prompt: str) -> str:
+        prompts.append(prompt)
+        return next(outputs)
+
+    service = _service(repository, samples, graphiti, document_store, llm_call)
+    payload = _request_payload(
+        snapshot,
+        include_think=False,
+        multi_turn_assistant_turns=1,
+        clarification_enabled=True,
+        clarification_triggers=[
+            _clarification_trigger(
+                trigger_id='confirm-area',
+                kind='requirement_confirmation',
+                reason='确认已配置的区域。',
+                pending_fields=['area'],
+                predicate='scenario_field_present',
+                field_path='/initial_situation/area',
+                response={
+                    'kind': 'scenario_field',
+                    'source_ref': 'scenario-field:fixture',
+                    'note': '直接取自已冻结场景字段',
+                    'scenario_field_path': '/initial_situation/area',
+                },
+            )
+        ],
+    )
+    payload.pop('think_template', None)
+    payload.pop('think_template_version', None)
+    request = GenerationRequest.model_validate(payload)
+
+    result = await service.generate(str(task.task_id), request)
+    sample = samples.get(result.sample_ids[0])
+
+    assert sample is not None
+    assert sample.conversation is not None
+    user_turn = sample.conversation.turns[2]
+    assert user_turn.role.value == 'user'
+    assert user_turn.question == 'training-area'
+    assert user_turn.clarification is not None
+    assert user_turn.clarification.kind.value == 'requirement_confirmation'
+    assert user_turn.clarification.field_path == '/initial_situation/area'
+    assert user_turn.user_source is not None
+    source = user_turn.user_source
+    assert source.kind.value == 'scenario_field'
+    assert source.scenario_field_path == '/initial_situation/area'
+    assert source.model_id is None
+    assert source.prompt_version is None
+    matching_evidence = next(
+        reference
+        for reference in sample.evidence
+        if reference.kind == 'scenario_field' and reference.field_path == '/initial_situation/area'
+    )
+    assert source.source_ref == matching_evidence.source_id
+    assert matching_evidence in user_turn.evidence
+    assert 'confirm-area' in prompts[1]
+    assert '确认' in prompts[1]
+    validate_sample(sample, require_approved=False)
+    assert _stage_source_validation_errors(sample) == []
+
+    tampered = sample.model_copy(deep=True)
+    assert tampered.conversation is not None
+    tampered.conversation.turns[2].question = 'other-area'
+    tampered_errors = _stage_source_validation_errors(tampered)
+    assert any('does not match its scenario field value' in error for error in tampered_errors)
+    tampered = sample.model_copy(deep=True)
+    assert tampered.conversation is not None
+    tampered_user_turn = tampered.conversation.turns[2]
+    assert tampered_user_turn.user_source is not None
+    tampered_user_turn.user_source.source_ref = 'scenario-field:forged'
+    binding_errors = _stage_source_validation_errors(tampered)
+    assert any('evidence binding is missing' in error for error in binding_errors)
+
+
+@pytest.mark.asyncio
+async def test_clarification_missing_scenario_field_fails_closed_without_inventing_response(
+    stage_state,
+):
+    repository, samples, snapshot, task = stage_state
+    graphiti = RecordingGraphiti()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    outputs = iter(['["实体甲与实体乙有什么关系？"]', '请确认缺失字段？'])
+
+    async def llm_call(prompt: str) -> str:
+        return next(outputs)
+
+    service = _service(repository, samples, graphiti, document_store, llm_call)
+    payload = _request_payload(
+        snapshot,
+        include_think=False,
+        multi_turn_assistant_turns=1,
+        clarification_enabled=True,
+        clarification_triggers=[
+            _clarification_trigger(
+                trigger_id='clarify-missing-field',
+                response={
+                    'kind': 'scenario_field',
+                    'source_ref': 'scenario-field:missing',
+                    'scenario_field_path': '/initial_situation/scope',
+                },
+            )
+        ],
+    )
+    payload.pop('think_template', None)
+    payload.pop('think_template_version', None)
+    request = GenerationRequest.model_validate(payload)
+
+    with pytest.raises(ValueError, match='scenario field.*missing'):
+        await service.generate(str(task.task_id), request)
+
+    assert repository.get_task(task.task_id).status is TaskStatus.FAILED
+    assert samples.list(task_id=str(task.task_id)) == []
+
+
+@pytest.mark.asyncio
+async def test_clarification_prelude_with_configured_steps_preserves_step_order(stage_state):
+    repository, samples, snapshot, task = stage_state
+    graphiti = RecordingGraphiti()
+    document_store = FakeDocumentStore()
+    save_relation_review_for_test(repository, graphiti, document_store)
+    outputs = iter(
+        [
+            '["实体甲与实体乙有什么关系？"]',
+            '请补充作用范围？',
+            '最终回答。',
+        ]
+    )
+    prompts: list[str] = []
+
+    async def llm_call(prompt: str) -> str:
+        prompts.append(prompt)
+        return next(outputs)
+
+    service = _service(repository, samples, graphiti, document_store, llm_call)
+    payload = _request_payload(
+        snapshot,
+        include_think=False,
+        multi_turn_assistant_turns=1,
+        multi_turn_steps=[
+            {
+                'step_id': 'final',
+                'kind': 'assistant',
+                'purpose': '给出最终回答。',
+                'decision_chain_step_ids': ['chain-step-1'],
+            }
+        ],
+        clarification_enabled=True,
+        clarification_triggers=[_clarification_trigger()],
+    )
+    payload.pop('think_template', None)
+    payload.pop('think_template_version', None)
+    request = GenerationRequest.model_validate(payload)
+
+    result = await service.generate(str(task.task_id), request)
+    sample = samples.get(result.sample_ids[0])
+
+    assert sample is not None
+    assert sample.conversation is not None
+    conversation = sample.conversation
+    assert [step.step_id for step in conversation.steps] == ['final']
+    assert [turn.role.value for turn in conversation.turns] == [
+        'user',
+        'assistant',
+        'user',
+        'assistant',
+    ]
+    assert [turn.step_id for turn in conversation.turns] == [None, None, None, 'final']
+    assert conversation.turns[1].clarification_trigger_id == 'clarify-scope'
+    assert conversation.turns[2].user_source is not None
+    assert conversation.turns[2].clarification is not None
+    assert conversation.turns[3].decision_chain_step_ids == ['chain-step-1']
+    assert len(prompts) == 3
+    validate_sample(sample, require_approved=False)
+    assert _stage_source_validation_errors(sample) == []
+
+
+def test_clarification_request_validation_rejects_invalid_or_disabled_sources(stage_state):
+    _, _, snapshot, _ = stage_state
+    base = _request_payload(snapshot, clarification_enabled=True)
+    base['clarification_triggers'] = [_clarification_trigger()]
+
+    with pytest.raises(
+        ValidationError, match='clarification_triggers require clarification_enabled'
+    ):
+        GenerationRequest.model_validate({**base, 'clarification_enabled': False})
+    with pytest.raises(ValidationError, match='clarification_enabled requires output_mode'):
+        GenerationRequest.model_validate(
+            {**base, 'output_mode': 'single_turn', 'clarification_enabled': True}
+        )
+    with pytest.raises(ValidationError, match='trigger_id values must be unique'):
+        GenerationRequest.model_validate(
+            {
+                **base,
+                'clarification_triggers': [
+                    _clarification_trigger(),
+                    _clarification_trigger(),
+                ],
+            }
+        )
+    with pytest.raises(ValidationError, match='requires nonblank content'):
+        GenerationRequest.model_validate(
+            {
+                **base,
+                'clarification_triggers': [
+                    _clarification_trigger(
+                        response={
+                            'kind': 'user_provided',
+                            'source_ref': 'operator:missing-content',
+                            'content': '   ',
+                        }
+                    )
+                ],
+            }
+        )
+    with pytest.raises(ValidationError, match='simulator_prompt'):
+        GenerationRequest.model_validate(
+            {
+                **base,
+                'clarification_triggers': [
+                    _clarification_trigger(
+                        response={
+                            'kind': 'synthetic_user_simulator',
+                            'source_ref': 'simulator:missing-prompt',
+                        }
+                    )
+                ],
+            }
+        )
+    with pytest.raises(ValidationError, match='scenario_field_path'):
+        GenerationRequest.model_validate(
+            {
+                **base,
+                'clarification_triggers': [
+                    _clarification_trigger(
+                        response={
+                            'kind': 'scenario_field',
+                            'source_ref': 'scenario-field:missing-path',
+                        }
+                    )
+                ],
+            }
+        )
+
+    # Default request identity stays unchanged when clarification configuration is off.
+    legacy = GenerationRequest.model_validate(generation_request(snapshot).model_dump(mode='json'))
+    legacy_identity = generation_request_identity_payload(legacy)
+    assert 'clarification_enabled' not in legacy_identity
+    assert 'clarification_triggers' not in legacy_identity
+    triggers_identity = generation_request_identity_payload(GenerationRequest.model_validate(base))
+    assert triggers_identity['clarification_triggers'][0]['trigger_id'] == 'clarify-scope'

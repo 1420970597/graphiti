@@ -15,6 +15,19 @@ from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
 import httpx
+from business_core.clarification import (
+    CLARIFICATION_CONTRACT_VERSION,
+    MAX_CLARIFICATION_TRIGGERS,
+    ClarificationEvaluation,
+    ClarificationTrigger,
+    ClarificationTurnContext,
+    UserTurnSource,
+    UserTurnSourceKind,
+    clarification_context_update,
+    evaluate_clarification_trigger,
+    resolve_scenario_field_path,
+    scenario_field_text,
+)
 from business_core.datasets import (
     CONVERSATION_SCHEMA_VERSION,
     LLAMAFACTORY_TRAINER_PROJECTION_FORMATS,
@@ -391,6 +404,9 @@ class GenerationRequest(BaseModel):
         le=MULTI_TURN_MAX_ASSISTANT_TURNS,
     )
     clarification_enabled: bool = False
+    clarification_triggers: list[ClarificationTrigger] = Field(
+        default_factory=list, max_length=MAX_CLARIFICATION_TRIGGERS
+    )
     multi_turn_steps: list[MultiTurnStep] = Field(
         default_factory=list, max_length=MAX_CONVERSATION_STEPS
     )
@@ -416,7 +432,7 @@ class GenerationRequest(BaseModel):
         if not self.answer_template_version.strip():
             raise ValueError('answer_template_version must not be blank')
         if self.output_mode == 'single_turn':
-            if self.clarification_enabled:
+            if self.clarification_enabled or self.clarification_triggers:
                 raise ValueError('clarification_enabled requires output_mode multi_turn')
             if self.multi_turn_assistant_turns != MULTI_TURN_DEFAULT_ASSISTANT_TURNS:
                 raise ValueError(
@@ -465,6 +481,11 @@ class GenerationRequest(BaseModel):
         if self.scenario_chain_pair_id is not None and not self.scenario_chain_pair_id.strip():
             raise ValueError('scenario_chain_pair_id must not be blank')
 
+        trigger_ids = [trigger.trigger_id for trigger in self.clarification_triggers]
+        if len(set(trigger_ids)) != len(trigger_ids):
+            raise ValueError('clarification_triggers trigger_id values must be unique')
+        if self.clarification_triggers and not self.clarification_enabled:
+            raise ValueError('clarification_triggers require clarification_enabled')
         tool_names = [tool.name for tool in self.multi_turn_tools]
         if len(set(tool_names)) != len(tool_names):
             raise ValueError('multi_turn_tools names must be unique')
@@ -472,6 +493,11 @@ class GenerationRequest(BaseModel):
         if not self.multi_turn_steps:
             if self.multi_turn_tools:
                 raise ValueError('multi_turn_tools require configured multi_turn_steps')
+            estimated_turns = (
+                1 + 2 * len(self.clarification_triggers) + self.multi_turn_assistant_turns
+            )
+            if estimated_turns > MAX_CONVERSATION_TURNS:
+                raise ValueError('clarification and assistant turns exceed the conversation bound')
             return self
         try:
             config_size = len(
@@ -516,7 +542,7 @@ class GenerationRequest(BaseModel):
         if self.multi_turn_steps[-1].kind is not MultiTurnStepKind.ASSISTANT:
             raise ValueError('configured multi_turn_steps must end with an assistant step')
         assistant_count = 0
-        estimated_turns = 1
+        estimated_turns = 1 + 2 * len(self.clarification_triggers)
         for step in self.multi_turn_steps:
             if step.kind is MultiTurnStepKind.ASSISTANT:
                 assistant_count += 1
@@ -591,6 +617,8 @@ def generation_request_identity_payload(request: GenerationRequest) -> dict[str,
         payload.pop('multi_turn_assistant_turns', None)
     if not request.clarification_enabled:
         payload.pop('clarification_enabled', None)
+    if not request.clarification_triggers:
+        payload.pop('clarification_triggers', None)
     if not request.multi_turn_steps:
         payload.pop('multi_turn_steps', None)
     if not request.multi_turn_tools:
@@ -837,6 +865,7 @@ _OPTIONAL_GENERATION_REQUEST_FIELDS = frozenset(
         'output_mode',
         'multi_turn_assistant_turns',
         'clarification_enabled',
+        'clarification_triggers',
         'multi_turn_steps',
         'multi_turn_tools',
         'decision_chain_id',
@@ -3059,6 +3088,7 @@ class GenerationService:
                     evidence_count += len(answer_evidence)
                     graph_evidence = _merge_evidence_sources(question_evidence, answer_evidence)
                     conversation: DatasetConversation | None = None
+                    dialogue: _MultiTurnDialogue | None = None
                     if request.output_mode == 'multi_turn':
                         self.business_repository.update_task(
                             task.task_id, TaskStatus.ANSWER_GENERATION, 65
@@ -3070,6 +3100,7 @@ class GenerationService:
                             question_evidence=question_evidence,
                             answer_evidence=answer_evidence,
                             scenario_context=scenario_context,
+                            scenario_data=snapshot.data,
                             scenario_snapshot_id=(
                                 f'{snapshot.scenario_id}:{snapshot.snapshot_version}'
                             ),
@@ -3262,6 +3293,22 @@ class GenerationService:
                                 )
                                 for tool in request.multi_turn_tools
                             ]
+                        if request.clarification_triggers:
+                            if dialogue is None:
+                                raise ValueError(
+                                    'multi-turn dialogue is required for clarification triggers'
+                                )
+                            sample_metadata['clarification_contract_version'] = (
+                                CLARIFICATION_CONTRACT_VERSION
+                            )
+                            sample_metadata['clarification_triggers'] = [
+                                trigger.model_dump(mode='json')
+                                for trigger in request.clarification_triggers
+                            ]
+                            sample_metadata['clarification_evaluations'] = [
+                                evaluation.model_dump(mode='json')
+                                for evaluation in dialogue.clarification_evaluations
+                            ]
                         if request.decision_chain_id is not None:
                             sample_metadata['decision_chain_id'] = request.decision_chain_id
                             sample_metadata['decision_chain_version'] = (
@@ -3378,6 +3425,189 @@ class GenerationService:
                 )
             raise
 
+    async def _append_clarification_prelude(
+        self,
+        *,
+        request: GenerationRequest,
+        scope: str,
+        turns: list[DatasetConversationTurn],
+        question: str,
+        scenario_context: str,
+        scenario_data: Mapping[str, Any],
+        scenario_evidence: list[EvidenceRef],
+        cumulative_graph_evidence: list[EvidenceRef],
+        think_template: str | None,
+        think_prompt_version: str | None,
+        answer_prompt_version: str,
+        stage_parameters: dict[str, Any],
+    ) -> tuple[list[ClarificationEvaluation], list[EvidenceRef], int]:
+        if not request.clarification_enabled or not request.clarification_triggers:
+            return [], cumulative_graph_evidence, 0
+        evaluations: list[ClarificationEvaluation] = []
+        response_contents: list[str] = []
+        for trigger in request.clarification_triggers:
+            evaluation = evaluate_clarification_trigger(
+                trigger, question=question, scenario_data=scenario_data
+            )
+            evaluations.append(evaluation)
+            if not evaluation.matched:
+                continue
+            if len(turns) + 2 > MAX_CONVERSATION_TURNS:
+                raise ValueError('clarification turns exceed the conversation bound')
+            request_turn_index = len(turns)
+            turn_evidence = _merge_evidence_sources(cumulative_graph_evidence, scenario_evidence)
+            evidence_context = _evidence_context(cumulative_graph_evidence)
+            think: str | None = None
+            think_provenance: GenerationStageProvenance | None = None
+            if request.include_think:
+                if think_template is None or think_prompt_version is None:
+                    raise ValueError('think template and version are required when enabled')
+                think_prompt = _multi_turn_turn_prompt(
+                    think_template,
+                    question=question,
+                    scenario=scenario_context,
+                    evidence=evidence_context,
+                    previous_turns=turns,
+                    turn_index=request_turn_index,
+                    phase='clarification',
+                    clarification=trigger,
+                )
+                think = (await self.llm_call(think_prompt)).strip()
+                if not think:
+                    raise ValueError('multi-turn think-generation model returned empty content')
+                self._check_cancelled()
+                think_provenance = GenerationStageProvenance(
+                    model_id=self.model_id,
+                    prompt_version=think_prompt_version,
+                    parameters=dict(stage_parameters),
+                )
+            answer_prompt = _multi_turn_turn_prompt(
+                request.answer_template,
+                question=question,
+                scenario=scenario_context,
+                evidence=evidence_context,
+                previous_turns=turns,
+                turn_index=request_turn_index,
+                phase='clarification',
+                clarification=trigger,
+                think=think,
+            )
+            clarification_question = (await self.llm_call(answer_prompt)).strip()
+            if not clarification_question:
+                raise ValueError('multi-turn answer-generation model returned empty content')
+            self._check_cancelled()
+            turns.append(
+                DatasetConversationTurn(
+                    turn_index=request_turn_index,
+                    turn_id=f'turn-{request_turn_index}',
+                    role=ConversationTurnRole.ASSISTANT,
+                    think=think,
+                    answer=clarification_question,
+                    evidence=turn_evidence,
+                    depends_on=list(range(request_turn_index)),
+                    think_provenance=think_provenance,
+                    answer_provenance=GenerationStageProvenance(
+                        model_id=self.model_id,
+                        prompt_version=answer_prompt_version,
+                        parameters=dict(stage_parameters),
+                    ),
+                    clarification_trigger_id=trigger.trigger_id,
+                )
+            )
+            response_config = trigger.response
+            user_turn_index = len(turns)
+            if response_config.kind is UserTurnSourceKind.USER_PROVIDED:
+                response_content = (response_config.content or '').strip()
+                if not response_content:
+                    raise ValueError('user_provided clarification response is blank')
+                source = UserTurnSource(
+                    kind=UserTurnSourceKind.USER_PROVIDED,
+                    source_ref=response_config.source_ref,
+                    note=response_config.note,
+                )
+            elif response_config.kind is UserTurnSourceKind.SYNTHETIC_USER_SIMULATOR:
+                simulator_prompt = _clarification_simulator_prompt(
+                    response_config.simulator_prompt or '',
+                    trigger=trigger,
+                    question=question,
+                    scenario=scenario_context,
+                    evidence=evidence_context,
+                    previous_turns=turns,
+                )
+                response_content = (await self.llm_call(simulator_prompt)).strip()
+                if not response_content:
+                    raise ValueError(
+                        'multi-turn clarification user simulation returned empty content'
+                    )
+                self._check_cancelled()
+                simulator_version = response_config.simulator_prompt_version or ''
+                source = UserTurnSource(
+                    kind=UserTurnSourceKind.SYNTHETIC_USER_SIMULATOR,
+                    source_ref=response_config.source_ref,
+                    note=response_config.note,
+                    model_id=self.model_id,
+                    prompt_version=f'{simulator_version}.{_content_digest(simulator_prompt)}',
+                    parameters=dict(stage_parameters),
+                )
+            else:
+                path = response_config.scenario_field_path or ''
+                found, value = resolve_scenario_field_path(scenario_data, path)
+                if not found:
+                    raise ValueError(f'clarification scenario field {path!r} is missing')
+                rendered_value = scenario_field_text(value)
+                if not rendered_value.strip():
+                    raise ValueError(f'clarification scenario field {path!r} is blank')
+                response_content = rendered_value
+                scenario_reference = next(
+                    (
+                        reference
+                        for reference in scenario_evidence
+                        if reference.kind == 'scenario_field' and reference.field_path == path
+                    ),
+                    None,
+                )
+                if scenario_reference is None:
+                    raise ValueError(
+                        f'clarification scenario field {path!r} has no scenario evidence reference'
+                    )
+                source = UserTurnSource(
+                    kind=UserTurnSourceKind.SCENARIO_FIELD,
+                    source_ref=scenario_reference.source_id,
+                    note=response_config.note,
+                    scenario_field_path=path,
+                )
+            context = ClarificationTurnContext(
+                trigger_id=trigger.trigger_id,
+                kind=trigger.kind,
+                reason=trigger.reason,
+                pending_fields=list(trigger.pending_fields),
+                predicate=trigger.predicate,
+                field_path=trigger.field_path,
+                matched_terms=list(evaluation.matched_terms),
+                context_update=clarification_context_update(trigger, source.kind),
+            )
+            turns.append(
+                DatasetConversationTurn(
+                    turn_index=user_turn_index,
+                    turn_id=f'turn-{user_turn_index}',
+                    role=ConversationTurnRole.USER,
+                    question=response_content,
+                    evidence=_merge_evidence_sources(cumulative_graph_evidence, scenario_evidence),
+                    depends_on=list(range(user_turn_index)),
+                    clarification_trigger_id=trigger.trigger_id,
+                    clarification=context,
+                    user_source=source,
+                )
+            )
+            response_contents.append(response_content)
+        if not response_contents:
+            return evaluations, cumulative_graph_evidence, 0
+        retrieval_query = f'{question}\n' + '\n'.join(response_contents)
+        retrieved = await self._retrieve(scope, retrieval_query, limit=12)
+        self._check_cancelled()
+        cumulative_graph_evidence = _merge_evidence_sources(cumulative_graph_evidence, retrieved)
+        return evaluations, cumulative_graph_evidence, len(retrieved)
+
     async def _generate_multi_turn_dialogue(
         self,
         *,
@@ -3387,6 +3617,7 @@ class GenerationService:
         question_evidence: list[EvidenceRef],
         answer_evidence: list[EvidenceRef],
         scenario_context: str,
+        scenario_data: Mapping[str, Any],
         scenario_snapshot_id: str,
         scenario_evidence: list[EvidenceRef],
         think_template: str | None,
@@ -3412,6 +3643,7 @@ class GenerationService:
                 question_evidence=question_evidence,
                 answer_evidence=answer_evidence,
                 scenario_context=scenario_context,
+                scenario_data=scenario_data,
                 scenario_snapshot_id=scenario_snapshot_id,
                 scenario_evidence=scenario_evidence,
                 think_template=think_template,
@@ -3432,6 +3664,25 @@ class GenerationService:
             )
         ]
         retrieved_evidence_count = 0
+        (
+            clarification_evaluations,
+            cumulative_graph_evidence,
+            clarification_retrieved,
+        ) = await self._append_clarification_prelude(
+            request=request,
+            scope=scope,
+            turns=turns,
+            question=question,
+            scenario_context=scenario_context,
+            scenario_data=scenario_data,
+            scenario_evidence=scenario_evidence,
+            cumulative_graph_evidence=cumulative_graph_evidence,
+            think_template=think_template,
+            think_prompt_version=think_prompt_version,
+            answer_prompt_version=answer_prompt_version,
+            stage_parameters=stage_parameters,
+        )
+        retrieved_evidence_count += clarification_retrieved
         total_turns = request.multi_turn_assistant_turns
         for assistant_number in range(1, total_turns + 1):
             self._check_cancelled()
@@ -3514,6 +3765,7 @@ class GenerationService:
             retrieved_evidence_count=retrieved_evidence_count,
             final_think=final_turn.think,
             final_answer=final_turn.answer,
+            clarification_evaluations=clarification_evaluations,
         )
 
     async def _generate_configured_multi_turn_dialogue(
@@ -3525,6 +3777,7 @@ class GenerationService:
         question_evidence: list[EvidenceRef],
         answer_evidence: list[EvidenceRef],
         scenario_context: str,
+        scenario_data: Mapping[str, Any],
         scenario_snapshot_id: str,
         scenario_evidence: list[EvidenceRef],
         think_template: str | None,
@@ -3570,6 +3823,25 @@ class GenerationService:
                 depends_on=list(range(initial_turn_index)),
             )
         )
+        (
+            clarification_evaluations,
+            cumulative_graph_evidence,
+            clarification_retrieved,
+        ) = await self._append_clarification_prelude(
+            request=request,
+            scope=scope,
+            turns=turns,
+            question=question,
+            scenario_context=scenario_context,
+            scenario_data=scenario_data,
+            scenario_evidence=scenario_evidence,
+            cumulative_graph_evidence=cumulative_graph_evidence,
+            think_template=think_template,
+            think_prompt_version=think_prompt_version,
+            answer_prompt_version=answer_prompt_version,
+            stage_parameters=stage_parameters,
+        )
+        retrieved_evidence_count += clarification_retrieved
         latest_context: str | None = None
         for step_index in range(step_start, len(steps)):
             step = steps[step_index]
@@ -3776,6 +4048,7 @@ class GenerationService:
             retrieved_evidence_count=retrieved_evidence_count,
             final_think=final_turn.think,
             final_answer=final_turn.answer,
+            clarification_evaluations=clarification_evaluations,
         )
 
     async def _configured_multi_turn_think(
@@ -4707,6 +4980,35 @@ class _MultiTurnDialogue:
     retrieved_evidence_count: int
     final_think: str | None
     final_answer: str
+    clarification_evaluations: list[ClarificationEvaluation]
+
+
+def _clarification_trigger_prompt_payload(trigger: ClarificationTrigger) -> dict[str, Any]:
+    return {
+        'trigger_id': trigger.trigger_id,
+        'kind': trigger.kind.value,
+        'reason': trigger.reason,
+        'pending_fields': list(trigger.pending_fields),
+        'predicate': trigger.predicate.value,
+        'field_path': trigger.field_path,
+        'match_terms': list(trigger.match_terms),
+    }
+
+
+def _multi_turn_previous_message(turn: DatasetConversationTurn) -> dict[str, Any]:
+    message: dict[str, Any] = {
+        'turn_index': turn.turn_index,
+        'role': turn.role.value,
+    }
+    if turn.question is not None:
+        message['question'] = turn.question
+    if turn.think is not None:
+        message['think'] = turn.think
+    if turn.answer is not None:
+        message['answer'] = turn.answer
+    if turn.content is not None:
+        message['content'] = turn.content
+    return message
 
 
 def _multi_turn_turn_prompt(
@@ -4717,34 +5019,53 @@ def _multi_turn_turn_prompt(
     evidence: str,
     previous_turns: list[DatasetConversationTurn],
     turn_index: int,
-    phase: Literal['intermediate', 'final'],
+    phase: Literal['intermediate', 'final', 'clarification'],
     think: str | None = None,
+    clarification: ClarificationTrigger | None = None,
 ) -> str:
     prompt = _template_prompt(template, question, scenario, evidence, think=think)
-    previous_messages: list[dict[str, Any]] = []
-    for turn in previous_turns:
-        message: dict[str, Any] = {
-            'turn_index': turn.turn_index,
-            'role': turn.role.value,
-        }
-        if turn.question is not None:
-            message['question'] = turn.question
-        if turn.think is not None:
-            message['think'] = turn.think
-        if turn.answer is not None:
-            message['answer'] = turn.answer
-        if turn.content is not None:
-            message['content'] = turn.content
-        previous_messages.append(message)
+    previous_messages = [_multi_turn_previous_message(turn) for turn in previous_turns]
     if previous_messages:
         prompt += '\n先前对话（按顺序）：\n' + json.dumps(previous_messages, ensure_ascii=False)
-    if phase == 'final':
+    if phase == 'clarification':
+        if clarification is None:
+            raise ValueError('clarification prompt requires a clarification trigger')
+        prompt += (
+            f'\n多轮任务：当前为第 {turn_index} 轮 assistant 澄清/确认提问。'
+            '待澄清字段：'
+            + json.dumps(_clarification_trigger_prompt_payload(clarification), ensure_ascii=False)
+            + '。请仅向用户提出澄清或确认问题，不要给出最终回答。'
+        )
+    elif phase == 'final':
         prompt += f'\n多轮任务：当前为第 {turn_index} 轮最终 assistant 回答。请给出最终回答。'
     else:
         prompt += (
             f'\n多轮任务：当前为第 {turn_index} 轮 assistant 中间回应。'
             '请给出阶段性回应，不要结束任务。'
         )
+    return prompt
+
+
+def _clarification_simulator_prompt(
+    template: str,
+    *,
+    trigger: ClarificationTrigger,
+    question: str,
+    scenario: str,
+    evidence: str,
+    previous_turns: list[DatasetConversationTurn],
+) -> str:
+    prompt = (
+        '你是离线训练数据中的合成用户模拟器，仅用于构造受控训练对话；你不是实际用户。'
+        '只能依据给定触发条件、场景和证据给出简短澄清或确认响应，不得补造事实。\n'
+        f'模拟器模板内容：\n{template}\n'
+        '澄清触发条件：'
+        + json.dumps(_clarification_trigger_prompt_payload(trigger), ensure_ascii=False)
+        + f'\n问题：\n{question}\n场景信息：\n{scenario}\n图谱证据：\n{evidence}'
+    )
+    previous_messages = [_multi_turn_previous_message(turn) for turn in previous_turns]
+    if previous_messages:
+        prompt += '\n先前对话（按顺序）：\n' + json.dumps(previous_messages, ensure_ascii=False)
     return prompt
 
 
@@ -4834,9 +5155,11 @@ def _configured_multi_turn_turn_prompt(
         prompt += f'图谱证据：\n{evidence}'
     prompt += '\n配置步骤：' + json.dumps(_configured_step_payload(step), ensure_ascii=False)
     system_messages = [
-        turn.content
+        content
         for turn in previous_turns
-        if turn.role is ConversationTurnRole.SYSTEM and _is_nonblank(turn.content)
+        if turn.role is ConversationTurnRole.SYSTEM
+        for content in (turn.content,)
+        if isinstance(content, str) and content.strip()
     ]
     if system_messages:
         prompt += '\n系统配置（必须遵守）：\n' + '\n'.join(system_messages)

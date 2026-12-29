@@ -22,6 +22,7 @@ export default function renderGenerationPage(app) {
     cancelJob,
     closeGenerationTaskDetails,
     createGenerationTask,
+    generationClarification,
     generationCoverageIteration,
     generationError,
     generationFailure,
@@ -51,6 +52,7 @@ export default function renderGenerationPage(app) {
     scenarioInstanceFormState,
     selectedGenerationTemplate,
     selectedGenerationTemplateKey,
+    setGenerationClarification,
     setGenerationCoverageIteration,
     setGenerationIncludeThink,
     setGenerationMultiTurn,
@@ -135,6 +137,10 @@ export default function renderGenerationPage(app) {
             <label className="checkbox-row"><input name="multi_turn_enabled" type="checkbox" checked={generationMultiTurn} onChange={(event) => setGenerationMultiTurn(event.target.checked)} />生成多轮对话样本（默认不追加用户输入）</label>
             {generationMultiTurn && <div className="form-grid">
               <Field label="默认 assistant 回合数（1–8）" hint="未提供显式多轮步骤 JSON 时按此数量生成 assistant 回合。"><Input name="multi_turn_assistant_turns" type="number" min="1" max="8" step="1" defaultValue="2" required /></Field>
+              <label className="checkbox-row"><input name="clarification_enabled" type="checkbox" checked={generationClarification} onChange={(event) => setGenerationClarification(event.target.checked)} />启用澄清/需求确认 user 回合（独立开关，默认关闭）</label>
+              {generationClarification && <div className="form-grid">
+                <Field label="澄清触发规则 JSON（可选）" hint="仅在显式配置且确定性触发条件命中时插入澄清/确认 user 回合；每条规则须声明触发类型、判定条件、待澄清字段和响应来源（user_provided、synthetic_user_simulator 或 scenario_field）。未提供来源时不会虚构实际用户响应。"><TextArea name="clarification_triggers" rows={5} maxLength={100000} placeholder='例如 [{"trigger_id":"clarify-scope","kind":"missing_requirement","reason":"缺少作用范围","pending_fields":["scope"],"predicate":"scenario_field_missing_or_blank","field_path":"/initial_situation/scope","response":{"kind":"user_provided","source_ref":"operator:1","content":"东区"}}]' /></Field>
+              </div>}
               <div className="form-two-col">
                 <Field label="隐式决策链路 ID（可选）"><Input name="decision_chain_id" maxLength={200} placeholder="可留空；填写时须同时填写版本" /></Field>
                 <Field label="决策链路版本（可选）"><Input name="decision_chain_version" type="number" min="1" step="1" placeholder="正整数" /></Field>
@@ -144,7 +150,7 @@ export default function renderGenerationPage(app) {
                 <Field label="多轮步骤 JSON（可选）" hint="留空使用默认 assistant 回合；提供时按有序步骤执行 system、assistant、tool_call，每步保存目的/上下文/证据要求/继续与终止条件。"><TextArea name="multi_turn_steps" rows={5} maxLength={100000} placeholder='例如 [{"step_id":"s1","kind":"assistant","purpose":"整理证据"}]' /></Field>
                 <Field label="模拟工具声明 JSON（可选）" hint="仅生成和校验训练对话，不执行外部业务系统；工具必须声明 name、schema_version、parameters_schema、response_schema、simulated_response 与 response_source。"><TextArea name="multi_turn_tools" rows={5} maxLength={100000} placeholder='例如 [{"name":"lookup","schema_version":"lookup.v1","parameters_schema":{"type":"object","properties":{}},"response_schema":{"type":"object"},"simulated_response":{},"response_source":{"kind":"controlled_simulation","source_ref":"fixture-1"}}]' /></Field>
               </div></details>
-              <p className="secondary-text">工具调用/响应与 system 交互均由显式配置驱动；工具结果来自声明的受控模拟、用户提供或已批准只读快照并标明来源，系统不会执行外部业务工具。澄清/确认 user 回合尚未实现（TODO 6.12）。</p>
+              <p className="secondary-text">工具调用/响应与 system 交互均由显式配置驱动；工具结果来自声明的受控模拟、用户提供或已批准只读快照并标明来源，系统不会执行外部业务工具。启用澄清/需求确认开关后，仅按显式规则与响应来源生成带标记的 user 回合，不虚构实际用户响应。</p>
             </div>}
             <label className="checkbox-row"><input name="coverage_iteration_enabled" type="checkbox" checked={generationCoverageIteration} onChange={(event) => setGenerationCoverageIteration(event.target.checked)} />启用有界覆盖缺口迭代（默认关闭，保持单轮生成）</label>
             {generationCoverageIteration && <div className="form-grid">
