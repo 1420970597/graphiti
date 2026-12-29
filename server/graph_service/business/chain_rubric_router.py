@@ -43,7 +43,11 @@ from graph_service.business.decision_chains import (
 from graph_service.business.documents_router import DocumentStoreDep
 from graph_service.business.models import GenerationTemplateKind
 from graph_service.business.repository import BusinessRepository
-from graph_service.business.router import BusinessRepositoryDep
+from graph_service.business.router import (
+    BusinessRepositoryDep,
+    _generation_template_visible_statuses,
+    _require_snapshot_access,
+)
 
 router = APIRouter(
     prefix='/api/v1', tags=['chain-rubrics'], dependencies=[Depends(get_business_principal)]
@@ -254,6 +258,7 @@ def _resolve_source_inputs(
     repository: BusinessRepository,
     chain_graph_scope: str,
     request: ChainRubricDeriveRequest,
+    principal: BusinessPrincipal,
 ) -> tuple[
     ScenarioSnapshotSource | None,
     GenerationTemplateSource | None,
@@ -267,6 +272,7 @@ def _resolve_source_inputs(
         )
         if snapshot is None:
             raise HTTPException(status_code=404, detail='scenario snapshot not found')
+        _require_snapshot_access(principal, snapshot.graph_scope)
         if snapshot.graph_scope is not None and snapshot.graph_scope != chain_graph_scope:
             raise HTTPException(
                 status_code=409,
@@ -288,6 +294,9 @@ def _resolve_source_inputs(
             return None
         template = repository.get_generation_template(reference.template_id, reference.version)
         if template is None:
+            raise HTTPException(status_code=404, detail='generation template version not found')
+        allowed_statuses = _generation_template_visible_statuses(principal)
+        if allowed_statuses is not None and template.status not in allowed_statuses:
             raise HTTPException(status_code=404, detail='generation template version not found')
         if template.template_kind is not expected_kind:
             raise HTTPException(status_code=422, detail='generation template kind mismatch')
@@ -343,7 +352,7 @@ async def derive_decision_chain_rubric_endpoint(
         if not set(request.corpus_scope).issubset(allowed):
             raise HTTPException(status_code=403, detail='corpus scope is not assigned')
     scenario_source, answer_source, think_source = _resolve_source_inputs(
-        repository, chain.graph_scope, request
+        repository, chain.graph_scope, request, principal
     )
     try:
         create_request = derive_chain_rubric(

@@ -194,6 +194,21 @@ def _publish_template(repository: BusinessRepository, template_id) -> None:
     )
 
 
+def _publish_generation_template(repository: BusinessRepository, template) -> None:
+    repository.submit_generation_template_for_review(
+        template.template_id, template.version, actor='submitter-1'
+    )
+    repository.review_generation_template(
+        template.template_id, template.version, approved=True, actor='reviewer-1'
+    )
+    repository.set_generation_template_status(
+        template.template_id,
+        template.version,
+        TemplateStatus.PUBLISHED,
+        actor='admin-1',
+    )
+
+
 @pytest.mark.asyncio
 async def test_chain_rubric_api_derives_reviews_versions_and_isolates_scope(
     client: AsyncClient, repository: BusinessRepository
@@ -212,6 +227,8 @@ async def test_chain_rubric_api_derives_reviews_versions_and_isolates_scope(
             content='逐项检查证据。',
         )
     )
+    _publish_generation_template(repository, answer_template)
+    _publish_generation_template(repository, think_template)
 
     scenario_template = repository.create_template(
         ScenarioTemplateCreate(
@@ -756,3 +773,130 @@ async def test_unverifiable_evidence_denies_restricted_rubric_access(
     )
     assert mixed_hidden_derive.status_code == 404
     assert _rubric_state(repository) == before
+
+
+@pytest.mark.asyncio
+async def test_hidden_snapshot_and_generation_template_sources_return_404(
+    client: AsyncClient,
+    repository: BusinessRepository,
+    document_store: FakeDocumentStore,
+) -> None:
+    draft_template = repository.create_generation_template(
+        GenerationTemplateCreate(
+            template_kind=GenerationTemplateKind.ANSWER,
+            name='Draft answer template',
+            content='尚未发布的模板正文。',
+        )
+    )
+    scenario_template = repository.create_template(
+        ScenarioTemplateCreate(name='Scoped scenario template')
+    )
+    _publish_template(repository, scenario_template.template_id)
+    other_scope_snapshot = repository.create_snapshot(
+        ScenarioInstanceCreate(
+            template_id=scenario_template.template_id,
+            template_version=1,
+            graph_scope=OTHER_SCOPE,
+        )
+    )
+    source_snapshot = repository.create_snapshot(
+        ScenarioInstanceCreate(
+            template_id=scenario_template.template_id,
+            template_version=1,
+            graph_scope=GRAPH_SCOPE,
+        )
+    )
+    source_row = repository._connection.execute(
+        'SELECT payload, input_parameters, overrides, instantiation_diff, created_at '
+        'FROM scenario_snapshots WHERE scenario_id = ? AND snapshot_version = ?',
+        (str(source_snapshot.scenario_id), source_snapshot.snapshot_version),
+    ).fetchone()
+    legacy_scenario_id = uuid4()
+    repository._connection.execute(
+        'INSERT INTO scenario_snapshots '
+        '(scenario_id, snapshot_version, template_id, template_version, graph_scope, payload, '
+        'input_parameters, overrides, instantiation_diff, created_at) '
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        (
+            str(legacy_scenario_id),
+            1,
+            str(scenario_template.template_id),
+            1,
+            None,
+            source_row['payload'],
+            source_row['input_parameters'],
+            source_row['overrides'],
+            source_row['instantiation_diff'],
+            source_row['created_at'],
+        ),
+    )
+    repository._connection.commit()
+    chain = _accepted_chain(repository, title='Source visibility chain')
+    initial_state = _rubric_state(repository)
+
+    _set_principal(
+        {BusinessRole.DATA_PREPARER},
+        subject='restricted-preparer',
+        graph_scopes={GRAPH_SCOPE},
+        corpus_ids={CORPUS_ID},
+    )
+    hidden_template = await client.post(
+        f'/api/v1/decision-chains/{chain.chain_id}/rubrics',
+        json={
+            'corpus_scope': [],
+            'answer_template': {
+                'template_id': str(draft_template.template_id),
+                'version': draft_template.version,
+            },
+        },
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert hidden_template.status_code == 404
+    hidden_legacy_snapshot = await client.post(
+        f'/api/v1/decision-chains/{chain.chain_id}/rubrics',
+        json={
+            'corpus_scope': [],
+            'scenario_snapshot': {
+                'scenario_id': str(legacy_scenario_id),
+                'snapshot_version': 1,
+            },
+        },
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert hidden_legacy_snapshot.status_code == 404
+    hidden_other_scope_snapshot = await client.post(
+        f'/api/v1/decision-chains/{chain.chain_id}/rubrics',
+        json={
+            'corpus_scope': [],
+            'scenario_snapshot': {
+                'scenario_id': str(other_scope_snapshot.scenario_id),
+                'snapshot_version': other_scope_snapshot.snapshot_version,
+            },
+        },
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert hidden_other_scope_snapshot.status_code == 404
+    assert _rubric_state(repository) == initial_state
+
+    _set_principal(
+        {BusinessRole.DATA_ADMIN},
+        subject='admin-1',
+        graph_scopes={GRAPH_SCOPE},
+        corpus_ids=None,
+    )
+    admin_derived = await client.post(
+        f'/api/v1/decision-chains/{chain.chain_id}/rubrics',
+        json={
+            'corpus_scope': [],
+            'answer_template': {
+                'template_id': str(draft_template.template_id),
+                'version': draft_template.version,
+            },
+        },
+        params={'graph_scope': GRAPH_SCOPE},
+    )
+    assert admin_derived.status_code == 200, admin_derived.text
+    assert (
+        admin_derived.json()['provenance']['source_inputs']['answer_template']['template_id']
+        == str(draft_template.template_id)
+    )
