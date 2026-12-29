@@ -16,6 +16,9 @@ from graph_service.business.jobs import (
 )
 from graph_service.business.models import (
     DatasetTask,
+    GenerationTemplate,
+    GenerationTemplateCreate,
+    GenerationTemplateKind,
     ScenarioInstance,
     ScenarioInstanceCreate,
     ScenarioSnapshot,
@@ -102,6 +105,34 @@ class TemplateReviewSeparationError(TemplateTransitionError):
 
 class TemplateSubmitterUnknownError(TemplateTransitionError):
     """Raised when a review needs a recorded submitter but the submission has none."""
+
+
+class GenerationTemplateConflictError(ValueError):
+    """Raised when a generation template identifier already exists."""
+
+
+class GenerationTemplateVersionConflictError(ValueError):
+    """Raised when a generation template changed since an edit was opened."""
+
+
+class GenerationTemplateTransitionError(ValueError):
+    """Raised when a generation template lifecycle transition is not allowed."""
+
+
+class GenerationTemplateReviewSeparationError(
+    GenerationTemplateTransitionError, TemplateReviewSeparationError
+):
+    """Raised when generation template submitter/reviewer separation is violated."""
+
+
+class GenerationTemplateSubmitterUnknownError(
+    GenerationTemplateTransitionError, TemplateSubmitterUnknownError
+):
+    """Raised when a generation review has no recorded submitter identity."""
+
+
+def _has_stable_actor_id(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
 
 
 class BusinessRepository:
@@ -651,7 +682,6 @@ class BusinessRepository:
                     """
                 )
                 self._connection.execute(
-
                     'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (8, ?)',
                     (utc_now().isoformat(),),
                 )
@@ -668,7 +698,7 @@ class BusinessRepository:
                         'business_model_call_admissions_legacy_scope'
                     )
                     self._connection.execute(
-                        '''CREATE TABLE business_model_call_admissions (
+                        """CREATE TABLE business_model_call_admissions (
                             admission_id TEXT PRIMARY KEY,
                             idempotency_key TEXT,
                             actor_subject TEXT NOT NULL,
@@ -681,11 +711,22 @@ class BusinessRepository:
                             created_at TEXT NOT NULL,
                             updated_at TEXT NOT NULL,
                             expires_at TEXT NOT NULL
-                        )'''
+                        )"""
                     )
-                    cols = ['admission_id', 'idempotency_key', 'actor_subject', 'operation',
-                            'request_hash', 'resource_ref', 'status', 'outcome', 'lease_token',
-                            'created_at', 'updated_at', 'expires_at']
+                    cols = [
+                        'admission_id',
+                        'idempotency_key',
+                        'actor_subject',
+                        'operation',
+                        'request_hash',
+                        'resource_ref',
+                        'status',
+                        'outcome',
+                        'lease_token',
+                        'created_at',
+                        'updated_at',
+                        'expires_at',
+                    ]
                     self._connection.execute(
                         'INSERT INTO business_model_call_admissions (' + ', '.join(cols) + ') '
                         'SELECT ' + ', '.join(cols) + ' '
@@ -726,7 +767,7 @@ class BusinessRepository:
                         'ALTER TABLE dataset_tasks RENAME TO dataset_tasks_legacy_scope'
                     )
                     self._connection.execute(
-                        '''CREATE TABLE dataset_tasks (
+                        """CREATE TABLE dataset_tasks (
                             task_id TEXT PRIMARY KEY,
                             task_type TEXT NOT NULL,
                             scenario_id TEXT NOT NULL,
@@ -739,7 +780,7 @@ class BusinessRepository:
                             idempotency_actor TEXT,
                             created_at TEXT NOT NULL,
                             updated_at TEXT NOT NULL
-                        )'''
+                        )"""
                     )
                     actor_select = 'idempotency_actor' if has_idempotency_actor else 'NULL'
                     self._connection.execute(
@@ -758,6 +799,69 @@ class BusinessRepository:
                         (utc_now().isoformat(),),
                     )
 
+                # Version 14: versioned think-step and answer-style generation
+                # template registry. Each version keeps immutable content and
+                # identity while lifecycle metadata may advance through review,
+                # publication/enablement, and deactivation/disablement.
+                applied = self._connection.execute(
+                    'SELECT 1 FROM schema_migrations WHERE version = 14'
+                ).fetchone()
+                if applied is None:
+                    self._connection.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS generation_templates (
+                            template_id TEXT NOT NULL,
+                            version INTEGER NOT NULL CHECK (version >= 1),
+                            template_kind TEXT NOT NULL CHECK (template_kind IN ('think', 'answer')),
+                            status TEXT NOT NULL CHECK (status IN (
+                                'draft', 'in_review', 'approved', 'rejected',
+                                'published', 'inactive'
+                            )),
+                            payload TEXT NOT NULL,
+                            created_at TEXT NOT NULL,
+                            updated_at TEXT NOT NULL,
+                            submitted_at TEXT,
+                            submitted_by_user_id TEXT,
+                            reviewed_at TEXT,
+                            reviewed_by TEXT,
+                            review_note TEXT,
+                            published_at TEXT,
+                            PRIMARY KEY (template_id, version)
+                        )
+                        """
+                    )
+                    self._connection.execute(
+                        'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (14, ?)',
+                        (utc_now().isoformat(),),
+                    )
+                self._connection.execute(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS immutable_generation_templates_update
+                    BEFORE UPDATE ON generation_templates
+                    WHEN NEW.template_id IS NOT OLD.template_id
+                      OR NEW.version IS NOT OLD.version
+                      OR NEW.template_kind IS NOT OLD.template_kind
+                      OR NEW.payload IS NOT OLD.payload
+                      OR NEW.created_at IS NOT OLD.created_at
+                    BEGIN
+                        SELECT RAISE(ABORT, 'generation template versions are immutable');
+                    END
+                    """
+                )
+                self._connection.execute(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS immutable_generation_templates_delete
+                    BEFORE DELETE ON generation_templates
+                    BEGIN
+                        SELECT RAISE(ABORT, 'generation template versions are immutable');
+                    END
+                    """
+                )
+                self._connection.execute(
+                    'CREATE INDEX IF NOT EXISTS generation_templates_kind_status '
+                    'ON generation_templates(template_kind, status, updated_at DESC)'
+                )
+
                 # Both the model-call and task actor-scope migrations rebuild
                 # their tables, dropping every index attached to the old table.
                 # Recreate every required index after migration for fresh and
@@ -767,7 +871,7 @@ class BusinessRepository:
                 )
                 self._connection.execute(
                     'CREATE UNIQUE INDEX IF NOT EXISTS dataset_tasks_idempotency_actor_scope '
-                    'ON dataset_tasks(COALESCE(idempotency_actor, \'\'), task_type, idempotency_key) '
+                    "ON dataset_tasks(COALESCE(idempotency_actor, ''), task_type, idempotency_key) "
                     'WHERE idempotency_key IS NOT NULL'
                 )
                 self._connection.execute(
@@ -1637,6 +1741,473 @@ class BusinessRepository:
                 raise
         return self.get_template(template_id, version)  # type: ignore[return-value]
 
+    def create_generation_template(
+        self, request: GenerationTemplateCreate, *, actor: str = 'system'
+    ) -> GenerationTemplate:
+        template_id = request.template_id or uuid4()
+        template: GenerationTemplate | None = None
+        with self._lock:
+            self._connection.execute('BEGIN IMMEDIATE')
+            try:
+                existing = self._connection.execute(
+                    'SELECT 1 FROM generation_templates WHERE template_id = ? LIMIT 1',
+                    (str(template_id),),
+                ).fetchone()
+                if existing is not None:
+                    raise GenerationTemplateConflictError('generation template already exists')
+                now = utc_now()
+                payload = request.model_dump(mode='json', exclude={'template_id'})
+                self._connection.execute(
+                    'INSERT INTO generation_templates '
+                    '(template_id, version, template_kind, status, payload, created_at, '
+                    'updated_at, published_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                    (
+                        str(template_id),
+                        1,
+                        request.template_kind.value,
+                        TemplateStatus.DRAFT.value,
+                        json.dumps(payload),
+                        now.isoformat(),
+                        now.isoformat(),
+                        None,
+                    ),
+                )
+                self.record_audit(
+                    actor=actor,
+                    action='generation_template_created',
+                    object_ref=f'generation-template:{template_id}:v1',
+                    method='POST',
+                    status_code=201,
+                    commit=False,
+                    details={
+                        'template_kind': request.template_kind.value,
+                        'version': 1,
+                        'reviewer': request.reviewer,
+                        'content_sha256': hashlib.sha256(
+                            request.content.encode('utf-8')
+                        ).hexdigest(),
+                    },
+                )
+                row = self._connection.execute(
+                    'SELECT * FROM generation_templates WHERE template_id = ? AND version = 1',
+                    (str(template_id),),
+                ).fetchone()
+                if row is None:
+                    raise RuntimeError('created generation template could not be read')
+                template = self._generation_template_from_row(row)
+                self._connection.commit()
+            except Exception:
+                self._connection.rollback()
+                raise
+        if template is None:
+            raise RuntimeError('created generation template could not be read')
+        return template
+
+    @staticmethod
+    def _generation_template_filter_sql(
+        status: TemplateStatus | None,
+        kind: GenerationTemplateKind | None,
+        search: str | None,
+        allowed_statuses: set[TemplateStatus] | None,
+        enabled: bool | None,
+    ) -> tuple[str, list[str]] | None:
+        clauses: list[str] = []
+        values: list[str] = []
+        if allowed_statuses is not None:
+            if not allowed_statuses:
+                return None
+            placeholders = ', '.join('?' for _ in allowed_statuses)
+            clauses.append(f'status IN ({placeholders})')
+            values.extend(template_status.value for template_status in sorted(allowed_statuses))
+        if status is not None:
+            clauses.append('status = ?')
+            values.append(status.value)
+        if kind is not None:
+            clauses.append('template_kind = ?')
+            values.append(kind.value)
+        if enabled is not None:
+            clauses.append('status = ?' if enabled else 'status != ?')
+            values.append(TemplateStatus.PUBLISHED.value)
+        if search:
+            clauses.append(
+                '('
+                "instr(lower(COALESCE(json_extract(payload, '$.name'), '')), lower(?)) > 0"
+                ' OR '
+                "instr(lower(COALESCE(json_extract(payload, '$.description'), '')), lower(?)) > 0"
+                ' OR '
+                "instr(lower(COALESCE(json_extract(payload, '$.content'), '')), lower(?)) > 0"
+                ')'
+            )
+            values.extend((search, search, search))
+        where = f' WHERE {" AND ".join(clauses)}' if clauses else ''
+        return where, values
+
+    def list_generation_templates_page(
+        self,
+        status: TemplateStatus | None = None,
+        *,
+        kind: GenerationTemplateKind | None = None,
+        search: str | None = None,
+        allowed_statuses: set[TemplateStatus] | None = None,
+        enabled: bool | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> tuple[list[GenerationTemplate], int]:
+        """Filter, count, order, and page generation templates in SQL."""
+
+        if limit is not None and limit < 1:
+            raise ValueError('limit must be positive')
+        if offset < 0:
+            raise ValueError('offset must be non-negative')
+        filter_sql = self._generation_template_filter_sql(
+            status, kind, search, allowed_statuses, enabled
+        )
+        if filter_sql is None:
+            return [], 0
+        where, values = filter_sql
+        total = int(
+            self._connection.execute(
+                f'SELECT COUNT(*) AS template_count FROM generation_templates{where}', values
+            ).fetchone()['template_count']
+        )
+        query = (
+            'SELECT * FROM generation_templates'
+            f'{where} ORDER BY updated_at DESC, template_id DESC, version DESC'
+        )
+        page_values: list[object] = list(values)
+        if limit is not None:
+            query += ' LIMIT ? OFFSET ?'
+            page_values.extend((limit, offset))
+        elif offset:
+            query += ' LIMIT -1 OFFSET ?'
+            page_values.append(offset)
+        rows = self._connection.execute(query, page_values).fetchall()
+        return [self._generation_template_from_row(row) for row in rows], total
+
+    def list_generation_templates(
+        self,
+        status: TemplateStatus | None = None,
+        *,
+        kind: GenerationTemplateKind | None = None,
+        search: str | None = None,
+        enabled: bool | None = None,
+    ) -> list[GenerationTemplate]:
+        items, _ = self.list_generation_templates_page(
+            status, kind=kind, search=search, enabled=enabled
+        )
+        return items
+
+    def get_generation_template(
+        self, template_id: UUID, version: int | None = None
+    ) -> GenerationTemplate | None:
+        if version is None:
+            row = self._connection.execute(
+                'SELECT * FROM generation_templates WHERE template_id = ? '
+                'ORDER BY version DESC LIMIT 1',
+                (str(template_id),),
+            ).fetchone()
+        else:
+            row = self._connection.execute(
+                'SELECT * FROM generation_templates WHERE template_id = ? AND version = ?',
+                (str(template_id), version),
+            ).fetchone()
+        return self._generation_template_from_row(row) if row else None
+
+    def diff_generation_template_versions(
+        self, template_id: UUID, from_version: int, to_version: int
+    ) -> list[ScenarioTemplateFieldChange] | None:
+        before_row = self._connection.execute(
+            'SELECT payload FROM generation_templates WHERE template_id = ? AND version = ?',
+            (str(template_id), from_version),
+        ).fetchone()
+        after_row = self._connection.execute(
+            'SELECT payload FROM generation_templates WHERE template_id = ? AND version = ?',
+            (str(template_id), to_version),
+        ).fetchone()
+        if before_row is None or after_row is None:
+            return None
+        return self._diff_scenario_data(
+            json.loads(before_row['payload']), json.loads(after_row['payload'])
+        )
+
+    def create_generation_template_version(
+        self,
+        template_id: UUID,
+        request: GenerationTemplateCreate,
+        *,
+        expected_version: int | None = None,
+        actor: str = 'system',
+    ) -> GenerationTemplate:
+        if request.template_id is not None and request.template_id != template_id:
+            raise ValueError(
+                'template_id cannot be changed when creating a generation template version'
+            )
+        with self._lock:
+            self._connection.execute('BEGIN IMMEDIATE')
+            try:
+                current = self.get_generation_template(template_id)
+                if current is None:
+                    raise KeyError('generation template not found')
+                if request.template_kind is not current.template_kind:
+                    raise ValueError(
+                        'template_kind cannot be changed when creating a generation template '
+                        'version'
+                    )
+                if expected_version is not None and current.version != expected_version:
+                    raise GenerationTemplateVersionConflictError(
+                        f'generation template changed from version {expected_version} '
+                        f'to version {current.version}'
+                    )
+                version = current.version + 1
+                now = utc_now()
+                payload = request.model_dump(mode='json', exclude={'template_id'})
+                self._connection.execute(
+                    'INSERT INTO generation_templates '
+                    '(template_id, version, template_kind, status, payload, created_at, '
+                    'updated_at, published_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                    (
+                        str(template_id),
+                        version,
+                        request.template_kind.value,
+                        TemplateStatus.DRAFT.value,
+                        json.dumps(payload),
+                        now.isoformat(),
+                        now.isoformat(),
+                        None,
+                    ),
+                )
+                self.record_audit(
+                    actor=actor,
+                    action='generation_template_version_created',
+                    object_ref=f'generation-template:{template_id}:v{version}',
+                    method='POST',
+                    status_code=201,
+                    commit=False,
+                    details={
+                        'from_version': current.version,
+                        'to_version': version,
+                        'template_kind': request.template_kind.value,
+                        'reviewer': request.reviewer,
+                        'content_sha256': hashlib.sha256(
+                            request.content.encode('utf-8')
+                        ).hexdigest(),
+                    },
+                )
+                self._connection.commit()
+            except Exception:
+                self._connection.rollback()
+                raise
+        return self.get_generation_template(template_id, version)  # type: ignore[return-value]
+
+    def submit_generation_template_for_review(
+        self,
+        template_id: UUID,
+        version: int,
+        *,
+        actor: str,
+        actor_id: str | None = None,
+    ) -> GenerationTemplate:
+        return self._transition_generation_template(
+            template_id,
+            version,
+            TemplateStatus.IN_REVIEW,
+            actor=actor,
+            actor_id=actor_id,
+        )
+
+    def review_generation_template(
+        self,
+        template_id: UUID,
+        version: int,
+        *,
+        approved: bool,
+        actor: str,
+        actor_id: str | None = None,
+        note: str = '',
+    ) -> GenerationTemplate:
+        if not approved and not note.strip():
+            raise ValueError('a review note is required when rejecting a generation template')
+        target = TemplateStatus.APPROVED if approved else TemplateStatus.REJECTED
+        return self._transition_generation_template(
+            template_id,
+            version,
+            target,
+            actor=actor,
+            actor_id=actor_id,
+            review_note=note.strip(),
+        )
+
+    def set_generation_template_status(
+        self,
+        template_id: UUID,
+        version: int,
+        status: TemplateStatus,
+        *,
+        actor: str = 'system',
+    ) -> GenerationTemplate:
+        if status not in (TemplateStatus.PUBLISHED, TemplateStatus.INACTIVE):
+            raise ValueError('use the submission and review operations for this template state')
+        return self._transition_generation_template(template_id, version, status, actor=actor)
+
+    def enable_generation_template(
+        self, template_id: UUID, version: int, *, actor: str = 'system'
+    ) -> GenerationTemplate:
+        return self.set_generation_template_status(
+            template_id, version, TemplateStatus.PUBLISHED, actor=actor
+        )
+
+    def disable_generation_template(
+        self, template_id: UUID, version: int, *, actor: str = 'system'
+    ) -> GenerationTemplate:
+        return self.set_generation_template_status(
+            template_id, version, TemplateStatus.INACTIVE, actor=actor
+        )
+
+    def _transition_generation_template(
+        self,
+        template_id: UUID,
+        version: int,
+        target: TemplateStatus,
+        *,
+        actor: str,
+        actor_id: str | None = None,
+        review_note: str = '',
+    ) -> GenerationTemplate:
+        with self._lock:
+            self._connection.execute('BEGIN IMMEDIATE')
+            try:
+                template = self.get_generation_template(template_id, version)
+                if template is None:
+                    raise KeyError('generation template version not found')
+                submitter_row = self._connection.execute(
+                    'SELECT submitted_by_user_id FROM generation_templates '
+                    'WHERE template_id = ? AND version = ?',
+                    (str(template_id), version),
+                ).fetchone()
+                recorded_submitter = (
+                    submitter_row['submitted_by_user_id'] if submitter_row else None
+                )
+                # Read inside the transaction so a settings change cannot
+                # interleave with the decision it governs.
+                review_separation = self.scenario_review_separation_enabled()
+                allowed_sources = {
+                    TemplateStatus.IN_REVIEW: {TemplateStatus.DRAFT, TemplateStatus.REJECTED},
+                    TemplateStatus.APPROVED: {TemplateStatus.IN_REVIEW},
+                    TemplateStatus.REJECTED: {TemplateStatus.IN_REVIEW},
+                    TemplateStatus.PUBLISHED: {TemplateStatus.APPROVED, TemplateStatus.INACTIVE},
+                    TemplateStatus.INACTIVE: {TemplateStatus.PUBLISHED},
+                }
+                allowed = set(allowed_sources.get(target, set()))
+                if (
+                    target is TemplateStatus.IN_REVIEW
+                    and template.status is TemplateStatus.IN_REVIEW
+                    and review_separation
+                    and not _has_stable_actor_id(recorded_submitter)
+                ):
+                    # A submission recorded without a trusted submitter can be
+                    # resubmitted once so the current actor is recorded explicitly.
+                    allowed.add(TemplateStatus.IN_REVIEW)
+                if template.status not in allowed:
+                    raise GenerationTemplateTransitionError(
+                        f'cannot transition generation template from {template.status.value} '
+                        f'to {target.value}'
+                    )
+                if (
+                    target is TemplateStatus.IN_REVIEW
+                    and review_separation
+                    and not _has_stable_actor_id(actor_id)
+                ):
+                    raise GenerationTemplateReviewSeparationError(
+                        'generation template submission requires a stable authenticated user id'
+                    )
+                if (
+                    target in (TemplateStatus.APPROVED, TemplateStatus.REJECTED)
+                    and review_separation
+                ):
+                    if not _has_stable_actor_id(recorded_submitter):
+                        raise GenerationTemplateSubmitterUnknownError(
+                            'generation template submission has no trusted submitter record; '
+                            'a data administrator must resubmit this version for review'
+                        )
+                    if not _has_stable_actor_id(actor_id):
+                        raise GenerationTemplateReviewSeparationError(
+                            'generation template review requires a stable authenticated user id'
+                        )
+                    if recorded_submitter == actor_id:
+                        raise GenerationTemplateReviewSeparationError(
+                            'generation template review separation: the submitter cannot review '
+                            'this submission; ask another reviewer'
+                        )
+                now = utc_now().isoformat()
+                submitted_at = (
+                    now
+                    if target is TemplateStatus.IN_REVIEW
+                    else (template.submitted_at.isoformat() if template.submitted_at else None)
+                )
+                submitted_by_user_id = (
+                    actor_id if target is TemplateStatus.IN_REVIEW else recorded_submitter
+                )
+                reviewed_at = template.reviewed_at.isoformat() if template.reviewed_at else None
+                reviewed_by = template.reviewed_by
+                stored_review_note = template.review_note
+                published_at = template.published_at.isoformat() if template.published_at else None
+                if target is TemplateStatus.IN_REVIEW:
+                    reviewed_at = None
+                    reviewed_by = None
+                    stored_review_note = None
+                elif target in (TemplateStatus.APPROVED, TemplateStatus.REJECTED):
+                    reviewed_at = now
+                    reviewed_by = actor
+                    stored_review_note = review_note
+                elif target is TemplateStatus.PUBLISHED:
+                    published_at = now
+                cursor = self._connection.execute(
+                    'UPDATE generation_templates SET status = ?, updated_at = ?, '
+                    'published_at = ?, submitted_at = ?, submitted_by_user_id = ?, '
+                    'reviewed_at = ?, reviewed_by = ?, review_note = ? '
+                    'WHERE template_id = ? AND version = ? AND status = ? '
+                    'AND submitted_by_user_id IS ?',
+                    (
+                        target.value,
+                        now,
+                        published_at,
+                        submitted_at,
+                        submitted_by_user_id,
+                        reviewed_at,
+                        reviewed_by,
+                        stored_review_note,
+                        str(template_id),
+                        version,
+                        template.status.value,
+                        recorded_submitter,
+                    ),
+                )
+                if cursor.rowcount != 1:
+                    raise GenerationTemplateTransitionError(
+                        'generation template status changed concurrently'
+                    )
+                self.record_audit(
+                    actor=actor,
+                    action='generation_template_status_changed',
+                    object_ref=f'generation-template:{template_id}:v{version}',
+                    method='POST',
+                    status_code=200,
+                    commit=False,
+                    details={
+                        'from_status': template.status.value,
+                        'to_status': target.value,
+                        'review_note': review_note,
+                        'enabled': target is TemplateStatus.PUBLISHED,
+                        'template_kind': template.template_kind.value,
+                        'reviewer': template.reviewer,
+                    },
+                )
+                self._connection.commit()
+            except Exception:
+                self._connection.rollback()
+                raise
+        return self.get_generation_template(template_id, version)  # type: ignore[return-value]
+
     def create_instance(self, request: ScenarioInstanceCreate) -> ScenarioInstance:
         with self._lock:
             self._connection.execute('BEGIN IMMEDIATE')
@@ -2002,6 +2573,30 @@ class BusinessRepository:
             template_id=UUID(row['template_id']),
             version=row['version'],
             status=row['status'],
+            created_at=datetime.fromisoformat(row['created_at']),
+            updated_at=datetime.fromisoformat(row['updated_at']),
+            submitted_at=datetime.fromisoformat(row['submitted_at'])
+            if row['submitted_at']
+            else None,
+            reviewed_at=datetime.fromisoformat(row['reviewed_at']) if row['reviewed_at'] else None,
+            reviewed_by=row['reviewed_by'],
+            review_note=row['review_note'],
+            published_at=datetime.fromisoformat(row['published_at'])
+            if row['published_at']
+            else None,
+        )
+
+    @staticmethod
+    def _generation_template_from_row(row: sqlite3.Row) -> GenerationTemplate:
+        payload = json.loads(row['payload'])
+        payload['template_kind'] = row['template_kind']
+        status = TemplateStatus(row['status'])
+        return GenerationTemplate(
+            **payload,
+            template_id=UUID(row['template_id']),
+            version=row['version'],
+            status=status,
+            enabled=status is TemplateStatus.PUBLISHED,
             created_at=datetime.fromisoformat(row['created_at']),
             updated_at=datetime.fromisoformat(row['updated_at']),
             submitted_at=datetime.fromisoformat(row['submitted_at'])

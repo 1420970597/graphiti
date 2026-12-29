@@ -23,6 +23,12 @@ from graph_service.business.models import (
     BoundedScenarioInstanceCreate,
     BoundedScenarioTemplateCreate,
     DatasetTask,
+    GenerationTemplate,
+    GenerationTemplateCreate,
+    GenerationTemplateDiff,
+    GenerationTemplateKind,
+    GenerationTemplateList,
+    GenerationTemplateReviewDecision,
     ScenarioInstance,
     ScenarioSnapshot,
     ScenarioTemplate,
@@ -34,6 +40,11 @@ from graph_service.business.models import (
 )
 from graph_service.business.repository import (
     BusinessRepository,
+    GenerationTemplateConflictError,
+    GenerationTemplateReviewSeparationError,
+    GenerationTemplateSubmitterUnknownError,
+    GenerationTemplateTransitionError,
+    GenerationTemplateVersionConflictError,
     IdempotencyConflictError,
     TemplateConflictError,
     TemplateReviewSeparationError,
@@ -62,6 +73,21 @@ def get_business_repository() -> BusinessRepository:
 BusinessRepositoryDep = Annotated[BusinessRepository, Depends(get_business_repository)]
 SCENARIO_ACCESS_ROLES = ('data_admin', 'data_preparer', 'system_admin')
 SCENARIO_TEMPLATE_READ_ROLES = (*SCENARIO_ACCESS_ROLES, 'reviewer')
+GENERATION_TEMPLATE_WRITE_ROLES = ('data_admin', 'system_admin')
+GENERATION_TEMPLATE_READ_ROLES = (*SCENARIO_ACCESS_ROLES, 'reviewer', 'read_only')
+
+
+def _generation_template_visible_statuses(
+    principal: BusinessPrincipal,
+) -> set[TemplateStatus] | None:
+    if principal.can_access_all_scopes:
+        return None
+    allowed: set[TemplateStatus] = set()
+    if BusinessRole.DATA_PREPARER in principal.roles or BusinessRole.READ_ONLY in principal.roles:
+        allowed.add(TemplateStatus.PUBLISHED)
+    if BusinessRole.REVIEWER in principal.roles:
+        allowed.add(TemplateStatus.IN_REVIEW)
+    return allowed
 
 
 def _require_scenario_catalog_access(
@@ -356,6 +382,284 @@ async def deactivate_template(
     except KeyError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
     except TemplateTransitionError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+@router.post(
+    '/generation/templates',
+    response_model=GenerationTemplate,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_roles(*GENERATION_TEMPLATE_WRITE_ROLES))],
+)
+async def create_generation_template(
+    request: GenerationTemplateCreate,
+    repository: BusinessRepositoryDep,
+    principal: BusinessPrincipalDep,
+) -> GenerationTemplate:
+    try:
+        return repository.create_generation_template(request, actor=principal.subject)
+    except GenerationTemplateConflictError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+@router.get(
+    '/generation/templates',
+    response_model=GenerationTemplateList,
+    dependencies=[Depends(require_roles(*GENERATION_TEMPLATE_READ_ROLES))],
+)
+async def list_generation_templates(
+    repository: BusinessRepositoryDep,
+    principal: BusinessPrincipalDep,
+    template_status: Annotated[TemplateStatus | None, Query(alias='status')] = None,
+    template_kind: Annotated[GenerationTemplateKind | None, Query(alias='kind')] = None,
+    search: str | None = None,
+    enabled: bool | None = Query(default=None),
+    graph_scope: Annotated[str | None, Query(min_length=1, max_length=200)] = None,
+    limit: int | None = Query(default=None, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+) -> GenerationTemplateList:
+    _require_scenario_catalog_access(principal, graph_scope)
+    allowed_statuses = _generation_template_visible_statuses(principal)
+    items, total = repository.list_generation_templates_page(
+        template_status,
+        kind=template_kind,
+        search=search.strip() if search else None,
+        allowed_statuses=allowed_statuses,
+        enabled=enabled,
+        limit=limit,
+        offset=offset,
+    )
+    return GenerationTemplateList(items=items, total=total)
+
+
+@router.get(
+    '/generation/templates/{template_id}',
+    response_model=GenerationTemplate,
+    dependencies=[Depends(require_roles(*GENERATION_TEMPLATE_READ_ROLES))],
+)
+async def get_generation_template(
+    template_id: UUID,
+    repository: BusinessRepositoryDep,
+    principal: BusinessPrincipalDep,
+    version: int | None = Query(default=None, ge=1),
+    graph_scope: Annotated[str | None, Query(min_length=1, max_length=200)] = None,
+) -> GenerationTemplate:
+    template = repository.get_generation_template(template_id, version)
+    if template is None:
+        raise HTTPException(status_code=404, detail='generation template not found')
+    allowed_statuses = _generation_template_visible_statuses(principal)
+    if allowed_statuses is not None and template.status not in allowed_statuses:
+        raise HTTPException(status_code=404, detail='generation template not found')
+    _require_scenario_catalog_access(principal, graph_scope)
+    return template
+
+
+@router.get(
+    '/generation/templates/{template_id}/versions/diff',
+    response_model=GenerationTemplateDiff,
+    dependencies=[Depends(require_roles(*GENERATION_TEMPLATE_READ_ROLES))],
+)
+async def diff_generation_template_versions(
+    template_id: UUID,
+    repository: BusinessRepositoryDep,
+    principal: BusinessPrincipalDep,
+    from_version: Annotated[int, Query(ge=1)],
+    to_version: Annotated[int, Query(ge=1)],
+    graph_scope: Annotated[str | None, Query(min_length=1, max_length=200)] = None,
+) -> GenerationTemplateDiff:
+    before = repository.get_generation_template(template_id, from_version)
+    after = repository.get_generation_template(template_id, to_version)
+    if before is None or after is None:
+        raise HTTPException(status_code=404, detail='generation template version not found')
+    allowed_statuses = _generation_template_visible_statuses(principal)
+    if allowed_statuses is not None:
+        can_compare_for_review = (
+            BusinessRole.REVIEWER in principal.roles
+            and after.status is TemplateStatus.IN_REVIEW
+            and from_version < to_version
+        )
+        can_compare_published = (
+            (
+                BusinessRole.DATA_PREPARER in principal.roles
+                or BusinessRole.READ_ONLY in principal.roles
+            )
+            and before.status is TemplateStatus.PUBLISHED
+            and after.status is TemplateStatus.PUBLISHED
+        )
+        if not (can_compare_for_review or can_compare_published):
+            raise HTTPException(status_code=404, detail='generation template version not found')
+    _require_scenario_catalog_access(principal, graph_scope)
+    changes = repository.diff_generation_template_versions(template_id, from_version, to_version)
+    if changes is None:
+        raise HTTPException(status_code=404, detail='generation template version not found')
+    return GenerationTemplateDiff(
+        template_id=template_id,
+        from_version=from_version,
+        to_version=to_version,
+        changes=changes,
+    )
+
+
+@router.post(
+    '/generation/templates/{template_id}/versions',
+    response_model=GenerationTemplate,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_roles(*GENERATION_TEMPLATE_WRITE_ROLES))],
+)
+async def create_generation_template_version(
+    template_id: UUID,
+    request: GenerationTemplateCreate,
+    repository: BusinessRepositoryDep,
+    principal: BusinessPrincipalDep,
+    expected_version: Annotated[int, Query(ge=1)],
+) -> GenerationTemplate:
+    try:
+        return repository.create_generation_template_version(
+            template_id,
+            request,
+            expected_version=expected_version,
+            actor=principal.subject,
+        )
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except GenerationTemplateVersionConflictError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@router.post(
+    '/generation/templates/{template_id}/versions/{version}/submit',
+    response_model=GenerationTemplate,
+    dependencies=[Depends(require_roles(*GENERATION_TEMPLATE_WRITE_ROLES))],
+)
+async def submit_generation_template_for_review(
+    template_id: UUID,
+    version: int,
+    repository: BusinessRepositoryDep,
+    principal: BusinessPrincipalDep,
+) -> GenerationTemplate:
+    try:
+        return repository.submit_generation_template_for_review(
+            template_id,
+            version,
+            actor=principal.subject,
+            actor_id=principal.user_id,
+        )
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except GenerationTemplateReviewSeparationError as error:
+        raise HTTPException(status_code=403, detail=str(error)) from error
+    except GenerationTemplateTransitionError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+@router.post(
+    '/generation/templates/{template_id}/versions/{version}/review',
+    response_model=GenerationTemplate,
+    dependencies=[Depends(require_roles('reviewer', 'system_admin'))],
+)
+async def review_generation_template(
+    template_id: UUID,
+    version: int,
+    request: GenerationTemplateReviewDecision,
+    repository: BusinessRepositoryDep,
+    principal: BusinessPrincipalDep,
+) -> GenerationTemplate:
+    try:
+        return repository.review_generation_template(
+            template_id,
+            version,
+            approved=request.approved,
+            actor=principal.subject,
+            actor_id=principal.user_id,
+            note=request.note,
+        )
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except GenerationTemplateSubmitterUnknownError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except GenerationTemplateReviewSeparationError as error:
+        raise HTTPException(status_code=403, detail=str(error)) from error
+    except GenerationTemplateTransitionError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@router.post(
+    '/generation/templates/{template_id}/versions/{version}/publish',
+    response_model=GenerationTemplate,
+    dependencies=[Depends(require_roles(*GENERATION_TEMPLATE_WRITE_ROLES))],
+)
+async def publish_generation_template(
+    template_id: UUID,
+    version: int,
+    repository: BusinessRepositoryDep,
+    principal: BusinessPrincipalDep,
+) -> GenerationTemplate:
+    try:
+        return repository.enable_generation_template(template_id, version, actor=principal.subject)
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except GenerationTemplateTransitionError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+@router.post(
+    '/generation/templates/{template_id}/versions/{version}/enable',
+    response_model=GenerationTemplate,
+    dependencies=[Depends(require_roles(*GENERATION_TEMPLATE_WRITE_ROLES))],
+)
+async def enable_generation_template(
+    template_id: UUID,
+    version: int,
+    repository: BusinessRepositoryDep,
+    principal: BusinessPrincipalDep,
+) -> GenerationTemplate:
+    try:
+        return repository.enable_generation_template(template_id, version, actor=principal.subject)
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except GenerationTemplateTransitionError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+@router.post(
+    '/generation/templates/{template_id}/versions/{version}/deactivate',
+    response_model=GenerationTemplate,
+    dependencies=[Depends(require_roles(*GENERATION_TEMPLATE_WRITE_ROLES))],
+)
+async def deactivate_generation_template(
+    template_id: UUID,
+    version: int,
+    repository: BusinessRepositoryDep,
+    principal: BusinessPrincipalDep,
+) -> GenerationTemplate:
+    try:
+        return repository.disable_generation_template(template_id, version, actor=principal.subject)
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except GenerationTemplateTransitionError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+@router.post(
+    '/generation/templates/{template_id}/versions/{version}/disable',
+    response_model=GenerationTemplate,
+    dependencies=[Depends(require_roles(*GENERATION_TEMPLATE_WRITE_ROLES))],
+)
+async def disable_generation_template(
+    template_id: UUID,
+    version: int,
+    repository: BusinessRepositoryDep,
+    principal: BusinessPrincipalDep,
+) -> GenerationTemplate:
+    try:
+        return repository.disable_generation_template(template_id, version, actor=principal.subject)
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except GenerationTemplateTransitionError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
 
 

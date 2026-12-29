@@ -5725,6 +5725,10 @@ THINK_METADATA_KEYS = frozenset({'think', 'chosen_think', 'rejected_think'})
 # export fields rather than through this mapping.
 EXPORT_METADATA_KEYS = frozenset(
     {
+        'answer_template_id',
+        'answer_template_ref',
+        'answer_template_registry_version',
+        'answer_template_sha256',
         'answer_template_snapshot',
         'answer_template_version',
         'chosen_completion_id',
@@ -5741,6 +5745,10 @@ EXPORT_METADATA_KEYS = frozenset(
         'stage_sources',
         'stage_sources_version',
         'teacher_scoring',
+        'think_template_id',
+        'think_template_ref',
+        'think_template_registry_version',
+        'think_template_sha256',
         'think_template_snapshot',
         'think_template_version',
     }

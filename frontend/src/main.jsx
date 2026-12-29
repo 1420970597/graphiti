@@ -15,7 +15,7 @@ import { Tag } from '@openuidev/react-ui/Tag'
 import { TextArea } from '@openuidev/react-ui/TextArea'
 import '@openuidev/react-ui/styles/index.css'
 import './styles.css'
-import { accountApi, authApi, datasetsApi, documentsApi, generationApi, graphApi, isAbortError, jobsApi, registerSessionExpiryHandler, samplesApi, scenariosApi, systemSettingsApi, usersApi } from './api.js'
+import { accountApi, authApi, datasetsApi, documentsApi, generationApi, generationTemplatesApi, graphApi, isAbortError, jobsApi, registerSessionExpiryHandler, samplesApi, scenariosApi, systemSettingsApi, usersApi } from './api.js'
 import { DocumentExportPolicy } from './DocumentExportPolicy.jsx'
 import { DocumentDeletionRequest } from './DocumentDeletionRequest.jsx'
 import { formatDisplayDate, formatDisplayDateTime, formatDisplayTime } from './date-format.js'
@@ -75,6 +75,7 @@ import { canIngestDocument, countPendingReviewStatusCounts, documentDisplayStatu
 import { DEFAULT_PAGE_SIZE, EXPORT_HISTORY_PAGE_SIZE, mergeTaskSampleCounts, pageRangeLabel, pageRequestKey, previousPageOffset, probePageSize, splitProbedPage } from './pagination.js'
 import { JOB_EVENTS_PAGE_SIZE, JOB_HISTORY_PAGE_SIZE, mergeJobEvents, readJobEventsMetadata, readJobListMetadata } from './job-pagination.js'
 import { GENERATION_UNAVAILABLE_TEXT, buildCoverageIterationRequest, buildGenerationTaskRequest, describeGenerationCoverageInventory, describeGenerationUncoveredCoverageUnits, parseMultiTurnJsonField, resolveGenerationRestoreAction, shouldLoadGenerationInstantiation } from './generation-results-state.js'
+import { emptyGenerationTemplateForm, generationTemplateFormFromVersion, generationTemplateKey as generationTemplateKeyOf, publishedGenerationTemplates as selectPublishedGenerationTemplates, validateGenerationTemplateForm } from './generation-template-state.js'
 
 export { clearSessionBrowserData }
 export { createJobSession }
@@ -199,6 +200,8 @@ export function getWorkspaceCapabilities(roles = []) {
     exportDownload: documentWrites,
     exportRevoke: includesAnyRole(safeRoles, GRAPH_PROFILE_WRITE_ROLES),
     deletionRequest: includesAnyRole(safeRoles, GRAPH_PROFILE_WRITE_ROLES),
+    generationTemplateWrite: includesAnyRole(safeRoles, GRAPH_PROFILE_WRITE_ROLES),
+    generationTemplateReview: includesAnyRole(safeRoles, ['reviewer', 'system_admin']),
     systemSettings: includesAnyRole(safeRoles, SYSTEM_SETTINGS_ROLES),
   }
 }
@@ -1290,6 +1293,17 @@ export function AppContent({ sessionEpoch }) {
   const [publishedTemplates, setPublishedTemplates] = useState([])
   const [generationTemplateKey, setGenerationTemplateKey] = useState('')
   const [templateState, setTemplateState] = useState({ loading: false, error: '' })
+  const [generationTemplates, setGenerationTemplates] = useState([])
+  const [generationTemplateRegistryState, setGenerationTemplateRegistryState] = useState({ loading: false, error: '' })
+  const [generationThinkTemplateKey, setGenerationThinkTemplateKey] = useState('custom')
+  const [generationAnswerTemplateKey, setGenerationAnswerTemplateKey] = useState('custom')
+  const [generationTemplateDialog, setGenerationTemplateDialog] = useState(null)
+  const [generationTemplateForm, setGenerationTemplateForm] = useState(() => emptyGenerationTemplateForm())
+  const [generationTemplateSaving, setGenerationTemplateSaving] = useState(false)
+  const [generationTemplateError, setGenerationTemplateError] = useState('')
+  const [generationTemplateAction, setGenerationTemplateAction] = useState('')
+  const [generationTemplateReviewNote, setGenerationTemplateReviewNote] = useState('')
+  const [generationTemplateNotice, setGenerationTemplateNotice] = useState('')
   const [generationTasks, setGenerationTasks] = useState([])
   const [generationTaskState, setGenerationTaskState] = useState({ loading: false, error: '' })
   const [generationTaskDetail, setGenerationTaskDetail] = useState(emptyGenerationTaskDetail)
@@ -1411,6 +1425,16 @@ export function AppContent({ sessionEpoch }) {
   const passwordOperation = useRef(createDialogOperationState())
   const selectedGenerationTemplate = publishedTemplates.find((item) => `${item.template_id}:${item.version}` === generationTemplateKey) ?? null
   const selectedGenerationTemplateKey = scenarioTemplateKey(selectedGenerationTemplate)
+  const publishedGenerationTemplates = useMemo(
+    () => selectPublishedGenerationTemplates(generationTemplates),
+    [generationTemplates],
+  )
+  const selectedGenerationThinkTemplate = publishedGenerationTemplates.find(
+    (item) => item.template_kind === 'think' && generationTemplateKeyOf(item) === generationThinkTemplateKey,
+  ) ?? null
+  const selectedGenerationAnswerTemplate = publishedGenerationTemplates.find(
+    (item) => item.template_kind === 'answer' && generationTemplateKeyOf(item) === generationAnswerTemplateKey,
+  ) ?? null
   const graphScopeOptions = useMemo(() => {
     const byId = new Map()
     for (const document of [...documents, ...documentPageItems]) {
@@ -2436,18 +2460,201 @@ export function AppContent({ sessionEpoch }) {
     generationTemplateController.current = controller
     const requestId = ++generationTemplateRequest.current
     setTemplateState({ loading: true, error: '' })
-    try {
-      const result = await scenariosApi.list('', 'published', { signal: controller.signal })
-      if (generationTemplateRequest.current !== requestId) return
-      const items = result.items ?? []
+    setGenerationTemplateRegistryState({ loading: true, error: '' })
+    const [scenarioResult, generationTemplateResult] = await Promise.allSettled([
+      scenariosApi.list('', 'published', { signal: controller.signal }),
+      generationTemplatesApi.list({ limit: 500 }, { signal: controller.signal }),
+    ])
+    if (generationTemplateRequest.current !== requestId) return
+    if (scenarioResult.status === 'fulfilled') {
+      const items = scenarioResult.value?.items ?? []
       setPublishedTemplates(items)
       setGenerationTemplateKey((current) => items.some((item) => `${item.template_id}:${item.version}` === current)
         ? current
         : items[0] ? `${items[0].template_id}:${items[0].version}` : '')
       setTemplateState({ loading: false, error: '' })
-    } catch (error) {
-      if (generationTemplateRequest.current !== requestId) return
+    } else {
+      const error = scenarioResult.reason
       setTemplateState({ loading: false, error: `读取已发布场景失败：${error.message}` })
+    }
+    if (generationTemplateResult.status === 'fulfilled') {
+      const items = Array.isArray(generationTemplateResult.value?.items)
+        ? generationTemplateResult.value.items
+        : []
+      setGenerationTemplates(items)
+      const published = selectPublishedGenerationTemplates(items)
+      const availableKeys = (kind) => new Set(
+        published.filter((item) => item.template_kind === kind).map(generationTemplateKeyOf),
+      )
+      const thinkKeys = availableKeys('think')
+      const answerKeys = availableKeys('answer')
+      setGenerationThinkTemplateKey((current) => (thinkKeys.has(current) ? current : 'custom'))
+      setGenerationAnswerTemplateKey((current) => (answerKeys.has(current) ? current : 'custom'))
+      setGenerationTemplateRegistryState({ loading: false, error: '' })
+    } else {
+      const error = generationTemplateResult.reason
+      setGenerationTemplateRegistryState({
+        loading: false,
+        error: `读取生成模板失败：${error.message}`,
+      })
+    }
+  }
+
+  function openGenerationTemplateCreate() {
+    if (!getWorkspaceCapabilities(identity?.roles ?? []).generationTemplateWrite) {
+      setGenerationTemplateError('当前账号无生成模板管理权限。')
+      return
+    }
+    setGenerationTemplateForm(emptyGenerationTemplateForm())
+    setGenerationTemplateReviewNote('')
+    setGenerationTemplateError('')
+    setGenerationTemplateNotice('')
+    setGenerationTemplateDialog({ mode: 'create' })
+  }
+
+  function openGenerationTemplateVersion(template) {
+    if (!getWorkspaceCapabilities(identity?.roles ?? []).generationTemplateWrite) {
+      setGenerationTemplateError('当前账号无生成模板管理权限。')
+      return
+    }
+    setGenerationTemplateForm(generationTemplateFormFromVersion(template))
+    setGenerationTemplateReviewNote('')
+    setGenerationTemplateError('')
+    setGenerationTemplateNotice('')
+    setGenerationTemplateDialog({ mode: 'version', template })
+  }
+
+  function openGenerationTemplateReview(template) {
+    if (!getWorkspaceCapabilities(identity?.roles ?? []).generationTemplateReview) {
+      setGenerationTemplateError('当前账号无生成模板审核权限。')
+      return
+    }
+    setGenerationTemplateForm(emptyGenerationTemplateForm())
+    setGenerationTemplateReviewNote('')
+    setGenerationTemplateError('')
+    setGenerationTemplateNotice('')
+    setGenerationTemplateDialog({ mode: 'review', template })
+  }
+
+  function closeGenerationTemplateDialog() {
+    if (generationTemplateSaving) return
+    setGenerationTemplateDialog(null)
+    setGenerationTemplateError('')
+  }
+
+  function updateGenerationTemplateForm(field, value) {
+    setGenerationTemplateForm((current) => ({ ...current, [field]: value }))
+  }
+
+  async function saveGenerationTemplate(event) {
+    event.preventDefault()
+    if (!getWorkspaceCapabilities(identity?.roles ?? []).generationTemplateWrite) {
+      setGenerationTemplateError('当前账号无生成模板管理权限。')
+      return
+    }
+    const validation = validateGenerationTemplateForm(generationTemplateForm)
+    if (!validation.valid) {
+      setGenerationTemplateError(validation.error)
+      return
+    }
+    const epoch = sessionEpoch.current
+    setGenerationTemplateSaving(true)
+    setGenerationTemplateError('')
+    setGenerationTemplateNotice('')
+    try {
+      if (generationTemplateDialog?.mode === 'version' && generationTemplateDialog.template) {
+        await generationTemplatesApi.createVersion(
+          generationTemplateDialog.template.template_id,
+          validation.value,
+          generationTemplateDialog.template.version,
+        )
+        if (sessionEpoch.current !== epoch) return
+        setGenerationTemplateNotice('已创建新的草稿版本；提交审核并发布启用后才会出现在生成任务选项中。')
+      } else {
+        await generationTemplatesApi.create(validation.value)
+        if (sessionEpoch.current !== epoch) return
+        setGenerationTemplateNotice('已创建草稿模板；提交审核并发布启用后才会出现在生成任务选项中。')
+      }
+      setGenerationTemplateDialog(null)
+      await reloadGenerationTemplates()
+    } catch (error) {
+      if (sessionEpoch.current !== epoch) return
+      setGenerationTemplateError(error.message)
+    } finally {
+      if (sessionEpoch.current === epoch) setGenerationTemplateSaving(false)
+    }
+  }
+
+  async function mutateGenerationTemplate(template, action) {
+    const capabilities = getWorkspaceCapabilities(identity?.roles ?? [])
+    if (['submit', 'publish', 'disable', 'enable'].includes(action) && !capabilities.generationTemplateWrite) {
+      setGenerationTemplateError('当前账号无生成模板管理权限。')
+      return
+    }
+    if (action === 'disable' && !window.confirm(
+      `停用「${template.name}」v${template.version} 后，新生成任务将不能选择该版本；已有任务与样本的固定快照不受影响。`,
+    )) return
+    const key = `${generationTemplateKeyOf(template)}:${action}`
+    const epoch = sessionEpoch.current
+    setGenerationTemplateAction(key)
+    setGenerationTemplateError('')
+    setGenerationTemplateNotice('')
+    try {
+      if (action === 'submit') {
+        await generationTemplatesApi.submitForReview(template.template_id, template.version)
+      } else if (action === 'publish') {
+        await generationTemplatesApi.publish(template.template_id, template.version)
+      } else if (action === 'disable') {
+        await generationTemplatesApi.disable(template.template_id, template.version)
+      } else if (action === 'enable') {
+        await generationTemplatesApi.enable(template.template_id, template.version)
+      } else {
+        throw new Error('不支持的模板操作。')
+      }
+      if (sessionEpoch.current !== epoch) return
+      const notice = {
+        submit: '已提交审核。',
+        publish: '已发布并启用该模板版本。',
+        disable: '已停用该模板版本；已有任务和样本快照保持不变。',
+        enable: '已重新启用该模板版本。',
+      }[action]
+      setGenerationTemplateNotice(notice)
+      await reloadGenerationTemplates()
+    } catch (error) {
+      if (sessionEpoch.current !== epoch) return
+      setGenerationTemplateError(error.message)
+    } finally {
+      if (sessionEpoch.current === epoch) setGenerationTemplateAction('')
+    }
+  }
+
+  async function decideGenerationTemplateReview(approved) {
+    if (!getWorkspaceCapabilities(identity?.roles ?? []).generationTemplateReview) {
+      setGenerationTemplateError('当前账号无生成模板审核权限。')
+      return
+    }
+    const template = generationTemplateDialog?.template
+    if (!template || generationTemplateDialog?.mode !== 'review') return
+    const note = generationTemplateReviewNote.trim()
+    if (!approved && !note) {
+      setGenerationTemplateError('拒绝模板时必须填写审核意见。')
+      return
+    }
+    const epoch = sessionEpoch.current
+    setGenerationTemplateSaving(true)
+    setGenerationTemplateError('')
+    setGenerationTemplateNotice('')
+    try {
+      await generationTemplatesApi.review(template.template_id, template.version, { approved, note })
+      if (sessionEpoch.current !== epoch) return
+      setGenerationTemplateDialog(null)
+      setGenerationTemplateNotice(approved ? '审核通过；由数据管理员发布启用后可用于新任务。' : '已拒绝该模板版本并记录审核意见。')
+      await reloadGenerationTemplates()
+    } catch (error) {
+      if (sessionEpoch.current !== epoch) return
+      setGenerationTemplateError(error.message)
+    } finally {
+      if (sessionEpoch.current === epoch) setGenerationTemplateSaving(false)
     }
   }
 
@@ -4001,16 +4208,22 @@ export function AppContent({ sessionEpoch }) {
       return
     }
     const includeThinkValue = generationIncludeThink
-    const requiredThinkFieldsMissing = !thinkTemplate || !thinkTemplateVersion
+    const thinkTemplateRef = includeThinkValue && selectedGenerationThinkTemplate
+      ? { template_id: selectedGenerationThinkTemplate.template_id, version: selectedGenerationThinkTemplate.version }
+      : null
+    const answerTemplateRef = selectedGenerationAnswerTemplate
+      ? { template_id: selectedGenerationAnswerTemplate.template_id, version: selectedGenerationAnswerTemplate.version }
+      : null
+    const requiredThinkFieldsMissing = !thinkTemplateRef && (!thinkTemplate || !thinkTemplateVersion)
+    const requiredAnswerFieldsMissing = !answerTemplateRef && (!answerTemplate || !answerTemplateVersion)
     if (
       !coverageGoals.length
       || (includeThinkValue && requiredThinkFieldsMissing)
-      || !answerTemplate
-      || !answerTemplateVersion
+      || requiredAnswerFieldsMissing
     ) {
       setGenerationError(includeThinkValue
-        ? '请填写至少一个覆盖目标以及带版本号的思维过程和答案模板。'
-        : '请填写至少一个覆盖目标以及带版本号的答案模板。')
+        ? '请选择已发布模板，或填写至少一个覆盖目标以及带版本号的思维过程和答案模板。'
+        : '请选择已发布模板，或填写至少一个覆盖目标以及带版本号的答案模板。')
       return
     }
     if (coverageGoals.length > questionCount) {
@@ -4083,8 +4296,10 @@ export function AppContent({ sessionEpoch }) {
         coverageGoals,
         thinkTemplate: includeThinkValue ? thinkTemplate : '',
         thinkTemplateVersion: includeThinkValue ? thinkTemplateVersion : '',
+        thinkTemplateRef,
         answerTemplate,
         answerTemplateVersion,
+        answerTemplateRef,
         instruction: String(form.get('instruction') ?? '').trim(),
         includeThink: includeThinkValue,
         coverageIteration,
@@ -5128,6 +5343,17 @@ export function AppContent({ sessionEpoch }) {
     setPublishedTemplates([])
     setGenerationTemplateKey('')
     setTemplateState({ loading: false, error: '' })
+    setGenerationTemplates([])
+    setGenerationTemplateRegistryState({ loading: false, error: '' })
+    setGenerationThinkTemplateKey('custom')
+    setGenerationAnswerTemplateKey('custom')
+    setGenerationTemplateDialog(null)
+    setGenerationTemplateForm(emptyGenerationTemplateForm())
+    setGenerationTemplateSaving(false)
+    setGenerationTemplateError('')
+    setGenerationTemplateAction('')
+    setGenerationTemplateReviewNote('')
+    setGenerationTemplateNotice('')
     setGenerationTasks([])
     setGenerationTaskState({ loading: false, error: '' })
     closeGenerationTaskDetails()
@@ -5667,7 +5893,10 @@ export function AppContent({ sessionEpoch }) {
     StatusTag,
     cancelJob,
     closeGenerationTaskDetails,
+    closeGenerationTemplateDialog,
     createGenerationTask,
+    decideGenerationTemplateReview,
+    generationAnswerTemplateKey,
     generationClarification,
     generationCoverageIteration,
     generationError,
@@ -5683,32 +5912,54 @@ export function AppContent({ sessionEpoch }) {
     generationTaskDetail,
     generationTaskState,
     generationTasks,
+    generationTemplateAction,
+    generationTemplateDialog,
+    generationTemplateError,
+    generationTemplateForm,
     generationTemplateKey,
+    generationTemplateNotice,
     generationTemplatePanelState,
+    generationTemplateRegistryState,
+    generationTemplateReviewNote,
+    generationTemplateSaving,
+    generationThinkTemplateKey,
+    generationTemplates,
     getWorkspaceCapabilities,
     graphScope,
     identity,
     jobs,
     loadGenerationSnapshot,
     loadMoreGenerationTaskSamples,
+    mutateGenerationTemplate,
     navigate,
     openGenerationTaskDetails,
+    openGenerationTemplateCreate,
+    openGenerationTemplateReview,
+    openGenerationTemplateVersion,
     page,
+    publishedGenerationTemplates,
     publishedTemplates,
     refreshGenerationTasks,
     reloadGenerationTemplates,
     samples,
+    saveGenerationTemplate,
     scenarioInstanceFormState,
+    selectedGenerationAnswerTemplate,
     selectedGenerationTemplate,
     selectedGenerationTemplateKey,
+    selectedGenerationThinkTemplate,
+    setGenerationAnswerTemplateKey,
     setGenerationClarification,
     setGenerationCoverageIteration,
     setGenerationIncludeThink,
     setGenerationMultiTurn,
     setGenerationTab,
     setGenerationTemplateKey,
+    setGenerationTemplateReviewNote,
+    setGenerationThinkTemplateKey,
     setScenarioInstanceFormState,
     templateState,
+    updateGenerationTemplateForm,
   }
 
   const exportsPageApi = {

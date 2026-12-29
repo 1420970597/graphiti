@@ -444,6 +444,47 @@ test('generation payload omits think template fields when think is disabled and 
   )
 })
 
+test('generation payload pins exact published template references instead of inline text', () => {
+  const request = buildGenerationTaskRequest({
+    questionCount: 2,
+    coverageGoals: ['goal-a'],
+    thinkTemplateRef: { template_id: 'think-template-1', version: 2 },
+    answerTemplateRef: { template_id: 'answer-template-1', version: 3 },
+    thinkTemplate: 'ignored inline think',
+    thinkTemplateVersion: 'ignored-think-version',
+    answerTemplate: 'ignored inline answer',
+    answerTemplateVersion: 'ignored-answer-version',
+  })
+  assert.deepEqual(request, {
+    question_count: 2,
+    coverage_goals: ['goal-a'],
+    instruction: '',
+    include_think: true,
+    answer_template_ref: { template_id: 'answer-template-1', version: 3 },
+    think_template_ref: { template_id: 'think-template-1', version: 2 },
+  })
+  const disabledThink = buildGenerationTaskRequest({
+    questionCount: 1,
+    coverageGoals: ['goal-a'],
+    thinkTemplateRef: { template_id: 'think-template-1', version: 2 },
+    answerTemplateRef: { template_id: 'answer-template-1', version: 3 },
+    includeThink: false,
+  })
+  assert.equal('think_template_ref' in disabledThink, false)
+  assert.deepEqual(disabledThink.answer_template_ref, {
+    template_id: 'answer-template-1',
+    version: 3,
+  })
+  assert.throws(
+    () => buildGenerationTaskRequest({
+      questionCount: 1,
+      coverageGoals: ['goal-a'],
+      answerTemplateRef: { template_id: '', version: 1 },
+    }),
+    /已选生成模板引用无效/,
+  )
+})
+
 test('generation payload rejects coverage goals beyond the server count, length and byte caps', () => {
   const base = {
     questionCount: 50,

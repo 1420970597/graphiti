@@ -106,6 +106,7 @@ from graph_service.business.generation import (
     iter_legacy_scenario_field_values,
     pinned_correction_dependency_errors,
     pinned_correction_document_ids,
+    resolve_generation_request_templates,
     sample_correction_dependency_errors,
     sample_correction_document_ids,
     scenario_field_evidence,
@@ -1945,6 +1946,10 @@ async def generate_task_samples(
             status_code=422,
             detail='scenario snapshot graph scope must match task graph scope',
         )
+    try:
+        request = resolve_generation_request_templates(business_repository, request)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
     validate_idempotency_key_header(idempotency_key)
     try:
         provider_config = bind_provider_config(settings)

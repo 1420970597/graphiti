@@ -220,16 +220,24 @@
         "server/graph_service/business/generation.py",
         "server/graph_service/business/generation_router.py",
         "server/graph_service/business/exports.py",
-        "frontend/src/main.jsx"
+        "frontend/src/main.jsx",
+        "server/graph_service/business/models.py",
+        "server/graph_service/business/repository.py",
+        "server/graph_service/business/router.py",
+        "frontend/src/GenerationTemplateLibrary.jsx",
+        "frontend/src/generation-template-state.js",
+        "frontend/src/pages/generation-page.jsx"
       ],
       "tests": [
         "server/tests/test_business_generation_api.py",
         "server/tests/test_business_export_integrity.py",
         "server/tests/test_business_export_boundaries.py",
         "tests/business_core/test_datasets.py",
-        "tests/business_core/test_llamafactory_int.py"
+        "tests/business_core/test_llamafactory_int.py",
+        "server/tests/test_business_generation_templates.py",
+        "frontend/tests/generation-template-state.test.js"
       ],
-      "gaps": "已有显式 think 开关、条件模板校验、分阶段参数与版本化阶段来源摘要，关闭时不泄漏；六种格式 think 开/关边界回归见 `server/tests/test_business_export_boundaries.py`；仍缺步骤模板版本审核与逐结论证据校验增强，需模板负责人确认验收口径。"
+      "gaps": "已有显式 think 开关、条件模板校验、分阶段参数与版本化阶段来源摘要，关闭时不泄漏；版本化 think 步骤模板注册表支持指定/实际审核者、审核/发布启用/停用生命周期、与场景模板共用 `scenario_review_separation` 设置的稳定提交/审核用户 ID 与提交人不得自审约束（启用时分离错误 API 返回 403、缺失可信提交记录返回 409，关闭时保持兼容行为）、不可变版本、追加式审计与队列/样本固定快照（ID、注册版本、版本标签、内容 SHA-256 与引用快照），模板新版本或停用不影响既有任务和样本；旧内联模板请求保持兼容，六种格式 think 开/关边界回归见 `server/tests/test_business_export_boundaries.py`，注册表与快照回归见 `server/tests/test_business_generation_templates.py`；多轮结构化步骤序列仍由请求内 `multi_turn_steps` 管理（TODO 6.9/6.10），仍缺逐结论证据校验增强及业务方对正式模板内容的签署确认。"
     },
     {
       "id": "FR-08",
@@ -239,14 +247,22 @@
       "implementation": [
         "server/graph_service/business/generation.py",
         "server/graph_service/business/generation_router.py",
-        "frontend/src/main.jsx"
+        "frontend/src/main.jsx",
+        "server/graph_service/business/models.py",
+        "server/graph_service/business/repository.py",
+        "server/graph_service/business/router.py",
+        "frontend/src/GenerationTemplateLibrary.jsx",
+        "frontend/src/generation-template-state.js",
+        "frontend/src/pages/generation-page.jsx"
       ],
       "tests": [
         "server/tests/test_business_generation_api.py",
         "server/tests/test_business_provenance.py",
-        "server/tests/test_business_export_integrity.py"
+        "server/tests/test_business_export_integrity.py",
+        "server/tests/test_business_generation_templates.py",
+        "frontend/tests/generation-template-state.test.js"
       ],
-      "gaps": "已有公文模板提示、独立答案阶段、版本化阶段来源与证据引用落库；仍缺模板结构校验、引用完整性及无依据断言检查，需模板负责人确认校验规则后验收。"
+      "gaps": "已有公文模板提示、独立答案阶段、版本化阶段来源与证据引用落库；版本化公文答案风格模板注册表支持审核者身份、审核/发布启用/停用生命周期、与场景模板共用 `scenario_review_separation` 设置的提交/审核稳定用户 ID 与提交人不得自审（启用时分离错误 403、缺失提交记录 409）、不可变版本与追加式审计，生成请求可固定精确注册版本并在样本/导出元数据保留模板 ID、注册版本、版本标签、内容快照与 SHA-256，旧内联模板保持兼容；仍缺模板结构遵从校验、引用完整性及无依据断言检查，需模板负责人确认校验规则后验收。"
     },
     {
       "id": "FR-09",
@@ -322,7 +338,13 @@
         "server/graph_service/business/generation.py",
         "frontend/src/main.jsx",
         "server/graph_service/business/graph_corrections.py",
-        "scripts/compare_chunk_profiles.py"
+        "scripts/compare_chunk_profiles.py",
+        "server/graph_service/business/models.py",
+        "server/graph_service/business/repository.py",
+        "server/graph_service/business/router.py",
+        "frontend/src/GenerationTemplateLibrary.jsx",
+        "frontend/src/generation-template-state.js",
+        "frontend/src/pages/generation-page.jsx"
       ],
       "tests": [
         "server/tests/test_business_provenance.py",
@@ -332,9 +354,11 @@
         "server/tests/test_business_export_boundaries.py",
         "server/tests/test_business_generation_recovery.py",
         "server/tests/test_business_corrected_evidence.py",
-        "server/tests/test_business_generation_evidence_race.py"
+        "server/tests/test_business_generation_evidence_race.py",
+        "server/tests/test_business_generation_templates.py",
+        "frontend/tests/generation-template-state.test.js"
       ],
-      "gaps": "已有场景快照、分阶段提示/模型/参数、条件模板版本、阶段来源摘要及导出 manifest/代码版本校验；仍缺完整采样参数、不可变证据包快照与复现命令，需验收方确认复现口径。"
+      "gaps": "已有场景快照、分阶段提示/模型/参数、条件模板版本、阶段来源摘要及导出 manifest/代码版本校验；生成模板注册表为入队任务和生成样本固定精确模板版本内容、版本标签与 SHA-256 快照，模板停用/新版本不影响既有任务、样本或退回重生成；仍缺完整采样参数、不可变证据包快照与复现命令，需验收方确认复现口径。"
     },
     {
       "id": "FR-12",
@@ -792,14 +816,22 @@
         "server/graph_service/business/generation.py",
         "server/graph_service/business/generation_router.py",
         "frontend/src/main.jsx",
-        "frontend/src/review-sample-selection.js"
+        "frontend/src/review-sample-selection.js",
+        "server/graph_service/business/models.py",
+        "server/graph_service/business/repository.py",
+        "server/graph_service/business/router.py",
+        "frontend/src/GenerationTemplateLibrary.jsx",
+        "frontend/src/generation-template-state.js",
+        "frontend/src/pages/generation-page.jsx"
       ],
       "tests": [
         "server/tests/test_business_generation_api.py",
         "server/tests/test_business_export_integrity.py",
-        "frontend/tests/review-sample-selection.test.js"
+        "frontend/tests/review-sample-selection.test.js",
+        "server/tests/test_business_generation_templates.py",
+        "frontend/tests/generation-template-state.test.js"
       ],
-      "gaps": "已有问题/think/答案分阶段来源、条件 think 模板、版本化阶段来源摘要及同屏证据审核队列；仍缺步骤/公文模板校验与逐结论证据展示，需模板负责人确认规则后验收。"
+      "gaps": "已有问题/think/答案分阶段来源、条件 think 模板、版本化 think 步骤/公文答案模板注册表（审核者身份、与场景模板共用 `scenario_review_separation` 设置的提交/审核稳定用户 ID 与提交人不得自审、审核与启停生命周期、不可变版本及队列/样本快照）、版本化阶段来源摘要及同屏证据审核队列；仍缺步骤/公文模板结构校验与逐结论证据展示，需模板负责人确认规则后验收。"
     },
     {
       "id": "AC-10",

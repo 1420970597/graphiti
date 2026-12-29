@@ -69,8 +69,13 @@ same active-job/document precedence. Writers get a 重试写入图谱 entry on f
 existing confirmation, session, idempotency, and job-tracking flow; read-only roles see the failed state without a
 retry control.
 
-**Generation and zero samples.** Generation snapshots a published template, creates a server task, and reads
-authorized tasks. A generation job can end `succeeded` with a failed business result and no samples: show 处理失败
+**Generation and zero samples.** Generation snapshots a published scenario template, creates a server task, and reads
+authorized tasks. The task form can select published and enabled think-step or answer-style templates from the
+versioned generation template registry (or fall back to inline custom template fields); the payload pins exact
+template IDs and versions for immutable job/sample snapshots. A “生成模板” tab lists role-visible template versions
+and supports create/new version, submit for review, reviewer approve/reject with a required rejection note, publish,
+and deactivate/reactivate actions; management controls are gated by role while the server enforces authorization and
+scope checks. A generation job can end `succeeded` with a failed business result and no samples: show 处理失败
 with the mapped stop reason, preserve configured-goal coverage without candidate fact labels, store no samples, and
 keep them out of review. Metrics distinguish 有效候选数, 二次检索证据, and 已入库样本, showing 不可用 when unavailable.
 

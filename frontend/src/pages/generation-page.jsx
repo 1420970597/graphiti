@@ -7,8 +7,10 @@ import { TableCell, TableRow } from '@openuidev/react-ui/Table'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@openuidev/react-ui/Tabs'
 import { Tag } from '@openuidev/react-ui/Tag'
 import { TextArea } from '@openuidev/react-ui/TextArea'
-import { Eye, FileText, RefreshCw, Sparkles } from 'lucide-react'
+import { Check, Eye, FileText, RefreshCw, Sparkles, X } from 'lucide-react'
+import { GenerationTemplateLibrary } from '../GenerationTemplateLibrary.jsx'
 import { resolveGenerationDiagnostic } from '../generation-diagnostics.js'
+import { generationTemplateKey as generationTemplateKeyOf } from '../generation-template-state.js'
 import { describeGenerationAttemptCount, describeGenerationCandidateQuestionCount, describeGenerationCoverageSummary, describeGenerationCoverageTableEmpty, describeGenerationFailureReason, describeGenerationGoalUnitCoverage, describeGenerationInstantiation, describeGenerationIterationPolicy, describeGenerationMetric, describeGenerationStopReason, describeGenerationStoredSampleCount, describeGenerationUncoveredGoals, generationThinkTemplateControlProps } from '../generation-results-state.js'
 import { GenerationFailureDiagnostics } from '../GenerationFailureDiagnostics.jsx'
 import { isActiveJob } from '../job-session-state.js'
@@ -21,7 +23,10 @@ export default function renderGenerationPage(app) {
   const {
     cancelJob,
     closeGenerationTaskDetails,
+    closeGenerationTemplateDialog,
     createGenerationTask,
+    decideGenerationTemplateReview,
+    generationAnswerTemplateKey,
     generationClarification,
     generationCoverageIteration,
     generationError,
@@ -36,30 +41,52 @@ export default function renderGenerationPage(app) {
     generationTaskDetail,
     generationTaskState,
     generationTasks,
+    generationTemplateAction,
+    generationTemplateDialog,
+    generationTemplateError,
+    generationTemplateForm,
     generationTemplateKey,
+    generationTemplateNotice,
+    generationTemplateRegistryState,
+    generationTemplateReviewNote,
+    generationTemplateSaving,
+    generationThinkTemplateKey,
+    generationTemplates,
     graphScope,
     identity,
     jobs,
     loadGenerationSnapshot,
     loadMoreGenerationTaskSamples,
+    mutateGenerationTemplate,
     navigate,
     openGenerationTaskDetails,
+    openGenerationTemplateCreate,
+    openGenerationTemplateReview,
+    openGenerationTemplateVersion,
     page,
+    publishedGenerationTemplates,
     publishedTemplates,
     refreshGenerationTasks,
     reloadGenerationTemplates,
     samples,
+    saveGenerationTemplate,
     scenarioInstanceFormState,
+    selectedGenerationAnswerTemplate,
     selectedGenerationTemplate,
     selectedGenerationTemplateKey,
+    selectedGenerationThinkTemplate,
+    setGenerationAnswerTemplateKey,
     setGenerationClarification,
     setGenerationCoverageIteration,
     setGenerationIncludeThink,
     setGenerationMultiTurn,
     setGenerationTab,
     setGenerationTemplateKey,
+    setGenerationTemplateReviewNote,
+    setGenerationThinkTemplateKey,
     setScenarioInstanceFormState,
     templateState,
+    updateGenerationTemplateForm,
   } = app
   const {
     DataTable,
@@ -79,6 +106,27 @@ export default function renderGenerationPage(app) {
 
   const capabilities = getWorkspaceCapabilities(identity?.roles ?? [])
   const templatePanelState = generationTemplatePanelState(templateState, publishedTemplates)
+  const thinkTemplateOptions = [
+    { value: 'custom', label: '自定义模板（使用下方文本）' },
+    ...publishedGenerationTemplates
+      .filter((item) => item.template_kind === 'think')
+      .map((item) => ({
+        value: generationTemplateKeyOf(item),
+        label: `${item.name} · v${item.version}${item.reviewed_by ? ` · 审核 ${item.reviewed_by}` : ''}`,
+      })),
+  ]
+  const answerTemplateOptions = [
+    { value: 'custom', label: '自定义模板（使用下方文本）' },
+    ...publishedGenerationTemplates
+      .filter((item) => item.template_kind === 'answer')
+      .map((item) => ({
+        value: generationTemplateKeyOf(item),
+        label: `${item.name} · v${item.version}${item.reviewed_by ? ` · 审核 ${item.reviewed_by}` : ''}`,
+      })),
+  ]
+  const thinkTemplateControlProps = generationThinkTemplateControlProps(generationIncludeThink)
+  const thinkCustomRequired = thinkTemplateControlProps.required && !selectedGenerationThinkTemplate
+  const answerCustomRequired = !selectedGenerationAnswerTemplate
   const snapshotPanelState = generationResult
     ? generationSnapshotPanelState(generationResult, generationSnapshotState)
     : 'idle'
@@ -97,6 +145,7 @@ export default function renderGenerationPage(app) {
         <TabsTrigger value="configure" text="任务配置" />
         <TabsTrigger value="results" text={<>最近结果 {generationResult && <span className="tab-count">1</span>}</>} />
         <TabsTrigger value="tasks" text={<>任务历史 <span className="tab-count">{generationTasks.length}</span></>} />
+        <TabsTrigger value="templates" text={<>生成模板 <span className="tab-count">{generationTemplates.length}</span></>} />
       </TabsList>
       <TabsContent value="configure" forceMount>
         <section className="panel">
@@ -124,13 +173,25 @@ export default function renderGenerationPage(app) {
               <Field label="数据集 instruction"><Input name="instruction" maxLength={5000} placeholder="可留空；导出时默认保留空 instruction，可在导出页覆盖" /></Field>
             </div>
             <Field label="图谱覆盖目标，每行一项" hint={`最多 ${COVERAGE_GOAL_MAX_ENTRIES} 项，每项最多 ${COVERAGE_GOAL_MAX_LENGTH} 字符，合计最多 ${COVERAGE_GOALS_MAX_BYTES} 字节（UTF-8）。`}><TextArea name="coverage_goals" rows={3} required maxLength={COVERAGE_GOALS_TEXTAREA_MAX_LENGTH} defaultValue="覆盖场景涉及的关键实体及其关系\n覆盖跨来源书籍中可关联的实体关系" /></Field>
+            {generationTemplateRegistryState.loading && <div className="loading-state">正在读取已发布生成模板…</div>}
+            {generationTemplateRegistryState.error && <Callout variant="warning" title="生成模板库读取失败" description={`${generationTemplateRegistryState.error} 可继续使用自定义模板。`} />}
             <div className="form-two-col">
-              <Field label="思维过程模板版本"><Input name="think_template_version" {...generationThinkTemplateControlProps(generationIncludeThink)} maxLength={100} defaultValue="think.v1" /></Field>
-              <Field label="答案模板版本"><Input name="answer_template_version" required maxLength={100} defaultValue="answer.v1" /></Field>
+              <DropdownField label="已发布 think 步骤模板（可选）" value={generationThinkTemplateKey} onValueChange={setGenerationThinkTemplateKey} disabled={!generationIncludeThink} options={thinkTemplateOptions} />
+              <DropdownField label="已发布公文答案模板（可选）" value={generationAnswerTemplateKey} onValueChange={setGenerationAnswerTemplateKey} options={answerTemplateOptions} />
             </div>
-            <details className="advanced-fields"><summary>编辑生成模板</summary><div className="form-grid">
-              <Field label="思维过程模板"><TextArea name="think_template" rows={4} {...generationThinkTemplateControlProps(generationIncludeThink)} maxLength={10000} defaultValue="按模板步骤检索给定图谱证据，逐步说明证据与问题之间的关系。只引用已提供的证据，不补充外部事实。" /></Field>
-              <Field label="答案模板"><TextArea name="answer_template" rows={4} required maxLength={10000} defaultValue="仅依据给定证据和所选场景，按规范公文结构形成训练回答。区分证据事实、推断与限制，不补造事实，不生成针对现实对象的可执行行动指令。" /></Field>
+            {(selectedGenerationThinkTemplate || selectedGenerationAnswerTemplate) && <p className="provenance-line">
+              {selectedGenerationThinkTemplate && `think 模板 ${selectedGenerationThinkTemplate.name} v${selectedGenerationThinkTemplate.version} · 审核者 ${selectedGenerationThinkTemplate.reviewed_by || selectedGenerationThinkTemplate.reviewer || '未记录'}`}
+              {selectedGenerationThinkTemplate && selectedGenerationAnswerTemplate && ' · '}
+              {selectedGenerationAnswerTemplate && `答案模板 ${selectedGenerationAnswerTemplate.name} v${selectedGenerationAnswerTemplate.version} · 审核者 ${selectedGenerationAnswerTemplate.reviewed_by || selectedGenerationAnswerTemplate.reviewer || '未记录'}`}
+              。任务入队时会固定所选精确版本快照。
+            </p>}
+            <div className="form-two-col">
+              <Field label="思维过程模板版本"><Input name="think_template_version" required={thinkCustomRequired} disabled={!generationIncludeThink || Boolean(selectedGenerationThinkTemplate)} maxLength={100} defaultValue="think.v1" /></Field>
+              <Field label="答案模板版本"><Input name="answer_template_version" required={answerCustomRequired} disabled={Boolean(selectedGenerationAnswerTemplate)} maxLength={100} defaultValue="answer.v1" /></Field>
+            </div>
+            <details className="advanced-fields"><summary>编辑自定义生成模板</summary><div className="form-grid">
+              <Field label="思维过程模板"><TextArea name="think_template" rows={4} required={thinkCustomRequired} disabled={!generationIncludeThink || Boolean(selectedGenerationThinkTemplate)} maxLength={10000} defaultValue="按模板步骤检索给定图谱证据，逐步说明证据与问题之间的关系。只引用已提供的证据，不补充外部事实。" /></Field>
+              <Field label="答案模板"><TextArea name="answer_template" rows={4} required={answerCustomRequired} disabled={Boolean(selectedGenerationAnswerTemplate)} maxLength={10000} defaultValue="仅依据给定证据和所选场景，按规范公文结构形成训练回答。区分证据事实、推断与限制，不补造事实，不生成针对现实对象的可执行行动指令。" /></Field>
             </div></details>
             <label className="checkbox-row"><input name="include_think" type="checkbox" checked={generationIncludeThink} onChange={(event) => setGenerationIncludeThink(event.target.checked)} />在本批生成样本中保留模板生成的 think 字段</label>
             {!generationIncludeThink && <p className="secondary-text">已关闭 think 生成：思维过程模板与版本已禁用，请求不会提交这两个字段。</p>}
@@ -220,6 +281,27 @@ export default function renderGenerationPage(app) {
           </DataTable>
         </section>
       </TabsContent>
+      <TabsContent value="templates" forceMount>
+        {!generationTemplateDialog && generationTemplateNotice && <Callout variant="info" title="模板操作已完成" description={generationTemplateNotice} />}
+        {!generationTemplateDialog && generationTemplateError && <Callout variant="danger" title="模板操作未完成" description={generationTemplateError} />}
+        <GenerationTemplateLibrary
+          DataTable={DataTable}
+          EmptyRow={EmptyRow}
+          StatusTag={StatusTag}
+          action={generationTemplateAction}
+          identity={identity}
+          items={generationTemplates}
+          onDisable={(template) => mutateGenerationTemplate(template, 'disable')}
+          onEnable={(template) => mutateGenerationTemplate(template, 'enable')}
+          onOpenCreate={openGenerationTemplateCreate}
+          onOpenReview={openGenerationTemplateReview}
+          onOpenVersion={openGenerationTemplateVersion}
+          onPublish={(template) => mutateGenerationTemplate(template, 'publish')}
+          onRefresh={reloadGenerationTemplates}
+          onSubmitForReview={(template) => mutateGenerationTemplate(template, 'submit')}
+          registryState={generationTemplateRegistryState}
+        />
+      </TabsContent>
     </Tabs>
     {generationTaskDetail.open && <Modal title="生成任务详情" description={generationTaskDetail.taskId} className="generation-task-modal" onClose={closeGenerationTaskDetails}>
       {generationTaskDetail.loading && <div className="loading-state">正在读取任务详情…</div>}
@@ -243,6 +325,64 @@ export default function renderGenerationPage(app) {
           {generationTaskDetail.nextOffset !== null && <Button variant="secondary" size="small" onClick={loadMoreGenerationTaskSamples} disabled={generationTaskDetail.loadingMore}>{generationTaskDetail.loadingMore ? '正在读取…' : '加载更多样本'}</Button>}
         </div>
       </div>}
+    </Modal>}
+    {generationTemplateDialog && ['create', 'version'].includes(generationTemplateDialog.mode) && <Modal
+      title={generationTemplateDialog.mode === 'version'
+        ? `创建「${generationTemplateDialog.template?.name || '生成模板'}」新版本`
+        : '新建生成模板'}
+      description="保存会创建不可变的新版本内容；提交审核并发布启用后，才能在生成任务中选择该版本。"
+      onClose={closeGenerationTemplateDialog}
+      closeDisabled={generationTemplateSaving}
+    >
+      <form className="form-grid" onSubmit={saveGenerationTemplate}>
+        <div className="form-two-col">
+          <DropdownField
+            label="模板类型"
+            value={generationTemplateForm.template_kind}
+            onValueChange={(value) => updateGenerationTemplateForm('template_kind', value)}
+            disabled={generationTemplateDialog.mode === 'version'}
+            options={[
+              { value: 'think', label: 'Think 步骤模板' },
+              { value: 'answer', label: '公文答案模板' },
+            ]}
+            required
+          />
+          <Field label="指定审核者（可选）"><Input value={generationTemplateForm.reviewer} onChange={(event) => updateGenerationTemplateForm('reviewer', event.target.value)} maxLength={200} placeholder="记录负责审核的账号或角色" disabled={generationTemplateSaving} /></Field>
+        </div>
+        <Field label="模板名称"><Input value={generationTemplateForm.name} onChange={(event) => updateGenerationTemplateForm('name', event.target.value)} maxLength={200} required disabled={generationTemplateSaving} /></Field>
+        <Field label="模板说明（可选）"><Input value={generationTemplateForm.description} onChange={(event) => updateGenerationTemplateForm('description', event.target.value)} maxLength={2000} disabled={generationTemplateSaving} /></Field>
+        <Field label="模板内容" hint="Think 步骤模板只定义分析步骤，不混入答案公文格式；答案模板定义正文行文规范。任务会固定所选版本内容快照和 SHA-256。">
+          <TextArea value={generationTemplateForm.content} onChange={(event) => updateGenerationTemplateForm('content', event.target.value)} rows={7} maxLength={10000} required disabled={generationTemplateSaving} />
+        </Field>
+        {generationTemplateError && <Callout variant="danger" title="模板保存失败" description={generationTemplateError} />}
+        <div className="modal-actions">
+          <Button variant="secondary" type="button" onClick={closeGenerationTemplateDialog} disabled={generationTemplateSaving}>取消</Button>
+          <Button variant="primary" type="submit" disabled={generationTemplateSaving}>{generationTemplateSaving ? '正在保存…' : '保存模板版本'}</Button>
+        </div>
+      </form>
+    </Modal>}
+    {generationTemplateDialog?.mode === 'review' && <Modal
+      title={`审核「${generationTemplateDialog.template?.name || '生成模板'}」v${generationTemplateDialog.template?.version ?? ''}`}
+      description="审核通过后，数据管理员还需单独发布启用该版本。拒绝时必须记录审核理由。"
+      onClose={closeGenerationTemplateDialog}
+      closeDisabled={generationTemplateSaving}
+    >
+      <div className="form-grid">
+        <div className="detail-block">
+          <h3>待审核模板版本</h3>
+          <p><strong>{generationTemplateDialog.template?.name}</strong></p>
+          <p className="muted-copy">{generationTemplateDialog.template?.description || '未填写说明'}</p>
+          <p>指定审核者：{generationTemplateDialog.template?.reviewer || '未指定'}</p>
+          <pre className="template-review-content">{generationTemplateDialog.template?.content}</pre>
+        </div>
+        <Field label="审核意见（拒绝时必填）"><TextArea value={generationTemplateReviewNote} onChange={(event) => setGenerationTemplateReviewNote(event.target.value)} rows={4} maxLength={2000} placeholder="记录需要修订的模板内容或拒绝原因" disabled={generationTemplateSaving} /></Field>
+        {generationTemplateError && <Callout variant="danger" title="审核未完成" description={generationTemplateError} />}
+        <div className="modal-actions">
+          <Button variant="secondary" type="button" onClick={closeGenerationTemplateDialog} disabled={generationTemplateSaving}>取消</Button>
+          <Button variant="tertiary" type="button" onClick={() => decideGenerationTemplateReview(false)} disabled={generationTemplateSaving || !generationTemplateReviewNote.trim()} iconLeft={<X size={15} />}>{generationTemplateSaving ? '正在保存…' : '退回修改'}</Button>
+          <Button variant="primary" type="button" onClick={() => decideGenerationTemplateReview(true)} disabled={generationTemplateSaving} iconLeft={<Check size={15} />}>{generationTemplateSaving ? '正在保存…' : '审核通过'}</Button>
+        </div>
+      </div>
     </Modal>}
   </>
 }

@@ -86,6 +86,8 @@ test('role capabilities exactly match document, scoring, review, and export rout
     exportDownload: false,
     exportRevoke: false,
     deletionRequest: false,
+    generationTemplateWrite: false,
+    generationTemplateReview: false,
     systemSettings: false,
   })
 
@@ -96,6 +98,8 @@ test('role capabilities exactly match document, scoring, review, and export rout
   assert.equal(reviewer.teacherScoring, false)
   assert.equal(reviewer.exportPreview, false)
   assert.equal(reviewer.exportDownload, false)
+  assert.equal(reviewer.generationTemplateWrite, false)
+  assert.equal(reviewer.generationTemplateReview, true)
   assert.equal(reviewer.systemSettings, false)
 
   for (const role of ['data_preparer']) {
@@ -109,6 +113,8 @@ test('role capabilities exactly match document, scoring, review, and export rout
     assert.equal(capabilities.graphProfileWrites, false)
     assert.equal(capabilities.exportRevoke, false)
     assert.equal(capabilities.deletionRequest, false)
+    assert.equal(capabilities.generationTemplateWrite, false)
+    assert.equal(capabilities.generationTemplateReview, false)
     assert.equal(capabilities.systemSettings, false)
   }
 
@@ -123,12 +129,16 @@ test('role capabilities exactly match document, scoring, review, and export rout
     assert.equal(capabilities.sampleReview, true)
     assert.equal(capabilities.graphReview, true)
     assert.equal(capabilities.graphProfileWrites, true)
+    assert.equal(capabilities.generationTemplateWrite, true)
+    assert.equal(capabilities.generationTemplateReview, role === 'system_admin')
     assert.equal(capabilities.systemSettings, role === 'system_admin')
   }
 
   const combined = getWorkspaceCapabilities(['read_only', 'reviewer', 'data_preparer'])
   assert.equal(combined.sampleReview, true)
   assert.equal(combined.documentWrites, true)
+  assert.equal(combined.generationTemplateWrite, false)
+  assert.equal(combined.generationTemplateReview, true)
   assert.equal(combined.exportRevoke, false)
   assert.equal(combined.systemSettings, false)
 })

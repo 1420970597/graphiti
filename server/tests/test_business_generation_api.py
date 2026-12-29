@@ -6988,6 +6988,8 @@ def test_generation_request_identity_omits_default_policy_and_binds_configured_p
             'decision_chain_id',
             'decision_chain_version',
             'scenario_chain_pair_id',
+            'think_template_ref',
+            'answer_template_ref',
         }
     }
 
@@ -7956,6 +7958,8 @@ async def test_generation_one_pass_keeps_historical_prompt_and_stage_metadata(ap
             'decision_chain_id',
             'decision_chain_version',
             'scenario_chain_pair_id',
+            'think_template_ref',
+            'answer_template_ref',
         }
     }
 

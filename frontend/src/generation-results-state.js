@@ -258,13 +258,25 @@ function cloneJsonValue(value, label) {
   }
 }
 
+function normalizeGenerationTemplateRef(ref) {
+  if (ref === null || ref === undefined) return null
+  const templateId = typeof ref.template_id === 'string' ? ref.template_id.trim() : ''
+  const version = Number(ref.version)
+  if (!templateId || !Number.isInteger(version) || version < 1) {
+    throw new Error('已选生成模板引用无效，请重新选择已发布且启用的模板版本。')
+  }
+  return { template_id: templateId, version }
+}
+
 export function buildGenerationTaskRequest({
   questionCount,
   coverageGoals,
   thinkTemplate = '',
   thinkTemplateVersion = '',
+  thinkTemplateRef = null,
   answerTemplate,
   answerTemplateVersion,
+  answerTemplateRef = null,
   instruction = '',
   includeThink = true,
   coverageIteration = null,
@@ -283,22 +295,32 @@ export function buildGenerationTaskRequest({
   if (!['single_turn', 'multi_turn'].includes(outputMode)) {
     throw new Error('输出模式必须是单轮或多轮。')
   }
+  const answerTemplateReference = normalizeGenerationTemplateRef(answerTemplateRef)
   const request = {
     question_count: questionCount,
     coverage_goals: [...coverageGoals],
-    answer_template: answerTemplate,
-    answer_template_version: answerTemplateVersion,
     instruction,
     include_think: includeThink,
   }
+  if (answerTemplateReference) {
+    request.answer_template_ref = answerTemplateReference
+  } else {
+    request.answer_template = answerTemplate
+    request.answer_template_version = answerTemplateVersion
+  }
   if (includeThink) {
-    const template = String(thinkTemplate ?? '').trim()
-    const version = String(thinkTemplateVersion ?? '').trim()
-    if (!template || !version) {
-      throw new Error('启用思维过程生成时必须填写思维过程模板及版本。')
+    const thinkTemplateReference = normalizeGenerationTemplateRef(thinkTemplateRef)
+    if (thinkTemplateReference) {
+      request.think_template_ref = thinkTemplateReference
+    } else {
+      const template = String(thinkTemplate ?? '').trim()
+      const version = String(thinkTemplateVersion ?? '').trim()
+      if (!template || !version) {
+        throw new Error('启用思维过程生成时必须填写思维过程模板及版本。')
+      }
+      request.think_template = template
+      request.think_template_version = version
     }
-    request.think_template = template
-    request.think_template_version = version
   }
   if (coverageIteration) {
     request.coverage_iteration = { ...coverageIteration }

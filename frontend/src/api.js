@@ -499,6 +499,86 @@ export const scenariosApi = {
   },
 }
 
+export const generationTemplatesApi = {
+  list({ kind = '', status = '', search = '', enabled = null, limit = null, offset = 0 } = {}, options = {}) {
+    const parameters = new URLSearchParams()
+    if (kind) parameters.set('kind', kind)
+    if (status) parameters.set('status', status)
+    if (search) parameters.set('search', search)
+    if (enabled === true || enabled === false) parameters.set('enabled', String(enabled))
+    if (limit !== null) parameters.set('limit', String(limit))
+    if (offset) parameters.set('offset', String(offset))
+    const query = parameters.size ? `?${parameters}` : ''
+    return request(`/generation/templates${query}`, options?.signal ? { signal: options.signal } : {})
+  },
+  get(templateId, version = null, options = {}) {
+    const parameters = new URLSearchParams()
+    if (version !== null) parameters.set('version', String(version))
+    const query = parameters.size ? `?${parameters}` : ''
+    return request(
+      `/generation/templates/${encodeURIComponent(templateId)}${query}`,
+      options?.signal ? { signal: options.signal } : {},
+    )
+  },
+  create(values) {
+    return request('/generation/templates', { method: 'POST', body: JSON.stringify(values) })
+  },
+  createVersion(templateId, values, expectedVersion) {
+    const parameters = new URLSearchParams()
+    if (expectedVersion) parameters.set('expected_version', String(expectedVersion))
+    const query = parameters.size ? `?${parameters}` : ''
+    return request(`/generation/templates/${encodeURIComponent(templateId)}/versions${query}`, {
+      method: 'POST',
+      body: JSON.stringify(values),
+    })
+  },
+  submitForReview(templateId, version) {
+    return request(
+      `/generation/templates/${encodeURIComponent(templateId)}/versions/${encodeURIComponent(version)}/submit`,
+      { method: 'POST' },
+    )
+  },
+  review(templateId, version, decision) {
+    return request(
+      `/generation/templates/${encodeURIComponent(templateId)}/versions/${encodeURIComponent(version)}/review`,
+      { method: 'POST', body: JSON.stringify(decision) },
+    )
+  },
+  diff(templateId, fromVersion, toVersion) {
+    const parameters = new URLSearchParams({
+      from_version: String(fromVersion),
+      to_version: String(toVersion),
+    })
+    return request(
+      `/generation/templates/${encodeURIComponent(templateId)}/versions/diff?${parameters}`,
+    )
+  },
+  publish(templateId, version) {
+    return request(
+      `/generation/templates/${encodeURIComponent(templateId)}/versions/${encodeURIComponent(version)}/publish`,
+      { method: 'POST' },
+    )
+  },
+  enable(templateId, version) {
+    return request(
+      `/generation/templates/${encodeURIComponent(templateId)}/versions/${encodeURIComponent(version)}/enable`,
+      { method: 'POST' },
+    )
+  },
+  deactivate(templateId, version) {
+    return request(
+      `/generation/templates/${encodeURIComponent(templateId)}/versions/${encodeURIComponent(version)}/deactivate`,
+      { method: 'POST' },
+    )
+  },
+  disable(templateId, version) {
+    return request(
+      `/generation/templates/${encodeURIComponent(templateId)}/versions/${encodeURIComponent(version)}/disable`,
+      { method: 'POST' },
+    )
+  },
+}
+
 export const generationApi = {
   createScenarioSnapshot(values) {
     return request('/scenarios/instances', { method: 'POST', body: JSON.stringify(values) })

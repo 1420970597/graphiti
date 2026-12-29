@@ -95,7 +95,11 @@ registration completed on the server.
 - **Single-turn datasets:** versioned scenario templates and immutable snapshots feed single-turn question, optional
   `think`, and answer generation, teacher scoring, human review, DPO preference selection, and approved-only
   Alpaca/ShareGPT/GRPO/DPO exports plus LLaMA-Factory SFT/DPO ZIP packages (`llamafactory.sft.zip.v2`,
-  `llamafactory.dpo.zip.v2`). Alpaca and LLaMA-Factory SFT keep each sample's instruction and never
+  `llamafactory.dpo.zip.v2`). Versioned think-step and answer-style generation templates with reviewer identity,
+  publish/enable and deactivate/disable lifecycle, immutable content versions, and pinned job/sample snapshots
+  (ID, registry version, content SHA-256, and export metadata) select prompt content for generation; legacy inline
+  template requests remain supported, and disabled or newer template versions never alter queued jobs or existing
+  samples. Alpaca and LLaMA-Factory SFT keep each sample's instruction and never
   inject a language-specific default: an unset instruction stays empty (the reader accepts that while
   `input` carries the task), and an export request can set one explicit instruction override that is
   recorded in the manifest. LLaMA-Factory packages contain only `data.jsonl` and `dataset_info.json` using the
@@ -255,7 +259,9 @@ bearer session.
   `POST /tasks/{task_id}/generate` for that task. Existing tasks remain readable through the list/get endpoints.
 - **Graph:** `GET/POST /graph/extraction-profile`, `GET /graph/search`, `GET /graph/episodes/{episode_uuid}/resolution`,
   `GET/PUT /graph/relations/{edge_uuid}/corrections`, and `PUT /graph/relations/{edge_uuid}/review`.
-- **Generation/review/export:** `POST /tasks/{task_id}/generate`, `/samples` list/get, score, and review,
+- **Generation templates and generation/review/export:** `/generation/templates` create/list/get, version create/diff,
+  submit/review/publish/enable/deactivate/disable for versioned think-step and answer-style templates;
+  `POST /tasks/{task_id}/generate`, `/samples` list/get, score, and review,
   `POST /datasets/export/preview`, `POST /datasets/export`, `GET /datasets/exports`,
   `GET /datasets/exports/{export_id}/download`, and `POST /datasets/exports/{export_id}/revoke`.
 

@@ -295,6 +295,84 @@ class ScenarioTemplateList(BaseModel):
     total: int
 
 
+class GenerationTemplateKind(StrEnum):
+    THINK = 'think'
+    ANSWER = 'answer'
+
+
+class GenerationTemplateReference(BusinessModel):
+    model_config = ConfigDict(extra='forbid', frozen=True)
+
+    template_id: UUID
+    version: int = Field(ge=1)
+
+
+class GenerationTemplateFields(BusinessModel):
+    template_kind: GenerationTemplateKind
+    name: str = Field(min_length=1, max_length=200)
+    description: str = Field(default='', max_length=2000)
+    content: str = Field(min_length=1, max_length=10_000)
+    reviewer: str | None = Field(default=None, max_length=200)
+
+    @field_validator('name', 'content')
+    @classmethod
+    def require_nonblank_generation_template_text(cls, value: str, info: Any) -> str:
+        if not value.strip():
+            raise ValueError(f'{info.field_name} must not be blank')
+        return value
+
+    @field_validator('reviewer')
+    @classmethod
+    def normalize_generation_template_reviewer(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError('reviewer must not be blank when provided')
+        return normalized
+
+
+class GenerationTemplateCreate(GenerationTemplateFields):
+    template_id: UUID | None = None
+
+
+class GenerationTemplate(GenerationTemplateFields):
+    template_id: UUID
+    version: int = Field(ge=1)
+    status: TemplateStatus
+    enabled: bool
+    created_at: datetime
+    updated_at: datetime
+    submitted_at: datetime | None = None
+    reviewed_at: datetime | None = None
+    reviewed_by: str | None = None
+    review_note: str | None = None
+    published_at: datetime | None = None
+
+
+class GenerationTemplateReviewDecision(BusinessModel):
+    approved: bool
+    note: str = Field(default='', max_length=2000)
+
+    @model_validator(mode='after')
+    def require_rejection_note(self) -> GenerationTemplateReviewDecision:
+        if not self.approved and not self.note.strip():
+            raise ValueError('a review note is required when rejecting a generation template')
+        return self
+
+
+class GenerationTemplateDiff(BusinessModel):
+    template_id: UUID
+    from_version: int = Field(ge=1)
+    to_version: int = Field(ge=1)
+    changes: list[ScenarioTemplateFieldChange]
+
+
+class GenerationTemplateList(BaseModel):
+    items: list[GenerationTemplate]
+    total: int
+
+
 class ScenarioInstanceCreate(BusinessModel):
     template_id: UUID
     template_version: int = Field(ge=1)
