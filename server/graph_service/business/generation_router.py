@@ -2197,7 +2197,14 @@ async def return_sample_for_regeneration(
     # when the SQLite rows and idempotency record are unchanged.
     await _verify_graph_edges(sample, graphiti, business_repository)
 
-    request_key = sample_return_request_key(idempotency_key) if idempotency_key else None
+    request_key = (
+        sample_return_request_key(idempotency_key, actor=principal.subject)
+        if idempotency_key
+        else None
+    )
+    legacy_request_key = (
+        sample_return_request_key(idempotency_key) if idempotency_key else None
+    )
 
     database = business_repository._connection
     with business_repository._lock:
@@ -2228,6 +2235,8 @@ async def return_sample_for_regeneration(
             # A concurrent identical retry may have committed while this
             # request waited for the write lock; replay it instead of writing.
             replay = return_store.find_by_request_key(request_key)
+            if replay is None and legacy_request_key is not None and legacy_request_key != request_key:
+                replay = return_store.find_by_request_key(legacy_request_key)
             if replay is not None:
                 if replay.request_sha256 != request_sha256:
                     raise HTTPException(status_code=409, detail=SAMPLE_RETURN_KEY_REUSED_DETAIL)

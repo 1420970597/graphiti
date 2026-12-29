@@ -169,7 +169,8 @@ class BusinessRepository:
                         status TEXT NOT NULL,
                         progress INTEGER NOT NULL,
                         error TEXT,
-                        idempotency_key TEXT UNIQUE,
+                        idempotency_key TEXT,
+                        idempotency_actor TEXT,
                         created_at TEXT NOT NULL,
                         updated_at TEXT NOT NULL
                     )
@@ -183,6 +184,11 @@ class BusinessRepository:
                         created_at TEXT NOT NULL,
                         updated_at TEXT NOT NULL
                     )
+                    """,
+                    """
+                    CREATE UNIQUE INDEX IF NOT EXISTS dataset_tasks_idempotency_actor_scope
+                        ON dataset_tasks(COALESCE(idempotency_actor, ''), idempotency_key)
+                        WHERE idempotency_key IS NOT NULL
                     """,
                     """
                     CREATE INDEX IF NOT EXISTS dataset_samples_task_status
@@ -343,7 +349,7 @@ class BusinessRepository:
                     """
                     CREATE TABLE IF NOT EXISTS business_model_call_admissions (
                         admission_id TEXT PRIMARY KEY,
-                        idempotency_key TEXT UNIQUE,
+                        idempotency_key TEXT,
                         actor_subject TEXT NOT NULL,
                         operation TEXT NOT NULL,
                         request_hash TEXT NOT NULL,
@@ -367,6 +373,11 @@ class BusinessRepository:
                     """
                     CREATE INDEX IF NOT EXISTS business_model_call_admissions_updated
                         ON business_model_call_admissions(updated_at)
+                    """,
+                    """
+                    CREATE UNIQUE INDEX IF NOT EXISTS business_model_call_admissions_actor_key_scope
+                        ON business_model_call_admissions(actor_subject, idempotency_key)
+                        WHERE idempotency_key IS NOT NULL
                     """,
                     """
                     CREATE TABLE IF NOT EXISTS business_model_call_attempts (
@@ -625,6 +636,102 @@ class BusinessRepository:
                     'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (8, ?)',
                     (utc_now().isoformat(),),
                 )
+
+                # Version 9: scope model-call idempotency keys to actor.
+                applied = self._connection.execute(
+                    'SELECT 1 FROM schema_migrations WHERE version = 9'
+                ).fetchone()
+                if applied is None:
+                    self._connection.execute(
+                        'ALTER TABLE business_model_call_admissions RENAME TO '
+                        'business_model_call_admissions_legacy_scope'
+                    )
+                    self._connection.execute(
+                        '''CREATE TABLE business_model_call_admissions (
+                            admission_id TEXT PRIMARY KEY,
+                            idempotency_key TEXT,
+                            actor_subject TEXT NOT NULL,
+                            operation TEXT NOT NULL,
+                            request_hash TEXT NOT NULL,
+                            resource_ref TEXT NOT NULL,
+                            status TEXT NOT NULL,
+                            outcome TEXT,
+                            lease_token TEXT NOT NULL,
+                            created_at TEXT NOT NULL,
+                            updated_at TEXT NOT NULL,
+                            expires_at TEXT NOT NULL
+                        )'''
+                    )
+                    cols = ['admission_id', 'idempotency_key', 'actor_subject', 'operation',
+                            'request_hash', 'resource_ref', 'status', 'outcome', 'lease_token',
+                            'created_at', 'updated_at', 'expires_at']
+                    self._connection.execute(
+                        'INSERT INTO business_model_call_admissions (' + ', '.join(cols) + ') '
+                        'SELECT ' + ', '.join(cols) + ' '
+                        'FROM business_model_call_admissions_legacy_scope'
+                    )
+                    self._connection.execute(
+                        'DROP TABLE business_model_call_admissions_legacy_scope'
+                    )
+                    self._connection.execute(
+                        'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (9, ?)',
+                        (utc_now().isoformat(),),
+                    )
+
+                # Version 10: scope task idempotency keys to actor.
+                applied = self._connection.execute(
+                    'SELECT 1 FROM schema_migrations WHERE version = 10'
+                ).fetchone()
+                if applied is None:
+                    # Add actor column if missing (for partially migrated DBs).
+                    task_columns = {
+                        row['name']
+                        for row in self._connection.execute('PRAGMA table_info(dataset_tasks)')
+                    }
+                    if 'idempotency_actor' not in task_columns:
+                        self._connection.execute(
+                            'ALTER TABLE dataset_tasks ADD COLUMN idempotency_actor TEXT'
+                        )
+                    # Rebuild to drop legacy global UNIQUE on idempotency_key.
+                    self._connection.execute(
+                        'ALTER TABLE dataset_tasks RENAME TO dataset_tasks_legacy_scope'
+                    )
+                    self._connection.execute(
+                        '''CREATE TABLE dataset_tasks (
+                            task_id TEXT PRIMARY KEY,
+                            task_type TEXT NOT NULL,
+                            scenario_id TEXT NOT NULL,
+                            scenario_snapshot_version INTEGER NOT NULL,
+                            graph_scope TEXT NOT NULL,
+                            status TEXT NOT NULL,
+                            progress INTEGER NOT NULL,
+                            error TEXT,
+                            idempotency_key TEXT,
+                            idempotency_actor TEXT,
+                            created_at TEXT NOT NULL,
+                            updated_at TEXT NOT NULL
+                        )'''
+                    )
+                    self._connection.execute(
+                        'INSERT INTO dataset_tasks '
+                        '(task_id, task_type, scenario_id, scenario_snapshot_version, graph_scope, '
+                        'status, progress, error, idempotency_key, idempotency_actor, created_at, updated_at) '
+                        'SELECT task_id, task_type, scenario_id, scenario_snapshot_version, graph_scope, '
+                        'status, progress, error, idempotency_key, '
+                        'NULL, created_at, updated_at '
+                        'FROM dataset_tasks_legacy_scope'
+                    )
+                    self._connection.execute('DROP TABLE dataset_tasks_legacy_scope')
+                    self._connection.execute(
+                        'CREATE UNIQUE INDEX IF NOT EXISTS dataset_tasks_idempotency_actor_scope '
+                        'ON dataset_tasks(COALESCE(idempotency_actor, \'\'), idempotency_key) '
+                        'WHERE idempotency_key IS NOT NULL'
+                    )
+                    self._connection.execute(
+                        'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (10, ?)',
+                        (utc_now().isoformat(),),
+                    )
+
                 self._connection.commit()
             except BaseException:
                 self._connection.rollback()
@@ -1577,7 +1684,7 @@ class BusinessRepository:
             created_at=datetime.fromisoformat(row['created_at']),
         )
 
-    def create_task(self, request: TaskCreate) -> DatasetTask:
+    def create_task(self, request: TaskCreate, *, actor_subject: str | None = None) -> DatasetTask:
         idempotency_key = request.idempotency_key
         if idempotency_key is not None and (
             not idempotency_key.strip() or len(idempotency_key) > 200
@@ -1599,10 +1706,24 @@ class BusinessRepository:
                         'task graph scope does not match scenario snapshot graph scope'
                     )
                 if idempotency_key is not None:
-                    existing = self._connection.execute(
-                        'SELECT task_id FROM dataset_tasks WHERE idempotency_key = ?',
-                        (idempotency_key,),
-                    ).fetchone()
+                    if actor_subject is None:
+                        existing = self._connection.execute(
+                            'SELECT task_id FROM dataset_tasks WHERE idempotency_key = ? '
+                            'AND idempotency_actor IS NULL',
+                            (idempotency_key,),
+                        ).fetchone()
+                    else:
+                        existing = self._connection.execute(
+                            'SELECT task_id FROM dataset_tasks WHERE idempotency_key = ? '
+                            'AND idempotency_actor = ?',
+                            (idempotency_key, actor_subject),
+                        ).fetchone()
+                        if existing is None:
+                            existing = self._connection.execute(
+                                'SELECT task_id FROM dataset_tasks WHERE idempotency_key = ? '
+                                'AND idempotency_actor IS NULL',
+                                (idempotency_key,),
+                            ).fetchone()
                     if existing is not None:
                         task = self.get_task(UUID(existing['task_id']))
                         if task is None:
@@ -1621,7 +1742,7 @@ class BusinessRepository:
                 task_id = uuid4()
                 now = utc_now()
                 self._connection.execute(
-                    'INSERT INTO dataset_tasks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                    'INSERT INTO dataset_tasks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                     (
                         str(task_id),
                         request.task_type,
@@ -1632,6 +1753,7 @@ class BusinessRepository:
                         0,
                         None,
                         idempotency_key,
+                        actor_subject,
                         now.isoformat(),
                         now.isoformat(),
                     ),

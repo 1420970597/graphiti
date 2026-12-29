@@ -261,13 +261,24 @@ class ModelCallAdmission:
                     existing = self._connection.execute(
                         'SELECT admission_id, actor_subject, operation, request_hash, '
                         'resource_ref, status, outcome '
-                        'FROM business_model_call_admissions WHERE idempotency_key = ?',
-                        (idempotency_key,),
+                        'FROM business_model_call_admissions '
+                        'WHERE idempotency_key = ? AND actor_subject = ?',
+                        (idempotency_key, actor_subject),
                     ).fetchone()
+                    if existing is None:
+                        existing = self._connection.execute(
+                            'SELECT admission_id, actor_subject, operation, request_hash, '
+                            'resource_ref, status, outcome '
+                            'FROM business_model_call_admissions '
+                            'WHERE idempotency_key = ? AND actor_subject IS NULL',
+                            (idempotency_key,),
+                        ).fetchone()
                     if existing is not None:
                         if (
-                            existing['actor_subject'] != actor_subject
-                            or existing['operation'] != operation
+                            existing['actor_subject'] is not None
+                            and existing['actor_subject'] != actor_subject
+                        ) or (
+                            existing['operation'] != operation
                             or existing['request_hash'] != request_hash
                             or existing['resource_ref'] != resource_ref
                         ):

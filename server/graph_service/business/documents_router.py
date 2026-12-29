@@ -1460,6 +1460,7 @@ async def create_page_enrichment_job(
         'graph_scope': document.group_id,
         'corpus_id': document.corpus_id,
         'page_numbers': page_numbers,
+        'actor': principal.subject,
     }
     payload = {**request_fields, **provider_config.payload_fields()}
     if principal.user_id is not None:

@@ -104,9 +104,15 @@ def _digest(value: Any) -> str:
     return _sha256_text(_canonical_json(value))
 
 
-def sample_return_request_key(idempotency_key: str) -> str:
-    """Hash a caller retry key; the raw key is never stored."""
-    return _sha256_text(f'{SAMPLE_RETURN_VERSION}:key:{idempotency_key}')
+def sample_return_request_key(idempotency_key: str, *, actor: str | None = None) -> str:
+    """Hash a caller retry key; the raw key is never stored.
+
+    The key is scoped to the acting account so two accounts can reuse the same
+    client key without colliding or replaying each other's return receipt.
+    """
+    if actor is None:
+        return _sha256_text(f'{SAMPLE_RETURN_VERSION}:key:{idempotency_key}')
+    return _sha256_text(f'{SAMPLE_RETURN_VERSION}:key:{actor}:{idempotency_key}')
 
 
 def sample_return_request_sha256(

@@ -782,3 +782,71 @@ def test_cancel_request_is_ignored_after_final_stage_started(tmp_path):
     assert requested.status is JobStatus.RUNNING
     assert requested.cancellation_requested is False
     assert completed.status is JobStatus.SUCCEEDED
+
+
+def test_idempotency_key_is_scoped_by_actor(tmp_path):
+    queue = SQLiteJobQueue(str(tmp_path / 'jobs.db'))
+    first = queue.enqueue(
+        'generation', {'task_id': 'task-1'}, idempotency_key='shared-key', quota_actor='alice'
+    )
+    second = queue.enqueue(
+        'generation', {'task_id': 'task-1'}, idempotency_key='shared-key', quota_actor='bob'
+    )
+    assert first.job_id != second.job_id
+
+    replay = queue.enqueue(
+        'generation', {'task_id': 'task-1'}, idempotency_key='shared-key', quota_actor='alice'
+    )
+    assert replay.job_id == first.job_id
+    queue.close()
+
+
+def test_idempotency_key_legacy_record_replays(tmp_path):
+    database_path = str(tmp_path / 'jobs.db')
+    queue = SQLiteJobQueue(database_path)
+    legacy_job_id = '44444444-4444-4444-4444-444444444444'
+    timestamp = '2099-01-01T00:00:00.000000+00:00'
+    with __import__('sqlite3').connect(database_path) as legacy_database:
+        legacy_database.execute(
+            'INSERT INTO business_jobs '
+            '(job_id, job_type, payload, request_hash, status, attempt, max_attempts, '
+            'progress, stage, error, result, domain_reconciled, idempotency_key, resource_key, '
+            'actor_subject, lease_owner, lease_token, lease_expires_at, cancellation_requested, '
+            'available_at, created_at, updated_at) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            (
+                legacy_job_id,
+                'generation',
+                '{"task_id":"task-1"}',
+                __import__('hashlib').sha256(b'generation\n{"task_id":"task-1"}').hexdigest(),
+                'queued',
+                0,
+                3,
+                0,
+                None,
+                None,
+                None,
+                0,
+                'legacy-shared-key',
+                None,
+                None,
+                None,
+                None,
+                None,
+                0,
+                timestamp,
+                timestamp,
+                timestamp,
+            ),
+        )
+        legacy_database.commit()
+    queue.close()
+
+    reopened = SQLiteJobQueue(database_path)
+    try:
+        replay = reopened.enqueue(
+            'generation', {'task_id': 'task-1'}, idempotency_key='legacy-shared-key', quota_actor='carol'
+        )
+        assert str(replay.job_id) == legacy_job_id
+    finally:
+        reopened.close()

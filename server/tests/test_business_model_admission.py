@@ -138,9 +138,11 @@ def test_key_bound_to_different_request_is_a_conflict(repository):
     assert isinstance(ticket, ModelCallTicket)
     admission.complete(ticket, outcome='outcome-1')
 
-    with pytest.raises(ModelCallConflictError) as rejected:
-        _admit(admission, actor='bob', key='key-1')
-    assert str(rejected.value) == MODEL_CALL_CONFLICT_DETAIL
+    # A different account reusing the same client key is isolated: it does not
+    # collide with or replay the first account's admission.
+    cross_account = _admit(admission, actor='bob', key='key-1')
+    assert isinstance(cross_account, ModelCallTicket)
+    admission.fail(cross_account)
     with pytest.raises(ModelCallConflictError) as rejected:
         _admit(admission, operation='teacher_scoring', key='key-1')
     assert str(rejected.value) == MODEL_CALL_CONFLICT_DETAIL

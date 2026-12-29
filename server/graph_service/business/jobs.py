@@ -296,6 +296,7 @@ class SQLiteJobQueue:
 
     def _initialize(self) -> None:
         with self._lock:
+            self._connection.execute('PRAGMA foreign_keys = OFF')
             self._connection.execute('BEGIN IMMEDIATE')
             try:
                 for statement in (
@@ -313,7 +314,7 @@ class SQLiteJobQueue:
                         error TEXT,
                         result TEXT,
                         domain_reconciled INTEGER NOT NULL DEFAULT 0,
-                        idempotency_key TEXT UNIQUE,
+                        idempotency_key TEXT,
                         resource_key TEXT,
                         actor_subject TEXT,
                         lease_owner TEXT,
@@ -362,7 +363,8 @@ class SQLiteJobQueue:
                     """,
                     """
                     CREATE TABLE IF NOT EXISTS business_job_idempotency_aliases (
-                        idempotency_key TEXT PRIMARY KEY,
+                        idempotency_key TEXT NOT NULL,
+                        actor_subject TEXT,
                         job_id TEXT NOT NULL REFERENCES business_jobs(job_id),
                         created_at TEXT NOT NULL
                     )
@@ -397,6 +399,7 @@ class SQLiteJobQueue:
                         'ALTER TABLE business_jobs ADD COLUMN resource_identity TEXT'
                     )
 
+                self._migrate_idempotency_actor_scope()
                 self._migrate_resource_keys()
                 self._connection.execute(
                     'CREATE UNIQUE INDEX IF NOT EXISTS business_jobs_active_resource '
@@ -416,6 +419,16 @@ class SQLiteJobQueue:
                     'CREATE INDEX IF NOT EXISTS business_jobs_actor_active '
                     'ON business_jobs(actor_subject, status) WHERE actor_subject IS NOT NULL'
                 )
+                self._connection.execute(
+                    'CREATE UNIQUE INDEX IF NOT EXISTS business_jobs_idempotency_actor_scope '
+                    'ON business_jobs(COALESCE(actor_subject, \'\'), job_type, idempotency_key) '
+                    "WHERE idempotency_key IS NOT NULL"
+                )
+                self._connection.execute(
+                    'CREATE UNIQUE INDEX IF NOT EXISTS business_job_idempotency_aliases_actor_scope '
+                    'ON business_job_idempotency_aliases(COALESCE(actor_subject, \'\'), idempotency_key) '
+                    'WHERE idempotency_key IS NOT NULL'
+                )
                 # Partial over unreconciled rows only: the queue-depth terminal
                 # count seeks terminal statuses here instead of reading retained
                 # history or decoding payloads.
@@ -423,10 +436,88 @@ class SQLiteJobQueue:
                     'CREATE INDEX IF NOT EXISTS business_jobs_unreconciled '
                     'ON business_jobs(status) WHERE domain_reconciled = 0'
                 )
+                self._connection.execute('PRAGMA foreign_keys = ON')
                 self._connection.commit()
             except BaseException:
                 self._connection.rollback()
+                self._connection.execute('PRAGMA foreign_keys = ON')
                 raise
+
+    def _migrate_idempotency_actor_scope(self) -> None:
+        migration = 'idempotency_actor_scope_v1'
+        applied = self._connection.execute(
+            'SELECT 1 FROM business_job_queue_migrations WHERE migration = ?',
+            (migration,),
+        ).fetchone()
+        if applied is not None:
+            return
+        # Rebuild business_jobs without the legacy global UNIQUE on idempotency_key.
+        self._connection.execute(
+            'ALTER TABLE business_jobs RENAME TO business_jobs_legacy_idempotency'
+        )
+        self._connection.execute(
+            """CREATE TABLE business_jobs (
+                job_id TEXT PRIMARY KEY,
+                job_type TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                request_hash TEXT NOT NULL,
+                status TEXT NOT NULL,
+                attempt INTEGER NOT NULL,
+                max_attempts INTEGER NOT NULL,
+                progress INTEGER NOT NULL,
+                stage TEXT,
+                error TEXT,
+                result TEXT,
+                domain_reconciled INTEGER NOT NULL DEFAULT 0,
+                idempotency_key TEXT,
+                resource_key TEXT,
+                actor_subject TEXT,
+                lease_owner TEXT,
+                lease_token TEXT,
+                lease_expires_at TEXT,
+                cancellation_requested INTEGER NOT NULL,
+                available_at TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                resource_identity TEXT
+            )"""
+        )
+        columns = [
+            'job_id', 'job_type', 'payload', 'request_hash', 'status', 'attempt',
+            'max_attempts', 'progress', 'stage', 'error', 'result',
+            'domain_reconciled', 'idempotency_key', 'resource_key', 'actor_subject',
+            'lease_owner', 'lease_token', 'lease_expires_at', 'cancellation_requested',
+            'available_at', 'created_at', 'updated_at', 'resource_identity',
+        ]
+        self._connection.execute(
+            'INSERT INTO business_jobs (' + ', '.join(columns) + ') '
+            'SELECT ' + ', '.join(columns) + ' FROM business_jobs_legacy_idempotency'
+        )
+        self._connection.execute('DROP TABLE business_jobs_legacy_idempotency')
+        # Rebuild aliases without the legacy PRIMARY KEY on idempotency_key.
+        self._connection.execute(
+            'ALTER TABLE business_job_idempotency_aliases RENAME TO business_job_idempotency_aliases_legacy'
+        )
+        self._connection.execute(
+            """CREATE TABLE business_job_idempotency_aliases (
+                idempotency_key TEXT NOT NULL,
+                actor_subject TEXT,
+                job_id TEXT NOT NULL REFERENCES business_jobs(job_id),
+                created_at TEXT NOT NULL
+            )"""
+        )
+        self._connection.execute(
+            'INSERT INTO business_job_idempotency_aliases '
+            '(idempotency_key, actor_subject, job_id, created_at) '
+            'SELECT a.idempotency_key, j.actor_subject, a.job_id, a.created_at '
+            'FROM business_job_idempotency_aliases_legacy AS a '
+            'LEFT JOIN business_jobs AS j ON j.job_id = a.job_id'
+        )
+        self._connection.execute('DROP TABLE business_job_idempotency_aliases_legacy')
+        self._connection.execute(
+            'INSERT INTO business_job_queue_migrations (migration, applied_at) VALUES (?, ?)',
+            (migration, _iso(_utc_now())),
+        )
 
     def _migrate_resource_keys(self) -> None:
         self._migrate_generation_resource_keys()
@@ -776,7 +867,9 @@ class SQLiteJobQueue:
             # Exact idempotency and active-resource replays are resolved before admission
             # limits so a retried request never fails just because its own job is active.
             if idempotency_key is not None:
-                existing = self._find_idempotent_job(connection, idempotency_key)
+                existing = self._find_idempotent_job(
+                    connection, idempotency_key, actor_subject=quota_actor
+                )
                 if existing:
                     if existing['request_hash'] != request_hash and not (
                         self._matches_historical_page_request(
@@ -812,10 +905,15 @@ class SQLiteJobQueue:
                         )
                     ):
                         raise ActiveResourceConflictError(self._job_from_row(active))
-                    if idempotency_key is not None:
+                    if idempotency_key is not None and (
+                        active['actor_subject'] is None
+                        or active['actor_subject'] == quota_actor
+                    ):
                         active = self._bind_idempotency_key(
                             connection, active, idempotency_key, now=timestamp
                         )
+                    elif idempotency_key is not None:
+                        raise ActiveResourceConflictError(self._job_from_row(active))
                     return self._job_from_row(active)
 
             self._check_admission_limits(connection, quota_actor)
@@ -868,19 +966,52 @@ class SQLiteJobQueue:
 
     @staticmethod
     def _find_idempotent_job(
-        connection: sqlite3.Connection, idempotency_key: str
+        connection: sqlite3.Connection,
+        idempotency_key: str,
+        *,
+        actor_subject: str | None = None,
     ) -> sqlite3.Row | None:
-        """Return the job bound to a primary or aliased client key, if any."""
-        row = connection.execute(
-            'SELECT * FROM business_jobs WHERE idempotency_key = ?',
-            (idempotency_key,),
-        ).fetchone()
+        """Return the job bound to a primary or aliased client key, if any.
+
+        Keys are scoped to the acting account. Legacy rows without an attributed
+        actor remain discoverable as a migration fallback so pre-upgrade records
+        still replay, but only when their request identity matches.
+        """
+        if actor_subject is None:
+            row = connection.execute(
+                'SELECT * FROM business_jobs WHERE idempotency_key = ? AND actor_subject IS NULL',
+                (idempotency_key,),
+            ).fetchone()
+        else:
+            row = connection.execute(
+                'SELECT * FROM business_jobs WHERE idempotency_key = ? AND actor_subject = ?',
+                (idempotency_key, actor_subject),
+            ).fetchone()
+            if row is None:
+                row = connection.execute(
+                    'SELECT * FROM business_jobs WHERE idempotency_key = ? AND actor_subject IS NULL',
+                    (idempotency_key,),
+                ).fetchone()
         if row is not None:
             return row
-        alias = connection.execute(
-            'SELECT job_id FROM business_job_idempotency_aliases WHERE idempotency_key = ?',
-            (idempotency_key,),
-        ).fetchone()
+        if actor_subject is None:
+            alias = connection.execute(
+                'SELECT job_id FROM business_job_idempotency_aliases '
+                'WHERE idempotency_key = ? AND actor_subject IS NULL',
+                (idempotency_key,),
+            ).fetchone()
+        else:
+            alias = connection.execute(
+                'SELECT job_id FROM business_job_idempotency_aliases '
+                'WHERE idempotency_key = ? AND actor_subject = ?',
+                (idempotency_key, actor_subject),
+            ).fetchone()
+            if alias is None:
+                alias = connection.execute(
+                    'SELECT job_id FROM business_job_idempotency_aliases '
+                    'WHERE idempotency_key = ? AND actor_subject IS NULL',
+                    (idempotency_key,),
+                ).fetchone()
         if alias is None:
             return None
         return connection.execute(
@@ -924,8 +1055,8 @@ class SQLiteJobQueue:
             )
         connection.execute(
             'INSERT INTO business_job_idempotency_aliases '
-            '(idempotency_key, job_id, created_at) VALUES (?, ?, ?)',
-            (idempotency_key, row['job_id'], now),
+            '(idempotency_key, actor_subject, job_id, created_at) VALUES (?, ?, ?, ?)',
+            (idempotency_key, row['actor_subject'], row['job_id'], now),
         )
         return row
 
@@ -963,6 +1094,8 @@ class SQLiteJobQueue:
         for field_name in ('document_id', 'graph_scope', 'corpus_id'):
             if stored_payload.get(field_name) != request_identity_payload.get(field_name):
                 return False
+        if 'actor' in stored_payload and stored_payload.get('actor') != request_identity_payload.get('actor'):
+            return False
         stored_model_id = stored_payload.get('model_id')
         incoming_model_id = request_identity_payload.get('model_id')
         if not isinstance(stored_model_id, str) or not isinstance(incoming_model_id, str):
@@ -979,6 +1112,8 @@ class SQLiteJobQueue:
         if stored_provider != incoming_provider:
             return False
         historical_identity = dict(request_identity_payload)
+        if 'actor' not in stored_payload:
+            historical_identity.pop('actor', None)
         historical_identity['page_numbers'] = stored_payload['page_numbers']
         historical_hash = hashlib.sha256(
             f'{job_type}\n{_canonical_json(historical_identity)}'.encode()
