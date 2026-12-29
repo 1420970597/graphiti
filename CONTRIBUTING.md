@@ -217,9 +217,11 @@ release.
 - **PR base rules.** Feature/fix/docs/process PRs use the versioned development line as
   their base. Release PRs use `main` as their base. Backport PRs use the released tag's
   maintenance branch as their base.
-- **Release tags.** Released versions are tagged `v<version>` (for example `v1.0.0rc1`,
-  and eventually `v1.1.0`) on `main` after the release PR merges. Pre-release tags use
-  the existing suffix form (for example `v1.0.0rc1`).
+- **Release tags.** Stable release tags use `v<version>` (for example, `v1.1.0` once
+  released) on `main` after the release PR merges; `main` represents the latest stable
+  code. Pre-release tags use the existing suffix form (for example, `v1.0.0rc1`) and
+  must not be placed on `main`. The observed `origin/main` currently reports
+  `1.0.0rc1`, which is a pre-release, not a stable release.
 
 ### What not to do
 
