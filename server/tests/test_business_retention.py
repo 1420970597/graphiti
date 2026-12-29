@@ -22,7 +22,7 @@ from graph_service.business.exports import (
     new_export_manifest,
 )
 from graph_service.business.identity import BusinessUserStore
-from graph_service.business.jobs import SQLiteJobQueue
+from graph_service.business.jobs import JobStatus, SQLiteJobQueue
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.retention import (
     BusinessRetention,
@@ -1913,3 +1913,645 @@ def test_uncertain_commit_keeps_published_files(queue_database) -> None:
     assert list(archive_dir.glob('*.jsonl'))
     assert _event_ids(connection, 'job-commit') == [event, latest]
     assert repository._connection.in_transaction is False
+
+
+# ----------------------------------------------------------------------
+# Terminal job rows, payloads and idempotency aliases
+# ----------------------------------------------------------------------
+
+
+def _insert_terminal_job(
+    connection: sqlite3.Connection,
+    *,
+    job_id: str,
+    status: str = 'succeeded',
+    reconciled: int = 1,
+    updated_at: datetime = NOW - timedelta(days=120),
+    created_at: datetime | None = None,
+    job_type: str = 'document_ingest',
+    payload: object | None = None,
+    idempotency_key: str | None = None,
+    resource_key: str | None = None,
+    result: object | None = None,
+) -> str:
+    resolved_id = _job_id(job_id)
+    timestamp = _iso(updated_at)
+    created = _iso(created_at or updated_at)
+    payload_text = (
+        payload
+        if isinstance(payload, str)
+        else json.dumps(payload or {'document_id': 'synthetic-doc'})
+    )
+    result_text = None if result is None else json.dumps(result)
+    connection.execute(
+        'INSERT INTO business_jobs '
+        '(job_id, job_type, payload, request_hash, status, attempt, max_attempts, '
+        'progress, stage, error, result, domain_reconciled, idempotency_key, '
+        'resource_key, actor_subject, lease_owner, lease_token, lease_expires_at, '
+        'cancellation_requested, available_at, created_at, updated_at) '
+        'VALUES (?, ?, ?, ?, ?, 0, 3, 100, NULL, NULL, ?, ?, ?, ?, NULL, '
+        'NULL, NULL, NULL, 0, ?, ?, ?)',
+        (
+            resolved_id,
+            job_type,
+            payload_text,
+            'request-hash',
+            status,
+            result_text,
+            reconciled,
+            idempotency_key,
+            resource_key,
+            timestamp,
+            created,
+            timestamp,
+        ),
+    )
+    return resolved_id
+
+
+def _insert_job_events(
+    connection: sqlite3.Connection,
+    *,
+    job_id: str,
+    occurred_at: datetime = NOW - timedelta(days=120),
+    count: int = 2,
+) -> list[int]:
+    event_ids = []
+    for index in range(count):
+        cursor = connection.execute(
+            'INSERT INTO business_job_events '
+            '(job_id, event_type, status, stage, progress, attempt, detail, occurred_at) '
+            'VALUES (?, ?, ?, NULL, 100, 1, NULL, ?)',
+            (
+                job_id,
+                'progress' if index + 1 < count else 'succeeded',
+                'succeeded',
+                _iso(occurred_at + timedelta(minutes=index)),
+            ),
+        )
+        event_ids.append(int(cursor.lastrowid or 0))
+    return event_ids
+
+
+def _insert_job_alias(
+    connection: sqlite3.Connection,
+    *,
+    job_id: str,
+    alias: str,
+    created_at: datetime = NOW - timedelta(days=120),
+) -> None:
+    connection.execute(
+        'INSERT INTO business_job_idempotency_aliases '
+        '(idempotency_key, job_id, created_at) VALUES (?, ?, ?)',
+        (alias, job_id, _iso(created_at)),
+    )
+
+
+def test_terminal_job_retention_archives_reconciled_rows_and_preserves_active_work(
+    queue_database,
+) -> None:
+    queue, repository = queue_database
+    connection = queue._connection
+
+    # An active queued job with primary and alias keys must never be retired,
+    # even when every timestamp is old; both keys keep replaying the same row.
+    active = queue.enqueue(
+        'document_ingest',
+        {'document_id': 'doc-active'},
+        idempotency_key='active-key',
+        resource_key='active-resource',
+    )
+    bound = queue.enqueue(
+        'document_ingest',
+        {'document_id': 'doc-active'},
+        idempotency_key='active-alias',
+        resource_key='active-resource',
+    )
+    assert bound.job_id == active.job_id
+    old = NOW - timedelta(days=120)
+    connection.execute(
+        'UPDATE business_jobs SET created_at = ?, updated_at = ?, available_at = ? '
+        'WHERE job_id = ?',
+        (_iso(old), _iso(old), _iso(old), str(active.job_id)),
+    )
+    connection.execute(
+        'UPDATE business_job_idempotency_aliases SET created_at = ? WHERE job_id = ?',
+        (_iso(old), str(active.job_id)),
+    )
+    connection.commit()
+
+    # A retained recent terminal job keeps its exact replay behavior.
+    recent = _insert_terminal_job(
+        connection,
+        job_id='job-recent-terminal',
+        updated_at=NOW - timedelta(days=10),
+        idempotency_key='recent-key',
+    )
+    _insert_job_alias(connection, job_id=recent, alias='recent-alias', created_at=NOW)
+
+    old_job = _insert_terminal_job(
+        connection,
+        job_id='job-old-terminal',
+        updated_at=old,
+        idempotency_key='old-key',
+        result={'task_id': _job_id('job-old-terminal')},
+    )
+    _insert_job_alias(connection, job_id=old_job, alias='old-alias', created_at=old)
+    old_events = _insert_job_events(connection, job_id=old_job, occurred_at=old)
+
+    # Queue, in-flight and unreconciled terminal rows stay untouched.
+    _insert_terminal_job(
+        connection, job_id='job-queued', status='queued', reconciled=0, updated_at=old
+    )
+    _insert_terminal_job(
+        connection, job_id='job-running', status='running', reconciled=0, updated_at=old
+    )
+    _insert_terminal_job(
+        connection, job_id='job-retry', status='retry_wait', reconciled=0, updated_at=old
+    )
+    unreconciled = _insert_terminal_job(
+        connection, job_id='job-unreconciled', status='failed', reconciled=0, updated_at=old
+    )
+    _insert_job_events(connection, job_id=unreconciled, occurred_at=old)
+    connection.commit()
+
+    retention = BusinessRetention(
+        repository, archive_dir=repository_archive_dir(queue.database_path)
+    )
+    result = retention.run(now=NOW, kinds=('terminal_jobs',)).results['terminal_jobs']
+
+    assert result.cleared == result.archived == 1
+    assert result.skipped == 0
+    assert not connection.execute(
+        'SELECT 1 FROM business_jobs WHERE job_id = ?', (old_job,)
+    ).fetchone()
+    assert not connection.execute(
+        'SELECT 1 FROM business_job_idempotency_aliases WHERE job_id = ?', (old_job,)
+    ).fetchone()
+    assert [
+        row[0]
+        for row in connection.execute(
+            'SELECT event_id FROM business_job_events WHERE job_id = ?', (old_job,)
+        ).fetchall()
+    ] == []
+    for preserved in (
+        str(active.job_id),
+        recent,
+        _job_id('job-queued'),
+        _job_id('job-running'),
+        _job_id('job-retry'),
+        unreconciled,
+    ):
+        assert connection.execute(
+            'SELECT 1 FROM business_jobs WHERE job_id = ?', (preserved,)
+        ).fetchone()
+
+    # Active and retained-terminal idempotency keys replay the original job.
+    assert (
+        queue.enqueue(
+            'document_ingest',
+            {'document_id': 'doc-active'},
+            idempotency_key='active-key',
+            resource_key='active-resource',
+        ).job_id
+        == active.job_id
+    )
+    assert (
+        queue.enqueue(
+            'document_ingest',
+            {'document_id': 'doc-active'},
+            idempotency_key='active-alias',
+            resource_key='active-resource',
+        ).job_id
+        == active.job_id
+    )
+    # The archived job's keys are released only after its bounded window ended.
+    replacement = _insert_terminal_job(
+        connection,
+        job_id='job-old-key-reuse',
+        status='succeeded',
+        reconciled=1,
+        updated_at=NOW,
+        idempotency_key='old-key',
+    )
+    connection.commit()
+    assert replacement == _job_id('job-old-key-reuse')
+
+    records = retention.read_archive(result.archive_ids[0])
+    assert len(records) == 1
+    record = records[0]
+    assert record['job']['job_id'] == old_job
+    assert record['job']['payload']
+    assert record['job']['result'] == json.dumps({'task_id': old_job})
+    assert [event['event_id'] for event in record['events']] == old_events
+    assert record['idempotency_aliases'] == [
+        {
+            'idempotency_key': 'old-alias',
+            'job_id': old_job,
+            'created_at': _iso(old),
+        }
+    ]
+
+
+def test_terminal_job_retention_restores_job_events_and_aliases_idempotently(
+    queue_database,
+) -> None:
+    queue, repository = queue_database
+    connection = queue._connection
+    start = NOW - timedelta(days=130)
+    job = queue.enqueue(
+        'document_ingest',
+        {'document_id': 'doc-restore'},
+        idempotency_key='restore-primary',
+        resource_key='restore-resource',
+        now=start,
+    )
+    bound = queue.enqueue(
+        'document_ingest',
+        {'document_id': 'doc-restore'},
+        idempotency_key='restore-alias',
+        resource_key='restore-resource',
+        now=start,
+    )
+    assert bound.job_id == job.job_id
+    claimed = queue.claim_next('worker-restore', lease_seconds=60, now=start)
+    assert claimed is not None and claimed.job_id == job.job_id
+    completed = queue.complete(
+        job.job_id,
+        claimed.lease_token,
+        result={'task_id': _job_id('job-restore')},
+        now=start,
+    )
+    assert completed.status is JobStatus.SUCCEEDED
+    queue.mark_domain_reconciled(job.job_id)
+    # make_reconciled stamps wall clock; move the terminal job back past every cutoff.
+    connection.execute(
+        'UPDATE business_jobs SET created_at = ?, updated_at = ?, available_at = ? '
+        'WHERE job_id = ?',
+        (_iso(start), _iso(start), _iso(start), str(job.job_id)),
+    )
+    connection.execute(
+        'UPDATE business_job_idempotency_aliases SET created_at = ? WHERE job_id = ?',
+        (_iso(start), str(job.job_id)),
+    )
+    connection.commit()
+    event_ids = [
+        row[0]
+        for row in connection.execute(
+            'SELECT event_id FROM business_job_events WHERE job_id = ? ORDER BY event_id',
+            (str(job.job_id),),
+        ).fetchall()
+    ]
+    assert len(event_ids) >= 2
+
+    retention = BusinessRetention(
+        repository, archive_dir=repository_archive_dir(queue.database_path)
+    )
+    result = retention.run(now=NOW, kinds=('terminal_jobs',)).results['terminal_jobs']
+    assert result.archived == 1
+    archive_id = result.archive_ids[0]
+    assert (
+        connection.execute(
+            'SELECT 1 FROM business_jobs WHERE job_id = ?', (str(job.job_id),)
+        ).fetchone()
+        is None
+    )
+    assert (
+        connection.execute(
+            'SELECT 1 FROM business_job_events WHERE job_id = ?', (str(job.job_id),)
+        ).fetchone()
+        is None
+    )
+    assert (
+        connection.execute(
+            'SELECT 1 FROM business_job_idempotency_aliases WHERE job_id = ?',
+            (str(job.job_id),),
+        ).fetchone()
+        is None
+    )
+
+    restored = retention.restore(archive_id)
+    assert restored.restored == 1
+    assert (
+        connection.execute(
+            'SELECT 1 FROM business_jobs WHERE job_id = ?', (str(job.job_id),)
+        ).fetchone()
+        is not None
+    )
+    assert [
+        row[0]
+        for row in connection.execute(
+            'SELECT event_id FROM business_job_events WHERE job_id = ? ORDER BY event_id',
+            (str(job.job_id),),
+        ).fetchall()
+    ] == event_ids
+    for key in ('restore-primary', 'restore-alias'):
+        replayed = queue.enqueue(
+            'document_ingest',
+            {'document_id': 'doc-restore'},
+            idempotency_key=key,
+            resource_key='restore-resource',
+            now=start,
+        )
+        assert replayed.job_id == job.job_id
+
+    again = retention.restore(archive_id)
+    assert again.restored == 0
+    assert again.skipped_existing == 1
+    assert [
+        row[0]
+        for row in connection.execute(
+            'SELECT event_id FROM business_job_events WHERE job_id = ? ORDER BY event_id',
+            (str(job.job_id),),
+        ).fetchall()
+    ] == event_ids
+
+
+def test_terminal_job_retention_protects_latest_generation_owner_for_live_samples(
+    queue_database,
+) -> None:
+    queue, repository = queue_database
+    connection = queue._connection
+    old = NOW - timedelta(days=120)
+    connection.execute(
+        'INSERT INTO dataset_tasks '
+        '(task_id, task_type, scenario_id, scenario_snapshot_version, graph_scope, status, '
+        'progress, error, idempotency_key, created_at, updated_at) '
+        "VALUES ('task-owner', 'dataset_generation', 'scenario-1', 1, 'graph-a', 'review', "
+        '100, NULL, NULL, ?, ?)',
+        (_iso(old), _iso(old)),
+    )
+    connection.execute(
+        'INSERT INTO dataset_samples '
+        '(sample_id, task_id, status, payload, created_at, updated_at) '
+        "VALUES ('sample-owner', 'task-owner', 'approved', '{}', ?, ?)",
+        (_iso(old), _iso(old)),
+    )
+    owner = _insert_terminal_job(
+        connection,
+        job_id='job-owner-latest',
+        job_type='dataset_generation',
+        payload={'task_id': 'task-owner'},
+        created_at=old,
+        updated_at=old,
+        result={'task_id': 'task-owner', 'sample_ids': ['sample-owner']},
+    )
+    older = _insert_terminal_job(
+        connection,
+        job_id='job-owner-older',
+        job_type='dataset_generation',
+        payload={'task_id': 'task-owner'},
+        created_at=old - timedelta(days=2),
+        updated_at=old - timedelta(days=2),
+    )
+    connection.commit()
+
+    retention = BusinessRetention(
+        repository, archive_dir=repository_archive_dir(queue.database_path)
+    )
+    result = retention.run(now=NOW, kinds=('terminal_jobs',)).results['terminal_jobs']
+
+    assert result.cleared == 1
+    assert connection.execute('SELECT 1 FROM business_jobs WHERE job_id = ?', (owner,)).fetchone()
+    assert (
+        connection.execute('SELECT 1 FROM business_jobs WHERE job_id = ?', (older,)).fetchone()
+        is None
+    )
+
+
+def test_terminal_job_retention_cutoff_batch_dry_run_and_resume(queue_database) -> None:
+    queue, repository = queue_database
+    connection = queue._connection
+    cutoff = NOW - timedelta(days=90)
+    at_cutoff = _insert_terminal_job(
+        connection, job_id='job-cutoff', updated_at=cutoff, idempotency_key='cutoff-key'
+    )
+    _insert_job_alias(connection, job_id=at_cutoff, alias='cutoff-alias', created_at=cutoff)
+    after_cutoff = _insert_terminal_job(
+        connection,
+        job_id='job-after-cutoff',
+        updated_at=cutoff + timedelta(seconds=1),
+    )
+    _insert_terminal_job(connection, job_id='job-cutoff-2', updated_at=cutoff - timedelta(days=1))
+    _insert_terminal_job(connection, job_id='job-cutoff-3', updated_at=cutoff - timedelta(days=2))
+    malformed = _insert_terminal_job(connection, job_id='job-malformed')
+    connection.execute(
+        "UPDATE business_jobs SET updated_at = '0000-00-00' WHERE job_id = ?", (malformed,)
+    )
+    connection.commit()
+    policy = RetentionPolicy(batch_size=1, max_batches=2)
+    archive_dir = repository_archive_dir(queue.database_path)
+    retention = BusinessRetention(repository, archive_dir=archive_dir, policy=policy)
+
+    planned = retention.run(now=NOW, kinds=('terminal_jobs',), dry_run=True).results[
+        'terminal_jobs'
+    ]
+    assert planned.cleared == planned.archived == 1
+    assert planned.has_more is True
+    assert planned.archive_ids == []
+    assert not archive_dir.exists()
+    assert connection.execute('SELECT COUNT(*) FROM business_jobs').fetchone()[0] == 5
+
+    first = retention.run(now=NOW, kinds=('terminal_jobs',)).results['terminal_jobs']
+    assert first.cleared == 1
+    assert first.has_more is True
+    assert first.next_cursor is not None
+    assert first.archive_ids
+    second = retention.run(
+        now=NOW,
+        kinds=('terminal_jobs',),
+        cursors={'terminal_jobs': first.next_cursor},
+    ).results['terminal_jobs']
+    assert second.cleared == 2
+    assert second.next_cursor is not None
+    third = retention.run(
+        now=NOW,
+        kinds=('terminal_jobs',),
+        cursors={'terminal_jobs': second.next_cursor},
+    ).results['terminal_jobs']
+    assert third.cleared == 0
+    assert third.has_more is False
+    assert (
+        connection.execute('SELECT 1 FROM business_jobs WHERE job_id = ?', (at_cutoff,)).fetchone()
+        is None
+    )
+    assert connection.execute(
+        'SELECT 1 FROM business_jobs WHERE job_id = ?', (after_cutoff,)
+    ).fetchone()
+    assert connection.execute(
+        'SELECT 1 FROM business_jobs WHERE job_id = ?', (malformed,)
+    ).fetchone()
+    with pytest.raises(ValueError, match='cursor cutoff'):
+        retention.run(
+            now=NOW - timedelta(seconds=1),
+            kinds=('terminal_jobs',),
+            cursors={'terminal_jobs': first.next_cursor},
+        )
+
+
+def test_terminal_job_retention_failure_rolls_back_and_retry_succeeds(
+    queue_database, monkeypatch
+) -> None:
+    queue, repository = queue_database
+    connection = queue._connection
+    old = NOW - timedelta(days=120)
+    job = _insert_terminal_job(
+        connection, job_id='job-rollback', updated_at=old, idempotency_key='rollback-key'
+    )
+    _insert_job_alias(connection, job_id=job, alias='rollback-alias', created_at=old)
+    event_ids = _insert_job_events(connection, job_id=job, occurred_at=old)
+    connection.commit()
+    archive_dir = repository_archive_dir(queue.database_path)
+    retention = BusinessRetention(repository, archive_dir=archive_dir)
+    audit_before = len(_audit_rows(repository))
+
+    def fail_metadata(*_args, **_kwargs):
+        raise RuntimeError('synthetic terminal job metadata failure')
+
+    monkeypatch.setattr(retention, '_insert_archive_record', fail_metadata)
+    with pytest.raises(RuntimeError, match='metadata failure'):
+        retention.run(now=NOW, kinds=('terminal_jobs',))
+
+    assert connection.execute('SELECT 1 FROM business_jobs WHERE job_id = ?', (job,)).fetchone()
+    assert connection.execute(
+        'SELECT 1 FROM business_job_idempotency_aliases WHERE job_id = ?', (job,)
+    ).fetchone()
+    assert _event_ids(connection, 'job-rollback') == event_ids
+    assert len(_audit_rows(repository)) == audit_before
+    assert not list(archive_dir.glob('*'))
+    assert repository._connection.in_transaction is False
+
+    monkeypatch.undo()
+    retried = retention.run(now=NOW, kinds=('terminal_jobs',)).results['terminal_jobs']
+    assert retried.cleared == 1
+    assert (
+        connection.execute('SELECT 1 FROM business_jobs WHERE job_id = ?', (job,)).fetchone()
+        is None
+    )
+
+
+def test_terminal_job_retention_oversized_record_is_deferred_and_advances(
+    queue_database, monkeypatch
+) -> None:
+    queue, repository = queue_database
+    connection = queue._connection
+    old = NOW - timedelta(days=120)
+    oversized = _insert_terminal_job(
+        connection,
+        job_id='job-oversized',
+        updated_at=old,
+        payload={'document_id': 'doc-huge', 'blob': 'x' * 5000},
+    )
+    normal = _insert_terminal_job(
+        connection, job_id='job-normal', updated_at=old + timedelta(minutes=1)
+    )
+    connection.commit()
+    retention = BusinessRetention(
+        repository, archive_dir=repository_archive_dir(queue.database_path)
+    )
+    monkeypatch.setattr(retention_module, 'MAX_ARCHIVE_RECORD_BYTES', 2048)
+
+    result = retention.run(now=NOW, kinds=('terminal_jobs',)).results['terminal_jobs']
+
+    assert result.deferred == 1
+    assert result.archived == result.cleared == 1
+    assert connection.execute(
+        'SELECT 1 FROM business_jobs WHERE job_id = ?', (oversized,)
+    ).fetchone()
+    assert (
+        connection.execute('SELECT 1 FROM business_jobs WHERE job_id = ?', (normal,)).fetchone()
+        is None
+    )
+
+
+def test_concurrent_terminal_job_retention_archives_each_job_once(tmp_path) -> None:
+    database_path = str(tmp_path / 'concurrent-terminal-jobs.db')
+    queue = SQLiteJobQueue(database_path)
+    first_repository = BusinessRepository(database_path)
+    second_repository = BusinessRepository(database_path)
+    try:
+        connection = queue._connection
+        old = NOW - timedelta(days=120)
+        job_ids = []
+        for index in range(6):
+            job_id = _insert_terminal_job(
+                connection,
+                job_id=f'concurrent-job-{index}',
+                updated_at=old + timedelta(seconds=index),
+                idempotency_key=f'concurrent-key-{index}',
+            )
+            _insert_job_alias(
+                connection,
+                job_id=job_id,
+                alias=f'concurrent-alias-{index}',
+                created_at=old,
+            )
+            _insert_job_events(connection, job_id=job_id, occurred_at=old, count=1)
+            job_ids.append(job_id)
+        connection.commit()
+        policy = RetentionPolicy(batch_size=2, max_batches=2)
+        archive_dir = tmp_path / 'archive'
+        first = BusinessRetention(first_repository, archive_dir=archive_dir, policy=policy)
+        second = BusinessRetention(second_repository, archive_dir=archive_dir, policy=policy)
+        barrier = Barrier(2)
+
+        def run(retention: BusinessRetention):
+            barrier.wait()
+            return retention.run(now=NOW, kinds=('terminal_jobs',)).results['terminal_jobs']
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            outcomes = list(executor.map(run, (first, second)))
+
+        assert sum(outcome.cleared for outcome in outcomes) == len(job_ids)
+        assert sum(outcome.archived for outcome in outcomes) == len(job_ids)
+        archived_ids = []
+        for outcome in outcomes:
+            for archive_id in outcome.archive_ids:
+                archived_ids.extend(
+                    record['job']['job_id'] for record in first.read_archive(archive_id)
+                )
+        assert sorted(archived_ids) == sorted(job_ids)
+        assert connection.execute('SELECT COUNT(*) FROM business_jobs').fetchone()[0] == 0
+        assert (
+            connection.execute('SELECT COUNT(*) FROM business_job_idempotency_aliases').fetchone()[
+                0
+            ]
+            == 0
+        )
+        assert connection.execute('SELECT COUNT(*) FROM business_job_events').fetchone()[0] == 0
+    finally:
+        second_repository.close()
+        first_repository.close()
+        queue.close()
+
+
+def test_terminal_job_retention_does_not_delete_or_rewrite_audit_chain(
+    queue_database,
+) -> None:
+    queue, repository = queue_database
+    connection = queue._connection
+    repository.record_audit(
+        actor='synthetic',
+        action='synthetic_read',
+        object_ref='/api/v1/objects/0',
+        method='GET',
+        status_code=200,
+    )
+    old = NOW - timedelta(days=120)
+    _insert_terminal_job(connection, job_id='job-audit', updated_at=old)
+    connection.commit()
+    retention = BusinessRetention(
+        repository, archive_dir=repository_archive_dir(queue.database_path)
+    )
+
+    result = retention.run(now=NOW, kinds=('terminal_jobs',)).results['terminal_jobs']
+    assert result.cleared == 1
+
+    rows = _audit_rows(repository)
+    assert rows[0]['action'] == 'synthetic_read'
+    assert rows[-1]['action'] == 'business_retention_archived'
+    _assert_hash_chain(repository)
+    with pytest.raises(sqlite3.DatabaseError, match='append-only'):
+        repository._connection.execute(
+            'DELETE FROM audit_events WHERE event_id = ?', (rows[0]['event_id'],)
+        )

@@ -61,7 +61,7 @@ docker compose -p graphiti-business --env-file "$HOME/.config/graphiti/.env.busi
 - `BUSINESS_MODEL_CALL_CONCURRENCY`（1-16，默认 4）、`BUSINESS_MODEL_CALL_ACTOR_CONCURRENCY`（1-4，默认 1）、`BUSINESS_MODEL_CALL_ACTOR_WINDOW_LIMIT`（默认 30）与 `BUSINESS_MODEL_CALL_ACTOR_WINDOW_SECONDS`（默认 900）由 `business-api` 读取，限制直接单页增强与教师评分等同步模型调用的全局并发、每账号并发和每账号滚动窗口；超限立即返回固定脱敏 503/429 与 `Retry-After`，不排队等待。
 - `BUSINESS_GRAPH_INGESTION_WINDOW`（1-64，默认 4）限制每个 API/worker 进程内单图谱并发摄取单元数。
 - `BUSINESS_GRAPH_INGESTION_STATE_PATH` 留空时在持久 `business_data` 卷内派生 `/data/business.db.graphiti-ingestion.sqlite3`，与 `/data/business.db` 位于同一目录且文件名不同；如显式配置，必须使用持久 SQLite 路径并与 `BUSINESS_DATABASE_PATH` 分离。
-- `BUSINESS_RETENTION_ARCHIVE_PATH` 是运维保留命令的归档目录，Compose 默认 `/data/business-retention-archive`。它必须位于持久卷并纳入备份，否则已清理的会话/任务事件/导出 manifest 无法恢复；`BUSINESS_*_RETENTION_DAYS` 与批大小见 `.env.business.example` 和决策记录 0.10。保留命令不由服务自动调度。
+- `BUSINESS_RETENTION_ARCHIVE_PATH` 是保留归档目录，Compose 默认 `/data/business-retention-archive`。它必须位于持久卷并纳入备份，否则已清理的会话、任务事件、终态任务/幂等别名和导出 manifest 无法恢复。`business-api` 是唯一定时维护所有者：启动时及每 `BUSINESS_RETENTION_SWEEP_INTERVAL_SECONDS`（默认 3600 秒）运行导出到期清理与有界保留 sweep；`BUSINESS_SESSION_RETENTION_DAYS`（默认 30）、`BUSINESS_JOB_EVENT_RETENTION_DAYS`（默认 90）、`BUSINESS_JOB_RETENTION_DAYS`（默认 90，已对账终态任务行、载荷、结果和幂等别名）、`BUSINESS_EXPORT_MANIFEST_RETENTION_DAYS`（默认 365）以及 `BUSINESS_RETENTION_BATCH_SIZE`/`BUSINESS_RETENTION_MAX_BATCHES` 见 `.env.business.example` 和决策记录 0.10。sweep 失败仅记录日志并在下一周期重试；活动/未对账任务和仍保留任务的幂等键保持不动，并发 API/worker 写入由 SQLite 事务串行化。`audit_events` 为追加式哈希链，自动 sweep 永不删除或轮转审计行；审计备份/轮转由运维按独立策略通过 CLI `archive-audit` 或整库备份执行。
 - `BUSINESS_AUDIT_READ_SAMPLE_RATE`（0.0-1.0，默认 1.0）由 `business-api` 读取。默认完整请求审计；仅在运维显式调低时，已认证、成功（<400）、安全方法且精确命中非敏感元数据白名单（当前只有 `GET /api/v1/documents/formats`）的请求级审计才可能被采样跳过；写操作、失败读取、登录/会话、事务内审计与白名单外读取永不采样，设置读取失败时回退完整审计。
 - `BUSINESS_SCENARIO_REVIEW_SEPARATION`（默认 `false`）是四眼原则的部署默认值。系统管理员可在系统设置的“场景审核四眼原则”开关中保存运行时值；已保存值优先于该环境变量，未保存过时沿用环境默认值。开启后，场景模板版本的提交人不能审核自己提交的同一版本（批准和拒绝都会被拒绝并返回可操作的错误），其他具备审核权限的账户仍按现有状态机审核；提交人身份取自服务端会话关联的稳定用户 ID，而不是客户端字段或用户名。设置变更写入审计记录。发布、停用、复制和任务快照行为不变。升级前已处于待审核且没有可信提交人记录的历史版本，会提示由数据管理员重新送审以记录提交人，重新送审后可继续正常审核；已发布的历史模板不受影响。
 - `GRAPHITI_NEO4J_FULLTEXT_CANDIDATE_LIMIT` 同时转发给 `business-api` 与 `business-worker`，限制 Neo4j 全文索引每次查询返回的候选命中数。留空（默认）不设索引级上限，保留精确的过滤后召回与排序；设置为 1–2,147,483,646 的整数可约束热词查询，但过滤器会淘汰高分候选，过小的上限可能隐藏本应返回的结果。建议至少取所服务的最大搜索 limit 的两倍；语义、基准与无效值告警见 `docs/neo4j-fulltext-candidate-limit.md`。
@@ -374,17 +374,17 @@ compose() {
   ```
   对应回归可运行 `docker run --rm --network none -e GRAPHITI_TELEMETRY_ENABLED=false graphiti-recovery-drill /opt/server-venv/bin/python -m pytest server/tests/test_business_recovery_drill.py -q`；脚本支持 `--keep` 和 `--json-out`（输出路径需可写）。该演练不等于生产备份恢复验收：不覆盖 Neo4j `neo4j_data` 配对恢复、真实语料/卷属主、归档加密与异地保留、目标环境密钥注入、多副本或业务签字。
 - 现有文件级快照：仓库提供的 `business_data` 停止写者 tar 归档流程见“运行身份、持久卷属主与资源上限”的升级步骤（先核对 API/worker 挂载同一命名卷、停止两个写者、`.partial` 写入并校验后改名）。该步骤只备份 `business_data` 中的 SQLite、文档和持久状态文件，不备份 env 文件/密钥或 `neo4j_data`；`neo4j_logs` 也不在默认备份范围，仅在确有排障或审计需要时单独归档。仓库没有生产整栈恢复脚本，也没有 SQLite+文档+Neo4j 配对恢复/校验流程。恢复备份或迁移卷前仍须离线核对属主；Neo4j 数据卷需按独立 Neo4j 运维流程备份/恢复（未在目标环境验证），不要套用 `10001` 属主修复或把演练脚本直接用于生产卷。
-- 保留与归档 CLI：`python -m graph_service.business.retention` 提供 `plan`（只读、报告预计归档/清理，不创建或迁移数据库）、`run`（按显式截止时间和有界批次归档并清理过期/撤销会话、已对账终态任务旧事件、已归档导出 manifest）、`archive-audit`（只读复制有界审计前缀，不清理审计）、`read` 和 `restore --archive-id`。归档目录由 `BUSINESS_RETENTION_ARCHIVE_PATH` 指定，默认 `/data/business-retention-archive`，必须在持久卷并纳入备份，否则已清理数据无法恢复；不由服务自动调度。建议在低峰先检查再执行：
+- 定时保留与归档 CLI：`business-api` 启动时和每个 `BUSINESS_RETENTION_SWEEP_INTERVAL_SECONDS` 周期自动执行有界 sweep（导出 7 天到期内容清空 + `BusinessRetention.run`），分别记录失败并重试；它是唯一调度所有者，不会在 `business-worker` 重复调度，支持 worker 重启和多 worker 副本并发读写 SQLite。`python -m graph_service.business.retention` 仍提供 `plan`（只读、报告预计归档/清理，不创建或迁移数据库）、`run`（按显式截止时间和有界批次归档并清理过期/撤销会话、已对账终态任务旧事件、已对账终态任务行/载荷/结果/幂等别名、已归档导出 manifest）、`archive-audit`（只读复制含完整哈希链字段的有界审计前缀，不清理审计）、`read` 和 `restore --archive-id`（恢复终态任务及其事件/幂等别名）。归档目录由 `BUSINESS_RETENTION_ARCHIVE_PATH` 指定，默认 `/data/business-retention-archive`，必须在持久卷并纳入备份，否则已清理数据无法恢复。自动 sweep 永不删除或轮转 `audit_events`；审计长期保留、归档轮转和磁盘容量告警仍由运维另行配置。建议在低峰先检查再执行：
   ```sh
   compose exec -T business-api python -m graph_service.business.retention plan
   compose exec -T business-api python -m graph_service.business.retention run
   ```
-  报告为 JSON，包含各类别 cutoff、归档/清理/延迟数量、`has_more` 和 `next_cursor`；预算用尽时按 `business_decisions.md` 0.10 使用相同 `--now`/设置和 `--cursor` 续跑。归档目录和保留窗口的恢复/备份责任仍在部署方；当前没有删除请求 API/前端流程、保留期限业务批准、图谱退役或多副本恢复演练。
+  报告为 JSON，包含各类别 cutoff、归档/清理/延迟数量、`has_more` 和 `next_cursor`；预算用尽时按 `business_decisions.md` 0.10 使用相同 `--now`/设置和 `--cursor` 续跑。归档目录和保留窗口的恢复/备份责任仍在部署方；当前没有删除请求 API/前端流程、保留期限业务批准、归档文件自动轮转/磁盘告警、图谱退役或多副本恢复演练。
 
 ### 当前未实现或未验证的运维步骤
 
 - 在目标环境使用真实密钥管理、持久卷和镜像构建运行生产 Compose，执行重启、密钥注入、SQLite+Neo4j 配对备份恢复及容灾演练（TODO 9.11/9.12 保持未完成；本地拓扑冒烟不替代目标环境）。
-- 正式密钥管理/轮换策略与自动化（包括现有 Neo4j 数据卷的密码轮换）、保留期限/删除审批流程和数据删除演练（TODO 9.7/9.8/9.10 未完成）。
+- 正式密钥管理/轮换策略与自动化（包括现有 Neo4j 数据卷的密码轮换）、保留期限/删除审批流程、审计历史自动轮转/异地备份、归档文件轮转/磁盘容量告警和数据删除演练（TODO 9.7/9.8/9.10 未完成）。
 - 指标导出、告警路由、阈值配置、集中式日志、SLO/SLA 和多副本高可用；当前只有容器健康探针、有界日志和队列深度接口。
 - 批量导入/目录导入 CLI、文档删除 API、通用任务重提/删除/修复命令、模型供应商连接测试或运行时供应商设置 UI/API。
 - 生产级全栈备份恢复、跨模块统一迁移协调器或故障切换流程；本节新增的运维步骤尚未在目标环境执行，文档完成不等于操作验收或业务签字。
