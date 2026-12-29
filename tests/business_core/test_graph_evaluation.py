@@ -2757,6 +2757,10 @@ def _chain_gold_set(
     step_evidence: tuple[EvidenceLocator, ...] = (_locator(),),
     prerequisite_step_ids: tuple[str, ...] = (),
     step_relations: tuple[GoldChainStepRelation, ...] = (),
+    status: Literal['draft', 'reviewed'] = 'reviewed',
+    graph_scope: str = 'test-scope',
+    graph_snapshot_id: str | None = 'snapshot-1',
+    reviewed_by: tuple[str, ...] = ('test-reviewer',),
 ) -> ChainGoldSet:
     step = GoldChainStepAnnotation(
         step_id=step_id,
@@ -2787,9 +2791,12 @@ def _chain_gold_set(
         revision=1,
         title='Synthetic chain-evaluation fixture',
         annotation_protocol_version='protocol-1',
-        status='draft',
+        status=status,
         created_at=datetime(2026, 1, 1, tzinfo=UTC),
-        graph_scope='test-scope',
+        reviewed_at=datetime(2026, 1, 2, tzinfo=UTC) if status == 'reviewed' else None,
+        reviewed_by=reviewed_by if status == 'reviewed' else (),
+        graph_scope=graph_scope,
+        graph_snapshot_id=graph_snapshot_id,
         source_documents=(_chain_source_document(),),
         examples=examples,
     )
@@ -2813,9 +2820,12 @@ def test_chain_evaluation_namespaces_repeated_ids_by_example() -> None:
         revision=1,
         title='Synthetic chain-evaluation fixture',
         annotation_protocol_version='protocol-1',
-        status='draft',
+        status='reviewed',
         created_at=datetime(2026, 1, 1, tzinfo=UTC),
+        reviewed_at=datetime(2026, 1, 2, tzinfo=UTC),
+        reviewed_by=('test-reviewer',),
         graph_scope='test-scope',
+        graph_snapshot_id='snapshot-1',
         source_documents=(_chain_source_document(),),
         examples=(
             ChainGoldExample(
@@ -2855,14 +2865,23 @@ def test_chain_evaluation_namespaces_repeated_ids_by_example() -> None:
 
     report = evaluate_chain_gold_set(
         gold_set,
-        predictions_by_example={'example-a': prediction_a},
+        predictions_by_example={
+            'example-a': prediction_a,
+            'example-b': ChainExamplePrediction(),
+        },
     )
 
     assert report.metrics.chains.true_positive == 0
+    assert report.metrics.chains.gold == 1
+    assert report.metrics.chains.predicted == 1
     assert report.metrics.steps.true_positive == 0
+    assert report.metrics.steps.gold == 1
+    assert report.metrics.steps.predicted == 1
     assert report.metrics.prerequisites.true_positive == 0
     assert report.metrics.chain_evidence_locators.hits == 0
     assert report.metrics.step_evidence_locators.hits == 0
+    assert report.metrics.order.evaluated_chains == 0
+    assert report.metrics.order.order_accuracy is None
 
 
 def test_chain_evaluation_repeated_ids_within_examples_with_correct_predictions() -> None:
@@ -2884,15 +2903,18 @@ def test_chain_evaluation_repeated_ids_within_examples_with_correct_predictions(
 
     report = evaluate_chain_gold_set(
         gold_set,
-        predictions_by_example={'example-a': prediction},
+        predictions_by_example={'example-a': prediction, 'example-b': prediction},
     )
 
-    assert report.metrics.chains.true_positive == 1
+    assert report.metrics.chains.true_positive == 2
     assert report.metrics.chains.gold == 2
-    assert report.metrics.chains.predicted == 1
-    assert report.metrics.steps.true_positive == 1
+    assert report.metrics.chains.predicted == 2
+    assert report.metrics.steps.true_positive == 2
     assert report.metrics.steps.gold == 2
-    assert report.metrics.steps.predicted == 1
+    assert report.metrics.steps.predicted == 2
+    assert report.metrics.order.evaluated_chains == 2
+    assert report.metrics.order.correct_order_chains == 2
+    assert report.metrics.order.order_accuracy == 1.0
 
 
 def test_chain_evidence_skips_empty_chain_evidence_and_handles_repeated_ids() -> None:
@@ -2918,9 +2940,12 @@ def test_chain_evidence_skips_empty_chain_evidence_and_handles_repeated_ids() ->
         revision=1,
         title='Synthetic chain-evaluation fixture',
         annotation_protocol_version='protocol-1',
-        status='draft',
+        status='reviewed',
         created_at=datetime(2026, 1, 1, tzinfo=UTC),
+        reviewed_at=datetime(2026, 1, 2, tzinfo=UTC),
+        reviewed_by=('test-reviewer',),
         graph_scope='test-scope',
+        graph_snapshot_id='snapshot-1',
         source_documents=(_chain_source_document(),),
         examples=(
             ChainGoldExample(
@@ -2983,18 +3008,14 @@ def test_chain_evidence_skips_empty_chain_evidence_and_handles_repeated_ids() ->
     assert report.metrics.step_evidence_locators.hits == 2
 
 
-def test_chain_prerequisites_normalize_types_dedup_and_required() -> None:
+def test_chain_prerequisite_prediction_relation_types_and_required_flag_are_scored() -> None:
     step_s0 = GoldChainStepAnnotation(step_id='s0', order_index=0, evidence=(_locator(),))
-    step_s1 = GoldChainStepAnnotation(
-        step_id='step-1',
-        order_index=1,
-        evidence=(_locator(),),
-        prerequisite_step_ids=('s0',),
-    )
+    step_s1 = GoldChainStepAnnotation(step_id='step-1', order_index=1, evidence=(_locator(),))
+    step_s2 = GoldChainStepAnnotation(step_id='s2', order_index=2, evidence=(_locator(),))
     chain = GoldChainAnnotation(
         chain_id='chain-1',
         title='Chain',
-        steps=(step_s0, step_s1),
+        steps=(step_s0, step_s1, step_s2),
         step_relations=(
             GoldChainStepRelation(
                 source_step_id='s0',
@@ -3003,8 +3024,8 @@ def test_chain_prerequisites_normalize_types_dedup_and_required() -> None:
                 required=True,
             ),
             GoldChainStepRelation(
-                source_step_id='s0',
-                target_step_id='step-1',
+                source_step_id='step-1',
+                target_step_id='s2',
                 relation_type='supports',
                 required=True,
             ),
@@ -3015,9 +3036,12 @@ def test_chain_prerequisites_normalize_types_dedup_and_required() -> None:
         revision=1,
         title='Synthetic chain-evaluation fixture',
         annotation_protocol_version='protocol-1',
-        status='draft',
+        status='reviewed',
         created_at=datetime(2026, 1, 1, tzinfo=UTC),
+        reviewed_at=datetime(2026, 1, 2, tzinfo=UTC),
+        reviewed_by=('test-reviewer',),
         graph_scope='test-scope',
+        graph_snapshot_id='snapshot-1',
         source_documents=(_chain_source_document(),),
         examples=(
             ChainGoldExample(
@@ -3043,11 +3067,12 @@ def test_chain_prerequisites_normalize_types_dedup_and_required() -> None:
                         prerequisite_step_ids=(),
                         evidence=(_locator(),),
                     ),
+                    ChainStepPrediction(step_id='s2', order_index=2, evidence=(_locator(),)),
                 ),
                 step_relations=(
                     ChainStepRelationPrediction(
-                        source_step_id='s0',
-                        target_step_id='step-1',
+                        source_step_id='step-1',
+                        target_step_id='s2',
                         relation_type='supports',
                         required=True,
                     ),
@@ -3070,6 +3095,161 @@ def test_chain_prerequisites_normalize_types_dedup_and_required() -> None:
     assert report.metrics.prerequisites.gold == 1
     assert report.metrics.prerequisites.predicted == 1
     assert report.metrics.prerequisites.true_positive == 0
+
+
+def test_chain_gold_set_rejects_duplicate_prerequisite_ids() -> None:
+    step_s0 = GoldChainStepAnnotation(step_id='s0', order_index=0, evidence=(_locator(),))
+    with pytest.raises(ValueError, match='prerequisite step ids must be unique'):
+        GoldChainStepAnnotation(
+            step_id='step-1',
+            order_index=1,
+            evidence=(_locator(),),
+            prerequisite_step_ids=('s0', 's0'),
+        )
+    step_s1 = GoldChainStepAnnotation(
+        step_id='step-1',
+        order_index=1,
+        evidence=(_locator(),),
+        prerequisite_step_ids=('s0',),
+    )
+    chain = GoldChainAnnotation(
+        chain_id='chain-1',
+        title='Chain',
+        steps=(step_s0, step_s1),
+    )
+    gold_set = ChainGoldSet(
+        dataset_id='unit-chain-gold-set',
+        revision=1,
+        title='Synthetic chain-evaluation fixture',
+        annotation_protocol_version='protocol-1',
+        status='reviewed',
+        created_at=datetime(2026, 1, 1, tzinfo=UTC),
+        reviewed_at=datetime(2026, 1, 2, tzinfo=UTC),
+        reviewed_by=('test-reviewer',),
+        graph_scope='test-scope',
+        graph_snapshot_id='snapshot-1',
+        source_documents=(_chain_source_document(),),
+        examples=(
+            ChainGoldExample(
+                example_id='example-a',
+                split='test',
+                modality='pdf_text',
+                scope='single_chunk',
+                document_ids=('doc-a',),
+                chains=(chain,),
+            ),
+        ),
+    )
+    assert gold_set.examples[0].chains[0].steps[1].prerequisite_step_ids == ('s0',)
+
+
+def test_chain_gold_set_rejects_duplicate_or_conflicting_relation_endpoints() -> None:
+    step_a = GoldChainStepAnnotation(step_id='a', order_index=0, evidence=(_locator(),))
+    step_b = GoldChainStepAnnotation(step_id='b', order_index=1, evidence=(_locator(),))
+    duplicate_relation = GoldChainStepRelation(source_step_id='a', target_step_id='b')
+    conflicts = (
+        (duplicate_relation, duplicate_relation),
+        (
+            GoldChainStepRelation(
+                source_step_id='a',
+                target_step_id='b',
+                relation_type='prerequisite',
+                required=True,
+            ),
+            GoldChainStepRelation(
+                source_step_id='a',
+                target_step_id='b',
+                relation_type='prerequisite',
+                required=False,
+            ),
+        ),
+        (
+            GoldChainStepRelation(
+                source_step_id='a',
+                target_step_id='b',
+                relation_type='prerequisite',
+            ),
+            GoldChainStepRelation(
+                source_step_id='a',
+                target_step_id='b',
+                relation_type='supports',
+            ),
+        ),
+    )
+    for relations in conflicts:
+        chain = GoldChainAnnotation(
+            chain_id='chain-1',
+            title='Chain',
+            steps=(step_a, step_b),
+            step_relations=relations,
+        )
+        with pytest.raises(ValueError, match='duplicate or conflicting step relation endpoints'):
+            ChainGoldSet(
+                dataset_id='unit-chain-gold-set',
+                revision=1,
+                title='Synthetic chain-evaluation fixture',
+                annotation_protocol_version='protocol-1',
+                status='reviewed',
+                created_at=datetime(2026, 1, 1, tzinfo=UTC),
+                reviewed_at=datetime(2026, 1, 2, tzinfo=UTC),
+                reviewed_by=('test-reviewer',),
+                graph_scope='test-scope',
+                graph_snapshot_id='snapshot-1',
+                source_documents=(_chain_source_document(),),
+                examples=(
+                    ChainGoldExample(
+                        example_id='example-a',
+                        split='test',
+                        modality='pdf_text',
+                        scope='single_chunk',
+                        document_ids=('doc-a',),
+                        chains=(chain,),
+                    ),
+                ),
+            )
+
+    shorthand_step = GoldChainStepAnnotation(
+        step_id='b',
+        order_index=1,
+        evidence=(_locator(),),
+        prerequisite_step_ids=('a',),
+    )
+    shorthand_chain = GoldChainAnnotation(
+        chain_id='chain-1',
+        title='Chain',
+        steps=(step_a, shorthand_step),
+        step_relations=(
+            GoldChainStepRelation(
+                source_step_id='a',
+                target_step_id='b',
+                relation_type='supports',
+            ),
+        ),
+    )
+    with pytest.raises(ValueError, match='duplicate or conflicting step relation endpoints'):
+        ChainGoldSet(
+            dataset_id='unit-chain-gold-set',
+            revision=1,
+            title='Synthetic chain-evaluation fixture',
+            annotation_protocol_version='protocol-1',
+            status='reviewed',
+            created_at=datetime(2026, 1, 1, tzinfo=UTC),
+            reviewed_at=datetime(2026, 1, 2, tzinfo=UTC),
+            reviewed_by=('test-reviewer',),
+            graph_scope='test-scope',
+            graph_snapshot_id='snapshot-1',
+            source_documents=(_chain_source_document(),),
+            examples=(
+                ChainGoldExample(
+                    example_id='example-a',
+                    split='test',
+                    modality='pdf_text',
+                    scope='single_chunk',
+                    document_ids=('doc-a',),
+                    chains=(shorthand_chain,),
+                ),
+            ),
+        )
 
 
 def test_chain_gold_set_rejects_forward_prerequisite_relation() -> None:
@@ -3110,14 +3290,206 @@ def test_chain_gold_set_rejects_forward_prerequisite_relation() -> None:
         )
 
 
-def test_chain_gold_set_round_trip_hash_and_reviewed_gate(tmp_path: Path) -> None:
-    gold_set = _chain_gold_set().model_copy(
-        update={
-            'status': 'reviewed',
-            'reviewed_at': datetime(2026, 1, 2, tzinfo=UTC),
-            'reviewed_by': ('test-reviewer',),
-        }
+def test_chain_gold_set_reviewed_requires_pinned_snapshot_and_nonblank_metadata() -> None:
+    with pytest.raises(ValueError, match='require graph_snapshot_id'):
+        _chain_gold_set(graph_snapshot_id=None)
+    with pytest.raises(ValueError, match='graph_snapshot_id must not be blank'):
+        _chain_gold_set(graph_snapshot_id='   ')
+    with pytest.raises(ValueError, match='graph_scope must not be blank'):
+        _chain_gold_set(graph_scope='   ')
+    with pytest.raises(ValueError, match='reviewed_by entries must not be blank'):
+        _chain_gold_set(reviewed_by=('   ',))
+    with pytest.raises(ValueError, match='reviewed_by entries must not be blank'):
+        _chain_gold_set(reviewed_by=('test-reviewer', ' '))
+
+    draft = _chain_gold_set(status='draft', graph_snapshot_id=None)
+    assert draft.graph_snapshot_id is None
+    with pytest.raises(ValueError, match='graph_snapshot_id'):
+        _chain_gold_set(status='draft', graph_snapshot_id='   ')
+
+    bypassed = _chain_gold_set().model_copy(update={'graph_snapshot_id': None})
+    with pytest.raises(ValueError, match='pinned graph_snapshot_id'):
+        evaluate_chain_gold_set(
+            bypassed,
+            predictions_by_example={'example-a': ChainExamplePrediction()},
+        )
+
+
+def test_chain_evaluation_refuses_draft_gold_set() -> None:
+    draft = _chain_gold_set(status='draft')
+    with pytest.raises(ValueError, match='manually reviewed'):
+        evaluate_chain_gold_set(
+            draft,
+            predictions_by_example={'example-a': ChainExamplePrediction()},
+        )
+
+
+def test_chain_evaluation_rejects_unknown_selection_and_prediction_keys() -> None:
+    gold_set = _chain_gold_set()
+    for filters in (
+        {'split': ''},
+        {'split': 'unknown'},
+        {'modality': 'unknown'},
+        {'scope': 'unknown'},
+    ):
+        with pytest.raises(ValueError, match='selection'):
+            evaluate_chain_gold_set(
+                gold_set,
+                predictions_by_example={'example-a': ChainExamplePrediction()},
+                **filters,
+            )
+
+    with pytest.raises(ValueError, match='exactly the selected examples'):
+        evaluate_chain_gold_set(gold_set, predictions_by_example={})
+    with pytest.raises(ValueError, match='exactly the selected examples'):
+        evaluate_chain_gold_set(
+            gold_set,
+            predictions_by_example={
+                'example-a': ChainExamplePrediction(),
+                'example-unknown': ChainExamplePrediction(),
+            },
+        )
+    report = evaluate_chain_gold_set(
+        gold_set,
+        predictions_by_example={'example-a': ChainExamplePrediction()},
+        split='test',
     )
+    assert report.example_count == 1
+    assert report.metrics.chains.gold == 1
+
+
+def test_chain_evaluation_rejects_duplicate_predicted_ids_and_tied_order_indexes() -> None:
+    gold_set = _chain_gold_set()
+    correct_step = ChainStepPrediction(step_id='step-1', order_index=0, evidence=(_locator(),))
+
+    with pytest.raises(ValueError, match='duplicate predicted chain id'):
+        evaluate_chain_gold_set(
+            gold_set,
+            predictions_by_example={
+                'example-a': ChainExamplePrediction(
+                    chains=(
+                        ChainPrediction(chain_id='chain-1', steps=(correct_step,)),
+                        ChainPrediction(chain_id='chain-1', steps=(correct_step,)),
+                    )
+                )
+            },
+        )
+
+    with pytest.raises(ValueError, match='duplicate predicted step id'):
+        evaluate_chain_gold_set(
+            gold_set,
+            predictions_by_example={
+                'example-a': ChainExamplePrediction(
+                    chains=(
+                        ChainPrediction(
+                            chain_id='chain-1',
+                            steps=(
+                                ChainStepPrediction(
+                                    step_id='step-1',
+                                    order_index=0,
+                                    evidence=(_locator(),),
+                                ),
+                                ChainStepPrediction(
+                                    step_id='step-1',
+                                    order_index=1,
+                                    evidence=(_locator(),),
+                                ),
+                            ),
+                        ),
+                    )
+                )
+            },
+        )
+
+    with pytest.raises(ValueError, match='order_index values must be unique'):
+        evaluate_chain_gold_set(
+            gold_set,
+            predictions_by_example={
+                'example-a': ChainExamplePrediction(
+                    chains=(
+                        ChainPrediction(
+                            chain_id='chain-1',
+                            steps=(
+                                ChainStepPrediction(
+                                    step_id='step-1',
+                                    order_index=0,
+                                    evidence=(_locator(),),
+                                ),
+                                ChainStepPrediction(
+                                    step_id='step-2',
+                                    order_index=0,
+                                    evidence=(_locator(),),
+                                ),
+                            ),
+                        ),
+                    )
+                )
+            },
+        )
+
+
+def test_chain_evaluation_rejects_duplicate_predicted_prerequisites_and_relations() -> None:
+    gold_set = _chain_gold_set()
+    with pytest.raises(ValueError, match='duplicate predicted prerequisite step ids'):
+        evaluate_chain_gold_set(
+            gold_set,
+            predictions_by_example={
+                'example-a': ChainExamplePrediction(
+                    chains=(
+                        ChainPrediction(
+                            chain_id='chain-1',
+                            steps=(
+                                ChainStepPrediction(
+                                    step_id='step-1',
+                                    order_index=0,
+                                    prerequisite_step_ids=('step-1', 'step-1'),
+                                    evidence=(_locator(),),
+                                ),
+                            ),
+                        ),
+                    )
+                )
+            },
+        )
+
+    duplicate_relations = (
+        ChainStepRelationPrediction(source_step_id='step-1', target_step_id='step-2'),
+        ChainStepRelationPrediction(
+            source_step_id='step-1',
+            target_step_id='step-2',
+            relation_type='supports',
+        ),
+    )
+    with pytest.raises(ValueError, match='duplicate or conflicting predicted step relation'):
+        evaluate_chain_gold_set(
+            gold_set,
+            predictions_by_example={
+                'example-a': ChainExamplePrediction(
+                    chains=(
+                        ChainPrediction(
+                            chain_id='chain-1',
+                            steps=(
+                                ChainStepPrediction(
+                                    step_id='step-1',
+                                    order_index=0,
+                                    evidence=(_locator(),),
+                                ),
+                                ChainStepPrediction(
+                                    step_id='step-2',
+                                    order_index=1,
+                                    evidence=(_locator(),),
+                                ),
+                            ),
+                            step_relations=duplicate_relations,
+                        ),
+                    )
+                )
+            },
+        )
+
+
+def test_chain_gold_set_round_trip_hash_and_reviewed_gate(tmp_path: Path) -> None:
+    gold_set = _chain_gold_set()
     path = tmp_path / 'unit-chain-gold-set-v1.json'
     digest = save_chain_gold_set(path, gold_set)
     loaded = load_chain_gold_set(path, require_reviewed=True)
@@ -3127,6 +3499,6 @@ def test_chain_gold_set_round_trip_hash_and_reviewed_gate(tmp_path: Path) -> Non
         save_chain_gold_set(path, gold_set)
 
     draft_path = tmp_path / 'draft-chain-gold-set.json'
-    save_chain_gold_set(draft_path, _chain_gold_set())
+    save_chain_gold_set(draft_path, _chain_gold_set(status='draft'))
     with pytest.raises(ValueError, match='manually reviewed'):
         load_chain_gold_set(draft_path, require_reviewed=True)
