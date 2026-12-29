@@ -40,6 +40,7 @@ PURE_BUSINESS_MODULES = (
     'export_limits',
     'generation',
     'graph_corrections',
+    'graph_fact_retirements',
     'graph_extraction_profiles',
     'graph_ingestion',
     'ingestion_diagnostics',

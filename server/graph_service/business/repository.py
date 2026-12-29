@@ -393,6 +393,51 @@ class BusinessRepository:
                     END
                     """,
                     """
+                    CREATE TABLE IF NOT EXISTS graph_fact_retirements (
+                        graph_scope TEXT NOT NULL,
+                        fact_kind TEXT NOT NULL CHECK (fact_kind IN ('episode', 'relation')),
+                        fact_uuid TEXT NOT NULL,
+                        revision INTEGER NOT NULL CHECK (revision >= 1),
+                        record_version INTEGER NOT NULL CHECK (record_version = 1),
+                        action TEXT NOT NULL CHECK (action IN ('retire', 'supersede', 'restore')),
+                        replacement_fact_kind TEXT CHECK (
+                            replacement_fact_kind IS NULL
+                            OR replacement_fact_kind IN ('episode', 'relation')
+                        ),
+                        replacement_fact_uuid TEXT,
+                        actor TEXT NOT NULL,
+                        reason TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        PRIMARY KEY (graph_scope, fact_kind, fact_uuid, revision),
+                        CHECK (
+                            (
+                                action = 'supersede'
+                                AND replacement_fact_kind IS NOT NULL
+                                AND replacement_fact_uuid IS NOT NULL
+                                AND replacement_fact_kind = fact_kind
+                                AND replacement_fact_uuid != fact_uuid
+                            )
+                            OR (
+                                action != 'supersede'
+                                AND replacement_fact_kind IS NULL
+                                AND replacement_fact_uuid IS NULL
+                            )
+                        )
+                    )
+                    """,
+                    """
+                    CREATE TRIGGER IF NOT EXISTS immutable_graph_fact_retirements_update
+                    BEFORE UPDATE ON graph_fact_retirements BEGIN
+                        SELECT RAISE(ABORT, 'graph fact retirements are append-only');
+                    END
+                    """,
+                    """
+                    CREATE TRIGGER IF NOT EXISTS immutable_graph_fact_retirements_delete
+                    BEFORE DELETE ON graph_fact_retirements BEGIN
+                        SELECT RAISE(ABORT, 'graph fact retirements are append-only');
+                    END
+                    """,
+                    """
                     CREATE INDEX IF NOT EXISTS dataset_exports_created_at
                         ON dataset_exports(created_at DESC)
                     """,

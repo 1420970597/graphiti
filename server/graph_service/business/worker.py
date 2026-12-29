@@ -1206,6 +1206,7 @@ class BusinessJobWorker:
                 'ingestion_lease_token': self._token(job),
                 'check_cancelled': check_cancelled,
                 'on_progress': progress,
+                'business_repository': self.business_repository,
             }
             if snapshot_present:
                 work_kwargs['expected_source_snapshot_sha256'] = expected_snapshot
