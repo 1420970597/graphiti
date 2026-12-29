@@ -17,10 +17,19 @@ from graph_service.business.graph_extraction_profiles import (
     profile_to_graphiti_arguments,
 )
 from graph_service.business.graph_resolution import (
+    BUSINESS_GRAPH_ENDED_EDGES_KEY,
+    BUSINESS_GRAPH_RESOLUTION_KEY,
     GraphEndedEdge,
     GraphEndedEdgesRecord,
     read_business_graph_ended_edges,
     read_business_graph_resolution,
+)
+from graph_service.business.graph_fact_retirements import (
+    GraphFactRetirementConflict,
+    GraphFactRetirementRecord,
+    get_latest_fact_retirement,
+    is_fact_retired,
+    save_fact_retirement,
 )
 from graph_service.business.ingestion_diagnostics import (
     PHASE_GRAPH_INGESTION,
@@ -30,6 +39,7 @@ from graph_service.business.ingestion_diagnostics import (
     GraphIngestionConflictError,
     GraphIngestionStateAmbiguousError,
 )
+from graph_service.business.repository import BusinessRepository
 from graph_service.zep_graphiti import ZepGraphiti
 
 _VECTOR_DIMENSION_QUERIES = (
@@ -396,6 +406,117 @@ def _changed_episode_error(episode_uuid: str, chunk_id: str) -> GraphIngestionCo
     )
 
 
+_REPLAY_RETIREMENT_ACTOR = 'system:ingest-replay'
+_REPLAY_RETIREMENT_REASON = 'superseded by explicitly retired chunk episode'
+_REPLACEMENT_PENDING_KEY = 'business_ingestion_replacement_pending'
+
+
+def _retirement_record(
+    business_repository: BusinessRepository | None,
+    graph_scope: str,
+    episode_uuid: str,
+) -> GraphFactRetirementRecord | None:
+    if business_repository is None:
+        return None
+    try:
+        return get_latest_fact_retirement(
+            business_repository,
+            graph_scope,
+            'episode',
+            episode_uuid,
+        )
+    except ValueError as error:
+        raise GraphIngestionConflictError(
+            f'episode {episode_uuid} retirement record is invalid; explicit supersession '
+            'or retirement of the old graph facts cannot be verified'
+        ) from error
+
+
+def _owned_relation_uuids(episode: EpisodicNode) -> set[str]:
+    metadata = episode.episode_metadata or {}
+    try:
+        resolution = read_business_graph_resolution(metadata)
+    except ValueError as error:
+        raise GraphIngestionConflictError(
+            f'episode {episode.uuid} graph resolution record is invalid; reingestion '
+            'requires explicit supersession or retirement of the old graph facts'
+        ) from error
+    if resolution is not None and resolution.relations:
+        return {
+            relation.edge_uuid
+            for relation in resolution.relations
+            if relation.action == 'created'
+        }
+    return {edge_uuid for edge_uuid in episode.entity_edges or [] if isinstance(edge_uuid, str)}
+
+
+def _retire_replaced_relations(
+    business_repository: BusinessRepository,
+    episode: EpisodicNode,
+) -> None:
+    for relation_uuid in sorted(_owned_relation_uuids(episode)):
+        try:
+            latest = get_latest_fact_retirement(
+                business_repository,
+                episode.group_id,
+                'relation',
+                relation_uuid,
+            )
+            if is_fact_retired(latest):
+                continue
+            save_fact_retirement(
+                business_repository,
+                graph_scope=episode.group_id,
+                fact_kind='relation',
+                fact_uuid=relation_uuid,
+                expected_revision=latest.revision if latest is not None else 0,
+                action='retire',
+                actor=_REPLAY_RETIREMENT_ACTOR,
+                reason=_REPLAY_RETIREMENT_REASON,
+            )
+        except GraphFactRetirementConflict as error:
+            raise GraphIngestionConflictError(
+                f'relation {relation_uuid} retirement changed during replay; reload before '
+                're-ingesting this chunk'
+            ) from error
+        except ValueError as error:
+            raise GraphIngestionConflictError(
+                f'relation {relation_uuid} retirement record is invalid; explicit supersession '
+                'or retirement of the old graph facts cannot be verified'
+            ) from error
+
+
+def _restore_replaced_episode(
+    business_repository: BusinessRepository,
+    retirement: GraphFactRetirementRecord,
+) -> None:
+    if not is_fact_retired(retirement):
+        return
+    try:
+        save_fact_retirement(
+            business_repository,
+            graph_scope=retirement.graph_scope,
+            fact_kind='episode',
+            fact_uuid=retirement.fact_uuid,
+            expected_revision=retirement.revision,
+            action='restore',
+            actor=_REPLAY_RETIREMENT_ACTOR,
+            reason=(
+                're-ingested chunk episode replaced explicitly retired or superseded graph facts'
+            ),
+        )
+    except GraphFactRetirementConflict as error:
+        raise GraphIngestionConflictError(
+            f'episode {retirement.fact_uuid} retirement changed during replay; reload before '
+            're-ingesting this chunk'
+        ) from error
+    except ValueError as error:
+        raise GraphIngestionConflictError(
+            f'episode {retirement.fact_uuid} retirement record is invalid; explicit '
+            'supersession or retirement of the old graph facts cannot be verified'
+        ) from error
+
+
 async def validate_graph_embedding_dimension(
     graphiti: ZepGraphiti, group_id: str, expected_dimension: int
 ) -> None:
@@ -424,8 +545,17 @@ async def ingest_document_chunk(
     extraction_profile: GraphExtractionProfile | None = None,
     extraction_profile_version: int | None = None,
     extraction_profile_hash: str | None = None,
+    business_repository: BusinessRepository | None = None,
 ) -> tuple[str, int, int] | None:
-    """Ingest one source chunk into a stable, provenance-bearing Graphiti episode."""
+    """Ingest one source chunk into a stable, provenance-bearing Graphiti episode.
+
+    A completed episode with changed input is rejected unless an explicit,
+    versioned retirement/substitution record exists for that episode in the
+    business repository.  With such a record the old owned relations are
+    retired, the chunk episode is re-extracted under the stable chunk UUID, and
+    the retirement record is restored for the new fact version.  Without a
+    record the historical conflict contract is unchanged.
+    """
     episode_uuid = str(uuid5(NAMESPACE_URL, f'graphiti-document-chunk:{chunk.chunk_id}'))
     reference_time = datetime.now(UTC)
     block_spans = [
@@ -473,6 +603,7 @@ async def ingest_document_chunk(
     if ingestion_job_id is not None:
         metadata['ingest_job_id'] = ingestion_job_id
 
+    retirement: GraphFactRetirementRecord | None = None
     try:
         episode = await _with_ingestion_phase(
             graphiti.nodes.episode.get_by_uuid(episode_uuid, chunk.group_id),
@@ -515,19 +646,47 @@ async def ingest_document_chunk(
             extraction_profile_version=extraction_profile_version,
             extraction_profile_hash=extraction_profile_hash,
         )
-        if (episode.episode_metadata or {}).get('business_ingestion_status') == 'completed':
-            if input_changed:
+        retirement = _retirement_record(business_repository, chunk.group_id, episode_uuid)
+        retired = is_fact_retired(retirement)
+        if retired:
+            assert business_repository is not None
+            _retire_replaced_relations(business_repository, episode)
+        current_metadata = episode.episode_metadata or {}
+        status = current_metadata.get('business_ingestion_status')
+        if status == 'completed':
+            if not retired:
+                if input_changed:
+                    raise _changed_episode_error(episode_uuid, chunk.chunk_id)
+                return None
+        replacement_pending = bool(current_metadata.get(_REPLACEMENT_PENDING_KEY))
+        fresh_replacement = status == 'completed' and retired
+        replacement_has_new_markers = bool(episode.entity_edges) or any(
+            key in current_metadata
+            for key in (BUSINESS_GRAPH_RESOLUTION_KEY, BUSINESS_GRAPH_ENDED_EDGES_KEY)
+        )
+        if fresh_replacement or (replacement_pending and not replacement_has_new_markers):
+            durable_facts = False
+        else:
+            durable_facts = await _with_ingestion_phase(
+                _has_durable_graph_facts(graphiti, episode),
+                PHASE_GRAPH_VERIFICATION,
+            )
+        if durable_facts:
+            if input_changed and not retired:
                 raise _changed_episode_error(episode_uuid, chunk.chunk_id)
-            return None
-        if await _with_ingestion_phase(
-            _has_durable_graph_facts(graphiti, episode),
-            PHASE_GRAPH_VERIFICATION,
-        ):
-            if input_changed:
-                raise _changed_episode_error(episode_uuid, chunk.chunk_id)
+            merged_metadata = {**(episode.episode_metadata or {}), **metadata}
+            if retired:
+                merged_metadata.pop(BUSINESS_GRAPH_RESOLUTION_KEY, None)
+                merged_metadata.pop(BUSINESS_GRAPH_ENDED_EDGES_KEY, None)
+                if extraction_profile_hash is None:
+                    merged_metadata.pop('graph_extraction_profile_version', None)
+                    merged_metadata.pop('graph_extraction_profile_hash', None)
+            merged_metadata.pop(_REPLACEMENT_PENDING_KEY, None)
+            if retirement is not None and retired:
+                assert business_repository is not None
+                _restore_replaced_episode(business_repository, retirement)
             episode.episode_metadata = {
-                **(episode.episode_metadata or {}),
-                **metadata,
+                **merged_metadata,
                 'business_ingestion_status': 'completed',
             }
             await _with_ingestion_phase(
@@ -538,7 +697,12 @@ async def ingest_document_chunk(
         if not _document_has_registration_metadata(document):
             for field in _DOCUMENT_REGISTRATION_METADATA_FIELDS:
                 metadata.pop(field, None)
+        if retired:
+            metadata[_REPLACEMENT_PENDING_KEY] = True
         merged_metadata = {**(episode.episode_metadata or {}), **metadata}
+        if retired:
+            merged_metadata.pop(BUSINESS_GRAPH_RESOLUTION_KEY, None)
+            merged_metadata.pop(BUSINESS_GRAPH_ENDED_EDGES_KEY, None)
         if extraction_profile_hash is None:
             merged_metadata.pop('graph_extraction_profile_version', None)
             merged_metadata.pop('graph_extraction_profile_hash', None)
@@ -548,10 +712,12 @@ async def ingest_document_chunk(
         metadata = merged_metadata
         episode.episode_metadata = metadata
         episode.name = _episode_name(document, chunk)
-        if input_changed:
+        if input_changed or retired:
             episode.content = chunk.text
             episode.source_description = source_description
             episode.valid_at = reference_time
+        if retired:
+            episode.entity_edges = []
         await _with_ingestion_phase(
             graphiti.nodes.episode.save(episode),
             PHASE_GRAPH_WRITE,
@@ -585,11 +751,16 @@ async def ingest_document_chunk(
         _has_durable_graph_facts(graphiti, result.episode),
         PHASE_GRAPH_VERIFICATION,
     )
-    result.episode.episode_metadata = {
+    if retirement is not None and is_fact_retired(retirement):
+        assert business_repository is not None
+        _restore_replaced_episode(business_repository, retirement)
+    completed_metadata = {
         **(result.episode.episode_metadata or {}),
         **metadata,
         'business_ingestion_status': 'completed',
     }
+    completed_metadata.pop(_REPLACEMENT_PENDING_KEY, None)
+    result.episode.episode_metadata = completed_metadata
     await _with_ingestion_phase(
         graphiti.nodes.episode.save(result.episode),
         PHASE_GRAPH_WRITE,

@@ -41,6 +41,7 @@ from graph_service.business.generation import (
     pinned_correction_document_ids,
     sample_correction_dependency_errors,
     sample_correction_document_ids,
+    sample_retired_fact_errors,
 )
 from graph_service.business.jobs import SQLiteJobQueue
 from graph_service.business.model_admission import content_digest
@@ -475,6 +476,8 @@ def _verify_source_identity(
 ) -> None:
     """Revalidate every direct and correction source the frozen sample names."""
 
+    if sample_retired_fact_errors(sample, business_repository):
+        raise SampleRegenerationError(SAMPLE_RETURN_REGENERATION_SOURCE_DETAIL)
     document_ids: set[str] = set()
     for reference in sample.evidence:
         if reference.kind == 'scenario_field':

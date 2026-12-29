@@ -30,6 +30,17 @@ from graph_service.business.graph_corrections import (
     save_correction,
 )
 from graph_service.business.graph_extraction_profiles import GraphExtractionProfile
+from graph_service.business.graph_fact_retirements import (
+    FACT_RETIREMENT_MAX_REASON_LENGTH,
+    FactKind,
+    GraphFactRetirementConflict,
+    GraphFactRetirementRecord,
+    LifecycleStatus,
+    get_fact_retirement_history,
+    get_fact_retirements,
+    is_fact_retired,
+    save_fact_retirement,
+)
 from graph_service.business.graph_resolution import (
     EpisodeResolutionResponse,
     build_episode_resolution_response,
@@ -252,6 +263,65 @@ class GraphRelationCorrectionResponse(BaseModel):
     revision: int
     raw_evidence_sha256: str
     history: list[EndpointCorrection]
+
+
+class GraphFactRetirementRequest(BaseModel):
+    model_config = {'extra': 'forbid'}
+
+    expected_revision: int = Field(ge=0, strict=True)
+    action: Literal['retire', 'supersede', 'restore']
+    reason: str = Field(min_length=1, max_length=FACT_RETIREMENT_MAX_REASON_LENGTH, strict=True)
+    replacement_fact_kind: FactKind | None = None
+    replacement_fact_uuid: str | None = Field(
+        default=None, min_length=1, max_length=500, strict=True
+    )
+
+    @field_validator('reason')
+    @classmethod
+    def require_reason_text(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError('retirement reason must not be blank')
+        if '\x00' in normalized:
+            raise ValueError('retirement reason must not contain NUL characters')
+        if len(normalized) > FACT_RETIREMENT_MAX_REASON_LENGTH:
+            raise ValueError(
+                f'retirement reason must be at most {FACT_RETIREMENT_MAX_REASON_LENGTH} '
+                'characters'
+            )
+        return normalized
+
+    @field_validator('replacement_fact_uuid')
+    @classmethod
+    def require_replacement_identifier(cls, value: str | None) -> str | None:
+        if value is not None and (
+            not value.strip() or value != value.strip() or any(ch.isspace() for ch in value)
+        ):
+            raise ValueError('replacement fact identifier must be non-blank without whitespace')
+        return value
+
+    @model_validator(mode='after')
+    def validate_replacement_fields(self) -> GraphFactRetirementRequest:
+        has_replacement = (
+            self.replacement_fact_kind is not None or self.replacement_fact_uuid is not None
+        )
+        if self.action == 'supersede':
+            if self.replacement_fact_kind is None or self.replacement_fact_uuid is None:
+                raise ValueError(
+                    'supersede retirements require both replacement_fact_kind and '
+                    'replacement_fact_uuid'
+                )
+        elif has_replacement:
+            raise ValueError('replacement fields are only allowed for supersede retirements')
+        return self
+
+
+class GraphFactRetirementResponse(BaseModel):
+    fact_kind: FactKind
+    fact_uuid: str
+    revision: int = Field(ge=0)
+    lifecycle_status: LifecycleStatus
+    history: list[GraphFactRetirementRecord]
 
 
 class GraphSearchResult(BaseModel):
@@ -580,6 +650,7 @@ async def _search_verified_relations(
     relation_fingerprints: dict[str, str] = {}
     correction_states: list[tuple[GraphRelation, str, str, EndpointCorrection | None]] = []
     corrections_cache: dict[str, EndpointCorrection] = {}
+    retirement_cache: dict[tuple[FactKind, str], GraphFactRetirementRecord | None] = {}
     entity_names: dict[str, str] = {}
     unverified_source_count = 0
     baseline_unverified_source_count: int | None = None
@@ -673,6 +744,48 @@ async def _search_verified_relations(
                     target_node_uuid=edge.target_node_uuid,
                 )
                 candidates.append((edge, evidence, source_references, raw_evidence_sha256))
+            retirement_keys = list(
+                dict.fromkeys(
+                    [
+                        *(
+                            ('relation', edge.uuid)
+                            for edge, _, _, _ in candidates
+                            if isinstance(getattr(edge, 'uuid', None), str)
+                        ),
+                        *(
+                            ('episode', episode_id)
+                            for edge, _, _, _ in candidates
+                            for episode_id in getattr(edge, 'episodes', None) or []
+                            if isinstance(episode_id, str)
+                        ),
+                    ]
+                )
+            )
+            missing_retirement_keys = [
+                key for key in retirement_keys if key not in retirement_cache
+            ]
+            if missing_retirement_keys:
+                try:
+                    loaded_retirements = get_fact_retirements(
+                        repository, graph_scope, missing_retirement_keys
+                    )
+                except ValueError as error:
+                    raise HTTPException(
+                        status_code=503, detail='graph fact retirements are unavailable'
+                    ) from error
+                for key in missing_retirement_keys:
+                    retirement_cache[key] = loaded_retirements.get(key)
+            candidates = [
+                candidate
+                for candidate in candidates
+                if not is_fact_retired(
+                    retirement_cache.get(('relation', candidate[0].uuid))
+                )
+                and not any(
+                    is_fact_retired(retirement_cache.get(('episode', episode_id)))
+                    for episode_id in getattr(candidate[0], 'episodes', None) or []
+                )
+            ]
             missing_correction_ids = list(
                 dict.fromkeys(
                     edge.uuid for edge, _, _, _ in candidates if edge.uuid not in corrections_cache
@@ -1080,6 +1193,88 @@ def _correction_response(
         raw_evidence_sha256=raw_evidence_sha256,
         history=history,
     )
+
+
+def _fact_retirement_response(
+    repository: BusinessRepositoryDep,
+    graph_scope: str,
+    fact_kind: FactKind,
+    fact_uuid: str,
+) -> GraphFactRetirementResponse:
+    try:
+        history = get_fact_retirement_history(repository, graph_scope, fact_kind, fact_uuid)
+    except Exception as error:
+        raise HTTPException(
+            status_code=503, detail='graph fact retirements are unavailable'
+        ) from error
+    latest = history[0] if history else None
+    return GraphFactRetirementResponse(
+        fact_kind=fact_kind,
+        fact_uuid=fact_uuid,
+        revision=latest.revision if latest is not None else 0,
+        lifecycle_status=latest.lifecycle_status if latest is not None else 'active',
+        history=history,
+    )
+
+
+@router.get(
+    '/graph/facts/{fact_kind}/{fact_uuid}/retirement',
+    response_model=GraphFactRetirementResponse,
+    dependencies=[Depends(require_roles('data_admin', 'system_admin'))],
+)
+async def get_graph_fact_retirement(
+    fact_kind: Literal['episode', 'relation'],
+    fact_uuid: Annotated[str, Path(min_length=1, max_length=500)],
+    graph_scope: Annotated[str, Depends(authorize_graph_scope)],
+    repository: BusinessRepositoryDep,
+    principal: BusinessPrincipalDep,
+) -> GraphFactRetirementResponse:
+    require_graph_scope(principal, graph_scope)
+    return _fact_retirement_response(repository, graph_scope, fact_kind, fact_uuid)
+
+
+@router.put(
+    '/graph/facts/{fact_kind}/{fact_uuid}/retirement',
+    response_model=GraphFactRetirementResponse,
+    dependencies=[Depends(require_roles('data_admin', 'system_admin'))],
+)
+async def put_graph_fact_retirement(
+    fact_kind: Literal['episode', 'relation'],
+    fact_uuid: Annotated[str, Path(min_length=1, max_length=500)],
+    request: GraphFactRetirementRequest,
+    graph_scope: Annotated[str, Depends(authorize_graph_scope)],
+    repository: BusinessRepositoryDep,
+    principal: BusinessPrincipalDep,
+) -> GraphFactRetirementResponse:
+    require_graph_scope(principal, graph_scope)
+    try:
+        save_fact_retirement(
+            repository,
+            graph_scope=graph_scope,
+            fact_kind=fact_kind,
+            fact_uuid=fact_uuid,
+            expected_revision=request.expected_revision,
+            action=request.action,
+            actor=principal.subject,
+            reason=request.reason,
+            replacement_fact_kind=request.replacement_fact_kind,
+            replacement_fact_uuid=request.replacement_fact_uuid,
+        )
+    except GraphFactRetirementConflict as error:
+        raise HTTPException(
+            status_code=409,
+            detail='graph fact retirement changed; reload before saving',
+        ) from error
+    except ValueError as error:
+        raise HTTPException(
+            status_code=422,
+            detail=f'graph fact retirement is not allowed: {error}',
+        ) from error
+    except Exception as error:
+        raise HTTPException(
+            status_code=503, detail='graph fact retirement could not be persisted'
+        ) from error
+    return _fact_retirement_response(repository, graph_scope, fact_kind, fact_uuid)
 
 
 @router.get(

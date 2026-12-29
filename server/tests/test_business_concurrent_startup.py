@@ -601,6 +601,7 @@ def _assert_expected_schema(connection: sqlite3.Connection) -> None:
         'dataset_sample_return_children',
         'dataset_exports',
         'graph_relation_reviews',
+        'graph_fact_retirements',
         'audit_events',
         'business_jobs',
         'business_job_events',
@@ -665,6 +666,19 @@ def _assert_expected_schema(connection: sqlite3.Connection) -> None:
             'published_at',
         },
         'dataset_exports': {'export_id', 'created_at', 'payload', 'content', 'archived_at'},
+        'graph_fact_retirements': {
+            'graph_scope',
+            'fact_kind',
+            'fact_uuid',
+            'revision',
+            'record_version',
+            'action',
+            'replacement_fact_kind',
+            'replacement_fact_uuid',
+            'actor',
+            'reason',
+            'created_at',
+        },
         'audit_events': {
             'event_id',
             'actor',
@@ -857,6 +871,8 @@ def _assert_expected_schema(connection: sqlite3.Connection) -> None:
         'immutable_graph_extraction_profiles_delete',
         'immutable_generation_templates_update',
         'immutable_generation_templates_delete',
+        'immutable_graph_fact_retirements_update',
+        'immutable_graph_fact_retirements_delete',
     } <= _triggers(connection)
 
 

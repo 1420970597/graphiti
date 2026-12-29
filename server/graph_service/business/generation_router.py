@@ -109,6 +109,7 @@ from graph_service.business.generation import (
     resolve_generation_request_templates,
     sample_correction_dependency_errors,
     sample_correction_document_ids,
+    sample_retired_fact_errors,
     scenario_field_evidence,
     scenario_field_excerpt_matches,
     scenario_field_source_id,
@@ -1323,6 +1324,7 @@ def _export_sample_binding_errors(
     document_ids = {
         reference.document_id for reference in sample.evidence if reference.document_id is not None
     }
+    errors.extend(sample_retired_fact_errors(sample, business_repository))
     dependency_document_ids = _required_correction_document_ids(sample, business_repository)
     if dependency_document_ids is None:
         errors.append('sample correction dependencies could not be verified')
@@ -1720,6 +1722,9 @@ def _relation_review_errors(
             f'graph relation {relation.source_id} lacks a current supporting review'
             for relation in relations
         ]
+    retirement_errors = sample_retired_fact_errors(sample, business_repository)
+    if retirement_errors:
+        return retirement_errors
     episode_references = {
         reference.source_id: reference
         for reference in sample.evidence
@@ -3476,6 +3481,9 @@ def _require_sample_scope(
     if not isinstance(graph_scope, str):
         raise HTTPException(status_code=403, detail='sample graph scope is not assigned')
     require_graph_scope(principal, graph_scope)
+    retirement_errors = sample_retired_fact_errors(sample, business_repository)
+    if retirement_errors:
+        raise HTTPException(status_code=403, detail=retirement_errors[0])
     scenario_references = [ref for ref in sample.evidence if ref.kind == 'scenario_field']
     if verify_scenario and (
         scenario_references
@@ -3613,6 +3621,10 @@ async def _verify_graph_edges(
     edge_references = [reference for reference in sample.evidence if reference.kind == 'graph_edge']
     if not edge_references:
         return
+    if business_repository is not None:
+        retirement_errors = sample_retired_fact_errors(sample, business_repository)
+        if retirement_errors:
+            raise HTTPException(status_code=403, detail=retirement_errors[0])
     edge_ids = [reference.source_id for reference in edge_references]
     try:
         edges = await graphiti.edges.entity.get_by_uuids(edge_ids, graph_scope)

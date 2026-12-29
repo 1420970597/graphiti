@@ -176,6 +176,7 @@
 **入图归并、失效标记与存储身份校验**
 
 - **`e0225a6`、`e497605` 入图合并与结束标记：** `e0225a6` 在 `require_entity_context` 严格模式只允许同 group、同方向（source→target）、同谓词且规范化事实相同的边合并，候选按 group 隔离，重复/矛盾索引严格整数校验，跨范围忽略，不再默认反向/异名折叠，`root-clean-1221` 与 `876375c` 快照通过。`e497605` 写入前记录最小 `business_graph_ended_edges`（v1，episode 元数据含边 UUID、可空 `invalid_at`/`expired_at`，多次结束取最早失效/最晚过期），只记非本 episode 创建/复用且确实结束的边，不把结束写成来源或佐证；恢复/重放校验范围与时间边界，重复标记、缺失边、仍活跃、超边界、非法时间戳、缺驱动/探针失败均拒绝并保持歧义，无标记保留旧契约。
+- **版本化图谱事实退役与替代（TODO 3.9 partial）：** 新增按 `graph_scope` 隔离的追加式 `graph_fact_retirements` 修订（`record_version=1`，支持 episode/relation 的 `retire`/`supersede`/`restore`，`GET/PUT /api/v1/graph/facts/{fact_kind}/{fact_uuid}/retirement` 仅 `data_admin`/`system_admin`，期望修订号冲突 409，替代事实须同范围同类型且未退役，审计与写入同事务，触发器禁止更新/删除）。已完成 episode 的输入变化仍拒绝重放，但存在有效退役记录时允许重放为新的 chunk 版本并自动退役旧 episode 自有关系（追加恢复修订保留退役历史）；生成证据检索、样本读取/重生成、导出预检和正式导出拒绝引用已退役 relation/episode 的样本；无记录保持完整旧契约。回归见 `server/tests/test_business_graph_fact_retirements.py` 与 `server/tests/test_business_graph_fact_retirement_enforcement.py`；不物理删除 Graphiti 数据，不覆盖旧范围重解析/删除执行、删除请求联动或真实 Neo4j 删除验收。
 - **`11a4c20`、`3b010d1` 存储身份与分块校验：** `11a4c20` 在详情、分块查询、页面图/单页增强与批量 worker 中校验文档身份、来源块、归属范围、非空文本及 `text_sha256`/`file_sha256`（缺失 410、不匹配 409，worker 读原件失败使任务失败，不泄漏原文/摘要、不改存储，页面图 `Cache-Control: private, no-store`）。`3b010d1` 让图谱检索/解析与已存样本/导出证据共用同一分块校验（文档身份/存在、图范围、入图完成、语料授权、`chunk_id` 唯一、归属、非空 UTF-8 文本、正文 SHA-256 与 `text_sha256` 一致，失败不返回原文/摘要），第 5.5 节隔离 lookup/详情核验不等同检索全路径实测。
 
 **分块策略、离线比较与界面**

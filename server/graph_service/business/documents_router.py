@@ -177,6 +177,7 @@ from graph_service.business.public_errors import (
     DOCUMENT_PARSE_FAILED_DETAIL,
     public_document_parse_error,
 )
+from graph_service.business.repository import BusinessRepository
 from graph_service.business.request_limits import request_limit_error
 from graph_service.business.router import BusinessRepositoryDep
 from graph_service.config import ZepEnvDep, get_settings
@@ -1727,6 +1728,7 @@ async def ingest_document_work(
     ingestion_lease_token: str | None = None,
     check_cancelled: Callable[[], None] | None = None,
     on_progress: Callable[[str, int, dict[str, Any] | None], None] | None = None,
+    business_repository: BusinessRepository | None = None,
 ) -> DocumentSummary | DocumentIngestionResult:
     document = repository.get(document_id)
     if document is None:
@@ -1896,6 +1898,7 @@ async def ingest_document_work(
                 extraction_profile=extraction_profile,
                 extraction_profile_version=version,
                 extraction_profile_hash=expected_hash,
+                business_repository=business_repository,
             )
             if chunk_result is None:
                 chunks_skipped += 1

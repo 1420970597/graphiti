@@ -12,7 +12,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Annotated, Any, Literal
-from uuid import UUID, uuid4
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import httpx
 from business_core.clarification import (
@@ -92,6 +92,11 @@ from graph_service.business.graph_corrections import (
     correction_document_ids,
     effective_endpoints,
     get_corrections,
+)
+from graph_service.business.graph_fact_retirements import (
+    FactKind,
+    get_fact_retirements,
+    is_fact_retired,
 )
 from graph_service.business.graph_review import (
     relation_evidence_hash,
@@ -335,6 +340,57 @@ def correction_dependencies_valid(
         ):
             return False
     return True
+
+
+def sample_graph_fact_keys(sample: DatasetSample) -> list[tuple[FactKind, str]]:
+    """Return distinct graph fact keys cited by a persisted sample."""
+    facts: list[tuple[FactKind, str]] = []
+    seen: set[tuple[FactKind, str]] = set()
+
+    def add(fact_kind: FactKind, fact_uuid: str | None) -> None:
+        if not isinstance(fact_uuid, str) or not fact_uuid:
+            return
+        key = (fact_kind, fact_uuid)
+        if key not in seen:
+            seen.add(key)
+            facts.append(key)
+
+    for reference in sample.evidence:
+        if reference.kind == 'graph_edge':
+            add('relation', reference.source_id)
+            for episode_id in reference.episode_source_ids:
+                add('episode', episode_id)
+        elif reference.kind == 'episode':
+            add('episode', reference.source_id)
+        elif reference.kind == 'document_chunk':
+            chunk_id = reference.chunk_id or reference.source_id
+            add(
+                'episode',
+                str(uuid5(NAMESPACE_URL, f'graphiti-document-chunk:{chunk_id}')),
+            )
+    return facts
+
+
+def sample_retired_fact_errors(
+    sample: DatasetSample,
+    business_repository: BusinessRepository,
+) -> list[str]:
+    """Return fixed errors when a sample cites an explicitly retired graph fact."""
+    facts = sample_graph_fact_keys(sample)
+    if not facts:
+        return []
+    graph_scope = sample.metadata.get('graph_scope')
+    if not isinstance(graph_scope, str) or not graph_scope.strip():
+        return ['sample graph fact retirements could not be verified']
+    try:
+        retirements = get_fact_retirements(business_repository, graph_scope, facts)
+    except ValueError:
+        return ['sample graph fact retirements could not be verified']
+    errors: list[str] = []
+    for fact_kind, fact_uuid in facts:
+        if is_fact_retired(retirements.get((fact_kind, fact_uuid))):
+            errors.append(f'sample cites retired or superseded graph {fact_kind} {fact_uuid}')
+    return errors
 
 
 def document_sources_share_sqlite(
@@ -2621,6 +2677,12 @@ class GenerationService:
         expected_snapshots = self._sample_relation_snapshots(graph_scope, samples)
 
         def before_persist() -> None:
+            for sample in samples:
+                retirement_errors = sample_retired_fact_errors(
+                    sample, self.business_repository
+                )
+                if retirement_errors:
+                    raise CorrectionConflict(retirement_errors[0])
             if expected_snapshots:
                 edge_ids = list(expected_snapshots)
                 corrections = get_corrections(self.business_repository, graph_scope, edge_ids)
@@ -4325,7 +4387,33 @@ class GenerationService:
             search_kwargs['query_vector'] = query_vector
         result = await self.graphiti.search(**search_kwargs)
         self._check_cancelled()
-        scoped_edges = [edge for edge in result.edges if edge.group_id == group_id]
+        raw_scoped_edges = [edge for edge in result.edges if edge.group_id == group_id]
+        retirement_facts: list[tuple[FactKind, str]] = []
+        for edge in raw_scoped_edges:
+            if isinstance(getattr(edge, 'uuid', None), str) and edge.uuid:
+                retirement_facts.append(('relation', edge.uuid))
+            for episode_id in getattr(edge, 'episodes', None) or []:
+                if isinstance(episode_id, str) and episode_id:
+                    retirement_facts.append(('episode', episode_id))
+        for episode in result.episodes:
+            episode_id = getattr(episode, 'uuid', None)
+            if isinstance(episode_id, str) and episode_id:
+                retirement_facts.append(('episode', episode_id))
+        try:
+            retirements = get_fact_retirements(
+                self.business_repository, group_id, retirement_facts
+            )
+        except ValueError:
+            return [], False
+        scoped_edges = [
+            edge
+            for edge in raw_scoped_edges
+            if not is_fact_retired(retirements.get(('relation', edge.uuid)))
+            and not any(
+                is_fact_retired(retirements.get(('episode', episode_id)))
+                for episode_id in getattr(edge, 'episodes', None) or []
+            )
+        ]
         episodes_by_id = {episode.uuid: episode for episode in result.episodes}
         for episode_id, episode in episodes_by_id.items():
             if episode_id not in episode_references:
@@ -4462,7 +4550,11 @@ class GenerationService:
                 continue
             seen_standalone_episode_ids.add(episode_id)
             reference = verified.get(episode_id)
-            if reference is None or episode_id in connected_episode_ids:
+            if (
+                reference is None
+                or episode_id in connected_episode_ids
+                or is_fact_retired(retirements.get(('episode', episode_id)))
+            ):
                 continue
             evidence.append(reference)
             standalone_episode_count += 1

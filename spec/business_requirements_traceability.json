@@ -76,7 +76,8 @@
         "graphiti_core/utils/maintenance/edge_operations.py",
         "graphiti_core/ingestion/phases.py",
         "graphiti_core/utils/bulk_utils.py",
-        "frontend/src/graph-extraction-profile.js"
+        "frontend/src/graph-extraction-profile.js",
+        "server/graph_service/business/graph_fact_retirements.py"
       ],
       "tests": [
         "server/tests/test_business_graph_ingestion.py",
@@ -103,9 +104,11 @@
         "server/tests/test_business_ingest_terminal_recovery.py",
         "server/tests/test_business_ingest_cancellation.py",
         "server/tests/test_business_graph_api.py",
-        "frontend/tests/graph-extraction-profile.test.js"
+        "frontend/tests/graph-extraction-profile.test.js",
+        "server/tests/test_business_graph_fact_retirements.py",
+        "server/tests/test_business_graph_fact_retirement_enforcement.py"
       ],
-      "gaps": "已有抽取配置版本、严格实体上下文与合并范围、幂等恢复、来源/结束标记校验及端点修订；已有版本化 `GraphGoldSet` 可选分层元数据（调参/留出 split 角色、必需 modality/scope 及缺失报告）、结构化标注协议与人工复核校准记录元数据，以及仅基于调用者标签的实体归一/证据蕴含报告与状态；`tests/business_core/test_graph_evaluation.py` 仅有合成夹具，不产生真实金标、准确率/蕴含率或人工批准结论；仍缺显式替代/退役、旧范围重解析/删除，以及经领域人员复核的跨书分层金标与验收。"
+      "gaps": "已有抽取配置版本、严格实体上下文与合并范围、幂等恢复、来源/结束标记校验、端点修订及按图范围隔离的版本化事实退役/替代记录（retire/supersede/restore、修订冲突、不可变审计、管理员 API、显式退役后的 episode 重放与旧关系退役、生成/样本/导出拒绝已退役事实，无记录保持旧行为）；已有版本化 `GraphGoldSet` 可选分层元数据（调参/留出 split 角色、必需 modality/scope 及缺失报告）、结构化标注协议与人工复核校准记录元数据，以及仅基于调用者标签的实体归一/证据蕴含报告与状态；`tests/business_core/test_graph_evaluation.py` 仅有合成夹具，不产生真实金标、准确率/蕴含率或人工批准结论；仍缺旧范围重解析/删除执行、物理删除 Graphiti 数据与旧向量迁移策略，以及经领域人员复核的跨书分层金标与验收。"
     },
     {
       "id": "FR-04",
