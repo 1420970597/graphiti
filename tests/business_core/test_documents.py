@@ -9,6 +9,7 @@ from business_core.documents import (
     DocumentChunk,
     DocumentSourceBlock,
     PageContent,
+    PdfLayoutItem,
     SourceLocator,
     _aligned_suffix_start,
     _grapheme_boundaries,
@@ -234,6 +235,35 @@ def test_multi_page_pdf_cover_page_remains_boilerplate() -> None:
     )
     assert chunks
     assert all(chunk.page_start == chunk.page_end == 2 for chunk in chunks)
+
+
+def test_multi_page_pdf_cover_followed_only_by_whitespace_is_not_boilerplate() -> None:
+    scope = CorpusScope(corpus_id='corpus', group_id='graph', display_name='Corpus')
+    pages = [
+        PageContent(
+            document_id='book',
+            page_number=1,
+            text_blocks=('Book Title', 'Author Name', 'Publisher'),
+        ),
+        PageContent(
+            document_id='book',
+            page_number=2,
+            text=' \n\t ',
+            image_description='   ',
+            text_blocks=('', '   '),
+            layout_regions=('', ' \t '),
+            layout_items=(PdfLayoutItem(kind='text', text='   '),),
+        ),
+    ]
+
+    blocks = source_blocks_from_pages(pages)
+    chunks = chunk_pages(pages, scope=scope, parser_version='pdf-v1')
+
+    first_page_blocks = [block for block in blocks if block.locator.page_start == 1]
+    assert first_page_blocks
+    assert all(block.block_type != 'boilerplate' for block in first_page_blocks)
+    assert chunks
+    assert any('Book Title' in chunk.text for chunk in chunks)
 
 
 def test_chunk_profile_preview_digest_binds_source_and_both_profiles() -> None:

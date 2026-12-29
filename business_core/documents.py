@@ -639,12 +639,7 @@ def source_blocks_from_pages(pages: list[PageContent]) -> list[DocumentSourceBlo
             )
         )
         following_pages_have_content = any(
-            page.text_blocks
-            or page.layout_regions
-            or page.layout_items
-            or page.text
-            or page.image_description
-            for page in ordered_pages[1:]
+            _pdf_page_has_content(page) for page in ordered_pages[1:]
         )
         is_cover_page = (
             following_pages_have_content
@@ -775,6 +770,21 @@ def source_blocks_from_pages(pages: list[PageContent]) -> list[DocumentSourceBlo
                 )
                 sequence += 1
     return blocks
+
+
+def _pdf_page_has_content(page: PageContent) -> bool:
+    """Return whether a PDF page carries any non-whitespace text content."""
+
+    return any(
+        value.replace('\x00', '').strip()
+        for value in (
+            page.text,
+            page.image_description,
+            *page.text_blocks,
+            *page.layout_regions,
+            *(item.text for item in page.layout_items),
+        )
+    )
 
 
 def _normalize_pdf_furniture(text: str) -> str:
