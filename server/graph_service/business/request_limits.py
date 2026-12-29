@@ -17,7 +17,9 @@ Per-field/per-entry bounds (Unicode code points, like the other Pydantic
 - Scenario text lists (``objectives``, ``constraints``): 100 entries,
   2,000 characters per entry, 64 KiB of UTF-8 text in total.
 - Scenario ``forces``: 100 entries, 1 MiB of UTF-8 JSON in total. Scenario
-  ``stages`` have the same 100-entry and 1 MiB bounds.
+  ``stages`` have the same 100-entry and 1 MiB bounds. Scenario ``units``
+  nested under all forces have a 1,000-unit total bound, checked before
+  domain validation so oversized hierarchies never enter expensive traversal.
 
 Aggregate bounds for arbitrary JSON maps (``initial_situation``,
 ``parameters``, ``units``, ``source``, ``input_parameters``, ``overrides`` and
@@ -67,6 +69,7 @@ MAX_SCENARIO_JSON_DEPTH = 10
 MAX_SCENARIO_JSON_NODES = 20_000
 MAX_SCENARIO_FORCE_COUNT = 100
 MAX_SCENARIO_FORCES_BYTES = 1024 * 1024
+MAX_SCENARIO_UNIT_COUNT = 1_000
 MAX_SCENARIO_STAGE_COUNT = 100
 MAX_SCENARIO_STAGES_BYTES = 1024 * 1024
 MAX_SCENARIO_TEXT_ENTRIES = 100

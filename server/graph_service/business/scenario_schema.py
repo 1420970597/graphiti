@@ -68,6 +68,11 @@ _SOURCE_TEXT_FIELDS = (
     'note',
 )
 _STAGE_ORDER_KEYS = ('order', 'sequence', 'index', 'stage_order', 'ordinal')
+_STAGE_FORCE_REFERENCE_KEYS = ('force_ids', 'active_force_ids')
+_STAGE_UNIT_REFERENCE_KEYS = ('unit_ids', 'active_unit_ids')
+_FORCE_UNIT_REFERENCE_KEYS = ('unit_ids', 'active_unit_ids')
+_INITIAL_SITUATION_FORCE_REFERENCE_KEYS = ('force_ids', 'active_force_ids', 'opposing_force_ids')
+_INITIAL_SITUATION_UNIT_REFERENCE_KEYS = ('unit_ids', 'active_unit_ids')
 
 
 def _parse_scenario_time(value: Any, field_name: str) -> datetime:
@@ -219,12 +224,25 @@ def _optional_identifier_aliases(
     return values[0]
 
 
-def _reference_keys(record: dict[str, Any], exact_keys: tuple[str, ...], suffix: str) -> list[str]:
-    keys = [key for key in exact_keys if key in record]
-    for key in record:
-        if isinstance(key, str) and key.endswith(suffix) and key not in keys:
-            keys.append(key)
-    return keys
+def _present_reference_keys(record: dict[str, Any], declared_keys: tuple[str, ...]) -> list[str]:
+    return [key for key in declared_keys if key in record]
+
+
+def _validate_active_subset(
+    reference_sets: dict[str, set[str]],
+    *,
+    context: str,
+    base_key: str,
+    active_key: str,
+) -> None:
+    if base_key not in reference_sets or active_key not in reference_sets:
+        return
+    outside = sorted(reference_sets[active_key] - reference_sets[base_key])
+    if outside:
+        raise ValueError(
+            f'{context}.{active_key} must be a subset of {context}.{base_key}: '
+            f'{", ".join(outside)}'
+        )
 
 
 def _validate_reference_list(
@@ -491,17 +509,24 @@ def _validate_unit_definitions(
 
 
 def _validate_parent_links(links: dict[str, str], *, context: str) -> None:
+    resolved: set[str] = set()
     for node in sorted(links):
+        if node in resolved:
+            continue
         path: list[str] = []
-        seen: dict[str, int] = {}
+        positions: dict[str, int] = {}
         current: str | None = node
         while current is not None and current in links:
-            if current in seen:
-                cycle = path[seen[current] :] + [current]
+            if current in resolved:
+                break
+            position = positions.get(current)
+            if position is not None:
+                cycle = path[position:] + [current]
                 raise ValueError(f'{context} contains a cycle: {" -> ".join(cycle)}')
-            seen[current] = len(path)
+            positions[current] = len(path)
             path.append(current)
             current = links[current]
+        resolved.update(path)
 
 
 def _validate_stages(
@@ -517,7 +542,7 @@ def _validate_stages(
         raise ValueError('stages must be an array of objects')
     stage_ids: set[str] = set()
     stage_orders: dict[int, str] = {}
-    parsed: list[tuple[str, str, int | None, dict[str, Any]]] = []
+    parsed: list[tuple[str, str, int, dict[str, Any]]] = []
     for stage_index, stage in enumerate(stages):
         context = f'stages[{stage_index}]'
         if not isinstance(stage, dict):
@@ -542,24 +567,42 @@ def _validate_stages(
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 raise ValueError(f'{context}.{key} must be a non-negative integer')
             order_values.append((key, value))
-        order: int | None = None
-        if order_values:
-            if len({value for _, value in order_values}) > 1:
-                raise ValueError(f'{context} order aliases must match')
-            order = order_values[0][1]
-            if order in stage_orders:
-                raise ValueError(
-                    f'duplicate stage order: {order} ({stage_orders[order]}, {stage_id})'
-                )
-            stage_orders[order] = stage_id
+        if not order_values:
+            raise ValueError(f'{context} must include a non-negative order')
+        if len({value for _, value in order_values}) > 1:
+            raise ValueError(f'{context} order aliases must match')
+        order = order_values[0][1]
+        if order in stage_orders:
+            raise ValueError(
+                f'duplicate stage order: {order} ({stage_orders[order]}, {stage_id})'
+            )
+        stage_orders[order] = stage_id
         parsed.append((context, stage_id, order, stage))
 
     scenario_start, scenario_end = _time_boundaries(initial_situation, 'initial_situation')
     for context, stage_id, _, stage in parsed:
-        for key in _reference_keys(stage, ('force_ids',), '_force_ids'):
-            _validate_reference_list(stage, key, force_ids, context, 'force')
-        for key in _reference_keys(stage, ('unit_ids',), '_unit_ids'):
-            _validate_reference_list(stage, key, unit_ids, context, 'unit')
+        force_reference_sets: dict[str, set[str]] = {}
+        for key in _present_reference_keys(stage, _STAGE_FORCE_REFERENCE_KEYS):
+            force_reference_sets[key] = _validate_reference_list(
+                stage, key, force_ids, context, 'force'
+            )
+        _validate_active_subset(
+            force_reference_sets,
+            context=context,
+            base_key='force_ids',
+            active_key='active_force_ids',
+        )
+        unit_reference_sets: dict[str, set[str]] = {}
+        for key in _present_reference_keys(stage, _STAGE_UNIT_REFERENCE_KEYS):
+            unit_reference_sets[key] = _validate_reference_list(
+                stage, key, unit_ids, context, 'unit'
+            )
+        _validate_active_subset(
+            unit_reference_sets,
+            context=context,
+            base_key='unit_ids',
+            active_key='active_unit_ids',
+        )
         for key in ('previous_stage_id', 'next_stage_id'):
             if key not in stage or stage[key] is None:
                 continue
@@ -590,11 +633,7 @@ def _validate_stages(
             raise ValueError(f'{context} end time must not be after initial_situation end time')
 
     ordered_stages = sorted(
-        (
-            (order, context, stage, stage_id)
-            for context, stage_id, order, stage in parsed
-            if order is not None
-        ),
+        ((order, context, stage, stage_id) for context, stage_id, order, stage in parsed),
         key=lambda item: item[0],
     )
     previous_stage: tuple[str, datetime] | None = None
@@ -724,30 +763,17 @@ def validate_scenario_payload(
                     _validate_strength(unit['strength'], f'{unit_context}.strength')
                 _validate_bounds(unit, unit_context)
 
-        for key in _reference_keys(force, ('unit_ids',), '_unit_ids'):
-            _validate_reference_list(force, key, force_unit_ids, context, 'unit')
-        if (
-            'unit_ids' in force
-            and 'active_unit_ids' in force
-            and isinstance(force['unit_ids'], list)
-            and isinstance(force['active_unit_ids'], list)
-        ):
-            active_units = {
-                reference.strip()
-                for reference in force['active_unit_ids']
-                if isinstance(reference, str) and reference.strip()
-            }
-            listed_units = {
-                reference.strip()
-                for reference in force['unit_ids']
-                if isinstance(reference, str) and reference.strip()
-            }
-            outside = sorted(active_units - listed_units)
-            if outside:
-                raise ValueError(
-                    f'{context}.active_unit_ids must be a subset of {context}.unit_ids: '
-                    f'{", ".join(outside)}'
-                )
+        force_unit_reference_sets: dict[str, set[str]] = {}
+        for key in _present_reference_keys(force, _FORCE_UNIT_REFERENCE_KEYS):
+            force_unit_reference_sets[key] = _validate_reference_list(
+                force, key, force_unit_ids, context, 'unit'
+            )
+        _validate_active_subset(
+            force_unit_reference_sets,
+            context=context,
+            base_key='unit_ids',
+            active_key='active_unit_ids',
+        )
         unit_links: dict[str, str] = {}
         for unit_id, unit_context, parent_key, parent_value in unit_parent_refs:
             if parent_value not in force_unit_ids:
@@ -776,31 +802,29 @@ def validate_scenario_payload(
             raise ValueError(f'{context} references unknown force id: {parent_value}')
 
     force_reference_sets: dict[str, set[str]] = {}
-    for key in _reference_keys(initial_situation, ('force_ids', 'active_force_ids'), '_force_ids'):
+    for key in _present_reference_keys(
+        initial_situation, _INITIAL_SITUATION_FORCE_REFERENCE_KEYS
+    ):
         force_reference_sets[key] = _validate_reference_list(
             initial_situation, key, force_ids, 'initial_situation', 'force'
         )
-    if 'force_ids' in force_reference_sets and 'active_force_ids' in force_reference_sets:
-        outside = sorted(
-            force_reference_sets['active_force_ids'] - force_reference_sets['force_ids']
-        )
-        if outside:
-            raise ValueError(
-                'initial_situation.active_force_ids must be a subset of '
-                f'initial_situation.force_ids: {", ".join(outside)}'
-            )
+    _validate_active_subset(
+        force_reference_sets,
+        context='initial_situation',
+        base_key='force_ids',
+        active_key='active_force_ids',
+    )
     unit_reference_sets: dict[str, set[str]] = {}
-    for key in _reference_keys(initial_situation, ('unit_ids', 'active_unit_ids'), '_unit_ids'):
+    for key in _present_reference_keys(initial_situation, _INITIAL_SITUATION_UNIT_REFERENCE_KEYS):
         unit_reference_sets[key] = _validate_reference_list(
             initial_situation, key, unit_ids, 'initial_situation', 'unit'
         )
-    if 'unit_ids' in unit_reference_sets and 'active_unit_ids' in unit_reference_sets:
-        outside = sorted(unit_reference_sets['active_unit_ids'] - unit_reference_sets['unit_ids'])
-        if outside:
-            raise ValueError(
-                'initial_situation.active_unit_ids must be a subset of '
-                f'initial_situation.unit_ids: {", ".join(outside)}'
-            )
+    _validate_active_subset(
+        unit_reference_sets,
+        context='initial_situation',
+        base_key='unit_ids',
+        active_key='active_unit_ids',
+    )
     _validate_record_provenance(
         initial_situation, 'initial_situation', allowed_units, effective_unit_system
     )

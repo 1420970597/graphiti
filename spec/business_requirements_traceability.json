@@ -176,7 +176,8 @@
         "server/tests/test_business_api.py",
         "server/tests/test_business_scenario_schema.py",
         "frontend/tests/scenario-editor-state.test.js",
-        "frontend/tests/scenario-instance-state.test.js"
+        "frontend/tests/scenario-instance-state.test.js",
+        "frontend/tests/scenario-save-refresh-race.test.js"
       ],
       "gaps": "已实现模板审核/发布/停用、版本差异、显式实例化冻结快照与差异预览，不设来源准入门槛；`scenario.template.v1` schema 已覆盖阶段/单位体系/结构化来源与字段校验；仍缺正式领域规则业务签收、复杂筛选及登录态交互验收。"
     },
@@ -670,7 +671,8 @@
       "tests": [
         "server/tests/test_business_api.py",
         "server/tests/test_business_scenario_schema.py",
-        "frontend/tests/scenario-editor-state.test.js"
+        "frontend/tests/scenario-editor-state.test.js",
+        "frontend/tests/scenario-save-refresh-race.test.js"
       ],
       "gaps": "已实现不设来源准入门槛、模板审核/发布/停用、版本差异、实例冻结差异与不可变快照，以及 `scenario.template.v1` 完整字段校验；仍缺正式领域规则业务签收、完整角色矩阵及登录态交互验收。"
     },

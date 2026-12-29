@@ -1,11 +1,20 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Annotated, Any
 from uuid import UUID
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
 
 from graph_service.business.request_limits import (
     MAX_SCENARIO_FORCE_COUNT,
@@ -18,6 +27,7 @@ from graph_service.business.request_limits import (
     MAX_SCENARIO_TEXT_BYTES,
     MAX_SCENARIO_TEXT_ENTRIES,
     MAX_SCENARIO_TEXT_LENGTH,
+    MAX_SCENARIO_UNIT_COUNT,
     request_limit_error,
     validate_json_value,
     validate_text_list,
@@ -109,70 +119,135 @@ class ScenarioTemplateCreate(ScenarioTemplateInput):
     template_id: UUID | None = None
 
 
+def _validate_scenario_template_request_limit_fields(
+    *,
+    objectives: Any,
+    constraints: Any,
+    forces: Any,
+    stages: Any,
+    initial_situation: Any,
+    parameters: Any,
+    units: Any,
+    source: Any,
+) -> None:
+    for field_name, values in (('objectives', objectives), ('constraints', constraints)):
+        if not isinstance(values, list):
+            continue
+        if len(values) > MAX_SCENARIO_TEXT_ENTRIES:
+            raise request_limit_error(
+                f'{field_name} must contain at most {MAX_SCENARIO_TEXT_ENTRIES} entries'
+            )
+        if all(isinstance(value, str) for value in values):
+            validate_text_list(
+                values,
+                field_name=field_name,
+                max_entries=MAX_SCENARIO_TEXT_ENTRIES,
+                max_entry_length=MAX_SCENARIO_TEXT_LENGTH,
+                max_bytes=MAX_SCENARIO_TEXT_BYTES,
+            )
+    if isinstance(forces, list):
+        if len(forces) > MAX_SCENARIO_FORCE_COUNT:
+            raise request_limit_error(
+                f'forces must contain at most {MAX_SCENARIO_FORCE_COUNT} entries'
+            )
+        unit_count = 0
+        for force in forces:
+            if not isinstance(force, Mapping):
+                continue
+            force_units = force.get('units')
+            if not isinstance(force_units, list):
+                continue
+            unit_count += len(force_units)
+            if unit_count > MAX_SCENARIO_UNIT_COUNT:
+                raise request_limit_error(
+                    f'units must contain at most {MAX_SCENARIO_UNIT_COUNT} entries'
+                )
+        for index, force in enumerate(forces):
+            validate_json_value(
+                force,
+                field_name=f'forces[{index}]',
+                max_bytes=MAX_SCENARIO_JSON_BYTES,
+                max_depth=MAX_SCENARIO_JSON_DEPTH,
+                max_nodes=MAX_SCENARIO_JSON_NODES,
+            )
+        validate_json_value(
+            forces,
+            field_name='forces',
+            max_bytes=MAX_SCENARIO_FORCES_BYTES,
+            max_depth=MAX_SCENARIO_JSON_DEPTH,
+            max_nodes=MAX_SCENARIO_JSON_NODES,
+        )
+    if isinstance(stages, list):
+        if len(stages) > MAX_SCENARIO_STAGE_COUNT:
+            raise request_limit_error(
+                f'stages must contain at most {MAX_SCENARIO_STAGE_COUNT} entries'
+            )
+        for index, stage in enumerate(stages):
+            validate_json_value(
+                stage,
+                field_name=f'stages[{index}]',
+                max_bytes=MAX_SCENARIO_JSON_BYTES,
+                max_depth=MAX_SCENARIO_JSON_DEPTH,
+                max_nodes=MAX_SCENARIO_JSON_NODES,
+            )
+        validate_json_value(
+            stages,
+            field_name='stages',
+            max_bytes=MAX_SCENARIO_STAGES_BYTES,
+            max_depth=MAX_SCENARIO_JSON_DEPTH,
+            max_nodes=MAX_SCENARIO_JSON_NODES,
+        )
+    for field_name, value in (
+        ('initial_situation', initial_situation),
+        ('parameters', parameters),
+        ('units', units),
+        ('source', source),
+    ):
+        if isinstance(value, Mapping):
+            validate_json_value(
+                value,
+                field_name=field_name,
+                max_bytes=MAX_SCENARIO_JSON_BYTES,
+                max_depth=MAX_SCENARIO_JSON_DEPTH,
+                max_nodes=MAX_SCENARIO_JSON_NODES,
+            )
+
+
+def _validate_scenario_template_request_limits_before(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        _validate_scenario_template_request_limit_fields(
+            objectives=value.get('objectives', []),
+            constraints=value.get('constraints', []),
+            forces=value.get('forces', []),
+            stages=value.get('stages', []),
+            initial_situation=value.get('initial_situation', {}),
+            parameters=value.get('parameters', {}),
+            units=value.get('units', {}),
+            source=value.get('source', {}),
+        )
+    return value
+
+
 def _validate_scenario_template_request_limits(
     request: ScenarioTemplateCreate,
 ) -> ScenarioTemplateCreate:
-    validate_text_list(
-        request.objectives,
-        field_name='objectives',
-        max_entries=MAX_SCENARIO_TEXT_ENTRIES,
-        max_entry_length=MAX_SCENARIO_TEXT_LENGTH,
-        max_bytes=MAX_SCENARIO_TEXT_BYTES,
+    _validate_scenario_template_request_limit_fields(
+        objectives=request.objectives,
+        constraints=request.constraints,
+        forces=request.forces,
+        stages=request.stages,
+        initial_situation=request.initial_situation,
+        parameters=request.parameters,
+        units=request.units,
+        source=request.source,
     )
-    validate_text_list(
-        request.constraints,
-        field_name='constraints',
-        max_entries=MAX_SCENARIO_TEXT_ENTRIES,
-        max_entry_length=MAX_SCENARIO_TEXT_LENGTH,
-        max_bytes=MAX_SCENARIO_TEXT_BYTES,
-    )
-    if len(request.forces) > MAX_SCENARIO_FORCE_COUNT:
-        raise request_limit_error(f'forces must contain at most {MAX_SCENARIO_FORCE_COUNT} entries')
-    for index, force in enumerate(request.forces):
-        validate_json_value(
-            force,
-            field_name=f'forces[{index}]',
-            max_bytes=MAX_SCENARIO_JSON_BYTES,
-            max_depth=MAX_SCENARIO_JSON_DEPTH,
-            max_nodes=MAX_SCENARIO_JSON_NODES,
-        )
-    validate_json_value(
-        request.forces,
-        field_name='forces',
-        max_bytes=MAX_SCENARIO_FORCES_BYTES,
-        max_depth=MAX_SCENARIO_JSON_DEPTH,
-        max_nodes=MAX_SCENARIO_JSON_NODES,
-    )
-    if len(request.stages) > MAX_SCENARIO_STAGE_COUNT:
-        raise request_limit_error(f'stages must contain at most {MAX_SCENARIO_STAGE_COUNT} entries')
-    for index, stage in enumerate(request.stages):
-        validate_json_value(
-            stage,
-            field_name=f'stages[{index}]',
-            max_bytes=MAX_SCENARIO_JSON_BYTES,
-            max_depth=MAX_SCENARIO_JSON_DEPTH,
-            max_nodes=MAX_SCENARIO_JSON_NODES,
-        )
-    validate_json_value(
-        request.stages,
-        field_name='stages',
-        max_bytes=MAX_SCENARIO_STAGES_BYTES,
-        max_depth=MAX_SCENARIO_JSON_DEPTH,
-        max_nodes=MAX_SCENARIO_JSON_NODES,
-    )
-    for field_name in ('initial_situation', 'parameters', 'units', 'source'):
-        validate_json_value(
-            getattr(request, field_name),
-            field_name=field_name,
-            max_bytes=MAX_SCENARIO_JSON_BYTES,
-            max_depth=MAX_SCENARIO_JSON_DEPTH,
-            max_nodes=MAX_SCENARIO_JSON_NODES,
-        )
     return request
 
 
 BoundedScenarioTemplateCreate = Annotated[
-    ScenarioTemplateCreate, AfterValidator(_validate_scenario_template_request_limits)
+    ScenarioTemplateCreate,
+    BeforeValidator(_validate_scenario_template_request_limits_before),
+    AfterValidator(_validate_scenario_template_request_limits),
 ]
 
 

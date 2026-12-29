@@ -20,10 +20,13 @@ from graph_service.business.models import (
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.request_limits import (
     BUSINESS_REQUEST_LIMIT_ERROR_TYPE,
+    MAX_SCENARIO_FORCE_COUNT,
     MAX_SCENARIO_JSON_BYTES,
     MAX_SCENARIO_STAGE_COUNT,
+    MAX_SCENARIO_UNIT_COUNT,
 )
 from graph_service.business.router import get_business_repository
+from graph_service.business.scenario_schema import _validate_parent_links
 from graph_service.business_app import app
 
 
@@ -138,7 +141,9 @@ def _full_valid_payload() -> dict[str, Any]:
                 'start_time': '2031-05-01T08:00:00Z',
                 'end_time': '2031-05-01T18:00:00Z',
                 'force_ids': ['blue'],
+                'active_force_ids': ['blue'],
                 'unit_ids': ['u-1'],
+                'active_unit_ids': ['u-1'],
                 'description': 'Preparation phase',
                 'source': {'reference': 'synthetic-plan-1'},
             },
@@ -221,6 +226,8 @@ def test_scenario_schema_exposes_documented_domain_fields() -> None:
     assert dumped['source']['field_descriptions']['objectives']
     assert dumped['forces'][0]['extension_force'] == {'retained': True}
     assert dumped['forces'][0]['units'][0]['extension_unit'] == 'kept'
+    assert dumped['stages'][0]['active_force_ids'] == ['blue']
+    assert dumped['stages'][0]['active_unit_ids'] == ['u-1']
 
 
 def test_full_scenario_schema_round_trips_through_immutable_snapshot(
@@ -348,8 +355,17 @@ def test_legacy_invalid_new_schema_field_is_readable_but_blocks_snapshot(
             {'stages': [{'id': 's1', 'name': 7}]},
         ),
         (
+            'stages[0] must include a non-negative order',
+            {'stages': [{'id': 's1', 'name': 'A'}]},
+        ),
+        (
             'duplicate stage id: s1',
-            {'stages': [{'id': 's1', 'name': 'A'}, {'stage_id': 's1', 'title': 'B'}]},
+            {
+                'stages': [
+                    {'id': 's1', 'name': 'A', 'order': 0},
+                    {'stage_id': 's1', 'title': 'B', 'order': 1},
+                ]
+            },
         ),
         (
             'stages[0].order must be a non-negative integer',
@@ -372,23 +388,71 @@ def test_legacy_invalid_new_schema_field_is_readable_but_blocks_snapshot(
             'stages[0].force_ids references unknown force ids: missing',
             {
                 'forces': [],
-                'stages': [{'id': 's1', 'name': 'A', 'force_ids': ['missing']}],
+                'stages': [{'id': 's1', 'name': 'A', 'order': 0, 'force_ids': ['missing']}],
+            },
+        ),
+        (
+            'stages[0].active_force_ids references unknown force ids: missing',
+            {
+                'forces': [],
+                'stages': [{'id': 's1', 'name': 'A', 'order': 0, 'active_force_ids': ['missing']}],
             },
         ),
         (
             'stages[0].unit_ids references unknown unit ids: missing',
             {
                 'forces': [],
-                'stages': [{'id': 's1', 'name': 'A', 'unit_ids': ['missing']}],
+                'stages': [{'id': 's1', 'name': 'A', 'order': 0, 'unit_ids': ['missing']}],
+            },
+        ),
+        (
+            'stages[0].active_unit_ids references unknown unit ids: missing',
+            {
+                'forces': [],
+                'stages': [{'id': 's1', 'name': 'A', 'order': 0, 'active_unit_ids': ['missing']}],
+            },
+        ),
+        (
+            'stages[0].active_force_ids must be a subset of stages[0].force_ids: red',
+            {
+                'forces': [{'id': 'blue'}, {'id': 'red'}],
+                'stages': [
+                    {
+                        'id': 's1',
+                        'name': 'A',
+                        'order': 0,
+                        'force_ids': ['blue'],
+                        'active_force_ids': ['red'],
+                    }
+                ],
+            },
+        ),
+        (
+            'stages[0].active_unit_ids must be a subset of stages[0].unit_ids: u-2',
+            {
+                'forces': [{'id': 'blue', 'units': [{'id': 'u-1'}, {'id': 'u-2'}]}],
+                'stages': [
+                    {
+                        'id': 's1',
+                        'name': 'A',
+                        'order': 0,
+                        'unit_ids': ['u-1'],
+                        'active_unit_ids': ['u-2'],
+                    }
+                ],
             },
         ),
         (
             'stages[0].previous_stage_id references unknown stage id: missing',
-            {'stages': [{'id': 's1', 'name': 'A', 'previous_stage_id': 'missing'}]},
+            {
+                'stages': [
+                    {'id': 's1', 'name': 'A', 'order': 0, 'previous_stage_id': 'missing'}
+                ]
+            },
         ),
         (
             'stages[0].depends_on must not reference itself: s1',
-            {'stages': [{'id': 's1', 'name': 'A', 'depends_on': ['s1']}]},
+            {'stages': [{'id': 's1', 'name': 'A', 'order': 0, 'depends_on': ['s1']}]},
         ),
         (
             'start time must not be before initial_situation start time',
@@ -401,6 +465,7 @@ def test_legacy_invalid_new_schema_field_is_readable_but_blocks_snapshot(
                     {
                         'id': 's1',
                         'name': 'A',
+                        'order': 0,
                         'start_time': '2031-05-01T00:00:00Z',
                         'end_time': '2031-05-01T12:00:00Z',
                     }
@@ -418,6 +483,7 @@ def test_legacy_invalid_new_schema_field_is_readable_but_blocks_snapshot(
                     {
                         'id': 's1',
                         'name': 'A',
+                        'order': 0,
                         'start_time': '2031-05-02T00:00:00Z',
                         'end_time': '2031-05-04T00:00:00Z',
                     }
@@ -700,7 +766,7 @@ def test_source_provenance_and_measurement_validation(
 def test_scenario_schema_request_bounds_cover_stages_units_and_source() -> None:
     adapter = TypeAdapter(BoundedScenarioTemplateCreate)
     valid_stages = [
-        {'id': f's{index}', 'name': f'Stage {index}'}
+        {'id': f's{index}', 'name': f'Stage {index}', 'order': index}
         for index in range(MAX_SCENARIO_STAGE_COUNT)
     ]
     adapter.validate_python({'name': 'Bounded stages', 'stages': valid_stages})
@@ -708,7 +774,7 @@ def test_scenario_schema_request_bounds_cover_stages_units_and_source() -> None:
         adapter.validate_python(
             {
                 'name': 'Too many stages',
-                'stages': valid_stages + [{'id': 's-extra', 'name': 'Extra'}],
+                'stages': valid_stages + [{'id': 's-extra', 'name': 'Extra', 'order': 100}],
             }
         )
     with pytest.raises(ValidationError, match='stages\\[0\\] must serialize to at most'):
@@ -835,11 +901,30 @@ def test_unknown_extension_keys_are_preserved_while_invalid_known_fields_are_rej
     template = ScenarioTemplateCreate.model_validate(
         {
             'name': 'Extensions preserved',
-            'initial_situation': {'custom': {'nested': [1, True, None]}},
-            'forces': [{'id': 'blue', 'extension_force': {'anything': 'kept'}}],
+            'initial_situation': {
+                'custom': {'nested': [1, True, None]},
+                'extension_force_ids': ['not-a-force'],
+                'extension_unit_ids': {'not': 'a-list'},
+            },
+            'forces': [
+                {
+                    'id': 'blue',
+                    'extension_force': {'anything': 'kept'},
+                    'extension_unit_ids': ['not-a-unit'],
+                }
+            ],
             'objectives': ['Keep extension'],
             'constraints': ['Keep extension'],
-            'stages': [{'id': 's1', 'name': 'Stage', 'extension_stage': {'kept': True}}],
+            'stages': [
+                {
+                    'id': 's1',
+                    'name': 'Stage',
+                    'order': 0,
+                    'extension_stage': {'kept': True},
+                    'custom_force_ids': ['not-a-force'],
+                    'custom_unit_ids': {'not': 'a-list'},
+                }
+            ],
             'parameters': {'custom': 'value'},
             'units': {'custom_quantity': 'custom-unit'},
             'source': {'custom_provenance': {'kept': True}},
@@ -847,8 +932,13 @@ def test_unknown_extension_keys_are_preserved_while_invalid_known_fields_are_rej
     )
     dumped = template.model_dump()
     assert dumped['initial_situation']['custom'] == {'nested': [1, True, None]}
+    assert dumped['initial_situation']['extension_force_ids'] == ['not-a-force']
+    assert dumped['initial_situation']['extension_unit_ids'] == {'not': 'a-list'}
     assert dumped['forces'][0]['extension_force'] == {'anything': 'kept'}
+    assert dumped['forces'][0]['extension_unit_ids'] == ['not-a-unit']
     assert dumped['stages'][0]['extension_stage'] == {'kept': True}
+    assert dumped['stages'][0]['custom_force_ids'] == ['not-a-force']
+    assert dumped['stages'][0]['custom_unit_ids'] == {'not': 'a-list'}
     assert dumped['source']['custom_provenance'] == {'kept': True}
     _assert_invalid(
         'forces[0].units must be an array',
@@ -866,3 +956,126 @@ def test_unknown_extension_keys_are_preserved_while_invalid_known_fields_are_rej
         'constraints[0] must be a non-empty string',
         constraints=[''],
     )
+
+
+class _CountingLinks(dict[str, str]):
+    def __init__(self, values: dict[str, str]) -> None:
+        super().__init__(values)
+        self.lookups = 0
+
+    def __contains__(self, key: object) -> bool:
+        self.lookups += 1
+        return super().__contains__(key)
+
+    def __getitem__(self, key: str) -> str:
+        self.lookups += 1
+        return super().__getitem__(key)
+
+
+def test_parent_link_validation_is_linear_in_chain_length() -> None:
+    chain_size = 500
+    links = _CountingLinks(
+        {f'u-{index:04d}': f'u-{index - 1:04d}' for index in range(1, chain_size)}
+    )
+
+    _validate_parent_links(links, context='synthetic hierarchy')
+
+    assert links.lookups <= chain_size * 4
+
+
+def _unit_chain(count: int) -> list[dict[str, Any]]:
+    units: list[dict[str, Any]] = [{'id': 'u-0'}]
+    units.extend(
+        {'id': f'u-{index}', 'parent_unit_id': f'u-{index - 1}'}
+        for index in range(1, count)
+    )
+    return units
+
+
+def test_bounded_unit_chain_at_limit_validates_without_quadratic_work() -> None:
+    template = TypeAdapter(BoundedScenarioTemplateCreate).validate_python(
+        {
+            'name': 'Bounded chain at limit',
+            'forces': [{'id': 'blue', 'units': _unit_chain(MAX_SCENARIO_UNIT_COUNT)}],
+        }
+    )
+
+    assert len(template.forces[0]['units']) == MAX_SCENARIO_UNIT_COUNT
+
+
+def test_large_unit_chain_cycle_is_detected() -> None:
+    units = _unit_chain(MAX_SCENARIO_UNIT_COUNT)
+    units[0]['parent_unit_id'] = units[-1]['id']
+
+    with pytest.raises(ValidationError, match='units hierarchy contains a cycle'):
+        ScenarioTemplateCreate.model_validate(
+            {'name': 'Large cycle', 'forces': [{'id': 'blue', 'units': units}]}
+        )
+
+
+@pytest.mark.parametrize(
+    ('values', 'fragment'),
+    [
+        (
+            {
+                'name': 'Too many forces',
+                'forces': [
+                    {'id': f'force-{index}'} for index in range(MAX_SCENARIO_FORCE_COUNT + 1)
+                ],
+            },
+            'forces must contain at most',
+        ),
+        (
+            {
+                'name': 'Too many stages',
+                'stages': [
+                    {'id': f's{index}', 'name': 'Stage', 'order': index}
+                    for index in range(MAX_SCENARIO_STAGE_COUNT + 1)
+                ],
+            },
+            'stages must contain at most',
+        ),
+        (
+            {
+                'name': 'Too many units',
+                'forces': [
+                    {
+                        'id': 'blue',
+                        'units': _unit_chain(MAX_SCENARIO_UNIT_COUNT + 1),
+                    }
+                ],
+            },
+            'units must contain at most',
+        ),
+        (
+            {
+                'name': 'Large stage',
+                'stages': [
+                    {
+                        'id': 's1',
+                        'name': 'Large',
+                        'order': 0,
+                        'extension': 'x' * (MAX_SCENARIO_JSON_BYTES + 1),
+                    }
+                ],
+            },
+            r'stages\[0\] must serialize to at most',
+        ),
+    ],
+)
+def test_scenario_request_bounds_precede_domain_validation(
+    monkeypatch: pytest.MonkeyPatch,
+    values: dict[str, Any],
+    fragment: str,
+) -> None:
+    def fail_domain_validation(**kwargs: Any) -> None:
+        raise AssertionError('domain validation must not run after request bound rejection')
+
+    monkeypatch.setattr(
+        'graph_service.business.models.validate_scenario_payload',
+        fail_domain_validation,
+    )
+
+    with pytest.raises(ValidationError, match=fragment) as error:
+        TypeAdapter(BoundedScenarioTemplateCreate).validate_python(values)
+    assert error.value.errors()[0]['type'] == BUSINESS_REQUEST_LIMIT_ERROR_TYPE
