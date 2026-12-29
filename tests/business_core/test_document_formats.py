@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import lzma
+import time
 import warnings
 import zlib
 from io import BytesIO
@@ -1381,6 +1382,156 @@ def test_html_excludes_script_style_and_hidden_content() -> None:
             'inline hidden',
         )
     )
+
+
+@pytest.mark.parametrize(
+    ('source', 'expected'),
+    [
+        (
+            '<ul><li hidden>Secret item<li>Visible item</ul>',
+            [('list_item', 'Visible item')],
+        ),
+        (
+            '<ul><li hidden>Secret item</ul><p>Visible after</p>',
+            [('paragraph', 'Visible after')],
+        ),
+        (
+            '<p hidden>Secret paragraph<p>Visible paragraph</p>',
+            [('paragraph', 'Visible paragraph')],
+        ),
+        (
+            '<div><p hidden>Secret paragraph<div>Visible block</div></div>',
+            [('text_block', 'Visible block')],
+        ),
+        (
+            '<div><p hidden>Secret paragraph</div><p>Visible after</p>',
+            [('paragraph', 'Visible after')],
+        ),
+        (
+            '<table><tr><td hidden>Secret cell<td>Visible cell</tr></table>',
+            [('table_row', 'Visible cell')],
+        ),
+        (
+            '<table><tr><td hidden>Secret cell</tr></table><p>Visible after</p>',
+            [('paragraph', 'Visible after')],
+        ),
+        (
+            '<select><option hidden>Secret option<option>Visible option</select>',
+            [('text_block', 'Visible option')],
+        ),
+        (
+            '<select><option hidden>Secret option</select><p>Visible after</p>',
+            [('paragraph', 'Visible after')],
+        ),
+    ],
+)
+def test_html_hidden_subtrees_closed_by_optional_end_tags_do_not_swallow_visible_text(
+    source: str,
+    expected: list[tuple[str, str]],
+) -> None:
+    parsed = parse_text_document('book.html', source.encode(), document_id='book')
+
+    assert [(block.block_type, block.text) for block in parsed.source_blocks] == expected
+
+
+def test_html_content_visibility_uses_hidden_value_not_none() -> None:
+    source = (
+        '<p style="content-visibility: hidden">Hidden content visibility</p>'
+        '<p style="content-visibility: hidden !important">Hidden important</p>'
+        '<p style="content-visibility: none">Visible none value</p>'
+        '<p style="content-visibility: auto">Visible auto value</p>'
+    )
+
+    parsed = parse_text_document('book.html', source.encode(), document_id='book')
+
+    assert [block.text for block in parsed.source_blocks] == [
+        'Visible none value',
+        'Visible auto value',
+    ]
+
+
+def test_html_links_wrapping_flow_blocks_and_nested_tables_keep_href() -> None:
+    source = (
+        '<a href="/flow"><p>First flow</p><p>Second flow</p></a>'
+        '<a href="/table"><table><thead><tr><th>Outer</th></tr></thead>'
+        '<tbody><tr><td>Cell</td></tr></tbody></table></a>'
+        '<a href="/nested"><table><tr><td>Outer<table><tr><th>Inner</th></tr>'
+        '<tr><td>Cell</td></tr></table>tail</td></tr></table></a>'
+    )
+
+    parsed = parse_text_document('book.html', source.encode(), document_id='book')
+
+    assert [block.text for block in parsed.source_blocks] == [
+        'First flow (/flow)',
+        'Second flow (/flow)',
+        'Outer (/table)',
+        'Outer (/table): Cell (/table)',
+        'Outer tail (/nested)',
+        'Inner (/nested)',
+        'Inner (/nested): Cell (/nested)',
+    ]
+    assert [block.locator.table_index for block in parsed.source_blocks] == [
+        None,
+        None,
+        0,
+        0,
+        1,
+        2,
+        2,
+    ]
+    assert all(
+        block.locator.char_start == 0 and block.locator.char_end == len(block.text)
+        for block in parsed.source_blocks
+    )
+
+
+def test_html_links_inside_flow_content_keep_href_position() -> None:
+    parsed = parse_text_document(
+        'book.html',
+        (
+            b'<div><a href="/inline">Inline</a> tail</div>'
+            b'<table><tr><td>Before <a href="/cell">Cell link</a> after</td></tr></table>'
+        ),
+        document_id='book',
+    )
+
+    assert [block.text for block in parsed.source_blocks] == [
+        'Inline (/inline) tail',
+        'Before Cell link (/cell) after',
+    ]
+
+
+def test_html_paragraph_boundaries_inside_list_items_separate_text() -> None:
+    source = (
+        '<ul><li><p>First paragraph.</p><p>Second paragraph.</p></li>'
+        '<li>Label<p>Third paragraph.</p></li></ul>'
+    )
+
+    parsed = parse_text_document('book.html', source.encode(), document_id='book')
+
+    assert [(block.block_type, block.text) for block in parsed.source_blocks] == [
+        ('paragraph', 'First paragraph.'),
+        ('paragraph', 'Second paragraph.'),
+        ('list_item', 'Label'),
+        ('paragraph', 'Third paragraph.'),
+    ]
+
+
+def test_html_deeply_nested_hidden_markup_closes_linearly() -> None:
+    depth = 15000
+    source = (
+        '<div hidden>'
+        + '<span>' * depth
+        + 'secret'
+        + '</span>' * depth
+        + '</div><p>Visible after</p>'
+    )
+    started = time.monotonic()
+    parsed = parse_text_document('book.html', source.encode(), document_id='book')
+    elapsed = time.monotonic() - started
+
+    assert [block.text for block in parsed.source_blocks] == ['Visible after']
+    assert elapsed < 2.5
 
 
 def test_html_blank_whitespace_and_hidden_only_documents_are_rejected() -> None:

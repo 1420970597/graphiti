@@ -295,13 +295,34 @@ def parse_text_document_file(
         ) from error
 
 
+class _HtmlLinkFrame:
+    """One open anchor destination retained across flushed blocks and cells."""
+
+    __slots__ = ('href',)
+
+    def __init__(self, href: str) -> None:
+        self.href = href
+
+
+class _HtmlOpenTag:
+    """One open non-void HTML element tracked for optional-end-tag closure."""
+
+    __slots__ = ('hidden', 'link', 'tag')
+
+    def __init__(self, tag: str, hidden: bool, link: _HtmlLinkFrame | None = None) -> None:
+        self.tag = tag
+        self.hidden = hidden
+        self.link = link
+
+
 class _HtmlTableCell:
     """Mutable cell state collected while one HTML table cell is open."""
 
-    __slots__ = ('colspan', 'parts', 'scope', 'tag', 'text')
+    __slots__ = ('colspan', 'link_parts', 'parts', 'scope', 'tag', 'text')
 
     def __init__(self, *, tag: str, scope: str | None, colspan: int) -> None:
         self.parts: list[str] = []
+        self.link_parts: dict[_HtmlLinkFrame, list[str]] = {}
         self.tag = tag
         self.scope = scope
         self.colspan = colspan
@@ -440,6 +461,61 @@ class _StructuredHtmlParser(HTMLParser):
         'ul',
     }
     _IGNORED_TAGS = {'noscript', 'script', 'style', 'template', 'title'}
+    _P_BLOCK_CLOSING_TAGS = frozenset(
+        {
+            'address',
+            'article',
+            'aside',
+            'blockquote',
+            'body',
+            'caption',
+            'center',
+            'colgroup',
+            'dd',
+            'details',
+            'dialog',
+            'dir',
+            'div',
+            'dl',
+            'dt',
+            'fieldset',
+            'figcaption',
+            'figure',
+            'footer',
+            'form',
+            'h1',
+            'h2',
+            'h3',
+            'h4',
+            'h5',
+            'h6',
+            'head',
+            'header',
+            'hgroup',
+            'hr',
+            'html',
+            'li',
+            'main',
+            'menu',
+            'nav',
+            'ol',
+            'p',
+            'pre',
+            'search',
+            'section',
+            'table',
+            'tbody',
+            'td',
+            'tfoot',
+            'th',
+            'thead',
+            'tr',
+            'ul',
+        }
+    )
+    _TABLE_CELL_CLOSING_TAGS = frozenset(
+        {'td', 'th', 'tr', 'thead', 'tbody', 'tfoot', 'caption', 'colgroup'}
+    )
     _VOID_TAGS = {
         'area',
         'base',
@@ -524,10 +600,13 @@ class _StructuredHtmlParser(HTMLParser):
         ) = None
         self.active_heading_level: int | None = None
         self.active_parts: list[str] = []
-        self.ignore_stack: list[str] = []
+        self.active_link_parts: dict[_HtmlLinkFrame, list[str]] = {}
+        self.open_stack: list[_HtmlOpenTag] = []
+        self.open_tag_counts: dict[str, int] = {}
+        self.ignored_depth = 0
         self.table_stack: list[_HtmlTableFrame] = []
         self.next_table_index = 0
-        self.link_stack: list[tuple[str, list[str]]] = []
+        self.link_stack: list[_HtmlLinkFrame] = []
 
     @staticmethod
     def _style_hides_content(style: str) -> bool:
@@ -537,7 +616,9 @@ class _StructuredHtmlParser(HTMLParser):
             property_name, raw_value = declaration.split(':', 1)
             property_name = property_name.strip().lower()
             value = raw_value.split('!', 1)[0].strip().lower()
-            if property_name in {'display', 'content-visibility'} and value == 'none':
+            if property_name == 'display' and value == 'none':
+                return True
+            if property_name == 'content-visibility' and value == 'hidden':
                 return True
             if property_name == 'visibility' and value in {'hidden', 'collapse'}:
                 return True
@@ -605,10 +686,143 @@ class _StructuredHtmlParser(HTMLParser):
         else:
             self._append_pending(pending)
 
-    def _append_to_text_target(self, value: str, *, require_block: bool = True) -> bool:
+    def _push_open_tag(
+        self,
+        tag: str,
+        *,
+        hidden: bool,
+        link: _HtmlLinkFrame | None = None,
+    ) -> None:
+        if tag in self._VOID_TAGS:
+            return
+        self.open_stack.append(_HtmlOpenTag(tag, hidden, link))
+        self.open_tag_counts[tag] = self.open_tag_counts.get(tag, 0) + 1
+        if hidden:
+            self.ignored_depth += 1
+
+    def _pop_open_tag(self) -> _HtmlOpenTag:
+        entry = self.open_stack.pop()
+        remaining = self.open_tag_counts[entry.tag] - 1
+        if remaining:
+            self.open_tag_counts[entry.tag] = remaining
+        else:
+            del self.open_tag_counts[entry.tag]
+        if entry.hidden:
+            self.ignored_depth -= 1
+        if entry.link is not None:
+            self._finalize_link_frame(entry.link)
+            if self.link_stack and self.link_stack[-1] is entry.link:
+                self.link_stack.pop()
+            else:
+                self.link_stack = [link for link in self.link_stack if link is not entry.link]
+        return entry
+
+    def _incoming_closes_open_tag(self, open_tag: str, incoming_tag: str) -> bool:
+        if open_tag == 'p':
+            return incoming_tag in self._P_BLOCK_CLOSING_TAGS
+        if open_tag == 'li':
+            return incoming_tag == 'li'
+        if open_tag in {'dt', 'dd'}:
+            return incoming_tag in {'dt', 'dd'}
+        if open_tag == 'option':
+            return incoming_tag in {'option', 'optgroup', 'select'}
+        if open_tag == 'optgroup':
+            return incoming_tag in {'optgroup', 'select'}
+        if open_tag in {'td', 'th'}:
+            return incoming_tag in self._TABLE_CELL_CLOSING_TAGS
+        if open_tag == 'tr':
+            return incoming_tag in {
+                'tr',
+                'thead',
+                'tbody',
+                'tfoot',
+                'caption',
+                'colgroup',
+            }
+        if open_tag in {'thead', 'tbody', 'tfoot'}:
+            return incoming_tag in {'thead', 'tbody', 'tfoot', 'caption', 'colgroup'}
+        if open_tag == 'colgroup':
+            return incoming_tag in {'colgroup', 'caption', 'thead', 'tbody', 'tfoot'}
+        if open_tag == 'caption':
+            return incoming_tag in {
+                'caption',
+                'colgroup',
+                'thead',
+                'tbody',
+                'tfoot',
+                'tr',
+            }
+        if open_tag in {'rt', 'rp'}:
+            return incoming_tag in {'rt', 'rp'}
+        if open_tag == 'head':
+            return incoming_tag == 'body'
+        return False
+
+    def _close_implied_open_tags(self, incoming_tag: str) -> None:
+        while self.open_stack and self._incoming_closes_open_tag(
+            self.open_stack[-1].tag, incoming_tag
+        ):
+            self._pop_open_tag()
+
+    def _separate_hidden_block_boundary(self, tag: str) -> None:
+        top_frame = self.table_stack[-1] if self.table_stack else None
+        if top_frame is not None and top_frame.current_cell is not None:
+            if tag in self._CELL_BLOCK_BOUNDARY_TAGS or tag in self._BLOCK_TAGS:
+                top_frame.current_cell.parts.append(' ')
+            return
+        if tag in self._BLOCK_TAGS or tag in self._CONTAINER_TAGS:
+            self._flush_block()
+
+    def _record_link_text(self, value: str) -> None:
+        if not self.link_stack:
+            return
+        top_frame = self.table_stack[-1] if self.table_stack else None
+        if top_frame is not None and top_frame.current_cell is not None:
+            contributions = top_frame.current_cell.link_parts
+        elif self.active_type is not None:
+            contributions = self.active_link_parts
+        else:
+            return
+        for link in self.link_stack:
+            contributions.setdefault(link, []).append(value)
+
+    @staticmethod
+    def _link_suffix_text(contributions: dict[_HtmlLinkFrame, list[str]]) -> str:
+        return ''.join(
+            f' ({link.href})'
+            for link, parts in contributions.items()
+            if link.href and ' '.join(''.join(parts).split()) != link.href
+        )
+
+    def _finalize_link_frame(self, link: _HtmlLinkFrame) -> None:
+        top_frame = self.table_stack[-1] if self.table_stack else None
+        if top_frame is not None and top_frame.current_cell is not None:
+            target_parts = top_frame.current_cell.parts
+            contributions = top_frame.current_cell.link_parts
+        elif self.active_type is not None:
+            target_parts = self.active_parts
+            contributions = self.active_link_parts
+        else:
+            return
+        anchor_parts = contributions.pop(link, None)
+        if anchor_parts is None:
+            return
+        anchor_text = ' '.join(''.join(anchor_parts).split())
+        if link.href and anchor_text != link.href:
+            target_parts.append(f' ({link.href})')
+
+    def _append_to_text_target(
+        self,
+        value: str,
+        *,
+        require_block: bool = True,
+        record_link: bool = True,
+    ) -> bool:
         top_frame = self.table_stack[-1] if self.table_stack else None
         if top_frame is not None and top_frame.current_cell is not None:
             top_frame.current_cell.parts.append(value)
+            if record_link:
+                self._record_link_text(value)
             return True
         if self.active_type is None:
             if not require_block:
@@ -616,17 +830,18 @@ class _StructuredHtmlParser(HTMLParser):
             self.active_tag = None
             self.active_type = 'text_block'
             self.active_parts = []
+            self.active_link_parts = {}
         self.active_parts.append(value)
+        if record_link:
+            self._record_link_text(value)
         return True
 
     def _append_inline(self, value: str, *, require_block: bool = True) -> None:
-        if not self._append_to_text_target(value, require_block=require_block):
-            return
-        if self.link_stack:
-            self.link_stack[-1][1].append(value)
+        self._append_to_text_target(value, require_block=require_block)
 
     def _flush_block(self) -> None:
         if self.active_type is None:
+            self.active_link_parts = {}
             return
         raw_value = ''.join(self.active_parts)
         if self.active_type == 'code_block':
@@ -635,6 +850,7 @@ class _StructuredHtmlParser(HTMLParser):
         else:
             value = ' '.join(raw_value.split())
         if value:
+            value += self._link_suffix_text(self.active_link_parts)
             if self.active_type == 'heading' and self.active_heading_level is not None:
                 self.heading_outline.push(self.active_heading_level, value)
             self._queue_block(
@@ -648,7 +864,7 @@ class _StructuredHtmlParser(HTMLParser):
         self.active_type = None
         self.active_heading_level = None
         self.active_parts.clear()
-        self.link_stack.clear()
+        self.active_link_parts = {}
 
     def _finish_cell(self, frame: _HtmlTableFrame) -> None:
         cell = frame.current_cell
@@ -657,12 +873,14 @@ class _StructuredHtmlParser(HTMLParser):
             return
         frame.current_cell = None
         cell.text = ' '.join(''.join(cell.parts).split())
+        if cell.text:
+            cell.text += self._link_suffix_text(cell.link_parts)
+        cell.link_parts = {}
         if frame.row_cells is None:
             frame.row_cells = []
         frame.row_cells.append(cell)
         frame.row_nested_blocks.append(list(frame.cell_nested_blocks))
         frame.cell_nested_blocks = []
-        self.link_stack.clear()
 
     @staticmethod
     def _display_cell(cell: _HtmlTableCell) -> str:
@@ -808,14 +1026,27 @@ class _StructuredHtmlParser(HTMLParser):
         self.handle_starttag(tag, attrs)
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if self.ignore_stack:
-            if tag not in self._VOID_TAGS:
-                self.ignore_stack.append(tag)
+        self._close_implied_open_tags(tag)
+        hidden = self._starts_ignored_content(tag, attrs)
+        if hidden or self.ignored_depth > 0:
+            if hidden and self.ignored_depth == 0:
+                self._separate_hidden_block_boundary(tag)
+            self._push_open_tag(tag, hidden=hidden)
             return
-        if self._starts_ignored_content(tag, attrs):
-            if tag not in self._VOID_TAGS:
-                self.ignore_stack.append(tag)
+        if tag == 'a':
+            href = next(
+                (
+                    value.strip()
+                    for name, value in attrs
+                    if name.lower() == 'href' and value and value.strip()
+                ),
+                '',
+            )
+            link = _HtmlLinkFrame(href)
+            self._push_open_tag(tag, hidden=False, link=link)
+            self.link_stack.append(link)
             return
+        self._push_open_tag(tag, hidden=False)
         if tag == 'img':
             alt_text = next((value for name, value in attrs if name.lower() == 'alt' and value), '')
             normalized_alt_text = ' '.join(alt_text.split())
@@ -829,25 +1060,13 @@ class _StructuredHtmlParser(HTMLParser):
             cell = self.table_stack[-1].current_cell if self.table_stack else None
             if cell is not None:
                 cell.parts.append(' ')
-                if self.link_stack:
-                    self.link_stack[-1][1].append(' ')
+                self._record_link_text(' ')
             elif self.active_type == 'code_block':
                 self.active_parts.append('\n')
+                self._record_link_text('\n')
             elif self.active_type is not None:
                 self.active_parts.append(' ')
-                if self.link_stack:
-                    self.link_stack[-1][1].append(' ')
-            return
-        if tag == 'a':
-            href = next(
-                (
-                    value.strip()
-                    for name, value in attrs
-                    if name.lower() == 'href' and value and value.strip()
-                ),
-                '',
-            )
-            self.link_stack.append((href, []))
+                self._record_link_text(' ')
             return
         if tag == 'table':
             self._open_table()
@@ -880,8 +1099,6 @@ class _StructuredHtmlParser(HTMLParser):
             return
         block_type = self._BLOCK_TAGS.get(tag)
         if block_type is not None:
-            if self.active_tag == 'li' and tag == 'p':
-                return
             self._flush_block()
             self.active_tag = tag
             self.active_type = block_type[0]
@@ -891,18 +1108,20 @@ class _StructuredHtmlParser(HTMLParser):
             self._flush_block()
 
     def handle_endtag(self, tag: str) -> None:
-        if self.ignore_stack:
-            if tag in self.ignore_stack:
-                while self.ignore_stack:
-                    if self.ignore_stack.pop() == tag:
-                        break
+        target_found = False
+        target_hidden = False
+        if self.open_tag_counts.get(tag, 0):
+            target_found = True
+            while self.open_stack:
+                entry = self._pop_open_tag()
+                if entry.tag == tag:
+                    target_hidden = entry.hidden
+                    break
+        if self.ignored_depth > 0:
+            return
+        if target_found and target_hidden:
             return
         if tag == 'a':
-            if self.link_stack:
-                href, anchor_parts = self.link_stack.pop()
-                anchor_text = ' '.join(''.join(anchor_parts).split())
-                if href and anchor_text != href:
-                    self._append_to_text_target(f' ({href})', require_block=True)
             return
         top_frame = self.table_stack[-1] if self.table_stack else None
         if tag == 'table' and top_frame is not None:
@@ -930,13 +1149,12 @@ class _StructuredHtmlParser(HTMLParser):
             self._flush_block()
 
     def handle_data(self, data: str) -> None:
-        if self.ignore_stack or not data:
+        if self.ignored_depth or not data:
             return
         cell = self.table_stack[-1].current_cell if self.table_stack else None
         if cell is not None:
             cell.parts.append(data)
-            if self.link_stack:
-                self.link_stack[-1][1].append(data)
+            self._record_link_text(data)
             return
         if not data.strip() and self.active_type is None:
             return
@@ -944,9 +1162,9 @@ class _StructuredHtmlParser(HTMLParser):
             self.active_tag = None
             self.active_type = 'text_block'
             self.active_parts = []
+            self.active_link_parts = {}
         self.active_parts.append(data)
-        if self.link_stack:
-            self.link_stack[-1][1].append(data)
+        self._record_link_text(data)
 
     def handle_entityref(self, name: str) -> None:
         self.handle_data(f'&{name};')
