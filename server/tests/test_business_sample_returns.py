@@ -54,8 +54,11 @@ from graph_service.business.sample_returns import (
     SAMPLE_RETURN_LINEAGE_METADATA_KEY,
     SAMPLE_RETURN_PROVENANCE_DETAIL,
     SAMPLE_RETURN_STATUS_DETAIL,
+    SAMPLE_RETURN_VERSION,
     SampleReturnStore,
     child_sample_id_for_return,
+    legacy_sample_return_request_key,
+    sample_return_request_key,
 )
 from graph_service.business.sample_revision import (
     SAMPLE_REVISION_INVALID_DETAIL,
@@ -856,6 +859,28 @@ async def test_return_retry_with_same_key_returns_exact_receipt(client, business
         ('dataset_sample_returned',),
     ).fetchone()
     assert audit['total'] == 1
+
+
+def test_sample_return_request_key_encoding_is_unambiguous():
+    # Previously "actor:key" delimiter concatenation collided on these pairs.
+    assert sample_return_request_key('c', actor='a:b') != sample_return_request_key(
+        'b:c', actor='a'
+    )
+    assert sample_return_request_key('b', actor='a:c') != sample_return_request_key(
+        'c:a', actor='b'
+    )
+    assert sample_return_request_key('shared', actor='alice') != sample_return_request_key(
+        'shared', actor='bob'
+    )
+    assert sample_return_request_key('shared') != sample_return_request_key(
+        'shared', actor=''
+    )
+    assert legacy_sample_return_request_key('legacy-key') == hashlib.sha256(
+        f'{SAMPLE_RETURN_VERSION}:key:legacy-key'.encode()
+    ).hexdigest()
+    assert legacy_sample_return_request_key('legacy-key') != sample_return_request_key(
+        'legacy-key'
+    )
 
 
 @pytest.mark.asyncio

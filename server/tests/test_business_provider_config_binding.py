@@ -129,6 +129,7 @@ def _legacy_page_payload(
         'graph_scope': 'books-graph',
         'corpus_id': 'books',
         'page_numbers': [1] if page_numbers is None else page_numbers,
+        'actor': _principal().subject,
         'model_id': settings.model_name,
         'base_url': settings.openai_base_url,
     }

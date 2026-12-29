@@ -689,6 +689,21 @@ async def test_worker_health_server_liveness_readiness_and_probe_transitions(tmp
             method_not_allowed = await client.post(f'{base_url}/readyz')
             assert method_not_allowed.status_code == 405
             assert method_not_allowed.json() == {'status': 'method_not_allowed'}
+
+            for response in (
+                liveness,
+                no_heartbeat,
+                ready,
+                neo4j_failed,
+                sqlite_failed,
+                recovered,
+                missing,
+                method_not_allowed,
+            ):
+                assert response.headers['cache-control'] == 'no-store'
+                assert response.headers['x-content-type-options'] == 'nosniff'
+                assert response.headers['referrer-policy'] == 'no-referrer'
+                assert response.headers['x-frame-options'] == 'DENY'
     finally:
         server.close()
         await server.wait_closed()
@@ -723,6 +738,10 @@ async def test_worker_health_server_hides_readiness_exception_details():
         }
         assert 'synthetic-secret' not in response.text
         assert 'synthetic-readiness-detail' not in response.text
+        assert response.headers['cache-control'] == 'no-store'
+        assert response.headers['x-content-type-options'] == 'nosniff'
+        assert response.headers['referrer-policy'] == 'no-referrer'
+        assert response.headers['x-frame-options'] == 'DENY'
     finally:
         server.close()
         await server.wait_closed()

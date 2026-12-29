@@ -608,7 +608,7 @@ def test_iter_list_hydration_rechecks_size_after_a_sample_changes(
 ):
     first = persist_distinct_sample(export_state, 0)
     second = persist_distinct_sample(export_state, 1)
-    first = first.model_copy(update={'answer': 'x' * 23_000})
+    first = first.model_copy(update={'answer': 'x' * 20_000})
     export_state.samples.update_review(first)
     reader = export_state.samples
     cap = 32_000 if oversized else 64_000
