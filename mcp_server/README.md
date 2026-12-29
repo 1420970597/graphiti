@@ -476,7 +476,10 @@ SEMAPHORE_LIMIT=10  # Adjust based on your LLM provider tier
 
 The Graphiti MCP server can be deployed using Docker with your choice of database backend. The Dockerfile uses `uv` for package management, ensuring consistent dependency installation.
 
-A pre-built Graphiti MCP container is available at: `zepai/knowledge-graph-mcp`
+The official pre-built Graphiti MCP image repository is `zepai/knowledge-graph-mcp`:
+
+- `:latest` is the combined FalkorDB image, and `:standalone` is the standalone image for external Neo4j or FalkorDB. Both are moving compatibility tags.
+- Versioned tags use the MCP server version from `mcp_server/pyproject.toml` (for example `<version>` and `<version>-standalone`) and are recommended for reproducible deployments.
 
 #### Environment Configuration
 

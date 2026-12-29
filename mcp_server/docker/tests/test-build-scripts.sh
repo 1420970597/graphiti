@@ -213,7 +213,7 @@ fake_tree_case() { # script
   else
     check_contains "$log" "arg=-f arg=Dockerfile arg=-t" \
       "$script builds Dockerfile"
-    check_contains "$log" "arg=zepai/graphiti-mcp:9.8.7-graphiti-6.5.4" \
+    check_contains "$log" "arg=zepai/knowledge-graph-mcp:9.8.7-graphiti-6.5.4" \
       "$script tags the image with both versions"
   fi
 }
@@ -348,6 +348,46 @@ for script in build-with-version.sh build-standalone.sh; do
     pass "$script: conflicting options do not query PyPI"
   fi
 done
+
+# --- version and image-name consistency ------------------------------------
+
+REPO_VERSION=$(python3 - "$REPO_ROOT/mcp_server/pyproject.toml" <<'PY'
+import sys
+import tomllib
+
+with open(sys.argv[1], "rb") as fh:
+    print(tomllib.load(fh)["project"]["version"])
+PY
+)
+
+for dockerfile in Dockerfile Dockerfile.standalone; do
+  check_contains "$(cat "$DOCKER_DIR/$dockerfile")" "ARG MCP_SERVER_VERSION=${REPO_VERSION}" \
+    "$dockerfile default MCP_SERVER_VERSION matches mcp_server/pyproject.toml"
+done
+check_contains "$(cat "$DOCKER_DIR/docker-compose.yml")" \
+  "MCP_SERVER_VERSION: \${MCP_SERVER_VERSION:-${REPO_VERSION}}" \
+  "docker-compose.yml default MCP_SERVER_VERSION matches mcp_server/pyproject.toml"
+
+for file in \
+  build-with-version.sh \
+  build-standalone.sh \
+  github-actions-example.yml \
+  docker-compose.yml \
+  docker-compose-falkordb.yml \
+  docker-compose-neo4j.yml \
+  README-falkordb-combined.md; do
+  content=$(cat "$DOCKER_DIR/$file")
+  check_contains "$content" "zepai/knowledge-graph-mcp" \
+    "$file uses the canonical MCP image repository"
+  check_not_contains "$content" "zepai/graphiti-mcp" \
+    "$file has no legacy graphiti-mcp image name"
+  check_not_contains "$content" "zepai/graphiti-falkordb" \
+    "$file has no legacy graphiti-falkordb image name"
+done
+
+MCP_README="$REPO_ROOT/mcp_server/README.md"
+check_contains "$(cat "$MCP_README")" "zepai/knowledge-graph-mcp" \
+  "mcp_server/README.md uses the canonical MCP image repository"
 
 # --- run everything --------------------------------------------------------
 

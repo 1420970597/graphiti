@@ -159,11 +159,13 @@ EOF
 
 RUN chmod +x /start-services.sh
 
-# Add Docker labels with version information
+# Add Docker labels with version information.
+# MCP_SERVER_VERSION must match [project].version in mcp_server/pyproject.toml.
 ARG GRAPHITI_CORE_VERSION=0.32.0
-ARG MCP_SERVER_VERSION=1.1.3
+ARG MCP_SERVER_VERSION=2.0.0
 ARG BUILD_DATE
 ARG VCS_REF
+RUN /app/mcp/.venv/bin/python -c 'import pathlib, sys, tomllib; version = tomllib.loads(pathlib.Path("pyproject.toml").read_text())["project"]["version"]; expected = sys.argv[1]; sys.exit(0 if version == expected else f"MCP_SERVER_VERSION={expected} does not match mcp_server/pyproject.toml version {version}")' "${MCP_SERVER_VERSION}"
 LABEL org.opencontainers.image.title="FalkorDB + Graphiti MCP Server" \
       org.opencontainers.image.description="Combined FalkorDB graph database with Graphiti MCP server" \
       org.opencontainers.image.version="${MCP_SERVER_VERSION}" \
