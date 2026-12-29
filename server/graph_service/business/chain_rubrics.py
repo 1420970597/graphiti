@@ -857,6 +857,17 @@ def _derive_chain_rubric(
         raise ChainRubricValidationError(
             'decision chain has no steps to map into rubric dimensions'
         )
+    dependency_specs = _dependency_specs(chain)
+    projected_dimension_count = (
+        len(config.baseline_dimensions)
+        + len(resolved_task_goals)
+        + len(ordered_steps)
+        + len(dependency_specs)
+    )
+    if projected_dimension_count > MAX_CHAIN_RUBRIC_DIMENSIONS:
+        raise ChainRubricValidationError(
+            'derived chain rubric exceeds the versioned rubric dimension limit'
+        )
     all_evidence = _bounded_evidence(
         [*chain.evidence, *(ref for step in ordered_steps for ref in step.evidence)]
     )
@@ -912,7 +923,12 @@ def _derive_chain_rubric(
                 evidence=step_evidence,
             )
         )
-    for source_id, target_id, relation_type, required in _dependency_specs(chain):
+    for dependency_index, (
+        source_id,
+        target_id,
+        relation_type,
+        required,
+    ) in enumerate(dependency_specs, start=1):
         source_step = step_by_id.get(source_id)
         target_step = step_by_id.get(target_id)
         if source_step is None or target_step is None:
@@ -922,12 +938,9 @@ def _derive_chain_rubric(
         dependency_evidence = _bounded_evidence(
             [*target_step.evidence, *source_step.evidence]
         ) or list(all_evidence)
-        name = f'dependency:{source_id}->{target_id}'
-        if relation_type != 'prerequisite':
-            name += f':{relation_type}'
         dimensions.append(
             DerivedRubricDimension(
-                name=name,
+                name=f'dependency:{dependency_index}',
                 kind=ChainRubricDimensionKind.STEP_DEPENDENCY,
                 description=_dependency_dimension_description(
                     source_step, target_step, relation_type, required
@@ -942,11 +955,6 @@ def _derive_chain_rubric(
                 required=required,
                 evidence=dependency_evidence,
             )
-        )
-
-    if len(dimensions) > MAX_CHAIN_RUBRIC_DIMENSIONS:
-        raise ChainRubricValidationError(
-            'derived chain rubric exceeds the versioned rubric dimension limit'
         )
 
     chain_fingerprint = decision_chain_evidence_fingerprint(chain)

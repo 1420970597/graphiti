@@ -170,7 +170,17 @@ def test_derive_maps_steps_and_dependencies_to_determinable_dimensions() -> None
     assert by_name['step:s1'].evidence == list(chain.steps[0].evidence)
     assert by_name['step:s2'].evidence == list(chain.steps[1].evidence)
 
-    prerequisite = by_name['dependency:s1->s2']
+    dependency_by_key = {
+        (dimension.source_step_id, dimension.target_step_id, dimension.relation_type): dimension
+        for dimension in derived.dimensions
+        if dimension.kind == ChainRubricDimensionKind.STEP_DEPENDENCY
+    }
+    assert {dimension.name for dimension in dependency_by_key.values()} == {
+        'dependency:1',
+        'dependency:2',
+    }
+    prerequisite = dependency_by_key[('s1', 's2', 'prerequisite')]
+    assert prerequisite.name == 'dependency:1'
     assert prerequisite.kind == ChainRubricDimensionKind.STEP_DEPENDENCY
     assert prerequisite.source_step_id == 's1'
     assert prerequisite.target_step_id == 's2'
@@ -181,7 +191,8 @@ def test_derive_maps_steps_and_dependencies_to_determinable_dimensions() -> None
     assert 'step_id=s2' in prerequisite.description
     assert '回答必须体现必需链路依赖' in prerequisite.description
     assert '遗漏前置步骤或未给出对应证据支持，本维度判为未满足' in prerequisite.description
-    supports = by_name['dependency:s1->s2:supports']
+    supports = dependency_by_key[('s1', 's2', 'supports')]
+    assert supports.name == 'dependency:2'
     assert supports.relation_type == 'supports'
     assert supports.required is False
     assert '要求级别=可选' in supports.description
@@ -617,7 +628,7 @@ def test_derivation_bounds_large_evidence_without_losing_chain_provenance() -> N
     by_name = {dimension.name: dimension for dimension in derived.dimensions}
     assert len(by_name['step:s1'].evidence) == 256
     assert len(by_name['step:s2'].evidence) == 256
-    assert len(by_name['dependency:s1->s2'].evidence) == 512
+    assert len(by_name['dependency:1'].evidence) == 512
     assert len(by_name['evidence_support'].evidence) == 512
     assert derived.decision_chain_evidence_sha256 == accepted.reviewed_evidence_sha256
     assert derived.provenance.evidence_sha256 == chain_rubric_evidence_sha256(derived.dimensions)
@@ -633,7 +644,109 @@ def test_derivation_reports_contract_overflow_as_domain_validation(monkeypatch) 
             derive_chain_rubric(chain, corpus_scope=[CORPUS_A])
         monkeypatch.setattr(chain_rubrics_module, 'MAX_CHAIN_RUBRIC_CORPUS_SCOPE', 4096)
         monkeypatch.setattr(chain_rubrics_module, 'MAX_CHAIN_RUBRIC_DIMENSIONS', 4)
+        dependency_spec_calls = 0
+        original_dependency_specs = chain_rubrics_module._dependency_specs
+
+        def counted_dependency_specs(value):
+            nonlocal dependency_spec_calls
+            dependency_spec_calls += 1
+            return original_dependency_specs(value)
+
+        def reject_dimension_construction(*args, **kwargs):
+            raise AssertionError(
+                'dimension construction must not run when the projected count overflows'
+            )
+
+        monkeypatch.setattr(chain_rubrics_module, '_dependency_specs', counted_dependency_specs)
+        monkeypatch.setattr(
+            chain_rubrics_module, 'DerivedRubricDimension', reject_dimension_construction
+        )
         with pytest.raises(ChainRubricValidationError, match='dimension limit'):
             derive_chain_rubric(chain, corpus_scope=[CORPUS_A])
+        assert dependency_spec_calls == 1
     finally:
         repository.close()
+
+
+def test_dependency_dimension_names_are_unambiguous_with_separator_collisions() -> None:
+    repository = BusinessRepository(':memory:')
+    try:
+        evidence = _evidence()
+        payload = {
+            'graph_scope': SCOPE,
+            'title': 'Separator collision chain',
+            'steps': [
+                {'step_id': 'a', 'order_index': 0, 'title': 'A', 'evidence': [evidence]},
+                {
+                    'step_id': 'a->b',
+                    'order_index': 1,
+                    'title': 'A to B',
+                    'prerequisite_step_ids': ['a'],
+                    'evidence': [evidence],
+                },
+                {'step_id': 'b', 'order_index': 2, 'title': 'B', 'evidence': [evidence]},
+                {
+                    'step_id': 'b->c',
+                    'order_index': 3,
+                    'title': 'B to C',
+                    'prerequisite_step_ids': ['a'],
+                    'evidence': [evidence],
+                },
+                {
+                    'step_id': 'c',
+                    'order_index': 4,
+                    'title': 'C',
+                    'prerequisite_step_ids': ['a->b'],
+                    'evidence': [evidence],
+                },
+                {
+                    'step_id': 'b:c->d',
+                    'order_index': 5,
+                    'title': 'Colon arrow target',
+                    'prerequisite_step_ids': ['a'],
+                    'evidence': [evidence],
+                },
+            ],
+            'step_relations': [
+                {
+                    'source_step_id': 'a',
+                    'target_step_id': 'b',
+                    'relation_type': 'c->d',
+                    'required': False,
+                }
+            ],
+            'evidence': [evidence],
+            'extraction_profile_version': 1,
+            'extraction_profile_hash': 'a' * 64,
+        }
+        chain = create_decision_chain(
+            repository,
+            DecisionChainCreate.model_validate(payload),
+            actor='tester',
+        )
+        accepted = accept_decision_chain(
+            repository, chain, reviewer='reviewer-1', note='ok', actor='tester'
+        )
+        derived = derive_chain_rubric(accepted, corpus_scope=[CORPUS_A])
+    finally:
+        repository.close()
+
+    dependency_dimensions = [
+        dimension
+        for dimension in derived.dimensions
+        if dimension.kind == ChainRubricDimensionKind.STEP_DEPENDENCY
+    ]
+    assert len(dependency_dimensions) == 5
+    assert {dimension.name for dimension in dependency_dimensions} == {
+        f'dependency:{index}' for index in range(1, 6)
+    }
+    assert len({dimension.name for dimension in derived.dimensions}) == len(derived.dimensions)
+    mapping = {
+        (dimension.source_step_id, dimension.target_step_id, dimension.relation_type): (
+            dimension.name
+        )
+        for dimension in dependency_dimensions
+    }
+    assert mapping[('a', 'b->c', 'prerequisite')] != mapping[('a->b', 'c', 'prerequisite')]
+    assert mapping[('a', 'b', 'c->d')] != mapping[('a', 'b:c->d', 'prerequisite')]
+    validate_chain_rubric(derived, accepted)

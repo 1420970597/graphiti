@@ -198,7 +198,7 @@ async def test_chain_rubric_api_generation_review_scope_and_invalidation(
     assert body['graph_scope'] == GRAPH_SCOPE
     assert body['corpus_scope'] == [CORPUS_ID]
     dimension_names = {dimension['name'] for dimension in body['dimensions']}
-    assert {'step:s1', 'step:s2', 'dependency:s1->s2', 'evidence_support'} <= dimension_names
+    assert {'step:s1', 'step:s2', 'dependency:1', 'evidence_support'} <= dimension_names
     assert body['scoring_rubric']['dimensions'].keys() == {
         dimension['name'] for dimension in body['dimensions']
     }
@@ -455,7 +455,7 @@ async def test_chain_rubric_derivation_accepts_valid_large_evidence_chain(
     by_name = {dimension['name']: dimension for dimension in body['dimensions']}
     assert len(by_name['step:s1']['evidence']) == 140
     assert len(by_name['step:s2']['evidence']) == 140
-    assert len(by_name['dependency:s1->s2']['evidence']) == 280
+    assert len(by_name['dependency:1']['evidence']) == 280
     assert len(by_name['evidence_support']['evidence']) == 280
     assert all(len(dimension['evidence']) <= 512 for dimension in body['dimensions'])
     assert body['decision_chain_evidence_sha256'] == reviewed.json()['reviewed_evidence_sha256']
