@@ -146,7 +146,9 @@ function revalidateIdentityOnForbidden(session, path) {
 
 // Every business fetch must settle, including while reading a response body.
 // Ordinary reads, writes and polling use the short budget; endpoints that run a
-// long job synchronously opt into the long budget explicitly.
+// long job synchronously opt into the long budget explicitly. Keep these
+// budgets below the matching nginx /api/ proxy timeouts in nginx.conf so the
+// browser owns timeout handling and write recovery copy instead of nginx 504s.
 const REQUEST_TIMEOUT_MS = 30_000
 const LONG_REQUEST_TIMEOUT_MS = 10 * 60_000
 // Uploads stream the file before the server parses and registers it. Apply the
