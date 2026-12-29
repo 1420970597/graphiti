@@ -8,7 +8,7 @@ from enum import StrEnum
 from typing import Any
 from uuid import UUID, uuid5
 
-from pydantic import ConfigDict, Field, model_validator
+from pydantic import ConfigDict, Field
 
 from graph_service.business.auth import BusinessPrincipal, require_graph_scope
 from graph_service.business.decision_chains import (
@@ -33,48 +33,18 @@ class CombinationStatus(StrEnum):
     BUDGET_TRUNCATED = 'budget_truncated'
 
 
-# Backward/alternative status aliases expected by callers.
-CombinationPlanStatus = CombinationStatus
-ScenarioChainPairStatus = CombinationStatus
-
-
 class ChainSelection(BusinessModel):
-    model_config = ConfigDict(extra='allow')
+    model_config = ConfigDict(extra='forbid')
 
     chain_id: UUID
-    version: int | None = Field(default=None, ge=1)
-    chain_version: int | None = Field(default=None, ge=1)
-
-    @model_validator(mode='after')
-    def _normalize_version(self) -> ChainSelection:
-        if self.version is None:
-            self.version = self.chain_version
-        elif self.chain_version is not None and self.chain_version != self.version:
-            raise ValueError('chain version fields must agree')
-        if self.version is None:
-            raise ValueError('chain version is required')
-        return self
+    version: int = Field(ge=1)
 
 
 class ScenarioSelection(BusinessModel):
-    model_config = ConfigDict(extra='allow')
+    model_config = ConfigDict(extra='forbid')
 
     scenario_id: UUID
-    snapshot_version: int | None = Field(default=None, ge=1)
-    scenario_snapshot_version: int | None = Field(default=None, ge=1)
-
-    @model_validator(mode='after')
-    def _normalize_version(self) -> ScenarioSelection:
-        if self.snapshot_version is None:
-            self.snapshot_version = self.scenario_snapshot_version
-        elif (
-            self.scenario_snapshot_version is not None
-            and self.scenario_snapshot_version != self.snapshot_version
-        ):
-            raise ValueError('scenario snapshot version fields must agree')
-        if self.snapshot_version is None:
-            raise ValueError('scenario snapshot version is required')
-        return self
+    snapshot_version: int = Field(ge=1)
 
 
 def scenario_snapshot_content_hash(snapshot: ScenarioSnapshot) -> str:
@@ -136,54 +106,14 @@ class ScenarioChainPair(BusinessModel):
     scheduled: bool = False
     created_at: datetime
 
-    @property
-    def scenario_chain_pair_id(self) -> UUID:
-        return self.pair_id
-
-    @property
-    def combination_id(self) -> UUID:
-        return self.pair_id
-
-    @property
-    def ineligible_reason(self) -> str | None:
-        return self.blocked_reason
-
-    @property
-    def failure_reason(self) -> str | None:
-        return self.blocked_reason
-
-    @property
-    def reason(self) -> str | None:
-        return self.blocked_reason
-
 
 class CombinationPlanCreate(BusinessModel):
-    model_config = ConfigDict(extra='allow')
+    model_config = ConfigDict(extra='forbid')
 
     graph_scope: str = Field(min_length=1, max_length=200)
     chains: list[ChainSelection] = Field(min_length=1, max_length=10_000)
     scenarios: list[ScenarioSelection] = Field(min_length=1, max_length=10_000)
     budget: int | None = Field(default=None, ge=0)
-    max_schedulable_combinations: int | None = Field(default=None, ge=0)
-    question_budget: int | None = Field(default=None, ge=0)
-    combination_budget: int | None = Field(default=None, ge=0)
-    max_combinations: int | None = Field(default=None, ge=0)
-
-    @model_validator(mode='after')
-    def _normalize_budget(self) -> CombinationPlanCreate:
-        candidates = [
-            self.budget,
-            self.max_schedulable_combinations,
-            self.question_budget,
-            self.combination_budget,
-            self.max_combinations,
-        ]
-        chosen = None
-        for value in candidates:
-            if value is not None:
-                chosen = value if chosen is None else min(chosen, value)
-        self.budget = chosen
-        return self
 
 
 class CombinationPlan(BusinessModel):
@@ -204,22 +134,6 @@ class CombinationPlan(BusinessModel):
     created_at: datetime
     created_by: str | None = None
     actor: str | None = None
-
-    @property
-    def pairs(self) -> list[ScenarioChainPair]:
-        return self.entries
-
-    @property
-    def combinations(self) -> list[ScenarioChainPair]:
-        return self.entries
-
-    @property
-    def scenario_chain_pairs(self) -> list[ScenarioChainPair]:
-        return self.entries
-
-    @property
-    def combination_entries(self) -> list[ScenarioChainPair]:
-        return self.entries
 
 
 def _chain_blocked_reason(chain: DecisionChain) -> str | None:
@@ -250,6 +164,17 @@ def create_combination_plan(
     graph_scope = _require_scope(request.graph_scope)
     if principal is not None:
         require_graph_scope(principal, graph_scope)
+    # Derive corpus visibility from the authenticated principal. Admins may
+    # access all corpora; other callers are limited to their assigned corpora.
+    # An explicitly supplied allowlist can only narrow that derived scope.
+    derived_allowed_corpus_ids: set[str] | None = None
+    if principal is not None and not principal.can_access_all_scopes:
+        derived_allowed_corpus_ids = set(principal.corpus_ids or set())
+    if derived_allowed_corpus_ids is not None:
+        if allowed_corpus_ids is None:
+            allowed_corpus_ids = derived_allowed_corpus_ids
+        else:
+            allowed_corpus_ids = set(allowed_corpus_ids) & derived_allowed_corpus_ids
 
     request_hash = hashlib.sha256(
         json.dumps(
@@ -278,7 +203,6 @@ def create_combination_plan(
     unique_chains: list[ChainSelection] = []
     seen_chains: set[tuple[str, int]] = set()
     for selection in request.chains:
-        assert selection.version is not None
         key = (str(selection.chain_id), int(selection.version))
         if key in seen_chains:
             continue
@@ -288,7 +212,6 @@ def create_combination_plan(
     unique_scenarios: list[ScenarioSelection] = []
     seen_scenarios: set[tuple[str, int]] = set()
     for selection in request.scenarios:
-        assert selection.snapshot_version is not None
         key = (str(selection.scenario_id), int(selection.snapshot_version))
         if key in seen_scenarios:
             continue
@@ -298,7 +221,6 @@ def create_combination_plan(
     # Resolve chains and scenarios with trust-boundary checks.
     resolved_chains: list[tuple[ChainSelection, DecisionChain, str]] = []
     for selection in unique_chains:
-        assert selection.version is not None
         chain = get_decision_chain(
             repository,
             selection.chain_id,
@@ -325,7 +247,6 @@ def create_combination_plan(
 
     resolved_scenarios: list[tuple[ScenarioSelection, ScenarioSnapshot, str | None]] = []
     for selection in unique_scenarios:
-        assert selection.snapshot_version is not None
         snapshot = repository.get_snapshot(selection.scenario_id, selection.snapshot_version)
         if snapshot is None:
             raise ValueError('scenario snapshot not found')
@@ -435,11 +356,16 @@ def create_combination_plan(
                 ),
             )
             for entry in entries:
+                # A stable combination identity may already have been persisted
+                # by an earlier plan (for example one with a different budget).
+                # Preserve that immutable record instead of attempting a
+                # duplicate insert.
                 repository._connection.execute(
                     'INSERT INTO scenario_chain_pairs '
                     '(pair_id, plan_id, graph_scope, chain_id, chain_version, '
                     'scenario_id, scenario_snapshot_version, payload, created_at) '
-                    'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                    'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) '
+                    'ON CONFLICT(pair_id) DO NOTHING',
                     (
                         str(entry.pair_id),
                         str(plan.plan_id),
@@ -491,7 +417,7 @@ def get_combination_plan(
     from graph_service.business.decision_chains import _read_scope_requested
 
     pid = plan_id if isinstance(plan_id, UUID) else UUID(str(plan_id))
-    resolved_scope, cross = _read_scope_requested(
+    resolved_scope, _cross = _read_scope_requested(
         graph_scope=graph_scope,
         scope=scope,
         allow_cross_scope=allow_cross_scope,
@@ -527,12 +453,29 @@ def list_combination_plans(
     principal: BusinessPrincipal | None = None,
     limit: int = 100,
     offset: int = 0,
+    allow_cross_scope: bool = False,
+    cross_scope: bool = False,
+    admin: bool = False,
+    allow_all_scopes: bool = False,
 ) -> list[CombinationPlan]:
-    resolved_scope = graph_scope if graph_scope is not None else scope
-    if resolved_scope is not None:
-        from graph_service.business.graph_corrections import _require_scope
+    from graph_service.business.decision_chains import _read_scope_requested
 
-        resolved_scope = _require_scope(resolved_scope)
+    if (
+        principal is not None
+        and not allow_all_scopes
+        and not admin
+        and not allow_cross_scope
+        and not cross_scope
+    ):
+        allow_all_scopes = principal.can_access_all_scopes
+    resolved_scope, _cross = _read_scope_requested(
+        graph_scope=graph_scope,
+        scope=scope,
+        allow_cross_scope=allow_cross_scope,
+        cross_scope=cross_scope,
+        admin=admin,
+        allow_all_scopes=allow_all_scopes,
+    )
     if principal is not None and resolved_scope is not None:
         require_graph_scope(principal, resolved_scope)
     with repository._lock:
@@ -560,13 +503,30 @@ def get_scenario_chain_pair(
     graph_scope: str | None = None,
     scope: str | None = None,
     principal: BusinessPrincipal | None = None,
+    allow_cross_scope: bool = False,
+    cross_scope: bool = False,
+    admin: bool = False,
+    allow_all_scopes: bool = False,
 ) -> ScenarioChainPair | None:
-    from graph_service.business.graph_corrections import _require_scope
+    from graph_service.business.decision_chains import _read_scope_requested
 
     pid = pair_id if isinstance(pair_id, UUID) else UUID(str(pair_id))
-    resolved_scope = graph_scope if graph_scope is not None else scope
-    if resolved_scope is not None:
-        resolved_scope = _require_scope(resolved_scope)
+    if (
+        principal is not None
+        and not allow_all_scopes
+        and not admin
+        and not allow_cross_scope
+        and not cross_scope
+    ):
+        allow_all_scopes = principal.can_access_all_scopes
+    resolved_scope, _cross = _read_scope_requested(
+        graph_scope=graph_scope,
+        scope=scope,
+        allow_cross_scope=allow_cross_scope,
+        cross_scope=cross_scope,
+        admin=admin,
+        allow_all_scopes=allow_all_scopes,
+    )
     if principal is not None and resolved_scope is not None:
         require_graph_scope(principal, resolved_scope)
     with repository._lock:
@@ -586,19 +546,3 @@ def get_scenario_chain_pair(
     if resolved_scope is not None and pair.graph_scope != resolved_scope:
         return None
     return pair
-
-
-# Aliases for alternative module/function naming.
-plan_combinations = create_combination_plan
-plan_scenario_chain_combinations = create_combination_plan
-plan_chain_scenario_combinations = create_combination_plan
-plan_scenario_chain_pairs = create_combination_plan
-build_combination_plan = create_combination_plan
-create_scenario_chain_pair_plan = create_combination_plan
-create_chain_scenario_combination_plan = create_combination_plan
-
-# Model aliases
-CombinationPlanRequest = CombinationPlanCreate
-ScenarioChainPairPlan = CombinationPlan
-CombinationEntry = ScenarioChainPair
-CombinationPlanEntry = ScenarioChainPair

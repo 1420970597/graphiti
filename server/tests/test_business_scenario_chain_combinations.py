@@ -375,6 +375,40 @@ def test_immutable_plan(tmp_path) -> None:
         repository.close()
 
 
+def test_budget_change_after_prior_plan(tmp_path) -> None:
+    repository = BusinessRepository(str(tmp_path / 'business.db'))
+    try:
+        chain = _make_accepted_chain(repository)
+        snapshot = _make_snapshot(repository)
+        request1 = CombinationPlanCreate(
+            graph_scope=SCOPE,
+            chains=[{'chain_id': chain.chain_id, 'version': chain.version}],
+            scenarios=[
+                {'scenario_id': snapshot.scenario_id, 'snapshot_version': snapshot.snapshot_version}
+            ],
+            budget=1,
+        )
+        plan1 = create_combination_plan(repository, request1, actor='tester')
+        request2 = CombinationPlanCreate(
+            graph_scope=SCOPE,
+            chains=[{'chain_id': chain.chain_id, 'version': chain.version}],
+            scenarios=[
+                {'scenario_id': snapshot.scenario_id, 'snapshot_version': snapshot.snapshot_version}
+            ],
+            budget=2,
+        )
+        plan2 = create_combination_plan(repository, request2, actor='tester')
+        assert plan1.entries[0].pair_id == plan2.entries[0].pair_id
+        assert plan2.total_combinations == 1
+        # The stable combination identity is reused, but each plan keeps its
+        # own immutable outcome and audit record.
+        assert plan1.plan_id != plan2.plan_id
+        reloaded = get_scenario_chain_pair(repository, plan2.entries[0].pair_id, graph_scope=SCOPE)
+        assert reloaded is not None
+    finally:
+        repository.close()
+
+
 def test_old_record_compatibility(tmp_path) -> None:
     # ScenarioSnapshot without graph_scope? our create requires; but plan reload handles missing?
     repository = BusinessRepository(str(tmp_path / 'business.db'))
