@@ -29,7 +29,12 @@ from graph_service.business.jobs import (
     page_enrichment_resource_key,
 )
 from graph_service.business.jobs_router import _get_document_store, get_job_queue
-from graph_service.business.provider_config import bind_provider_config
+from graph_service.business.provider_config import (
+    PROVIDER_CONFIG_FINGERPRINT_KEY,
+    PROVIDER_CONFIG_INVALID_ERROR,
+    bind_provider_config,
+    provider_config_fingerprint,
+)
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.router import get_business_repository
 from graph_service.business_app import app
@@ -399,3 +404,35 @@ async def test_page_enrichment_legacy_key_replays_across_page_order_normalizatio
     )
     assert selection_conflict.status_code == 409, selection_conflict.text
     assert len(harness.queue.list_jobs(job_type='page_enrichment')) == 1
+
+
+@pytest.mark.asyncio
+async def test_ingest_persists_effective_provider_binding(harness) -> None:
+    document_id = await _upload_pdf(harness)
+    response = await harness.client.post(f'/api/v1/documents/{document_id}/ingest')
+    assert response.status_code == 202, response.text
+    payload = harness.queue.get(response.json()['job_id']).payload
+    assert payload['base_url'] == 'https://provider.invalid/v1'
+    assert payload['model_id'] == 'synthetic-vision-model'
+    assert payload[PROVIDER_CONFIG_FINGERPRINT_KEY] == provider_config_fingerprint(
+        'https://provider.invalid/v1', 'synthetic-vision-model'
+    )
+
+
+@pytest.mark.asyncio
+async def test_ingest_maps_invalid_provider_config_to_sanitized_503(harness) -> None:
+    document_id = await _upload_pdf(harness)
+    harness.set_settings(
+        SimpleNamespace(
+            openai_api_key='synthetic-key',
+            openai_base_url='not-a-url',
+            model_name='synthetic-vision-model',
+            embedding_model_id='synthetic-embedding',
+            graphiti_embedding_model='synthetic-embedding',
+            embedding_base_url=None,
+        )
+    )
+    response = await harness.client.post(f'/api/v1/documents/{document_id}/ingest')
+    assert response.status_code == 503, response.text
+    assert response.json()['detail'] == PROVIDER_CONFIG_INVALID_ERROR
+    assert harness.queue.list_jobs(job_type='document_ingest') == []

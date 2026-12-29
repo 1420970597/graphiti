@@ -1172,6 +1172,8 @@ class BusinessJobWorker:
                 raise IngestionWorkError(
                     make_ingestion_diagnostic(code, document_id=requested_document_id)
                 ) from error
+        validate_queued_provider_config(payload, self.settings)
+
         graphiti = _create_graphiti_client(
             self.settings,
             disable_malformed_json_retries=True,
