@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import logging
 import sqlite3
 import threading
 import time
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -15,7 +16,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from graph_service.business.provider_config import (
     PROVIDER_CONFIG_FINGERPRINT_KEY,
@@ -32,6 +33,10 @@ _MALFORMED_LIST_LOG_INTERVAL_SECONDS = 60.0
 MALFORMED_JOB_QUARANTINE_ERROR = 'job record is malformed and was quarantined'
 MAX_IDEMPOTENCY_KEY_LENGTH = 200
 MAX_IDEMPOTENCY_ALIASES_PER_JOB = 8
+STAGE_ARTIFACT_SCHEMA_VERSION = 'stage-artifact.v1'
+STAGE_REPRODUCIBILITY_VERSION = 'stage-reproducibility.v1'
+MAX_STAGE_ARTIFACTS_PER_SIDE = 100
+_STAGE_SHA256_PATTERN = r'^[0-9a-f]{64}$'
 DOCUMENT_INGEST_JOB_TYPE = 'document_ingest'
 PAGE_ENRICHMENT_JOB_TYPE = 'page_enrichment'
 GENERATION_JOB_TYPE = 'dataset_generation'
@@ -177,6 +182,78 @@ def generation_task_id(job: Job) -> UUID | None:
         return None
 
 
+class StageArtifactRef(BaseModel):
+    """Immutable, content-addressed reference to one stage input or output.
+
+    The SHA-256 digest and optional byte size identify the exact content while
+    ``uri`` locates the immutable stored artifact. The reference itself is
+    serialized as part of the append-only stage event; it never carries inline
+    artifact content.
+    """
+
+    model_config = ConfigDict(extra='forbid', frozen=True)
+
+    name: str = Field(min_length=1, max_length=200)
+    kind: str = Field(min_length=1, max_length=100)
+    uri: str = Field(min_length=1, max_length=2000)
+    sha256: str = Field(pattern=_STAGE_SHA256_PATTERN)
+    size_bytes: int | None = Field(default=None, ge=0)
+    media_type: str | None = Field(default=None, max_length=200)
+
+    @field_validator('name', 'kind', 'uri', 'media_type')
+    @classmethod
+    def _validate_bounded_text(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not value.strip():
+            raise ValueError('artifact reference text fields must not be blank')
+        if any(ord(character) < 32 or ord(character) == 127 for character in value):
+            raise ValueError('artifact reference text fields must not contain control characters')
+        return value
+
+    @classmethod
+    def for_bytes(
+        cls,
+        *,
+        name: str,
+        kind: str,
+        uri: str,
+        content: bytes,
+        media_type: str | None = None,
+    ) -> StageArtifactRef:
+        """Build a reference for exact bytes without retaining their content."""
+        if not isinstance(content, bytes):
+            raise ValueError('artifact content must be bytes')
+        return cls(
+            name=name,
+            kind=kind,
+            uri=uri,
+            sha256=hashlib.sha256(content).hexdigest(),
+            size_bytes=len(content),
+            media_type=media_type,
+        )
+
+    @classmethod
+    def for_json(
+        cls,
+        *,
+        name: str,
+        kind: str,
+        uri: str,
+        value: Any,
+        media_type: str = 'application/json',
+    ) -> StageArtifactRef:
+        """Build a reference for canonical JSON stage input or output."""
+        encoded = _canonical_json(value).encode('utf-8', 'surrogatepass')
+        return cls.for_bytes(
+            name=name,
+            kind=kind,
+            uri=uri,
+            content=encoded,
+            media_type=media_type,
+        )
+
+
 class JobEvent(BaseModel):
     model_config = ConfigDict(extra='forbid', frozen=True)
 
@@ -188,6 +265,11 @@ class JobEvent(BaseModel):
     progress: int = Field(ge=0, le=100)
     attempt: int = Field(ge=0)
     detail: dict[str, Any] | None = None
+    input_artifacts: tuple[StageArtifactRef, ...] = ()
+    output_artifacts: tuple[StageArtifactRef, ...] = ()
+    input_snapshot_sha256: str | None = None
+    output_snapshot_sha256: str | None = None
+    reproducibility_sha256: str | None = None
     occurred_at: datetime
 
 
@@ -404,6 +486,11 @@ class SQLiteJobQueue:
                 progress INTEGER NOT NULL,
                 attempt INTEGER NOT NULL,
                 detail TEXT,
+                input_artifacts TEXT,
+                output_artifacts TEXT,
+                input_snapshot_sha256 TEXT,
+                output_snapshot_sha256 TEXT,
+                reproducibility_sha256 TEXT,
                 occurred_at TEXT NOT NULL
             )
             """,
@@ -439,15 +526,13 @@ class SQLiteJobQueue:
         ):
             self._connection.execute(statement)
         columns = {
-            row['name']
-            for row in self._connection.execute('PRAGMA table_info(business_jobs)')
+            row['name'] for row in self._connection.execute('PRAGMA table_info(business_jobs)')
         }
         if 'result' not in columns:
             self._connection.execute('ALTER TABLE business_jobs ADD COLUMN result TEXT')
         if 'domain_reconciled' not in columns:
             self._connection.execute(
-                'ALTER TABLE business_jobs ADD COLUMN domain_reconciled '
-                'INTEGER NOT NULL DEFAULT 0'
+                'ALTER TABLE business_jobs ADD COLUMN domain_reconciled INTEGER NOT NULL DEFAULT 0'
             )
         if 'resource_key' not in columns:
             self._connection.execute('ALTER TABLE business_jobs ADD COLUMN resource_key TEXT')
@@ -459,6 +544,7 @@ class SQLiteJobQueue:
         self._migrate_idempotency_actor_scope()
         self._migrate_idempotency_actor_operation_scope()
         self._migrate_resource_keys()
+        self._migrate_stage_artifact_columns()
         # The actor-scope migration rebuilds both tables and drops every index
         # attached to them, so every required index is ensured after migration.
         self._connection.execute(
@@ -493,14 +579,16 @@ class SQLiteJobQueue:
         )
         self._connection.execute(
             'CREATE UNIQUE INDEX IF NOT EXISTS business_jobs_idempotency_actor_scope '
-            'ON business_jobs(COALESCE(actor_subject, \'\'), job_type, idempotency_key) '
+            "ON business_jobs(COALESCE(actor_subject, ''), job_type, idempotency_key) "
             'WHERE idempotency_key IS NOT NULL'
         )
-        self._connection.execute('DROP INDEX IF EXISTS business_job_idempotency_aliases_actor_scope')
+        self._connection.execute(
+            'DROP INDEX IF EXISTS business_job_idempotency_aliases_actor_scope'
+        )
         self._connection.execute(
             'CREATE UNIQUE INDEX IF NOT EXISTS business_job_idempotency_aliases_actor_scope '
             'ON business_job_idempotency_aliases('
-            'COALESCE(actor_subject, \'\'), job_type, idempotency_key) '
+            "COALESCE(actor_subject, ''), job_type, idempotency_key) "
             'WHERE idempotency_key IS NOT NULL'
         )
         # Partial over unreconciled rows only: the queue-depth terminal
@@ -514,6 +602,49 @@ class SQLiteJobQueue:
             'CREATE INDEX IF NOT EXISTS business_jobs_list_order '
             'ON business_jobs(updated_at DESC, job_id DESC)'
         )
+        self._connection.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS business_job_events_stage_artifacts_immutable
+            BEFORE UPDATE OF input_artifacts, output_artifacts, input_snapshot_sha256,
+                output_snapshot_sha256, reproducibility_sha256
+            ON business_job_events
+            WHEN OLD.input_artifacts IS NOT NEW.input_artifacts
+                OR OLD.output_artifacts IS NOT NEW.output_artifacts
+                OR OLD.input_snapshot_sha256 IS NOT NEW.input_snapshot_sha256
+                OR OLD.output_snapshot_sha256 IS NOT NEW.output_snapshot_sha256
+                OR OLD.reproducibility_sha256 IS NOT NEW.reproducibility_sha256
+            BEGIN
+                SELECT RAISE(ABORT, 'job event stage artifacts are immutable');
+            END
+            """
+        )
+
+    def _migrate_stage_artifact_columns(self) -> None:
+        columns = {
+            row['name']
+            for row in self._connection.execute('PRAGMA table_info(business_job_events)')
+        }
+        for column in (
+            'input_artifacts',
+            'output_artifacts',
+            'input_snapshot_sha256',
+            'output_snapshot_sha256',
+            'reproducibility_sha256',
+        ):
+            if column not in columns:
+                self._connection.execute(
+                    f'ALTER TABLE business_job_events ADD COLUMN {column} TEXT'
+                )
+        migration = 'stage_artifact_columns_v1'
+        applied = self._connection.execute(
+            'SELECT 1 FROM business_job_queue_migrations WHERE migration = ?',
+            (migration,),
+        ).fetchone()
+        if applied is None:
+            self._connection.execute(
+                'INSERT INTO business_job_queue_migrations (migration, applied_at) VALUES (?, ?)',
+                (migration, _iso(_utc_now())),
+            )
 
     def _migrate_idempotency_actor_scope(self) -> None:
         migration = 'idempotency_actor_scope_v1'
@@ -525,8 +656,7 @@ class SQLiteJobQueue:
             return
         self._connection.execute('PRAGMA legacy_alter_table = ON')
         legacy_columns = {
-            row['name']
-            for row in self._connection.execute('PRAGMA table_info(business_jobs)')
+            row['name'] for row in self._connection.execute('PRAGMA table_info(business_jobs)')
         }
         has_resource_identity = 'resource_identity' in legacy_columns
         # Rebuild business_jobs without the legacy global UNIQUE on idempotency_key.
@@ -561,11 +691,28 @@ class SQLiteJobQueue:
             )"""
         )
         columns = [
-            'job_id', 'job_type', 'payload', 'request_hash', 'status', 'attempt',
-            'max_attempts', 'progress', 'stage', 'error', 'result',
-            'domain_reconciled', 'idempotency_key', 'resource_key', 'actor_subject',
-            'lease_owner', 'lease_token', 'lease_expires_at', 'cancellation_requested',
-            'available_at', 'created_at', 'updated_at',
+            'job_id',
+            'job_type',
+            'payload',
+            'request_hash',
+            'status',
+            'attempt',
+            'max_attempts',
+            'progress',
+            'stage',
+            'error',
+            'result',
+            'domain_reconciled',
+            'idempotency_key',
+            'resource_key',
+            'actor_subject',
+            'lease_owner',
+            'lease_token',
+            'lease_expires_at',
+            'cancellation_requested',
+            'available_at',
+            'created_at',
+            'updated_at',
         ]
         if has_resource_identity:
             columns.append('resource_identity')
@@ -598,8 +745,10 @@ class SQLiteJobQueue:
                 created_at TEXT NOT NULL
             )"""
         )
-        alias_job_type = "COALESCE(a.job_type, j.job_type, '')" if has_alias_job_type else (
-            "COALESCE(j.job_type, '')"
+        alias_job_type = (
+            "COALESCE(a.job_type, j.job_type, '')"
+            if has_alias_job_type
+            else ("COALESCE(j.job_type, '')")
         )
         self._connection.execute(
             'INSERT INTO business_job_idempotency_aliases '
@@ -653,9 +802,7 @@ class SQLiteJobQueue:
                 'FROM business_job_idempotency_aliases_operation_legacy AS a '
                 'LEFT JOIN business_jobs AS j ON j.job_id = a.job_id'
             )
-            self._connection.execute(
-                'DROP TABLE business_job_idempotency_aliases_operation_legacy'
-            )
+            self._connection.execute('DROP TABLE business_job_idempotency_aliases_operation_legacy')
             self._connection.execute('PRAGMA legacy_alter_table = OFF')
         self._connection.execute(
             'INSERT INTO business_job_queue_migrations (migration, applied_at) VALUES (?, ?)',
@@ -1364,7 +1511,9 @@ class SQLiteJobQueue:
         for field_name in ('document_id', 'graph_scope', 'corpus_id'):
             if stored_payload.get(field_name) != request_identity_payload.get(field_name):
                 return False
-        if 'actor' in stored_payload and stored_payload.get('actor') != request_identity_payload.get('actor'):
+        if 'actor' in stored_payload and stored_payload.get(
+            'actor'
+        ) != request_identity_payload.get('actor'):
             return False
         stored_model_id = stored_payload.get('model_id')
         incoming_model_id = request_identity_payload.get('model_id')
@@ -1931,9 +2080,7 @@ class SQLiteJobQueue:
             )
             lease_token = str(uuid4())
             next_attempt = (
-                selected_row['attempt']
-                if final_recovery
-                else selected_row['attempt'] + 1
+                selected_row['attempt'] if final_recovery else selected_row['attempt'] + 1
             )
             connection.execute(
                 'UPDATE business_jobs SET status = ?, attempt = ?, lease_owner = ?, '
@@ -1993,18 +2140,30 @@ class SQLiteJobQueue:
         stage: str,
         progress: int,
         detail: dict[str, Any] | None = None,
+        input_artifacts: Iterable[StageArtifactRef | Mapping[str, Any]] | None = None,
+        output_artifacts: Iterable[StageArtifactRef | Mapping[str, Any]] | None = None,
         now: datetime | None = None,
     ) -> Job:
         if not stage or len(stage) > 100:
             raise ValueError('stage must contain 1 to 100 characters')
         if not 0 <= progress <= 100:
             raise ValueError('progress must be between 0 and 100')
+        input_refs = _normalize_stage_artifacts(input_artifacts, role='input')
+        output_refs = _normalize_stage_artifacts(output_artifacts, role='output')
         detail_json = _canonical_json(detail) if detail is not None else None
         with self._transaction() as connection:
             current = _iso(now or _utc_now())
             row = self._require_lease(connection, job_id, lease_token, current)
             if row['cancellation_requested'] and stage not in _FINAL_STAGES:
-                self._set_terminal(connection, row, JobStatus.CANCELLED, 'cancelled', now=current)
+                self._set_terminal(
+                    connection,
+                    row,
+                    JobStatus.CANCELLED,
+                    'cancelled',
+                    now=current,
+                    input_artifacts=input_refs,
+                    output_artifacts=output_refs,
+                )
                 cancelled = True
             else:
                 cancelled = False
@@ -2019,7 +2178,13 @@ class SQLiteJobQueue:
                     'SELECT * FROM business_jobs WHERE job_id = ?', (row['job_id'],)
                 ).fetchone()
                 self._append_event(
-                    connection, updated, 'progress', detail_json=detail_json, now=current
+                    connection,
+                    updated,
+                    'progress',
+                    detail_json=detail_json,
+                    now=current,
+                    input_artifacts=input_refs,
+                    output_artifacts=output_refs,
                 )
         if cancelled:
             raise JobCancelledError('job cancellation requested')
@@ -2197,14 +2362,26 @@ class SQLiteJobQueue:
         lease_token: str,
         *,
         result: dict[str, Any] | None = None,
+        input_artifacts: Iterable[StageArtifactRef | Mapping[str, Any]] | None = None,
+        output_artifacts: Iterable[StageArtifactRef | Mapping[str, Any]] | None = None,
         now: datetime | None = None,
     ) -> Job:
+        input_refs = _normalize_stage_artifacts(input_artifacts, role='input')
+        output_refs = _normalize_stage_artifacts(output_artifacts, role='output')
         result_json = _canonical_json(result) if result is not None else None
         with self._transaction() as connection:
             current = _iso(now or _utc_now())
             row = self._require_lease(connection, job_id, lease_token, current)
             if row['cancellation_requested'] and row['stage'] not in _FINAL_STAGES:
-                self._set_terminal(connection, row, JobStatus.CANCELLED, 'cancelled', now=current)
+                self._set_terminal(
+                    connection,
+                    row,
+                    JobStatus.CANCELLED,
+                    'cancelled',
+                    now=current,
+                    input_artifacts=input_refs,
+                    output_artifacts=output_refs,
+                )
             else:
                 connection.execute(
                     'UPDATE business_jobs SET status = ?, progress = 100, error = NULL, '
@@ -2216,7 +2393,14 @@ class SQLiteJobQueue:
                 completed = connection.execute(
                     'SELECT * FROM business_jobs WHERE job_id = ?', (row['job_id'],)
                 ).fetchone()
-                self._append_event(connection, completed, 'succeeded', now=current)
+                self._append_event(
+                    connection,
+                    completed,
+                    'succeeded',
+                    now=current,
+                    input_artifacts=input_refs,
+                    output_artifacts=output_refs,
+                )
         return self.get(job_id)
 
     def fail(
@@ -2228,17 +2412,29 @@ class SQLiteJobQueue:
         retryable: bool = True,
         retry_delay_seconds: float = 0,
         detail: dict[str, Any] | None = None,
+        input_artifacts: Iterable[StageArtifactRef | Mapping[str, Any]] | None = None,
+        output_artifacts: Iterable[StageArtifactRef | Mapping[str, Any]] | None = None,
         now: datetime | None = None,
     ) -> Job:
         if retry_delay_seconds < 0:
             raise ValueError('retry_delay_seconds must be non-negative')
+        input_refs = _normalize_stage_artifacts(input_artifacts, role='input')
+        output_refs = _normalize_stage_artifacts(output_artifacts, role='output')
         detail_json = _canonical_json(detail) if detail is not None else None
         with self._transaction() as connection:
             current_time = now or _utc_now()
             current = _iso(current_time)
             row = self._require_lease(connection, job_id, lease_token, current)
             if row['cancellation_requested']:
-                self._set_terminal(connection, row, JobStatus.CANCELLED, 'cancelled', now=current)
+                self._set_terminal(
+                    connection,
+                    row,
+                    JobStatus.CANCELLED,
+                    'cancelled',
+                    now=current,
+                    input_artifacts=input_refs,
+                    output_artifacts=output_refs,
+                )
             elif retryable and row['attempt'] < row['max_attempts']:
                 next_attempt_at = _iso(current_time + timedelta(seconds=retry_delay_seconds))
                 connection.execute(
@@ -2262,6 +2458,8 @@ class SQLiteJobQueue:
                     'retry_scheduled',
                     detail_json=detail_json,
                     now=current,
+                    input_artifacts=input_refs,
+                    output_artifacts=output_refs,
                 )
             else:
                 self._set_terminal(
@@ -2272,8 +2470,63 @@ class SQLiteJobQueue:
                     error=error,
                     detail_json=detail_json,
                     now=current,
+                    input_artifacts=input_refs,
+                    output_artifacts=output_refs,
                 )
         return self.get(job_id)
+
+    def verify_stage_reproducibility(self, job_id: UUID | str, event_id: int) -> bool:
+        if not isinstance(event_id, int) or isinstance(event_id, bool) or event_id < 1:
+            raise ValueError('event_id must be a positive integer')
+        with self._lock:
+            job_row = self._get_row(self._connection, job_id)
+            event_row = self._connection.execute(
+                'SELECT * FROM business_job_events WHERE event_id = ? AND job_id = ?',
+                (event_id, str(job_id)),
+            ).fetchone()
+        if event_row is None:
+            raise JobNotFoundError('job event not found')
+        return self._verify_stage_reproducibility_row(job_row, event_row)
+
+    @staticmethod
+    def _verify_stage_reproducibility_row(job_row: sqlite3.Row, event_row: sqlite3.Row) -> bool:
+        stored_repro = event_row['reproducibility_sha256']
+        stored_input = event_row['input_snapshot_sha256']
+        stored_output = event_row['output_snapshot_sha256']
+        if not all(
+            isinstance(value, str) and value
+            for value in (stored_repro, stored_input, stored_output)
+        ):
+            return False
+        try:
+            input_refs = _parse_stage_artifacts_json(event_row['input_artifacts'], role='input')
+            output_refs = _parse_stage_artifacts_json(event_row['output_artifacts'], role='output')
+            input_hash = _stage_input_snapshot_sha256(
+                job_type=job_row['job_type'],
+                request_hash=job_row['request_hash'],
+                input_artifacts=input_refs,
+            )
+            output_hash = _stage_output_snapshot_sha256(output_refs)
+            repro = _stage_reproducibility_sha256(
+                job_id=job_row['job_id'],
+                job_type=job_row['job_type'],
+                request_hash=job_row['request_hash'],
+                event_type=event_row['event_type'],
+                status=event_row['status'],
+                stage=event_row['stage'],
+                progress=event_row['progress'],
+                attempt=event_row['attempt'],
+                detail_json=event_row['detail'],
+                input_snapshot_sha256=input_hash,
+                output_snapshot_sha256=output_hash,
+            )
+        except (TypeError, ValueError):
+            return False
+        return (
+            hmac.compare_digest(stored_input, input_hash)
+            and hmac.compare_digest(stored_output, output_hash)
+            and hmac.compare_digest(stored_repro, repro)
+        )
 
     def list_events(self, job_id: UUID | str, *, limit: int = 1000) -> list[JobEvent]:
         return self.list_events_page(job_id, limit=limit).events
@@ -2598,6 +2851,8 @@ class SQLiteJobQueue:
         error: str | None = None,
         now: str,
         detail_json: str | None = None,
+        input_artifacts: tuple[StageArtifactRef, ...] = (),
+        output_artifacts: tuple[StageArtifactRef, ...] = (),
     ) -> None:
         cancelled = status is JobStatus.CANCELLED
         connection.execute(
@@ -2624,6 +2879,8 @@ class SQLiteJobQueue:
             event_type,
             detail_json=detail_json,
             now=now,
+            input_artifacts=input_artifacts,
+            output_artifacts=output_artifacts,
         )
 
     @staticmethod
@@ -2634,11 +2891,39 @@ class SQLiteJobQueue:
         *,
         detail_json: str | None = None,
         now: str,
+        input_artifacts: tuple[StageArtifactRef, ...] = (),
+        output_artifacts: tuple[StageArtifactRef, ...] = (),
     ) -> None:
+        input_refs = tuple(input_artifacts)
+        output_refs = tuple(output_artifacts)
+        input_snapshot_sha256 = _stage_input_snapshot_sha256(
+            job_type=row['job_type'],
+            request_hash=row['request_hash'],
+            input_artifacts=input_refs,
+        )
+        output_snapshot_sha256 = _stage_output_snapshot_sha256(output_refs)
+        reproducibility_sha256 = _stage_reproducibility_sha256(
+            job_id=row['job_id'],
+            job_type=row['job_type'],
+            request_hash=row['request_hash'],
+            event_type=event_type,
+            status=row['status'],
+            stage=row['stage'],
+            progress=row['progress'],
+            attempt=row['attempt'],
+            detail_json=detail_json,
+            input_snapshot_sha256=input_snapshot_sha256,
+            output_snapshot_sha256=output_snapshot_sha256,
+        )
+        input_json = _canonical_json(_stage_artifact_refs_payload(input_refs))
+        output_json = _canonical_json(_stage_artifact_refs_payload(output_refs))
+        placeholders = ', '.join('?' for _ in range(13))
         connection.execute(
             'INSERT INTO business_job_events '
-            '(job_id, event_type, status, stage, progress, attempt, detail, occurred_at) '
-            'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+            '(job_id, event_type, status, stage, progress, attempt, detail, '
+            'input_artifacts, output_artifacts, input_snapshot_sha256, '
+            'output_snapshot_sha256, reproducibility_sha256, occurred_at) '
+            f'VALUES ({placeholders})',
             (
                 row['job_id'],
                 event_type,
@@ -2647,6 +2932,11 @@ class SQLiteJobQueue:
                 row['progress'],
                 row['attempt'],
                 detail_json,
+                input_json,
+                output_json,
+                input_snapshot_sha256,
+                output_snapshot_sha256,
+                reproducibility_sha256,
                 now,
             ),
         )
@@ -2699,11 +2989,133 @@ class SQLiteJobQueue:
             progress=row['progress'],
             attempt=row['attempt'],
             detail=json.loads(row['detail']) if row['detail'] else None,
+            input_artifacts=_parse_stage_artifacts_json(row['input_artifacts'], role='input'),
+            output_artifacts=_parse_stage_artifacts_json(row['output_artifacts'], role='output'),
+            input_snapshot_sha256=row['input_snapshot_sha256'],
+            output_snapshot_sha256=row['output_snapshot_sha256'],
+            reproducibility_sha256=row['reproducibility_sha256'],
             occurred_at=datetime.fromisoformat(row['occurred_at']),
         )
 
 
-def _canonical_json(value: dict[str, Any]) -> str:
+def _normalize_stage_artifacts(
+    value: Iterable[StageArtifactRef | Mapping[str, Any]] | None,
+    *,
+    role: str,
+) -> tuple[StageArtifactRef, ...]:
+    """Normalize optional stage artifact references and reject ambiguous duplicates."""
+    if value is None:
+        return ()
+    if isinstance(value, str | bytes | Mapping | StageArtifactRef):
+        raise ValueError(f'{role} artifacts must be a sequence of artifact references')
+    try:
+        items = list(value)
+    except TypeError as error:
+        raise ValueError(f'{role} artifacts must be a sequence of artifact references') from error
+    if len(items) > MAX_STAGE_ARTIFACTS_PER_SIDE:
+        raise ValueError(
+            f'{role} artifacts must contain at most {MAX_STAGE_ARTIFACTS_PER_SIDE} references'
+        )
+    refs: list[StageArtifactRef] = []
+    names: set[str] = set()
+    for item in items:
+        if isinstance(item, StageArtifactRef):
+            ref = item
+        elif isinstance(item, Mapping):
+            ref = StageArtifactRef.model_validate(dict(item))
+        else:
+            raise ValueError(f'{role} artifact references must be objects or StageArtifactRef')
+        if ref.name in names:
+            raise ValueError(f'{role} artifacts must have unique names')
+        names.add(ref.name)
+        refs.append(ref)
+    return tuple(refs)
+
+
+def _parse_stage_artifacts_json(
+    value: str | None,
+    *,
+    role: str,
+) -> tuple[StageArtifactRef, ...]:
+    if value is None:
+        return ()
+    try:
+        parsed = json.loads(value)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f'stored {role} artifacts are not valid JSON') from error
+    if not isinstance(parsed, list):
+        raise ValueError(f'stored {role} artifacts must be a JSON array')
+    return _normalize_stage_artifacts(parsed, role=role)
+
+
+def _stage_artifact_refs_payload(
+    refs: tuple[StageArtifactRef, ...],
+) -> list[dict[str, Any]]:
+    return [ref.model_dump(mode='json') for ref in refs]
+
+
+def _stage_input_snapshot_sha256(
+    *,
+    job_type: str,
+    request_hash: str,
+    input_artifacts: tuple[StageArtifactRef, ...],
+) -> str:
+    return _sha256_canonical_json(
+        {
+            'schema': STAGE_ARTIFACT_SCHEMA_VERSION,
+            'kind': 'input_snapshot',
+            'job_type': job_type,
+            'request_hash': request_hash,
+            'artifacts': _stage_artifact_refs_payload(input_artifacts),
+        }
+    )
+
+
+def _stage_output_snapshot_sha256(
+    output_artifacts: tuple[StageArtifactRef, ...],
+) -> str:
+    return _sha256_canonical_json(
+        {
+            'schema': STAGE_ARTIFACT_SCHEMA_VERSION,
+            'kind': 'output_snapshot',
+            'artifacts': _stage_artifact_refs_payload(output_artifacts),
+        }
+    )
+
+
+def _stage_reproducibility_sha256(
+    *,
+    job_id: str,
+    job_type: str,
+    request_hash: str,
+    event_type: str,
+    status: str,
+    stage: str | None,
+    progress: int,
+    attempt: int,
+    detail_json: str | None,
+    input_snapshot_sha256: str,
+    output_snapshot_sha256: str,
+) -> str:
+    return _sha256_canonical_json(
+        {
+            'schema': STAGE_REPRODUCIBILITY_VERSION,
+            'job_id': job_id,
+            'job_type': job_type,
+            'request_hash': request_hash,
+            'event_type': event_type,
+            'status': status,
+            'stage': stage,
+            'progress': progress,
+            'attempt': attempt,
+            'detail_json': detail_json,
+            'input_snapshot_sha256': input_snapshot_sha256,
+            'output_snapshot_sha256': output_snapshot_sha256,
+        }
+    )
+
+
+def _canonical_json(value: Any) -> str:
     try:
         return json.dumps(
             value,
@@ -2714,6 +3126,10 @@ def _canonical_json(value: dict[str, Any]) -> str:
         )
     except (TypeError, ValueError) as error:
         raise ValueError('value must contain valid JSON data') from error
+
+
+def _sha256_canonical_json(value: Any) -> str:
+    return hashlib.sha256(_canonical_json(value).encode('utf-8', 'surrogatepass')).hexdigest()
 
 
 def _utc_now() -> datetime:

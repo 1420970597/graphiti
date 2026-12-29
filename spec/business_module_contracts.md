@@ -110,6 +110,8 @@
 
 `JobEvent` 字段固定为 `event_id`、`job_id`、`event_type`、`status`（`JobStatus` 枚举）、`stage`（可空）、`progress`（0–100）、`attempt`（≥0）、`detail`（可空对象）和 `occurred_at`（日期时间）。模型设置 `extra='forbid'`，OpenAPI 为 `additionalProperties: false`。`detail` 是 worker 写入的阶段/进度诊断（如已完成分块、页或样本计数；入图失败/重试事件可带 `error_code`、`failure_stage`、`retryable`、`error_summary`、`guidance`、`document_id`、`chunk_id`、`page_start`、`page_end`），不是内部 payload 通道。文档 API 响应新增可选 `ingest_diagnostic`（固定脱敏模型：`code`、`stage`、`retryable`、`summary`、`guidance`、可空 `document_id`/`chunk_id`/`page_start`/`page_end`），持久化于文档 payload，旧记录默认 `null`。API 不返回任务队列行的 payload、租约和幂等字段。
 
+阶段事件扩展字段（增量、向后兼容）：`JobEvent` 另有 `input_artifacts`/`output_artifacts`（`StageArtifactRef` 数组）、`input_snapshot_sha256`、`output_snapshot_sha256` 与 `reproducibility_sha256`。`StageArtifactRef` 固定包含 `name`、`kind`、`uri`、64 位小写十六进制 `sha256` 以及可空的 `size_bytes`/`media_type`，只保存不可变内容定位与摘要，不内联产物内容；同一方向引用名唯一且每侧最多 100 项。新事件均记录输入快照摘要（绑定作业类型、请求身份摘要和显式输入引用）、输出快照摘要（绑定显式输出引用）和可复算的复现摘要（绑定作业/阶段/尝试/进度/状态/诊断与两个快照摘要）；旧库迁移后旧事件对应字段为空数组或 `null`，新客户端可按可选字段处理。队列不更新已写入的产物引用和摘要列（SQLite 触发器拒绝修改），保留期归档/恢复保留这些字段，`verify_stage_reproducibility` 可重算并检测篡改。`update_progress`、`complete`、`fail` 均接受可选的 `input_artifacts`/`output_artifacts`（也支持等价字典结构），现有调用省略时保持原行为。
+
 ### 4.3 状态、事件、阶段与取消
 
 - **任务状态**：`JobStatus` 为 `queued`、`running`、`retry_wait`、`succeeded`、`failed`、`cancelled`，终态是 `succeeded`、`failed`、`cancelled`。`cancellation_requested` 的完整语义见 4.2，终态 `cancelled` 任务通常仍返回 `true`。
@@ -197,6 +199,7 @@ POST 在一个 `BEGIN IMMEDIATE` 事务中重读并验证持久文档身份、�
 
 - [test_business_module_contracts.py](../server/tests/test_business_module_contracts.py) 用 AST 校验依赖方向，覆盖函数内导入、相对导入和 `server.graph_service.business.*` 完整限定名，模块目录缺失或为空时失败。测试使用真实业务 ASGI 应用和临时 SQLite 队列，验证 `/api/v1/jobs` 的事件序列、认证、角色/范围隔离、进度、取消、终态、私有 payload 与租约标记不泄漏、错误响应，以及 `/api/v1/jobs` offset 分页、`total`/`next` 响应头、隐藏任务不泄漏到总数或偏移、事件游标延续和 OpenAPI v1 字段、参数、响应头、约束、枚举集合及 401/403/404 `ErrorResponse` 声明。
 - [test_business_jobs.py](../server/tests/test_business_jobs.py) 覆盖队列持久化、事件窗口与游标延续、任务总数/偏移稳定分页、损坏行排除、筛选、迁移和并发初始化等基础行为。
+- [test_business_job_stage_artifacts.py](../server/tests/test_business_job_stage_artifacts.py) 覆盖阶段输入/输出不可变产物引用、复现摘要重算、旧事件表迁移与空字段兼容、复用/重试恢复后引用与摘要保留、篡改检测和 worker 进度透传。
 - [test_business_job_admission.py](../server/tests/test_business_job_admission.py) 覆盖活动资源精确重放与冲突、全局/账号配额在多连接下的原子性、旧活动行非破坏迁移、规范行终态后存活重复行的精确重放/冲突、显式幂等键主键与有界别名绑定及终态重放、历史页码顺序哈希兼容、队列深度聚合与运维信号（最老可领取等待时长边界、过期租约边界、未对账终态计数排除已对账历史并包含损坏行、部分索引）及拒绝时无钩子/事件副作用。
 - [test_business_document_queue_admission.py](../server/tests/test_business_document_queue_admission.py) 使用真实 ASGI 业务 API 与临时 SQLite 覆盖入图和页增强的相同请求重放、选项/provider 冲突、互不相交页批次、重叠守卫、旧带键页请求跨页码排序的授权重放与 provider/选项变化拒绝、409/429/503 固定脱敏映射及队列深度运维权限。
 - [test_business_model_admission.py](../server/tests/test_business_model_admission.py) 覆盖同步模型调用台账的全局/账号并发、滚动窗口、幂等重放与冲突、运行中拒绝、失败重试、重启后过期租约回收、丢失租约的旧响应不能完成、调用方事务回滚、行数上限与不持久化请求内容；[test_business_documents_api.py](../server/tests/test_business_documents_api.py) 与 [test_business_generation_api.py](../server/tests/test_business_generation_api.py) 以合成 enricher/teacher 模型覆盖两个同步端点的 429 固定脱敏拒绝、`Retry-After`、幂等重放、键冲突、陈旧重放与部分写入不产生重放。

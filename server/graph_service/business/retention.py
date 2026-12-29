@@ -401,7 +401,7 @@ def _cursor_cutoff(cursor: dict[str, Any]) -> datetime:
 def _cursor_pair(value: object, name: str) -> tuple[str, str] | None:
     if value is None:
         return None
-    if not isinstance(value, (list, tuple)) or len(value) != 2:
+    if not isinstance(value, list | tuple) or len(value) != 2:
         raise ValueError(f'{name} cursor must be a [timestamp, id] pair')
     timestamp, identifier = value
     if not isinstance(timestamp, str) or not isinstance(identifier, str):
@@ -419,7 +419,7 @@ def _job_event_cursor(value: object) -> tuple[datetime | None, tuple[str, int] |
     if after is None:
         return cutoff, None
     if (
-        not isinstance(after, (list, tuple))
+        not isinstance(after, list | tuple)
         or len(after) != 2
         or not isinstance(after[0], str)
         or not isinstance(after[1], int)
@@ -943,6 +943,8 @@ class BusinessRetention:
                     'CASE WHEN LENGTH(CAST(e.detail AS BLOB)) > ? THEN NULL '
                     'ELSE e.detail END AS detail, '
                     'COALESCE(LENGTH(CAST(e.detail AS BLOB)), 0) AS detail_bytes, '
+                    'e.input_artifacts, e.output_artifacts, e.input_snapshot_sha256, '
+                    'e.output_snapshot_sha256, e.reproducibility_sha256, '
                     'e.occurred_at '
                     'FROM business_job_events AS e '
                     'JOIN business_jobs AS j ON j.job_id = e.job_id '
@@ -981,6 +983,11 @@ class BusinessRetention:
                             'progress': int(row['progress']),
                             'attempt': int(row['attempt']),
                             'detail': row['detail'],
+                            'input_artifacts': row['input_artifacts'],
+                            'output_artifacts': row['output_artifacts'],
+                            'input_snapshot_sha256': row['input_snapshot_sha256'],
+                            'output_snapshot_sha256': row['output_snapshot_sha256'],
+                            'reproducibility_sha256': row['reproducibility_sha256'],
                             'occurred_at': row['occurred_at'],
                         }
                         line = _json_bytes({'record': record})
@@ -1172,7 +1179,9 @@ class BusinessRetention:
                             continue
                         event_rows = self.connection.execute(
                             'SELECT event_id, job_id, event_type, status, stage, progress, '
-                            'attempt, detail, occurred_at FROM business_job_events '
+                            'attempt, detail, input_artifacts, output_artifacts, '
+                            'input_snapshot_sha256, output_snapshot_sha256, '
+                            'reproducibility_sha256, occurred_at FROM business_job_events '
                             'WHERE job_id = ? ORDER BY event_id',
                             (job_id,),
                         ).fetchall()
@@ -1693,25 +1702,10 @@ class BusinessRetention:
                 'SELECT * FROM business_job_events WHERE event_id = ?', (event_id,)
             ).fetchone()
             if existing_event is not None:
-                if dict(existing_event) != event:
+                if not self._archived_event_matches(existing_event, event):
                     raise ValueError(f'job event {event_id} exists with different content')
                 continue
-            self.connection.execute(
-                'INSERT INTO business_job_events '
-                '(event_id, job_id, event_type, status, stage, progress, attempt, detail, '
-                'occurred_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-                (
-                    int(event['event_id']),
-                    job_id,
-                    event['event_type'],
-                    event['status'],
-                    event['stage'],
-                    int(event['progress']),
-                    int(event['attempt']),
-                    event['detail'],
-                    event['occurred_at'],
-                ),
-            )
+            self._insert_archived_job_event(event, job_id)
 
         aliases = record.get('idempotency_aliases', [])
         if not isinstance(aliases, list):
@@ -1764,27 +1758,58 @@ class BusinessRetention:
             (int(record['event_id']),),
         ).fetchone()
         if existing is not None:
-            if dict(existing) != record:
+            if not self._archived_event_matches(existing, record):
                 raise ValueError(f'job event {record["event_id"]} exists with different content')
             result.skipped_existing += 1
             return
-        self.connection.execute(
-            'INSERT INTO business_job_events '
-            '(event_id, job_id, event_type, status, stage, progress, attempt, detail, '
-            'occurred_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-            (
-                int(record['event_id']),
-                job_id,
-                record['event_type'],
-                record['status'],
-                record['stage'],
-                int(record['progress']),
-                int(record['attempt']),
-                record['detail'],
-                record['occurred_at'],
-            ),
-        )
+        self._insert_archived_job_event(record, job_id)
         result.restored += 1
+
+    @staticmethod
+    def _archived_event_matches(existing: sqlite3.Row, record: dict[str, Any]) -> bool:
+        stored = dict(existing)
+        if any(stored.get(key) != value for key, value in record.items()):
+            return False
+        return all(value is None for key, value in stored.items() if key not in record)
+
+    def _insert_archived_job_event(self, record: dict[str, Any], job_id: str) -> None:
+        columns = (
+            'event_id',
+            'job_id',
+            'event_type',
+            'status',
+            'stage',
+            'progress',
+            'attempt',
+            'detail',
+            'input_artifacts',
+            'output_artifacts',
+            'input_snapshot_sha256',
+            'output_snapshot_sha256',
+            'reproducibility_sha256',
+            'occurred_at',
+        )
+        placeholders = ', '.join('?' for _ in columns)
+        values = (
+            int(record['event_id']),
+            job_id,
+            record['event_type'],
+            record['status'],
+            record['stage'],
+            int(record['progress']),
+            int(record['attempt']),
+            record['detail'],
+            record.get('input_artifacts'),
+            record.get('output_artifacts'),
+            record.get('input_snapshot_sha256'),
+            record.get('output_snapshot_sha256'),
+            record.get('reproducibility_sha256'),
+            record['occurred_at'],
+        )
+        self.connection.execute(
+            f'INSERT INTO business_job_events ({", ".join(columns)}) VALUES ({placeholders})',
+            values,
+        )
 
     def _restore_export_manifest(
         self, record: dict[str, Any], result: RestoreResult, *, archive_id: str

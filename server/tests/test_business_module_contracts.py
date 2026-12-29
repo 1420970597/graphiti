@@ -16,7 +16,12 @@ from graph_service.business.auth import get_business_user_store
 from graph_service.business.document_store import DocumentStore
 from graph_service.business.documents_router import get_document_store
 from graph_service.business.identity import BusinessUserStore
-from graph_service.business.jobs import Job, JobCancelledError, SQLiteJobQueue
+from graph_service.business.jobs import (
+    Job,
+    JobCancelledError,
+    SQLiteJobQueue,
+    StageArtifactRef,
+)
 from graph_service.business.jobs_router import _get_document_store, get_job_queue
 from graph_service.business.public_errors import JOB_PUBLIC_UNVERIFIED_ERROR
 from graph_service.business.repository import BusinessRepository
@@ -95,6 +100,11 @@ JOB_EVENT_FIELDS = {
     'progress',
     'attempt',
     'detail',
+    'input_artifacts',
+    'output_artifacts',
+    'input_snapshot_sha256',
+    'output_snapshot_sha256',
+    'reproducibility_sha256',
     'occurred_at',
 }
 INTERNAL_JOB_RESPONSE_FIELDS = {
@@ -523,6 +533,25 @@ def test_jobs_openapi_v1_schema_and_validation_contract() -> None:
     assert event_properties['attempt']['minimum'] == 0
     assert event_properties['occurred_at']['format'] == 'date-time'
     assert _nullable(event_properties['detail'], {'type': 'object', 'additionalProperties': True})
+    for field in ('input_artifacts', 'output_artifacts'):
+        assert event_properties[field]['type'] == 'array'
+        assert event_properties[field]['items'] == {'$ref': '#/components/schemas/StageArtifactRef'}
+    for field in (
+        'input_snapshot_sha256',
+        'output_snapshot_sha256',
+        'reproducibility_sha256',
+    ):
+        assert _nullable(event_properties[field], {'type': 'string'})
+    artifact_schema = schemas['StageArtifactRef']
+    assert artifact_schema['additionalProperties'] is False
+    assert set(artifact_schema['properties']) == {
+        'name',
+        'kind',
+        'uri',
+        'sha256',
+        'size_bytes',
+        'media_type',
+    }
 
     list_status = _parameter(list_operation, 'status', 'query')['schema']
     status_array = next(option for option in list_status['anyOf'] if option.get('type') == 'array')
@@ -548,9 +577,7 @@ def test_jobs_openapi_v1_schema_and_validation_contract() -> None:
     assert offset_schema['default'] == 0
     before_event_schema = _parameter(events_operation, 'before_event_id', 'query')['schema']
     before_event_integer = next(
-        option
-        for option in before_event_schema['anyOf']
-        if option.get('type') == 'integer'
+        option for option in before_event_schema['anyOf'] if option.get('type') == 'integer'
     )
     assert before_event_integer['minimum'] == 1
     assert before_event_schema.get('default') is None
@@ -741,12 +768,26 @@ async def test_jobs_events_progress_terminal_and_response_boundary(
     )
     claimed = queue.claim_next(PRIVATE_LEASE_OWNER)
     assert claimed is not None and claimed.job_id == job.job_id
+    contract_input = StageArtifactRef.for_json(
+        name='input',
+        kind='job_input',
+        uri='artifact://contract/input',
+        value={'task_id': 'task-contract'},
+    )
+    contract_output = StageArtifactRef.for_bytes(
+        name='output',
+        kind='stage_output',
+        uri='artifact://contract/output',
+        content=b'contract-output',
+    )
     queue.update_progress(
         claimed.job_id,
         _token(claimed),
         stage='generating_questions',
         progress=40,
         detail={'completed_goals': 1},
+        input_artifacts=[contract_input],
+        output_artifacts=[contract_output],
     )
     queue.fail(
         claimed.job_id,
@@ -821,6 +862,12 @@ async def test_jobs_events_progress_terminal_and_response_boundary(
         ('succeeded', 'succeeded', 2, 100, 'review'),
     ]
     assert events[2]['detail'] == {'completed_goals': 1}
+    assert events[2]['input_artifacts'] == [contract_input.model_dump(mode='json')]
+    assert events[2]['output_artifacts'] == [contract_output.model_dump(mode='json')]
+    assert events[2]['input_snapshot_sha256'] is not None
+    assert events[2]['output_snapshot_sha256'] is not None
+    assert events[2]['reproducibility_sha256'] is not None
+    assert queue.verify_stage_reproducibility(job.job_id, events[2]['event_id']) is True
     assert events[5]['detail'] == {'completed_samples': 1}
     assert [event['event_id'] for event in events] == sorted(event['event_id'] for event in events)
     assert events_response.headers['x-total-count'] == '7'
@@ -863,9 +910,7 @@ async def test_jobs_events_progress_terminal_and_response_boundary(
         assert page_response.headers['x-total-count'] == '7'
         event_pages.append(page_response.json())
         cursor = page_response.headers.get('x-next-before-event-id')
-    collected_event_ids = {
-        event['event_id'] for page in event_pages for event in page
-    }
+    collected_event_ids = {event['event_id'] for page in event_pages for event in page}
     assert collected_event_ids == {event['event_id'] for event in events}
     assert all(
         [event['event_id'] for event in page] == sorted(event['event_id'] for event in page)
@@ -891,18 +936,30 @@ async def test_jobs_events_progress_terminal_and_response_boundary(
     assert empty_jobs.json() == []
     assert empty_jobs.headers['x-total-count'] == '0'
     assert 'x-next-offset' not in empty_jobs.headers
-    for query in ('limit=0', 'limit=1001', 'offset=-1', 'offset=abc', 'status=unknown', 'job_type='):
+    for query in (
+        'limit=0',
+        'limit=1001',
+        'offset=-1',
+        'offset=abc',
+        'status=unknown',
+        'job_type=',
+    ):
         assert (
             await jobs_api.client.get(f'/api/v1/jobs?{query}', headers=headers)
         ).status_code == 422
-    for query in ('limit=0', 'limit=1001', 'before_event_id=0', 'before_event_id=-1', 'before_event_id=abc'):
+    for query in (
+        'limit=0',
+        'limit=1001',
+        'before_event_id=0',
+        'before_event_id=-1',
+        'before_event_id=abc',
+    ):
         assert (
-            await jobs_api.client.get(
-                f'/api/v1/jobs/{job.job_id}/events?{query}', headers=headers
-            )
+            await jobs_api.client.get(f'/api/v1/jobs/{job.job_id}/events?{query}', headers=headers)
         ).status_code == 422
 
     events_before = await jobs_api.client.get(f'/api/v1/jobs/{job.job_id}/events', headers=headers)
+    assert events_before.json()[-1]['event_type'] == 'succeeded'
     terminal_cancel = await jobs_api.client.post(
         f'/api/v1/jobs/{job.job_id}/cancel', headers=headers
     )

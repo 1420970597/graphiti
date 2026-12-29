@@ -711,6 +711,11 @@ def _assert_expected_schema(connection: sqlite3.Connection) -> None:
             'progress',
             'attempt',
             'detail',
+            'input_artifacts',
+            'output_artifacts',
+            'input_snapshot_sha256',
+            'output_snapshot_sha256',
+            'reproducibility_sha256',
             'occurred_at',
         },
         'business_documents': {
@@ -857,6 +862,7 @@ def _assert_expected_schema(connection: sqlite3.Connection) -> None:
         'immutable_graph_extraction_profiles_delete',
         'immutable_generation_templates_update',
         'immutable_generation_templates_delete',
+        'business_job_events_stage_artifacts_immutable',
     } <= _triggers(connection)
 
 
