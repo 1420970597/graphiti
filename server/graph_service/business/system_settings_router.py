@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from graph_service.business.auth import (
@@ -51,9 +52,7 @@ def _summary(repository: BusinessRepository) -> SystemSettingsSummary:
         scenario_review_separation_updated_at=(None if stored is None else stored['updated_at']),
         scenario_review_separation_updated_by=(None if stored is None else stored['updated_by']),
         export_download_validity_days=validity_days,
-        export_download_validity_days_override=(
-            None if validity_stored is None else validity_days
-        ),
+        export_download_validity_days_override=(None if validity_stored is None else validity_days),
         export_download_validity_days_updated_at=(
             None if validity_stored is None else validity_stored['updated_at']
         ),
@@ -69,7 +68,7 @@ def _summary(repository: BusinessRepository) -> SystemSettingsSummary:
     dependencies=[Depends(require_roles('system_admin'))],
 )
 async def get_system_settings(repository: BusinessRepositoryDep) -> SystemSettingsSummary:
-    return _summary(repository)
+    return await run_in_threadpool(_summary, repository)
 
 
 @router.patch(
@@ -91,14 +90,16 @@ async def update_system_settings(
         'export_download_validity_days' in request.model_fields_set
         and request.export_download_validity_days is None
     ):
-        raise HTTPException(
-            status_code=422, detail='export_download_validity_days cannot be null'
-        )
+        raise HTTPException(status_code=422, detail='export_download_validity_days cannot be null')
     values = {
         key: value
         for key, value in request.model_dump(exclude_unset=True).items()
         if value is not None
     }
-    if values:
-        repository.update_system_settings(values, actor=principal.subject)
-    return _summary(repository)
+
+    def apply_and_summarize() -> SystemSettingsSummary:
+        if values:
+            repository.update_system_settings(values, actor=principal.subject)
+        return _summary(repository)
+
+    return await run_in_threadpool(apply_and_summarize)

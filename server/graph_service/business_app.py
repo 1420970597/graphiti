@@ -6,6 +6,7 @@ import random
 from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.encoders import jsonable_encoder
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
@@ -173,7 +174,8 @@ async def _export_expiry_cleanup_loop(
     interval = _maintenance_sweep_interval(settings, interval_seconds)
     while True:
         await asyncio.sleep(interval)
-        _run_scheduled_maintenance_once(
+        await run_in_threadpool(
+            _run_scheduled_maintenance_once,
             repository,
             settings=settings,
             policy=policy,
@@ -336,7 +338,9 @@ async def audit_business_request(request: Request, call_next):
         if _skip_sampled_read_audit(request, response):
             return response
         try:
-            get_business_repository().record_audit(
+            repository = get_business_repository()
+            await run_in_threadpool(
+                repository.record_audit,
                 actor=principal.subject,
                 action=request.method,
                 object_ref=request.url.path,
