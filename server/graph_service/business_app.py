@@ -30,6 +30,7 @@ from graph_service.business.documents_router import get_document_store
 from graph_service.business.documents_router import router as documents_router
 from graph_service.business.exports import DatasetExportRepository
 from graph_service.business.generation_router import router as generation_router
+from graph_service.business.governance_router import router as governance_router
 from graph_service.business.graph_router import router as graph_router
 from graph_service.business.health import (
     CHECK_UNAVAILABLE,
@@ -228,6 +229,7 @@ app.include_router(jobs_router)
 app.include_router(graph_router)
 app.include_router(source_policy_router)
 app.include_router(source_deletion_router)
+app.include_router(governance_router)
 
 # Starlette wraps middleware in reverse registration order: the body limit is
 # registered after auth/admission so it stays outside both. Declared oversized
