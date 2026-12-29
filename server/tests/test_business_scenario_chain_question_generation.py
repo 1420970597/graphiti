@@ -1508,7 +1508,7 @@ def test_question_generation_migration_uses_version_15_with_reserved_ledger(tmp_
         reopened.close()
 
 
-def test_stacked_ledger_through_version_12_preserves_actor_migration_and_applies_15(
+def test_stacked_ledger_with_actor_migrations_12_13_and_question_generation_15(
     tmp_path,
 ) -> None:
     database_path = str(tmp_path / 'stacked.db')
@@ -1517,6 +1517,7 @@ def test_stacked_ledger_through_version_12_preserves_actor_migration_and_applies
         10: '2026-01-01T00:00:10+00:00',
         11: '2026-01-01T00:00:11+00:00',
         12: '2026-01-01T00:00:12+00:00',
+        13: '2026-01-01T00:00:13+00:00',
     }
     connection = sqlite3.connect(database_path)
     try:
@@ -1527,11 +1528,13 @@ def test_stacked_ledger_through_version_12_preserves_actor_migration_and_applies
             'INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)',
             [(version, applied_at) for version, applied_at in stacked.items()],
         )
+        # #515 migrations 12-13 rebuild these tables to replace the legacy
+        # inline global idempotency_key UNIQUE with actor-scoped uniqueness.
         connection.execute(
             """
             CREATE TABLE business_model_call_admissions (
                 admission_id TEXT PRIMARY KEY,
-                idempotency_key TEXT UNIQUE,
+                idempotency_key TEXT,
                 actor_subject TEXT NOT NULL,
                 operation TEXT NOT NULL,
                 request_hash TEXT NOT NULL,
@@ -1544,6 +1547,34 @@ def test_stacked_ledger_through_version_12_preserves_actor_migration_and_applies
                 expires_at TEXT NOT NULL
             )
             """
+        )
+        connection.execute(
+            'CREATE UNIQUE INDEX business_model_call_admissions_actor_key_scope '
+            'ON business_model_call_admissions(actor_subject, operation, idempotency_key) '
+            'WHERE idempotency_key IS NOT NULL'
+        )
+        connection.execute(
+            """
+            CREATE TABLE dataset_tasks (
+                task_id TEXT PRIMARY KEY,
+                task_type TEXT NOT NULL,
+                scenario_id TEXT NOT NULL,
+                scenario_snapshot_version INTEGER NOT NULL,
+                graph_scope TEXT NOT NULL,
+                status TEXT NOT NULL,
+                progress INTEGER NOT NULL,
+                error TEXT,
+                idempotency_key TEXT,
+                idempotency_actor TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            'CREATE UNIQUE INDEX dataset_tasks_idempotency_actor_scope '
+            "ON dataset_tasks(COALESCE(idempotency_actor, ''), task_type, idempotency_key) "
+            'WHERE idempotency_key IS NOT NULL'
         )
         connection.execute(
             'INSERT INTO business_model_call_admissions '
@@ -1574,23 +1605,62 @@ def test_stacked_ledger_through_version_12_preserves_actor_migration_and_applies
         migrations = repository._connection.execute(
             'SELECT version, applied_at FROM schema_migrations ORDER BY version'
         ).fetchall()
-        assert [row['version'] for row in migrations] == [*range(1, 13), 15]
+        assert [row['version'] for row in migrations] == [*range(1, 14), 15]
         applied = {row['version']: row['applied_at'] for row in migrations}
         for version, applied_at in stacked.items():
             assert applied[version] == applied_at
-        assert 13 not in applied
         assert 14 not in applied
         assert 15 in applied
+
         admissions_sql = repository._connection.execute(
             "SELECT sql FROM sqlite_master WHERE type = 'table' "
             "AND name = 'business_model_call_admissions'"
         ).fetchone()['sql']
-        assert 'idempotency_key TEXT UNIQUE' in admissions_sql
+        assert 'idempotency_key TEXT UNIQUE' not in admissions_sql
+        assert (
+            repository._connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'index' "
+                "AND name = 'business_model_call_admissions_actor_key_scope'"
+            ).fetchone()
+            is not None
+        )
+        tasks_sql = repository._connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'dataset_tasks'"
+        ).fetchone()['sql']
+        assert 'idempotency_key TEXT UNIQUE' not in tasks_sql
+        assert (
+            repository._connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'index' "
+                "AND name = 'dataset_tasks_idempotency_actor_scope'"
+            ).fetchone()
+            is not None
+        )
+        repository._connection.execute(
+            'INSERT INTO business_model_call_admissions '
+            '(admission_id, idempotency_key, actor_subject, operation, request_hash, '
+            'resource_ref, status, outcome, lease_token, created_at, updated_at, expires_at) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            (
+                'new-admission',
+                'shared-key',
+                'actor-b',
+                'question_generation',
+                'b' * 64,
+                'resource',
+                'completed',
+                '{}',
+                'token',
+                '2026-01-01T00:00:00+00:00',
+                '2026-01-01T00:00:00+00:00',
+                '2026-01-02T00:00:00+00:00',
+            ),
+        )
+        repository._connection.commit()
         assert (
             repository._connection.execute(
                 'SELECT COUNT(*) FROM business_model_call_admissions'
             ).fetchone()[0]
-            == 1
+            == 2
         )
         assert repository._connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' "
