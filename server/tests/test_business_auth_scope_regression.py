@@ -33,6 +33,7 @@ from graph_service.business.public_errors import JOB_PUBLIC_UNVERIFIED_ERROR
 from graph_service.business.repository import BusinessRepository
 from graph_service.business.router import get_business_repository
 from graph_service.business_app import app
+from graph_service.config import get_settings
 from graph_service.zep_graphiti import get_graphiti
 
 ROOT_USERNAME = 'scope-root-admin'
@@ -255,6 +256,22 @@ class ApiHarness:
         return manifest, content
 
 
+def _synthetic_settings() -> SimpleNamespace:
+    return SimpleNamespace(
+        openai_api_key='test-key',
+        openai_base_url=None,
+        model_name='test-model',
+        embedding_model_id=None,
+        embedding_api_key=None,
+        embedding_base_url=None,
+        graphiti_embedding_model='sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2',
+        business_model_call_concurrency=4,
+        business_model_call_actor_concurrency=1,
+        business_model_call_actor_window_limit=30,
+        business_model_call_actor_window_seconds=900,
+    )
+
+
 @pytest_asyncio.fixture
 async def harness(tmp_path) -> AsyncIterator[ApiHarness]:
     database_path = str(tmp_path / 'business-auth-scope-regression.db')
@@ -275,6 +292,7 @@ async def harness(tmp_path) -> AsyncIterator[ApiHarness]:
         _get_document_store: lambda: documents,
         get_job_queue: lambda: queue,
         get_graphiti: lambda: graph,
+        get_settings: _synthetic_settings,
     }
     previous = {
         key: app.dependency_overrides[key] for key in overrides if key in app.dependency_overrides

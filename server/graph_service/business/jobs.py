@@ -17,7 +17,10 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from graph_service.business.provider_config import provider_config_fingerprint
+from graph_service.business.provider_config import (
+    PROVIDER_CONFIG_FINGERPRINT_KEY,
+    provider_config_fingerprint,
+)
 
 logger = logging.getLogger(__name__)
 _FINAL_STAGES = frozenset({'review', 'completed'})
@@ -993,7 +996,7 @@ class SQLiteJobQueue:
                 )
                 if existing is not None:
                     compatible = existing['request_hash'] == request_hash or (
-                        self._matches_historical_page_request(
+                        self._matches_historical_request(
                             existing, job_type, request_identity_payload
                         )
                     )
@@ -1034,9 +1037,7 @@ class SQLiteJobQueue:
                     ).fetchone()
                 if active is not None:
                     if active['request_hash'] != request_hash and not (
-                        self._matches_historical_page_request(
-                            active, job_type, request_identity_payload
-                        )
+                        self._matches_historical_request(active, job_type, request_identity_payload)
                     ):
                         raise ActiveResourceConflictError(self._job_from_row(active))
                     # An active resource is owned by its exact actor namespace.
@@ -1214,6 +1215,98 @@ class SQLiteJobQueue:
             (idempotency_key, row['actor_subject'], row['job_type'], row['job_id'], now),
         )
         return row
+
+    @classmethod
+    def _matches_historical_request(
+        cls,
+        existing: sqlite3.Row,
+        job_type: str,
+        request_identity_payload: dict[str, Any] | None,
+    ) -> bool:
+        return cls._matches_historical_page_request(
+            existing, job_type, request_identity_payload
+        ) or cls._matches_historical_document_ingest_request(
+            existing, job_type, request_identity_payload
+        )
+
+    @staticmethod
+    def _matches_historical_document_ingest_request(
+        existing: sqlite3.Row,
+        job_type: str,
+        request_identity_payload: dict[str, Any] | None,
+    ) -> bool:
+        """Match a legacy document-ingest request with a recorded provider binding.
+
+        The provider binding added base URL, model ID and fingerprint fields to
+        the request identity of newly queued document-ingest jobs. Some legacy
+        payloads durably recorded the effective base URL and model ID (without a
+        fingerprint). Recompute the historical hash only after the stored payload
+        and the incoming request agree on actor, document and graph/corpus scope,
+        and only when the stored provider endpoint/model fingerprint validly
+        matches the incoming provider configuration. Payloads that do not record
+        both base URL and model ID are fully unbound: their original provider
+        configuration cannot be proven from durable data, so they always remain
+        a conflict even when the job is already completed. Stored hashes and
+        payloads are never rewritten.
+        """
+        if job_type != DOCUMENT_INGEST_JOB_TYPE or existing['job_type'] != job_type:
+            return False
+        if request_identity_payload is None:
+            return False
+        try:
+            stored_payload = json.loads(existing['payload'])
+        except (TypeError, ValueError):
+            return False
+        if not isinstance(stored_payload, dict):
+            return False
+        stored_actor = stored_payload.get('actor')
+        incoming_actor = request_identity_payload.get('actor')
+        if not isinstance(stored_actor, str) or not isinstance(incoming_actor, str):
+            return False
+        if stored_actor != incoming_actor:
+            return False
+        for field_name in ('document_id', 'graph_scope', 'corpus_id'):
+            stored_value = stored_payload.get(field_name)
+            incoming_value = request_identity_payload.get(field_name)
+            if not isinstance(stored_value, str) or stored_value != incoming_value:
+                return False
+
+        historical_identity = dict(request_identity_payload)
+        if 'base_url' not in stored_payload or 'model_id' not in stored_payload:
+            return False
+        stored_model_id = stored_payload.get('model_id')
+        incoming_model_id = request_identity_payload.get('model_id')
+        if (
+            not isinstance(stored_model_id, str)
+            or not isinstance(incoming_model_id, str)
+            or 'base_url' not in request_identity_payload
+        ):
+            return False
+        try:
+            stored_provider = provider_config_fingerprint(
+                stored_payload.get('base_url'), stored_model_id
+            )
+            incoming_provider = provider_config_fingerprint(
+                request_identity_payload.get('base_url'), incoming_model_id
+            )
+        except ValueError:
+            return False
+        if stored_provider != incoming_provider:
+            return False
+        if PROVIDER_CONFIG_FINGERPRINT_KEY in stored_payload:
+            stored_fingerprint = stored_payload.get(PROVIDER_CONFIG_FINGERPRINT_KEY)
+            if stored_fingerprint != stored_provider:
+                return False
+            historical_identity[PROVIDER_CONFIG_FINGERPRINT_KEY] = stored_fingerprint
+        else:
+            historical_identity.pop(PROVIDER_CONFIG_FINGERPRINT_KEY, None)
+        historical_identity['base_url'] = stored_payload.get('base_url')
+        historical_identity['model_id'] = stored_model_id
+
+        historical_hash = hashlib.sha256(
+            f'{job_type}\n{_canonical_json(historical_identity)}'.encode()
+        ).hexdigest()
+        return historical_hash == existing['request_hash']
 
     @staticmethod
     def _matches_historical_page_request(
@@ -1598,33 +1691,39 @@ class SQLiteJobQueue:
                 'SELECT * FROM business_jobs WHERE status = ? AND lease_expires_at <= ?',
                 (JobStatus.RUNNING.value, current),
             ).fetchall()
-            for row in expired:
-                if row['cancellation_requested']:
+            for expired_row in expired:
+                if expired_row['cancellation_requested']:
                     self._set_terminal(
-                        connection, row, JobStatus.CANCELLED, 'cancelled', now=current
+                        connection, expired_row, JobStatus.CANCELLED, 'cancelled', now=current
                     )
-                elif row['attempt'] >= row['max_attempts']:
+                elif expired_row['attempt'] >= expired_row['max_attempts']:
                     failure_error: str | None = None
-                    if row['job_type'] == 'dataset_generation' and row['result'] is not None:
-                        failure_error = self._generation_finalization_error(connection, row)
+                    if (
+                        expired_row['job_type'] == 'dataset_generation'
+                        and expired_row['result'] is not None
+                    ):
+                        failure_error = self._generation_finalization_error(connection, expired_row)
                         if failure_error is None:
                             continue
                     if failure_error is None:
                         failure_error = 'worker lease expired after the final attempt'
                     self._set_terminal(
                         connection,
-                        row,
+                        expired_row,
                         JobStatus.FAILED,
                         'failed',
                         error=failure_error,
                         now=current,
                     )
-                elif row['job_type'] == 'dataset_generation' and row['result'] is not None:
-                    shape_error = self._stored_result_shape_error(row['result'])
+                elif (
+                    expired_row['job_type'] == 'dataset_generation'
+                    and expired_row['result'] is not None
+                ):
+                    shape_error = self._stored_result_shape_error(expired_row['result'])
                     if shape_error is not None:
                         self._set_terminal(
                             connection,
-                            row,
+                            expired_row,
                             JobStatus.FAILED,
                             'failed',
                             error=shape_error,
@@ -1672,9 +1771,7 @@ class SQLiteJobQueue:
                 if last_actor_key is not None:
                     ordered_actor_keys = [
                         actor_key for actor_key in actor_keys if actor_key > last_actor_key
-                    ] + [
-                        actor_key for actor_key in actor_keys if actor_key <= last_actor_key
-                    ]
+                    ] + [actor_key for actor_key in actor_keys if actor_key <= last_actor_key]
 
             def next_valid_row(actor_key: str) -> sqlite3.Row | None:
                 nonlocal quarantined_count
@@ -1694,9 +1791,7 @@ class SQLiteJobQueue:
                     except (AttributeError, TypeError, ValueError) as error:
                         quarantined_count += 1
                         error_name = type(error).__name__
-                        quarantined_errors[error_name] = (
-                            quarantined_errors.get(error_name, 0) + 1
-                        )
+                        quarantined_errors[error_name] = quarantined_errors.get(error_name, 0) + 1
                         rowid = candidate_row['queue_rowid']
                         if first_quarantined_rowid is None:
                             first_quarantined_rowid = rowid
@@ -1723,8 +1818,7 @@ class SQLiteJobQueue:
                     '(error classes: %s; rowid span: %s-%s)',
                     quarantined_count,
                     ', '.join(
-                        f'{name}={quarantined_errors[name]}'
-                        for name in sorted(quarantined_errors)
+                        f'{name}={quarantined_errors[name]}' for name in sorted(quarantined_errors)
                     ),
                     first_quarantined_rowid,
                     last_quarantined_rowid,
@@ -1949,9 +2043,7 @@ class SQLiteJobQueue:
                     updated = connection.execute(
                         'SELECT * FROM business_jobs WHERE job_id = ?', (row['job_id'],)
                     ).fetchone()
-                    self._append_event(
-                        connection, updated, 'cancellation_requested', now=current
-                    )
+                    self._append_event(connection, updated, 'cancellation_requested', now=current)
                     return CancellationOutcome(
                         job=self._job_from_row(updated),
                         effective=True,
@@ -2226,7 +2318,12 @@ class SQLiteJobQueue:
             return
         stage = updated['stage'] if isinstance(updated['stage'], str) else None
         progress = updated['progress']
-        if not isinstance(progress, int) or isinstance(progress, bool) or progress < 0 or progress > 100:
+        if (
+            not isinstance(progress, int)
+            or isinstance(progress, bool)
+            or progress < 0
+            or progress > 100
+        ):
             progress = 0
         attempt = updated['attempt']
         if not isinstance(attempt, int) or isinstance(attempt, bool) or attempt < 0:
@@ -2261,8 +2358,7 @@ class SQLiteJobQueue:
         with self._lock:
             if (
                 self._malformed_list_logged_at is not None
-                and now - self._malformed_list_logged_at
-                < _MALFORMED_LIST_LOG_INTERVAL_SECONDS
+                and now - self._malformed_list_logged_at < _MALFORMED_LIST_LOG_INTERVAL_SECONDS
             ):
                 return
             self._malformed_list_logged_at = now

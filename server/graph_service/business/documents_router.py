@@ -82,8 +82,6 @@ from graph_service.business.auth import (
     require_graph_scope,
     require_roles,
 )
-from graph_service.business.identity import validate_scope_identifier
-from graph_service.business.request_limits import request_limit_error
 from graph_service.business.document_integrity import (
     CHUNK_INTEGRITY_ERROR,
     MISSING_SOURCE_SNAPSHOT,
@@ -116,6 +114,7 @@ from graph_service.business.graph_ingestion import (
     ingest_document_chunk,
     validate_graph_embedding_dimension,
 )
+from graph_service.business.identity import validate_scope_identifier
 from graph_service.business.ingestion_diagnostics import (
     INGEST_DOCUMENT_IN_PROGRESS,
     INGEST_DOCUMENT_NOT_FOUND,
@@ -176,6 +175,7 @@ from graph_service.business.public_errors import (
     DOCUMENT_PARSE_FAILED_DETAIL,
     public_document_parse_error,
 )
+from graph_service.business.request_limits import request_limit_error
 from graph_service.business.router import BusinessRepositoryDep
 from graph_service.config import ZepEnvDep, get_settings
 from graph_service.zep_graphiti import ZepGraphiti
@@ -1599,6 +1599,16 @@ async def ingest_document(
     extraction_profile_snapshot = repository.get_graph_extraction_profile_snapshot(
         document.group_id
     )
+    if not settings.model_name:
+        raise HTTPException(
+            status_code=503, detail='LLM_MODEL_ID is required for document ingestion'
+        )
+    validate_idempotency_key_header(idempotency_key)
+    try:
+        provider_config = bind_provider_config(settings)
+    except ProviderConfigInvalidError as error:
+        raise HTTPException(status_code=503, detail=PROVIDER_CONFIG_INVALID_ERROR) from error
+
     payload = {
         'document_id': document.document_id,
         'allow_unresolved_pages': allow_unresolved_pages,
@@ -1615,6 +1625,7 @@ async def ingest_document(
         ).hexdigest(),
         'graph_extraction_profile': extraction_profile_snapshot,
     }
+    payload.update(provider_config.payload_fields())
     if principal.user_id is not None:
         payload['actor_user_id'] = principal.user_id
     # The persisted account id is execution authorization, not request identity:
@@ -1634,7 +1645,6 @@ async def ingest_document(
         except ValueError as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
 
-    validate_idempotency_key_header(idempotency_key)
     try:
         job = queue.enqueue(
             'document_ingest',
