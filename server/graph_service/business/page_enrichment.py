@@ -2,10 +2,122 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 from functools import lru_cache
+from typing import Literal, cast
 
-from business_core.documents import PageContent
+from business_core.documents import (
+    MAX_VISUAL_DESCRIPTIONS_PER_PAGE,
+    VISUAL_DESCRIPTION_KINDS,
+    PageContent,
+    PageRegionLocator,
+    PageVisualDescription,
+    sha256_bytes,
+)
 from openai import OpenAI
+
+PAGE_VISION_MODEL_VERSION = 'page-vision-regions-v1'
+VISION_DESCRIPTION_INVALID_ERROR = 'vision model returned invalid visual descriptions'
+
+
+def _parse_visual_description_region(value: object) -> PageRegionLocator:
+    if isinstance(value, dict):
+        if not all(key in value for key in ('left', 'top', 'right', 'bottom')):
+            raise ValueError(VISION_DESCRIPTION_INVALID_ERROR)
+        try:
+            return PageRegionLocator(
+                left=value['left'],
+                top=value['top'],
+                right=value['right'],
+                bottom=value['bottom'],
+            )
+        except (TypeError, ValueError) as error:
+            raise ValueError(VISION_DESCRIPTION_INVALID_ERROR) from error
+    if isinstance(value, list | tuple) and len(value) == 4:
+        try:
+            return PageRegionLocator(
+                left=value[0],
+                top=value[1],
+                right=value[2],
+                bottom=value[3],
+            )
+        except (TypeError, ValueError) as error:
+            raise ValueError(VISION_DESCRIPTION_INVALID_ERROR) from error
+    raise ValueError(VISION_DESCRIPTION_INVALID_ERROR)
+
+
+def _parse_visual_descriptions(
+    raw: object,
+    *,
+    model_id: str,
+    model_version: str,
+    source_sha256: str,
+) -> tuple[PageVisualDescription, ...]:
+    if not isinstance(raw, list) or len(raw) > MAX_VISUAL_DESCRIPTIONS_PER_PAGE:
+        raise ValueError(VISION_DESCRIPTION_INVALID_ERROR)
+    descriptions: list[PageVisualDescription] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            raise ValueError(VISION_DESCRIPTION_INVALID_ERROR)
+        kind = item.get('kind')
+        description = item.get('description')
+        confidence = item.get('confidence')
+        if (
+            not isinstance(kind, str)
+            or kind not in VISUAL_DESCRIPTION_KINDS
+            or not isinstance(description, str)
+            or isinstance(confidence, bool)
+            or not isinstance(confidence, int | float)
+        ):
+            raise ValueError(VISION_DESCRIPTION_INVALID_ERROR)
+        try:
+            numeric_confidence = float(confidence)
+        except OverflowError:
+            raise ValueError(VISION_DESCRIPTION_INVALID_ERROR) from None
+        if not math.isfinite(numeric_confidence) or not 0 <= numeric_confidence <= 1:
+            raise ValueError(VISION_DESCRIPTION_INVALID_ERROR)
+        region = _parse_visual_description_region(item.get('region'))
+        try:
+            descriptions.append(
+                PageVisualDescription(
+                    kind=cast(Literal['image', 'chart', 'caption'], kind),
+                    description=description,
+                    region=region,
+                    model_id=model_id,
+                    model_version=model_version,
+                    confidence=numeric_confidence,
+                    source_sha256=source_sha256,
+                )
+            )
+        except (TypeError, ValueError) as error:
+            raise ValueError(VISION_DESCRIPTION_INVALID_ERROR) from error
+    return tuple(descriptions)
+
+
+def validate_page_enrichment_result(
+    result: PageContent,
+    *,
+    document_id: str,
+    page_number: int,
+    model_id: str,
+    page_png: bytes,
+) -> None:
+    """Reject vision results whose configured provenance or source hash is wrong."""
+
+    if result.document_id != document_id or result.page_number != page_number:
+        raise ValueError('vision result does not match the requested document page')
+    if result.enrichment_model_id != model_id:
+        raise ValueError('vision result is missing configured model provenance')
+    source_sha256 = sha256_bytes(page_png)
+    if result.image_source_sha256 is not None and result.image_source_sha256 != source_sha256:
+        raise ValueError('vision result source hash does not match the rendered page image')
+    for description in result.visual_descriptions:
+        if description.model_id != model_id:
+            raise ValueError('vision result description model does not match configured model')
+        if description.source_sha256 != source_sha256:
+            raise ValueError(
+                'vision result description source hash does not match the rendered page image'
+            )
 
 
 @lru_cache(maxsize=2)
@@ -157,9 +269,20 @@ def _merge_page_text(extracted_text: str, ocr_text: str) -> str:
 class OpenAICompatiblePageEnricher:
     """Transcribe and describe one source page using a configured vision-capable model."""
 
-    def __init__(self, *, api_key: str, base_url: str | None, model_id: str) -> None:
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        base_url: str | None,
+        model_id: str,
+        model_version: str = PAGE_VISION_MODEL_VERSION,
+    ) -> None:
+        version = model_version.strip()
+        if not version:
+            raise ValueError('model_version must not be blank')
         self.client = _create_client(api_key, base_url)
         self.model_id = model_id
+        self.model_version = version
 
     def enrich(
         self,
@@ -185,8 +308,14 @@ class OpenAICompatiblePageEnricher:
                         'non-textual information in the supplied public-source book page. '
                         'Preserve names, numbers, units, labels, and uncertainty. Do not infer '
                         'missing content, add advice, or produce operational instructions. '
-                        'Return one JSON object with string keys ocr_text, image_description, '
-                        'and numeric confidence from 0 to 1.'
+                        'Return one JSON object with string key ocr_text, numeric confidence '
+                        'from 0 to 1, and visual_descriptions as a list of accepted objects for '
+                        'clearly visible images, charts, or captions. Each visual description '
+                        'object must contain kind ("image", "chart", or "caption"), description, '
+                        'numeric confidence from 0 to 1, and region as an object with numeric '
+                        'left, top, right, bottom fractions of the displayed page in [0,1] '
+                        '(top-left origin, left < right, top < bottom). Use an empty list when '
+                        'no visual region qualifies.'
                     ),
                 },
                 {
@@ -214,21 +343,58 @@ class OpenAICompatiblePageEnricher:
         if not isinstance(content, str) or not content.strip():
             raise ValueError('vision model returned an empty response')
         payload = json.loads(content)
+        if not isinstance(payload, dict):
+            raise ValueError('vision model response must be a JSON object')
         ocr_text = payload.get('ocr_text')
-        image_description = payload.get('image_description')
+        structured_present = 'visual_descriptions' in payload
+        image_description = payload.get('image_description', '' if structured_present else None)
         confidence = payload.get('confidence')
         if not isinstance(ocr_text, str) or not isinstance(image_description, str):
             raise ValueError('vision model response is missing required text fields')
         if isinstance(confidence, bool) or not isinstance(confidence, int | float):
             raise ValueError('vision model response has an invalid confidence value')
-        if not 0 <= confidence <= 1:
+        try:
+            numeric_page_confidence = float(confidence)
+        except OverflowError:
+            raise ValueError('vision model response has an invalid confidence value') from None
+        if not math.isfinite(numeric_page_confidence):
+            raise ValueError('vision model response has an invalid confidence value')
+        if not 0 <= numeric_page_confidence <= 1:
             raise ValueError('vision model confidence must be between 0 and 1')
 
-        if not ocr_text.strip() and not image_description.strip():
+        source_sha256 = sha256_bytes(page_png)
+        descriptions = (
+            _parse_visual_descriptions(
+                payload.get('visual_descriptions'),
+                model_id=self.model_id,
+                model_version=self.model_version,
+                source_sha256=source_sha256,
+            )
+            if structured_present
+            else ()
+        )
+        if not descriptions and image_description.strip():
+            try:
+                legacy_region = PageRegionLocator(left=0, top=0, right=1, bottom=1)
+                descriptions = (
+                    PageVisualDescription(
+                        kind='image',
+                        description=image_description,
+                        region=legacy_region,
+                        model_id=self.model_id,
+                        model_version=self.model_version,
+                        confidence=numeric_page_confidence,
+                        source_sha256=source_sha256,
+                    ),
+                )
+            except (TypeError, ValueError) as error:
+                raise ValueError(VISION_DESCRIPTION_INVALID_ERROR) from error
+
+        description = '\n'.join(item.description for item in descriptions)
+        if not ocr_text.strip() and not description:
             raise ValueError('vision model returned an empty response')
 
         combined_text = _merge_page_text(extracted_text, ocr_text)
-        description = image_description.strip()
         return PageContent(
             document_id=document_id,
             page_number=page_number,
@@ -237,7 +403,7 @@ class OpenAICompatiblePageEnricher:
             # OCR finds no selectable or recognizable text. Without a description, keep
             # the page unresolved/failed so ingestion remains blocked.
             ocr_status='completed' if combined_text or description else 'failed',
-            ocr_confidence=float(confidence),
+            ocr_confidence=numeric_page_confidence,
             image_status=(
                 'completed'
                 if description
@@ -247,4 +413,7 @@ class OpenAICompatiblePageEnricher:
             ),
             image_description=description,
             enrichment_model_id=self.model_id,
+            enrichment_model_version=self.model_version,
+            image_source_sha256=source_sha256,
+            visual_descriptions=descriptions,
         )

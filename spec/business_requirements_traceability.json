@@ -47,14 +47,17 @@
         "server/graph_service/business/page_enrichment.py",
         "server/graph_service/business/documents_router.py",
         "frontend/src/main.jsx",
-        "server/graph_service/business/document_store.py"
+        "server/graph_service/business/document_store.py",
+        "server/graph_service/business/page_enrichment_work.py"
       ],
       "tests": [
         "server/tests/test_business_pdf_visual_detection.py",
         "server/tests/test_business_documents_api.py",
-        "server/tests/test_business_page_enrichment_regressions.py"
+        "server/tests/test_business_page_enrichment_regressions.py",
+        "tests/business_core/test_page_visual_descriptions.py",
+        "server/tests/test_business_visual_descriptions.py"
       ],
-      "gaps": "已有页级视觉识别、批量恢复、预览及原件摘要校验；真实模型仅复看目录/书目两页且有拼写/标点差异，旧记录缺模型字段且无人工批准。仍缺区域级引用、全书图表语料与视觉结果人工验收。"
+      "gaps": "已有页级视觉识别、批量恢复、预览及原件摘要校验，并扩展已接受 image/chart/caption 描述携带归一化有界区域 locator、模型 ID/版本、逐条置信度与渲染页 PNG SHA-256 来源哈希，旧响应兼容整页回填，列表按范围/可见性过滤（合成假模型/PDF 服务与 API 回归，无真实模型调用）；仍为整页渲染输入、区域坐标由模型自报而非裁剪复核，前端未展示逐区域来源，旧记录不补造字段。真实模型仅复看目录/书目两页且有拼写/标点差异、无人工批准；仍缺全书图表语料与视觉结果人工验收。"
     },
     {
       "id": "FR-03",
@@ -599,14 +602,17 @@
         "server/graph_service/business/page_enrichment.py",
         "server/graph_service/business/documents_router.py",
         "frontend/src/main.jsx",
-        "server/graph_service/business/document_store.py"
+        "server/graph_service/business/document_store.py",
+        "server/graph_service/business/page_enrichment_work.py"
       ],
       "tests": [
         "server/tests/test_business_pdf_visual_detection.py",
         "server/tests/test_business_documents_api.py",
-        "server/tests/test_business_page_enrichment_regressions.py"
+        "server/tests/test_business_page_enrichment_regressions.py",
+        "tests/business_core/test_page_visual_descriptions.py",
+        "server/tests/test_business_visual_descriptions.py"
       ],
-      "gaps": "已有页级视觉描述、模型/置信度记录、预览及原件摘要校验；真实模型仅复看两页且有拼写/标点差异，旧记录缺模型字段且无人工批准。仍缺区域级来源引用与视觉内容人工验收。"
+      "gaps": "已有页级视觉描述、模型/置信度记录、预览及原件摘要校验，并扩展接受描述携带有界区域 locator、模型/版本、逐条置信度与渲染页 PNG SHA-256，旧记录兼容不回填，`GET /api/v1/visual-descriptions` 按语料/图谱范围与可见性过滤（合成假模型/PDF 回归）；区域坐标为模型自报且未做区域裁剪复核/前端展示。真实模型仅复看两页且有拼写/标点差异、无人工批准；仍缺区域级来源真实性验证与视觉内容人工验收。"
     },
     {
       "id": "AC-03",

@@ -68,15 +68,15 @@
 
 ## 0.5 文档声明、范围与视觉/评估边界
 
-**状态**：支持 PDF、DOC、DOCX、TXT、Markdown、HTML、HTM，由扩展名注册表驱动，未知格式显式拒绝，不按来源、授权或数据类型设置准入门槛。保存 title、author、source_url、authorization_note、usage_note、language 等声明，旧记录空值不回填。解析器、分块策略、OCR/视觉模型版本及页面或结构 locator 进入 chunk、episode、证据与导出。当前单文件上传代码上限为 512 MiB，不是业务确认规模。
+**状态**：支持 PDF、DOC、DOCX、TXT、Markdown、HTML、HTM，由扩展名注册表驱动，未知格式显式拒绝，不按来源、授权或数据类型设置准入门槛。保存 title、author、source_url、authorization_note、usage_note、language 等声明，旧记录空值不回填。解析器、分块策略、OCR/视觉模型版本及页面或结构 locator 进入 chunk、episode、证据与导出；页面增强中接受的 image/chart/caption 描述另存归一化有界区域 locator、模型 ID/版本、逐条置信度与渲染页 PNG SHA-256（`GET /api/v1/visual-descriptions` 按范围/可见性过滤，旧记录保持兼容不回填）。当前单文件上传代码上限为 512 MiB，不是业务确认规模。
 
-**验证边界**：真实 PDF 初次文本层测量、两页视觉复看、非 PDF 定位核验、旧扫描书历史运行、合成金标、单查询 trace、离线分块策略对比、容器/前端记录与实现核对见 [文档与图谱验证记录](document_graph_validation.md) 的对应主题记录。`1ef441c` 的双书各 2 页端到端与双视口只读浏览器核验仅覆盖两书 2×2 页小样本（3 个分块/episode、24 实体、40 关系）及该快照的图谱页只读流程，无人工复核/批准，不覆盖后续 UI/接口改动或完整登录工作流。这些结果只支持结构或哈希自洽、局部流程观察，不构成全量 OCR、视觉增强、入图、事实准确率、语料级评测或人工复核验收。当前没有经领域人员复核的金标，不能推出语料级准确率或证据蕴含结论；多轮生成已纳入正式需求但尚未实现，综合质量评测仍属于后续阶段。
+**验证边界**：真实 PDF 初次文本层测量、两页视觉复看、非 PDF 定位核验、旧扫描书历史运行、合成金标、单查询 trace、离线分块策略对比、容器/前端记录与实现核对见 [文档与图谱验证记录](document_graph_validation.md) 的对应主题记录；区域级描述来源目前仅由合成假模型/PDF 服务与 API 回归验证，不是真实模型区域定位或人工视觉验收。`1ef441c` 的双书各 2 页端到端与双视口只读浏览器核验仅覆盖两书 2×2 页小样本（3 个分块/episode、24 实体、40 关系）及该快照的图谱页只读流程，无人工复核/批准，不覆盖后续 UI/接口改动或完整登录工作流。这些结果只支持结构或哈希自洽、局部流程观察，不构成全量 OCR、视觉增强、入图、事实准确率、语料级评测或人工复核验收。当前没有经领域人员复核的金标，不能推出语料级准确率或证据蕴含结论；多轮生成已纳入正式需求但尚未实现，综合质量评测仍属于后续阶段。
 
-**决策基线（待签收）**：首期格式范围固定为 PDF、DOC、DOCX、TXT、Markdown、HTML、HTM，未知扩展名显式拒绝，不按来源/权利/类型设准入门槛，同时保留用户声明的来源、授权、用途与语言字段。单文件 512 MiB（登记路由 513 MiB 整请求余量）作为首期代码与运行上限，不视为业务确认规模。PDF 保留页码/块定位与页级 OCR/视觉增强，非 PDF 保留结构块或文档相对定位且不伪造页码；首期不保证区域级边界框引用，不可靠图像必须标记为未解析而非写入确定描述。
+**决策基线（待签收）**：首期格式范围固定为 PDF、DOC、DOCX、TXT、Markdown、HTML、HTM，未知扩展名显式拒绝，不按来源/权利/类型设准入门槛，同时保留用户声明的来源、授权、用途与语言字段。单文件 512 MiB（登记路由 513 MiB 整请求余量）作为首期代码与运行上限，不视为业务确认规模。PDF 保留页码/块定位与页级 OCR/视觉增强，非 PDF 保留结构块或文档相对定位且不伪造页码；首期页增强记录中的已接受 image/chart/caption 描述保存归一化有界区域 locator、模型 ID 与 `page-vision-regions-v1` 版本、逐条置信度和渲染页 PNG SHA-256 来源哈希，读取列表按语料/图谱范围与文档可见性过滤；区域坐标由模型自报，首期不按区域裁剪送模或保证真实模型定位准确率，不可靠图像必须标记为未解析而非写入确定描述。
 
-**验收口径**：各支持格式注册/解析/定位与来源快照测试通过；上传代理与 API 准入边界测试通过；PDF 页级增强与原件哈希核对通过，未知格式或未解析视觉内容显式报错。**仍未包含**：区域级视觉引用、扫描 PDF 全量 OCR/视觉精度目标、真实用户 DOC/DOCX/HTML 原件验收、语言/扫描件比例/总语料规模业务确认，以及 EPUB/RTF/ODT/PPTX 等新格式。**签收角色**：业务负责人、数据负责人、架构负责人。**机器记录**：`DEC-0.5-DOCUMENTS`（[business_decision_records.json](business_decision_records.json)，待签收）。
+**验收口径**：各支持格式注册/解析/定位与来源快照测试通过；上传代理与 API 准入边界测试通过；PDF 页级增强与原件哈希核对通过，页面视觉描述的有界区域/模型版本/置信度/来源哈希与范围可见性过滤由合成假模型/PDF 服务及 API 回归覆盖，未知格式或未解析视觉内容显式报错。**仍未包含**：真实模型区域定位准确率与按区域裁剪的视觉理解、扫描 PDF 全量 OCR/视觉精度目标、真实用户 DOC/DOCX/HTML 原件验收、语言/扫描件比例/总语料规模业务确认，以及 EPUB/RTF/ODT/PPTX 等新格式。**签收角色**：业务负责人、数据负责人、架构负责人。**机器记录**：`DEC-0.5-DOCUMENTS`（[business_decision_records.json](business_decision_records.json)，待签收）。
 
-**核对**：[验证记录](document_graph_validation.md)、[test_real_pdf_corpus.py](../tests/business_core/test_real_pdf_corpus.py)、[test_document_formats.py](../tests/business_core/test_document_formats.py)、[test_business_documents_api.py](../server/tests/test_business_documents_api.py)、[test_graph_evaluation.py](../tests/business_core/test_graph_evaluation.py)。
+**核对**：[验证记录](document_graph_validation.md)、[test_real_pdf_corpus.py](../tests/business_core/test_real_pdf_corpus.py)、[test_document_formats.py](../tests/business_core/test_document_formats.py)、[test_documents.py](../tests/business_core/test_documents.py)、[test_business_documents_api.py](../server/tests/test_business_documents_api.py)、[test_business_visual_descriptions.py](../server/tests/test_business_visual_descriptions.py)、[test_page_visual_descriptions.py](../tests/business_core/test_page_visual_descriptions.py)、[test_graph_evaluation.py](../tests/business_core/test_graph_evaluation.py)。
 
 ## 0.6 模型配置、预算与重试
 
