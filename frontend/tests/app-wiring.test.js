@@ -32,7 +32,7 @@ let samplesApi
 let scenariosApi
 let usersApi
 
-const DEFAULT_CHUNK_STRATEGY = 'recursive-boundaries-v2'
+const DEFAULT_CHUNK_STRATEGY = 'recursive-boundaries-v3'
 const SELECTED_CHUNK_STRATEGY = 'recursive-sentence-first-v1'
 
 function memoryStorage() {

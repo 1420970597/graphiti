@@ -28,7 +28,7 @@ test('task and overview views use grouped counts instead of per-task sample list
     'async function refreshGenerationTasks()',
     'async function openGenerationTaskDetails(',
   )
-  assert.match(refresh, /samplesApi\.counts\(\)/)
+  assert.match(refresh, /samplesApi\.counts\(/)
   assert.match(refresh, /mergeTaskSampleCounts\(tasks, counts\?\.by_task\)/)
   assert.doesNotMatch(refresh, /samplesApi\.list/)
 
@@ -36,7 +36,7 @@ test('task and overview views use grouped counts instead of per-task sample list
     "if (page !== 'overview' || !tokenPresent)",
     "if (page !== 'generation' || !tokenPresent)",
   )
-  assert.match(overview, /samplesApi\.counts\(\)/)
+  assert.match(overview, /samplesApi\.counts\(/)
   assert.match(overview, /countPendingReviewStatusCounts\(counts\?\.by_status\)/)
   assert.doesNotMatch(overview, /samplesApi\.list/)
 })
@@ -46,7 +46,7 @@ test('the task detail pages its samples and keeps the offset it is on', () => {
     'async function openGenerationTaskDetails(',
     'async function loadMoreGenerationTaskSamples(',
   )
-  assert.match(open, /samplesApi\.page\(\{ taskId, limit: DEFAULT_PAGE_SIZE, offset: 0 \}\)/)
+  assert.match(open, /samplesApi\.page\(\{ taskId, limit: DEFAULT_PAGE_SIZE, offset: 0 \}/)
   assert.match(open, /nextOffset: typeof samplePageResult\?\.next_offset === 'number'/)
 
   const more = flowBody(

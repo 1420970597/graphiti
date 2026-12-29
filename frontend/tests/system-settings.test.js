@@ -103,9 +103,9 @@ test('system settings page exposes the four-eyes toggle with its risk indication
 
   const loadGuard = mainSource.indexOf(
     'if (!shouldLoadSettingsUsers({ page, tokenPresent, identity }))',
-    mainSource.indexOf('systemSettingsApi.get()') - 600,
+    mainSource.indexOf('systemSettingsApi.get(') - 600,
   )
-  const loadCall = mainSource.indexOf('systemSettingsApi.get()')
+  const loadCall = mainSource.indexOf('systemSettingsApi.get(')
   assert.ok(loadGuard >= 0 && loadCall > loadGuard)
 
   const saveStart = mainSource.indexOf('  async function saveScenarioReviewSeparation(')

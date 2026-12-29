@@ -383,14 +383,14 @@ function uploadDocumentWithProgress(form, { onProgress, signal } = {}) {
 }
 
 export const scenariosApi = {
-  list(search = '', status = '', { limit = null, offset = 0 } = {}) {
+  list(search = '', status = '', { limit = null, offset = 0, signal = null } = {}) {
     const parameters = new URLSearchParams()
     if (search) parameters.set('search', search)
     if (status) parameters.set('status', status)
     if (limit !== null) parameters.set('limit', String(limit))
     if (offset) parameters.set('offset', String(offset))
     const query = parameters.size ? `?${parameters}` : ''
-    return request(`/scenarios/templates${query}`)
+    return request(`/scenarios/templates${query}`, signal ? { signal } : {})
   },
   create(values) {
     return request('/scenarios/templates', { method: 'POST', body: JSON.stringify(values) })
@@ -463,17 +463,18 @@ export const generationApi = {
   createTask(values) {
     return request('/tasks', { method: 'POST', body: JSON.stringify(values) })
   },
-  listTasks() {
-    return request('/tasks')
+  listTasks(options = {}) {
+    return request('/tasks', options?.signal ? { signal: options.signal } : {})
   },
-  getTask(taskId) {
-    return request(`/tasks/${encodeURIComponent(taskId)}`)
+  getTask(taskId, options = {}) {
+    return request(`/tasks/${encodeURIComponent(taskId)}`, options?.signal ? { signal: options.signal } : {})
   },
-  generate(taskId, values, idempotencyKey) {
+  generate(taskId, values, idempotencyKey, options = {}) {
     return request(`/tasks/${encodeURIComponent(taskId)}/generate`, {
       method: 'POST',
       body: JSON.stringify(values),
       headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {},
+      ...(options?.signal ? { signal: options.signal } : {}),
     })
   },
 }
@@ -502,37 +503,45 @@ export const jobsApi = {
 }
 
 export const samplesApi = {
-  list({ taskId = '', status = '' } = {}) {
+  list({ taskId = '', status = '', signal = null } = {}, options = {}) {
+    const resolvedSignal = signal ?? options?.signal ?? null
     const parameters = new URLSearchParams()
     if (taskId) parameters.set('task_id', taskId)
     if (status) parameters.set('status', status)
     const query = parameters.size ? `?${parameters}` : ''
-    return request(`/samples${query}`)
+    return request(`/samples${query}`, resolvedSignal ? { signal: resolvedSignal } : {})
   },
-  page({ taskId = '', status = '', search = '', limit = 50, offset = 0 } = {}) {
+  page({ taskId = '', status = '', search = '', limit = 50, offset = 0, signal = null } = {}, options = {}) {
+    const resolvedSignal = signal ?? options?.signal ?? null
     const parameters = new URLSearchParams({ limit: String(limit) })
     if (taskId) parameters.set('task_id', taskId)
     if (status) parameters.set('status', status)
     if (search) parameters.set('search', search)
     if (offset) parameters.set('offset', String(offset))
-    return request(`/samples/page?${parameters}`)
+    return request(`/samples/page?${parameters}`, resolvedSignal ? { signal: resolvedSignal } : {})
   },
-  counts({ taskId = '', status = '', search = '' } = {}) {
+  counts({ taskId = '', status = '', search = '', signal = null } = {}, options = {}) {
+    const resolvedSignal = signal ?? options?.signal ?? null
     const parameters = new URLSearchParams()
     if (taskId) parameters.set('task_id', taskId)
     if (status) parameters.set('status', status)
     if (search) parameters.set('search', search)
     const query = parameters.size ? `?${parameters}` : ''
-    return request(`/samples/counts${query}`)
+    return request(`/samples/counts${query}`, resolvedSignal ? { signal: resolvedSignal } : {})
   },
-  get(sampleId) {
-    return request(`/samples/${encodeURIComponent(sampleId)}`)
+  get(sampleId, options = {}) {
+    return request(`/samples/${encodeURIComponent(sampleId)}`, options?.signal ? { signal: options.signal } : {})
   },
-  score(sampleId, values) {
+  score(sampleId, values, options = {}) {
+    const normalized = typeof options === 'string' ? { idempotencyKey: options } : (options ?? {})
+    const signal = normalized.signal ?? null
+    const idempotencyKey = normalized.idempotencyKey ?? normalized.idempotency_key ?? null
     return request(`/samples/${encodeURIComponent(sampleId)}/score`, {
       method: 'POST',
       body: JSON.stringify(values),
+      headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {},
       timeoutMs: LONG_REQUEST_TIMEOUT_MS,
+      ...(signal ? { signal } : {}),
     })
   },
   review(sampleId, values, { ifMatch = '' } = {}) {
@@ -545,11 +554,16 @@ export const samplesApi = {
 }
 
 export const datasetsApi = {
-  preview(values) {
+  preview(values, options = {}) {
+    const normalized = typeof options === 'string' ? { signal: options } : (options ?? {})
+    const signal = normalized.signal ?? null
+    const idempotencyKey = normalized.idempotencyKey ?? normalized.idempotency_key ?? null
     return request('/datasets/export/preview', {
       method: 'POST',
       body: JSON.stringify(values),
+      headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {},
       timeoutMs: LONG_REQUEST_TIMEOUT_MS,
+      ...(signal ? { signal } : {}),
     })
   },
   async export(values, options = {}) {
@@ -588,10 +602,11 @@ export const datasetsApi = {
       },
     })
   },
-  listExports({ limit = 100, offset = 0 } = {}) {
+  listExports({ limit = 100, offset = 0, signal = null } = {}, options = {}) {
+    const resolvedSignal = signal ?? options?.signal ?? null
     const parameters = new URLSearchParams({ limit: String(limit) })
     if (offset) parameters.set('offset', String(offset))
-    return request(`/datasets/exports?${parameters}`)
+    return request(`/datasets/exports?${parameters}`, resolvedSignal ? { signal: resolvedSignal } : {})
   },
   downloadExport(exportId, options = {}) {
     return requestBlob(`/datasets/exports/${encodeURIComponent(exportId)}/download`, {
@@ -673,8 +688,8 @@ export const accountApi = {
 }
 
 export const usersApi = {
-  list() {
-    return request('/users')
+  list(options = {}) {
+    return request('/users', options?.signal ? { signal: options.signal } : {})
   },
   create(values) {
     return request('/users', { method: 'POST', body: JSON.stringify(values) })
@@ -688,8 +703,8 @@ export const usersApi = {
 }
 
 export const systemSettingsApi = {
-  get() {
-    return request('/system-settings')
+  get(options = {}) {
+    return request('/system-settings', options?.signal ? { signal: options.signal } : {})
   },
   update(values) {
     return request('/system-settings', {
@@ -703,17 +718,18 @@ export const documentsApi = {
   formats() {
     return request('/documents/formats')
   },
-  list(corpusId = '', { search = '', limit = null, offset = 0 } = {}) {
+  list(corpusId = '', { search = '', limit = null, offset = 0, signal = null } = {}, options = {}) {
+    const resolvedSignal = signal ?? options?.signal ?? null
     const parameters = new URLSearchParams()
     if (corpusId) parameters.set('corpus_id', corpusId)
     if (search) parameters.set('search', search)
     if (limit !== null) parameters.set('limit', String(limit))
     if (offset) parameters.set('offset', String(offset))
     const query = parameters.size ? `?${parameters}` : ''
-    return request(`/documents${query}`)
+    return request(`/documents${query}`, resolvedSignal ? { signal: resolvedSignal } : {})
   },
-  get(documentId) {
-    return request(`/documents/${encodeURIComponent(documentId)}`)
+  get(documentId, options = {}) {
+    return request(`/documents/${encodeURIComponent(documentId)}`, options?.signal ? { signal: options.signal } : {})
   },
   getExportPolicy(documentId) {
     return request(`/documents/${encodeURIComponent(documentId)}/export-policy`)
@@ -745,18 +761,28 @@ export const documentsApi = {
       body: JSON.stringify({ chunk_ids: chunkIds }),
     })
   },
-  previewChunkProfile(documentId, profile) {
+  previewChunkProfile(documentId, profile, options = {}) {
+    const normalized = typeof options === 'string' ? { signal: options } : (options ?? {})
+    const signal = normalized.signal ?? null
+    const idempotencyKey = normalized.idempotencyKey ?? normalized.idempotency_key ?? null
     return request(`/documents/${encodeURIComponent(documentId)}/chunk-preview`, {
       method: 'POST',
       body: JSON.stringify(profile),
+      headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {},
       timeoutMs: LONG_REQUEST_TIMEOUT_MS,
+      ...(signal ? { signal } : {}),
     })
   },
-  applyChunkProfile(documentId, values) {
+  applyChunkProfile(documentId, values, options = {}) {
+    const normalized = typeof options === 'string' ? { signal: options } : (options ?? {})
+    const signal = normalized.signal ?? null
+    const idempotencyKey = normalized.idempotencyKey ?? normalized.idempotency_key ?? null
     return request(`/documents/${encodeURIComponent(documentId)}/chunk-profile`, {
       method: 'PUT',
       body: JSON.stringify(values),
+      headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {},
       timeoutMs: LONG_REQUEST_TIMEOUT_MS,
+      ...(signal ? { signal } : {}),
     })
   },
   pageImage(documentId, pageNumber, options = {}) {
@@ -778,31 +804,52 @@ export const documentsApi = {
     }
     return uploadDocumentWithProgress(form, options)
   },
-  enrichPage(documentId, pageNumber) {
+  enrichPage(documentId, pageNumber, options = {}) {
+    const normalized = typeof options === 'string' ? { signal: options } : (options ?? {})
+    const signal = normalized.signal ?? null
+    const idempotencyKey = normalized.idempotencyKey ?? normalized.idempotency_key ?? null
     return request(
       `/documents/${encodeURIComponent(documentId)}/pages/${encodeURIComponent(pageNumber)}/enrich`,
-      { method: 'POST', timeoutMs: LONG_REQUEST_TIMEOUT_MS },
+      {
+        method: 'POST',
+        timeoutMs: LONG_REQUEST_TIMEOUT_MS,
+        headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {},
+        ...(signal ? { signal } : {}),
+      },
     )
   },
-  enrichPages(documentId, pageNumbers) {
+  enrichPages(documentId, pageNumbers, options = {}) {
+    const normalized = typeof options === 'string' ? { signal: options } : (options ?? {})
+    const signal = normalized.signal ?? null
+    const idempotencyKey = normalized.idempotencyKey ?? normalized.idempotency_key ?? null
     return request(`/documents/${encodeURIComponent(documentId)}/page-enrichment-jobs`, {
       method: 'POST',
       body: JSON.stringify({ page_numbers: pageNumbers }),
+      headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {},
+      ...(signal ? { signal } : {}),
     })
   },
-  ingest(documentId, allowUnresolvedPages = false, idempotencyKey) {
+  ingest(documentId, allowUnresolvedPages = false, idempotencyKey, options = {}) {
+    const normalized = typeof idempotencyKey === 'object' && idempotencyKey !== null
+      ? { ...idempotencyKey, ...options }
+      : options
+    const resolvedIdempotencyKey = typeof idempotencyKey === 'string'
+      ? idempotencyKey
+      : (normalized.idempotencyKey ?? normalized.idempotency_key ?? null)
+    const signal = normalized.signal ?? null
     const query = allowUnresolvedPages ? '?allow_unresolved_pages=true' : ''
     return request(`/documents/${encodeURIComponent(documentId)}/ingest${query}`, {
       method: 'POST',
-      headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {},
+      headers: resolvedIdempotencyKey ? { 'Idempotency-Key': resolvedIdempotencyKey } : {},
+      ...(signal ? { signal } : {}),
     })
   },
 }
 
 export const graphApi = {
-  getExtractionProfile(graphScope) {
+  getExtractionProfile(graphScope, options = {}) {
     const parameters = new URLSearchParams({ graph_scope: graphScope })
-    return request(`/graph/extraction-profile?${parameters}`)
+    return request(`/graph/extraction-profile?${parameters}`, options?.signal ? { signal: options.signal } : {})
   },
   createExtractionProfile(graphScope, profile) {
     return request('/graph/extraction-profile', {
@@ -810,14 +857,16 @@ export const graphApi = {
       body: JSON.stringify({ graph_scope: graphScope, profile }),
     })
   },
-  search(graphScope, query, limit = 10, filters = {}) {
+  search(graphScope, query, limit = 10, filters = {}, options = {}) {
+    const normalized = typeof filters === 'object' && filters !== null ? filters : {}
+    const signal = options?.signal ?? normalized.signal ?? null
     const parameters = new URLSearchParams({ graph_scope: graphScope, query, limit: String(limit) })
-    const entityUuid = typeof filters.entity_uuid === 'string' ? filters.entity_uuid.trim() : ''
+    const entityUuid = typeof normalized.entity_uuid === 'string' ? normalized.entity_uuid.trim() : ''
     // Relation names are exact identifiers; only blank values are omitted.
-    const relationType = typeof filters.relation_type === 'string' ? filters.relation_type : ''
+    const relationType = typeof normalized.relation_type === 'string' ? normalized.relation_type : ''
     if (entityUuid) parameters.set('entity_uuid', entityUuid)
     if (relationType.trim()) parameters.set('relation_type', relationType)
-    return request(`/graph/search?${parameters}`, { timeoutMs: LONG_REQUEST_TIMEOUT_MS })
+    return request(`/graph/search?${parameters}`, { timeoutMs: LONG_REQUEST_TIMEOUT_MS, ...(signal ? { signal } : {}) })
   },
   reviewRelation(edgeUuid, graphScope, values) {
     const parameters = new URLSearchParams({ graph_scope: graphScope })
