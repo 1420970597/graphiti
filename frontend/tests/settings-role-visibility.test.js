@@ -197,7 +197,7 @@ test('settings UI guards pending and denied routes before exposing admin control
   )
   const usersEffect = mainSource.slice(usersEffectStart, usersEffectEnd)
   const guardReturnAt = usersEffect.indexOf('return undefined')
-  const listCallAt = usersEffect.indexOf('usersApi.list()')
+  const listCallAt = usersEffect.indexOf('usersApi.list(')
   assert.ok(guardReturnAt >= 0 && listCallAt > guardReturnAt)
 
   const reloadUsersStart = mainSource.indexOf('  function reloadUsers()')
@@ -207,7 +207,7 @@ test('settings UI guards pending and denied routes before exposing admin control
   )
   const reloadUsersView = mainSource.slice(reloadUsersStart, reloadUsersEnd)
   const reloadGuardAt = reloadUsersView.indexOf("resolveSettingsAccess(identity) !== 'granted'")
-  const reloadListAt = reloadUsersView.indexOf('usersApi.list()')
+  const reloadListAt = reloadUsersView.indexOf('usersApi.list(')
   assert.ok(reloadGuardAt >= 0 && reloadListAt > reloadGuardAt)
 })
 

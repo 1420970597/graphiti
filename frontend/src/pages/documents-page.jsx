@@ -26,6 +26,7 @@ export default function renderDocumentsPage(app) {
   const {
     cancelDocumentUpload,
     cancelJob,
+    cancelGraphSearch,
     changeGraphScope,
     changeGraphSearchLimit,
     closeDocumentDetails,
@@ -233,6 +234,7 @@ export default function renderDocumentsPage(app) {
               <Field label="图谱范围"><Input value={graphScope} onChange={(event) => changeGraphScope(event.target.value)} list={GRAPH_SCOPE_OPTIONS_ID} placeholder="选择或输入已授权范围" required maxLength={nativeMaxLength(GRAPH_SCOPE_MAX_LENGTH)} /></Field>
               <Field label="实体、关系或主题"><Input value={graphQuery} onChange={(event) => setGraphQuery(event.target.value)} required minLength={2} maxLength={nativeMaxLength(GRAPH_SEARCH_QUERY_MAX_LENGTH)} placeholder="输入检索主题" /></Field>
               <Button variant="primary" iconLeft={<Search size={15} />} type="submit" disabled={graphState.loading}>{graphState.loading ? '检索中…' : '检索图谱'}</Button>
+              {graphState.loading && <Button variant="secondary" type="button" onClick={cancelGraphSearch}>取消检索</Button>}
               <DropdownField label="每页条数" value={String(graphSearchLimit)} onValueChange={(value) => changeGraphSearchLimit(Number(value))} options={GRAPH_SEARCH_LIMIT_OPTIONS} disabled={graphState.loading} />
               <datalist id={GRAPH_SCOPE_OPTIONS_ID}>
                 {graphScopeOptions.map((option) => <option key={option.value} value={option.value} label={graphScopeOptionLabel(option)}>{graphScopeOptionLabel(option)}</option>)}
@@ -261,6 +263,7 @@ export default function renderDocumentsPage(app) {
               </div>
             </form>
             {graphState.error && <div className="graph-feedback"><Callout variant="danger" title="图谱检索失败" description={graphState.error} /></div>}
+            {graphState.cancelled && <div className="graph-feedback"><Callout variant="info" title="检索已取消" description="已中止本次图谱检索，可修改条件后重新检索。" /></div>}
             {graphState.loading && <div className="loading-state">正在检索授权范围内的实体、关系和来源记录…</div>}
             {!graphState.loading && !graphState.error && !graphResults && <div className="empty-state graph-empty-state">输入图谱范围和主题开始检索；结果将显示在本页，可直接修改条件重新检索。</div>}
             {graphResults && <>
