@@ -15,7 +15,14 @@ import {
   isCurrentRequest,
 } from '../src/request-state.js'
 import { DEFAULT_PAGE_SIZE, pageRequestKey } from '../src/pagination.js'
-import { SCENARIO_SEARCH_MAX_LENGTH, textLimitError } from '../src/input-limits.js'
+import {
+  SCENARIO_FORCES_MAX_BYTES,
+  SCENARIO_JSON_MAX_BYTES,
+  SCENARIO_SEARCH_MAX_LENGTH,
+  SCENARIO_STAGES_MAX_BYTES,
+  scenarioJsonLimitError,
+  textLimitError,
+} from '../src/input-limits.js'
 
 const mainSource = readFileSync(new URL('../src/main.jsx', import.meta.url), 'utf8')
 
@@ -114,6 +121,8 @@ function createScenarioHarness({ dialog = { templateId: '' }, formValues = {} } 
     'setScenarioState', 'scenarioListRequest', 'beginRequest', 'isCurrentRequest',
     'scenarioPage', 'setScenarioPage', 'pageRequestKey', 'DEFAULT_PAGE_SIZE',
     'textLimitError', 'SCENARIO_SEARCH_MAX_LENGTH',
+    'scenarioJsonLimitError', 'SCENARIO_JSON_MAX_BYTES', 'SCENARIO_FORCES_MAX_BYTES',
+    'SCENARIO_STAGES_MAX_BYTES',
     `${searchBody}\n${saveBody}\n${loadBody}\nreturn { saveScenario, loadScenarios }`,
   )
   const handlers = createHandlers(
@@ -154,6 +163,10 @@ function createScenarioHarness({ dialog = { templateId: '' }, formValues = {} } 
     DEFAULT_PAGE_SIZE,
     textLimitError,
     SCENARIO_SEARCH_MAX_LENGTH,
+    scenarioJsonLimitError,
+    SCENARIO_JSON_MAX_BYTES,
+    SCENARIO_FORCES_MAX_BYTES,
+    SCENARIO_STAGES_MAX_BYTES,
   )
 
   return {
