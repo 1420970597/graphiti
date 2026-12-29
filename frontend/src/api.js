@@ -68,6 +68,11 @@ function expireSessionOnUnauthorized(session, path) {
 // long job synchronously opt into the long budget explicitly.
 const REQUEST_TIMEOUT_MS = 30_000
 const LONG_REQUEST_TIMEOUT_MS = 10 * 60_000
+// Uploads stream the file before the server parses and registers it. Apply the
+// long synchronous budget plus one second per MiB of transfer allowance, capped
+// so an upload always settles instead of hanging indefinitely.
+const UPLOAD_TIMEOUT_PER_MIB_MS = 1_000
+const UPLOAD_TIMEOUT_MAX_MS = 30 * 60_000
 const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 
 const SAFE_VALIDATION_LOCATION = 'request'
@@ -234,6 +239,23 @@ function createTimeoutError(method) {
   return error
 }
 
+function createUploadTimeoutError() {
+  const error = new Error('上传超时，文档可能已登记，请刷新文档列表确认后再重试')
+  error.name = 'TimeoutError'
+  return error
+}
+
+function resolveUploadTimeoutMs(fileSize, configuredTimeoutMs) {
+  if (Number.isFinite(configuredTimeoutMs) && configuredTimeoutMs > 0) {
+    return configuredTimeoutMs
+  }
+  const size = typeof fileSize === 'number' && Number.isFinite(fileSize) && fileSize > 0
+    ? fileSize
+    : 0
+  const transferAllowanceMs = Math.floor(size / (1024 * 1024)) * UPLOAD_TIMEOUT_PER_MIB_MS
+  return Math.min(UPLOAD_TIMEOUT_MAX_MS, LONG_REQUEST_TIMEOUT_MS + transferAllowanceMs)
+}
+
 // Bounds headers and body consumption together, while still honoring a caller
 // signal. The timer and the caller listener are always released on settlement.
 async function fetchBounded(url, options = {}, { timeoutMs = REQUEST_TIMEOUT_MS, readResponse } = {}) {
@@ -343,7 +365,11 @@ function createAbortError() {
   return error
 }
 
-function uploadDocumentWithProgress(form, { onProgress, signal } = {}) {
+function uploadDocumentWithProgress(form, {
+  onProgress,
+  signal,
+  timeoutMs = LONG_REQUEST_TIMEOUT_MS,
+} = {}) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(createAbortError())
@@ -378,6 +404,7 @@ function uploadDocumentWithProgress(form, { onProgress, signal } = {}) {
     }
 
     xhr.open('POST', `${API_ROOT}/documents`)
+    xhr.timeout = resolveUploadTimeoutMs(null, timeoutMs)
     xhr.withCredentials = true
     const uploadCsrfToken = csrfToken()
     if (uploadCsrfToken) xhr.setRequestHeader('X-CSRF-Token', uploadCsrfToken)
@@ -418,7 +445,7 @@ function uploadDocumentWithProgress(form, { onProgress, signal } = {}) {
       if (xhr.status === 401) expireSessionOnUnauthorized(session, '/documents')
     }
     xhr.onerror = () => settle(reject, new Error('网络错误，上传未完成，请检查连接后重试'))
-    xhr.ontimeout = () => settle(reject, new Error('上传超时，请重试'))
+    xhr.ontimeout = () => settle(reject, createUploadTimeoutError())
     xhr.onabort = () => settle(reject, createAbortError())
     signal?.addEventListener('abort', handleAbort, { once: true })
     xhr.send(form)
@@ -939,7 +966,8 @@ export const documentsApi = {
       if (value === undefined || value === null || value === '') continue
       form.append(key, String(value))
     }
-    return uploadDocumentWithProgress(form, options)
+    const timeoutMs = resolveUploadTimeoutMs(file?.size, options.timeoutMs)
+    return uploadDocumentWithProgress(form, { ...options, timeoutMs })
   },
   enrichPage(documentId, pageNumber, options = {}) {
     const normalized = typeof options === 'string' ? { signal: options } : (options ?? {})
