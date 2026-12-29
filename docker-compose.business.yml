@@ -47,6 +47,7 @@ services:
       BUSINESS_CODE_VERSION: ${BUSINESS_CODE_VERSION:-}
       BUSINESS_SCENARIO_REVIEW_SEPARATION: ${BUSINESS_SCENARIO_REVIEW_SEPARATION:-false}
       BUSINESS_TRUST_PROXY_HEADERS: "true"
+      BUSINESS_SESSION_COOKIE_SECURE: "true"
       # 1.0 keeps full request audit; lower values may sample only successful,
       # non-sensitive metadata reads from the exact allowlist in business_app.py.
       BUSINESS_AUDIT_READ_SAMPLE_RATE: ${BUSINESS_AUDIT_READ_SAMPLE_RATE:-1.0}

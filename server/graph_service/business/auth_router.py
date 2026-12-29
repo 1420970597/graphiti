@@ -4,7 +4,9 @@ import ipaddress
 from datetime import datetime
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Request, status
+import secrets
+
+from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response, status
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationInfo, field_validator
 
@@ -51,6 +53,7 @@ class LoginResponse(BaseModel):
     access_token: str
     token_type: str = 'bearer'
     expires_at: datetime
+    csrf_token: str
 
 
 class PasswordChangeRequest(BaseModel):
@@ -206,8 +209,27 @@ async def _record_login_audit(
 
 @router.post('/auth/login', response_model=LoginResponse)
 async def login(
-    request: LoginRequest, user_store: UserStoreDep, http_request: Request
+    request: LoginRequest,
+    user_store: UserStoreDep,
+    http_request: Request,
+    response: Response,
 ) -> LoginResponse:
+    # Reject cross-origin login attempts when an Origin is supplied. Browsers
+    # always send Origin for cross-site POSTs, so this blocks login CSRF while
+    # leaving same-origin and Origin-less (API client) requests untouched.
+    origin = http_request.headers.get('origin')
+    if origin:
+        try:
+            from urllib.parse import urlparse
+
+            origin_host = urlparse(origin).netloc
+        except Exception:
+            origin_host = ''
+        if not origin_host or origin_host != http_request.headers.get('host', ''):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail='business CSRF validation failed',
+            )
     source_address = _login_source_address(http_request)
     try:
         reservation = await run_in_threadpool(
@@ -259,14 +281,53 @@ async def login(
         )
         raise _invalid_credentials_error()
     token, expires_at = session
-    return LoginResponse(access_token=token, expires_at=expires_at)
+    settings = get_settings()
+    csrf_token = secrets.token_urlsafe(32)
+    cookie_secure = settings.business_session_cookie_secure
+    cookie_samesite = settings.business_session_cookie_samesite
+    ttl_seconds = get_settings().business_auth_token_ttl_seconds
+    response.set_cookie(
+        key=settings.business_session_cookie_name,
+        value=token,
+        max_age=ttl_seconds,
+        expires=expires_at,
+        path='/',
+        httponly=True,
+        secure=cookie_secure,
+        samesite=cookie_samesite,
+    )
+    response.set_cookie(
+        key=settings.business_csrf_cookie_name,
+        value=csrf_token,
+        max_age=ttl_seconds,
+        expires=expires_at,
+        path='/',
+        httponly=False,
+        secure=cookie_secure,
+        samesite=cookie_samesite,
+    )
+    return LoginResponse(access_token=token, expires_at=expires_at, csrf_token=csrf_token)
 
 
 @router.post('/auth/logout', status_code=status.HTTP_204_NO_CONTENT)
-async def logout(request: Request, principal: BusinessPrincipalDep, user_store: UserStoreDep):
+async def logout(
+    request: Request,
+    response: Response,
+    principal: BusinessPrincipalDep,
+    user_store: UserStoreDep,
+):
     token = getattr(request.state, 'business_session_token', None)
     if token is not None:
         user_store.revoke_session(token)
+    settings = get_settings()
+    for cookie_name in (settings.business_session_cookie_name, settings.business_csrf_cookie_name):
+        response.delete_cookie(
+            key=cookie_name,
+            path='/',
+            secure=settings.business_session_cookie_secure,
+            samesite=settings.business_session_cookie_samesite,
+            httponly=(cookie_name == settings.business_session_cookie_name),
+        )
 
 
 def _session_invalid_error() -> HTTPException:
