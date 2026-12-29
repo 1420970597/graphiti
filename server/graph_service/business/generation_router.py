@@ -2235,8 +2235,14 @@ async def return_sample_for_regeneration(
             # A concurrent identical retry may have committed while this
             # request waited for the write lock; replay it instead of writing.
             replay = return_store.find_by_request_key(request_key)
-            if replay is None and legacy_request_key is not None and legacy_request_key != request_key:
-                replay = return_store.find_by_request_key(legacy_request_key)
+            if (
+                replay is None
+                and legacy_request_key is not None
+                and legacy_request_key != request_key
+            ):
+                legacy_replay = return_store.find_by_request_key(legacy_request_key)
+                if legacy_replay is not None and legacy_replay.actor == principal.subject:
+                    replay = legacy_replay
             if replay is not None:
                 if replay.request_sha256 != request_sha256:
                     raise HTTPException(status_code=409, detail=SAMPLE_RETURN_KEY_REUSED_DETAIL)

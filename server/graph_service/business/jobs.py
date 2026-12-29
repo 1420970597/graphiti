@@ -999,11 +999,6 @@ class SQLiteJobQueue:
                 'SELECT * FROM business_jobs WHERE idempotency_key = ? AND actor_subject = ?',
                 (idempotency_key, actor_subject),
             ).fetchone()
-            if row is None:
-                row = connection.execute(
-                    'SELECT * FROM business_jobs WHERE idempotency_key = ? AND actor_subject IS NULL',
-                    (idempotency_key,),
-                ).fetchone()
         if row is not None:
             return row
         if actor_subject is None:
@@ -1018,12 +1013,6 @@ class SQLiteJobQueue:
                 'WHERE idempotency_key = ? AND actor_subject = ?',
                 (idempotency_key, actor_subject),
             ).fetchone()
-            if alias is None:
-                alias = connection.execute(
-                    'SELECT job_id FROM business_job_idempotency_aliases '
-                    'WHERE idempotency_key = ? AND actor_subject IS NULL',
-                    (idempotency_key,),
-                ).fetchone()
         if alias is None:
             return None
         return connection.execute(

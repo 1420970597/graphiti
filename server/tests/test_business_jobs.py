@@ -844,10 +844,16 @@ def test_idempotency_key_legacy_record_replays(tmp_path):
 
     reopened = SQLiteJobQueue(database_path)
     try:
+        # An explicitly unscoped (direct) caller preserves legacy replay.
         replay = reopened.enqueue(
-            'generation', {'task_id': 'task-1'}, idempotency_key='legacy-shared-key', quota_actor='carol'
+            'generation', {'task_id': 'task-1'}, idempotency_key='legacy-shared-key'
         )
         assert str(replay.job_id) == legacy_job_id
+        # An authenticated caller does not replay the unattributed legacy row.
+        isolated = reopened.enqueue(
+            'generation', {'task_id': 'task-1'}, idempotency_key='legacy-shared-key', quota_actor='carol'
+        )
+        assert str(isolated.job_id) != legacy_job_id
     finally:
         reopened.close()
 

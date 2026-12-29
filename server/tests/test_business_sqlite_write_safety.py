@@ -506,3 +506,56 @@ def test_legacy_dataset_task_schema_migrates(tmp_path):
         repository._connection.commit()
     finally:
         repository.close()
+
+
+def test_task_idempotency_key_is_scoped_by_actor(repository):
+    snapshot = _published_snapshot(repository)
+    first = repository.create_task(
+        _task_request(snapshot, idempotency_key='shared-task-key'),
+        actor_subject='alice',
+    )
+    second = repository.create_task(
+        _task_request(snapshot, idempotency_key='shared-task-key'),
+        actor_subject='bob',
+    )
+    assert first.task_id != second.task_id
+
+    replay = repository.create_task(
+        _task_request(snapshot, idempotency_key='shared-task-key'),
+        actor_subject='alice',
+    )
+    assert replay.task_id == first.task_id
+
+
+def test_task_legacy_idempotency_key_does_not_replay_for_authenticated_actor(repository):
+    # Simulate an unattributed legacy row by inserting directly.
+    import sqlite3
+
+    snapshot = _published_snapshot(repository)
+    repository._connection.execute(
+        'INSERT INTO dataset_tasks '
+        '(task_id, task_type, scenario_id, scenario_snapshot_version, graph_scope, '
+        'status, progress, error, idempotency_key, idempotency_actor, created_at, updated_at) '
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        (
+            str(uuid4()),
+            'synthetic_generation',
+            str(snapshot.scenario_id),
+            snapshot.snapshot_version,
+            snapshot.graph_scope or 'synthetic-scope',
+            'queued',
+            0,
+            None,
+            'legacy-task-shared-key',
+            None,
+            '2026-01-01T00:00:00',
+            '2026-01-01T00:00:00',
+        ),
+    )
+    repository._connection.commit()
+
+    created = repository.create_task(
+        _task_request(snapshot, idempotency_key='legacy-task-shared-key'),
+        actor_subject='carol',
+    )
+    assert created.idempotency_key == 'legacy-task-shared-key'

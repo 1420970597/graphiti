@@ -1715,12 +1715,6 @@ class BusinessRepository:
                             'AND idempotency_actor = ?',
                             (idempotency_key, actor_subject),
                         ).fetchone()
-                        if existing is None:
-                            existing = self._connection.execute(
-                                'SELECT task_id FROM dataset_tasks WHERE idempotency_key = ? '
-                                'AND idempotency_actor IS NULL',
-                                (idempotency_key,),
-                            ).fetchone()
                     if existing is not None:
                         task = self.get_task(UUID(existing['task_id']))
                         if task is None:
