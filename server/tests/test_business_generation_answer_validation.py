@@ -181,7 +181,7 @@ def test_citation_validation_resolves_source_keys_document_pages_and_scenario_fi
     assert validation['scenario_binding']['scenario_snapshot_id'] == 'scenario-1:2'
 
 
-def test_citation_section_block_covers_structured_answer_claims():
+def test_citation_section_does_not_cover_uncited_body_claims():
     validation = validate_generated_answer(
         answer=('结论：实体甲与实体乙存在关系。\n依据：图谱关系证据。\n引用：[graph_edge:edge-1]'),
         template='结论：\n依据：\n引用：',
@@ -193,9 +193,70 @@ def test_citation_section_block_covers_structured_answer_claims():
         **_scenario_binding_kwargs(),
     )
 
+    assert validation['status'] == 'needs_review'
+    messages = [issue['message'] for issue in validation['issues']]
+    assert any(
+        'answer claim 1 has no supporting evidence citation' in message for message in messages
+    )
+    assert any(
+        'answer claim 2 has no supporting evidence citation' in message for message in messages
+    )
+    assert validation['evidence_support']['unsupported_claim_count'] == 2
+
+
+def test_explicit_bibliography_mapping_covers_each_body_claim():
+    validation = validate_generated_answer(
+        answer=(
+            '结论：实体甲与实体乙存在关系 [1]。\n'
+            '依据：场景字段给出补充信息 [2]。\n'
+            '引用：\n'
+            '[1] graph_edge:edge-1\n'
+            '[2] field_path=/area'
+        ),
+        template='结论：\n依据：\n引用：',
+        template_version='answer-v1',
+        question='事实是什么？',
+        scenario_context='{}',
+        evidence=_evidence(),
+        scenario_evidence_version='snapshot-fields.v2',
+        **_scenario_binding_kwargs(),
+    )
+
     assert validation['status'] == 'passed', validation['issues']
     assert validation['evidence_support']['status'] == 'verified'
-    assert validation['citations']['source_keys'] == ['graph_edge:edge-1']
+    assert validation['evidence_support']['unsupported_claim_count'] == 0
+    assert validation['citations']['source_keys'] == [
+        'graph_edge:edge-1',
+        'scenario_field:scenario-field:example:/area',
+    ]
+    assert [item['kind'] for item in validation['citations']['items']] == [
+        'bibliography',
+        'bibliography',
+    ]
+    assert [item['marker'] for item in validation['citations']['items']] == ['[1]', '[2]']
+
+
+def test_unresolved_bibliography_entry_does_not_cover_claim():
+    validation = validate_generated_answer(
+        answer='结论：实体甲与实体乙存在关系 [1]。\n引用：\n[1] graph_edge:missing-edge',
+        template='结论：\n依据：\n引用：',
+        template_version='answer-v1',
+        question='事实是什么？',
+        scenario_context='{}',
+        evidence=_evidence(),
+        scenario_evidence_version='snapshot-fields.v2',
+        **_scenario_binding_kwargs(),
+    )
+
+    assert validation['status'] == 'needs_review'
+    messages = [issue['message'] for issue in validation['issues']]
+    assert any(
+        'answer bibliography entry [1] does not resolve to supplied evidence' in message
+        for message in messages
+    )
+    assert any(
+        'answer claim 1 has no supporting evidence citation' in message for message in messages
+    )
 
 
 @pytest.mark.parametrize(
@@ -306,11 +367,17 @@ def test_scenario_binding_validation_rejects_version_and_context_mismatches():
     assert any('scenario evidence version is unknown or unsupported' in error for error in errors)
 
 
-def _stored_sample(validation: dict[str, Any], *, answer: str, metadata=None):
+def _stored_sample(
+    validation: dict[str, Any],
+    *,
+    answer: str,
+    think: str | None = '分析。',
+    metadata=None,
+):
     return SimpleNamespace(
         sample_id='sample-1',
         question='问题？',
-        think='分析。',
+        think=think,
         answer=answer,
         scenario_id='scenario-1',
         scenario_version='2',
@@ -331,24 +398,33 @@ def _stored_sample(validation: dict[str, Any], *, answer: str, metadata=None):
     )
 
 
-def test_stored_answer_validation_metadata_must_match_content_and_scenario_binding():
-    valid_answer = '结论：事实引用 [graph_edge:edge-1]。'
-    validation = validate_generated_answer(
-        answer=valid_answer,
-        template='[[required_sections: 结论]]\n必须引用证据。',
-        template_version='answer-v1',
-        question='问题？',
-        scenario_context=json.dumps({'area': 'training-area'}, ensure_ascii=False),
+def _valid_stored_validation(*, answer: str, think: str = '分析。') -> dict[str, Any]:
+    scenario_context = json.dumps({'area': 'training-area'}, ensure_ascii=False)
+    think_validation = validate_generated_think(
+        think=think,
+        template='按步骤整理。',
+        template_version='think-v1',
         evidence=_evidence(),
-        think_validation={
-            'status': 'passed',
-            'issues': [],
-            'template': {'version': 'think-v1', 'sha256': 'a' * 64},
-            'template_adherence': {},
-        },
+        scenario_context=scenario_context,
         scenario_evidence_version='snapshot-fields.v2',
         **_scenario_binding_kwargs(),
     )
+    return validate_generated_answer(
+        answer=answer,
+        template='[[required_sections: 结论]]\n必须引用证据。',
+        template_version='answer-v1',
+        question='问题？',
+        scenario_context=scenario_context,
+        evidence=_evidence(),
+        think_validation=think_validation,
+        scenario_evidence_version='snapshot-fields.v2',
+        **_scenario_binding_kwargs(),
+    )
+
+
+def test_stored_answer_validation_metadata_must_match_content_and_scenario_binding():
+    valid_answer = '结论：事实引用 [graph_edge:edge-1]。'
+    validation = _valid_stored_validation(answer=valid_answer)
     valid_sample = _stored_sample(validation, answer=valid_answer)
     assert answer_validation_errors(valid_sample) == []
 
@@ -389,6 +465,56 @@ def test_stored_answer_validation_metadata_must_match_content_and_scenario_bindi
         'undeclared evidence' in error
         for error in answer_validation_errors(legacy_with_bad_citation)
     )
+
+
+def test_answer_validation_errors_requires_and_recomputes_enabled_think():
+    valid_answer = '结论：事实引用 [graph_edge:edge-1]。'
+    validation = _valid_stored_validation(answer=valid_answer)
+    assert answer_validation_errors(_stored_sample(validation, answer=valid_answer)) == []
+
+    missing_think = _stored_sample(validation, answer=valid_answer, think=None)
+    errors = answer_validation_errors(missing_think)
+    assert any(
+        'sample think field is required when include_think is enabled' in error for error in errors
+    )
+    assert any('think content must not be empty' in error for error in errors)
+    assert any(
+        'sample think field is required' in error
+        for error in _stage_source_validation_errors(cast(Any, missing_think))
+    )
+
+    missing_think_validation = _stored_sample(
+        {key: value for key, value in validation.items() if key != 'think'},
+        answer=valid_answer,
+    )
+    assert any(
+        'sample think validation metadata is required when include_think is enabled' in error
+        for error in answer_validation_errors(missing_think_validation)
+    )
+
+    stale_think = _stored_sample(validation, answer=valid_answer, think='不同的分析内容。')
+    assert any(
+        'sample think validation does not match its current content' in error
+        for error in answer_validation_errors(stale_think)
+    )
+
+    tampered_think_status = _stored_sample(
+        {**validation, 'think': {**validation['think'], 'status': 'needs_review'}},
+        answer=valid_answer,
+    )
+    assert any(
+        'sample think validation status is not passed' in error
+        for error in answer_validation_errors(tampered_think_status)
+    )
+
+    tampered_think_template = _stored_sample(
+        validation,
+        answer=valid_answer,
+        metadata={'think_template_snapshot': '[[required_sections: 步骤]]'},
+    )
+    errors = answer_validation_errors(tampered_think_template)
+    assert any('missing required template section: 步骤' in error for error in errors)
+    assert any('think validation does not match its current content' in error for error in errors)
 
 
 @pytest.mark.asyncio

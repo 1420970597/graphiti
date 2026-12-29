@@ -87,6 +87,11 @@ _CITATION_SECTION_LINE_PATTERN = re.compile(
     r'sources?|citations?|references?)\s*[:：]',
     re.IGNORECASE,
 )
+_BIBLIOGRAPHY_ENTRY_PATTERN = re.compile(
+    r'^\s*(?:[-*]\s*)?\[(?P<label>[A-Za-z0-9][A-Za-z0-9_.:-]{0,39})\]'
+    r'\s*(?:[:：=—-]\s*)?(?P<source>.+?)\s*$'
+)
+_INLINE_LABEL_PATTERN = re.compile(r'[\[【](?P<label>[A-Za-z0-9][A-Za-z0-9_.:-]{0,39})[\]】]')
 _PLACEHOLDER_PATTERN = re.compile(
     r'\{\{\s*(?P<double>question|scenario|evidence|think)\s*\}\}'
     r'|(?<!\{)\{(?P<single>question|scenario|evidence|think)\}(?!\})',
@@ -260,7 +265,11 @@ def render_generation_template(
 
 
 def _content_digest(value: str) -> str:
-    return hashlib.sha256(value.encode('utf-8')).hexdigest()
+    try:
+        encoded = value.encode('utf-8')
+    except UnicodeEncodeError:
+        encoded = value.encode('utf-8', errors='surrogatepass')
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def _bounded_marker(value: str) -> str:
@@ -315,7 +324,14 @@ class _CitationCandidate:
     token: str
 
 
-def _citation_candidates(text: str, index: _CitationIndex) -> list[_CitationCandidate]:
+@dataclass(frozen=True)
+class _BibliographyEntry:
+    label: str
+    reference: EvidenceRef | None
+    error: str
+
+
+def _direct_citation_candidates(text: str, index: _CitationIndex) -> list[_CitationCandidate]:
     candidates: list[_CitationCandidate] = []
     seen_spans: set[tuple[int, int]] = set()
 
@@ -406,16 +422,98 @@ def _citation_candidates(text: str, index: _CitationIndex) -> list[_CitationCand
     return candidates
 
 
+def _bibliography_entries(
+    text: str, index: _CitationIndex
+) -> tuple[dict[str, _BibliographyEntry], set[int]]:
+    entries: dict[str, _BibliographyEntry] = {}
+    definition_lines: set[int] = set()
+    for line_index, line in enumerate(text.splitlines()):
+        match = _BIBLIOGRAPHY_ENTRY_PATTERN.match(line)
+        if match is None and _CITATION_SECTION_LINE_PATTERN.match(line) is not None:
+            remainder = line.split(':', 1)[1] if ':' in line else line.split('：', 1)[1]
+            match = _BIBLIOGRAPHY_ENTRY_PATTERN.match(remainder.strip())
+        if match is None:
+            continue
+        definition_lines.add(line_index)
+        label = match.group('label')
+        source_text = match.group('source').strip()
+        resolved = _direct_citation_candidates(source_text, index)
+        reference: EvidenceRef | None = None
+        error = ''
+        for candidate in resolved:
+            record, errors = _resolve_citation(candidate, index)
+            if not errors and record.get('source_key'):
+                reference = index.by_key.get(str(record['source_key']))
+                if reference is None:
+                    reference = index.field_paths.get(str(record.get('field_path')))
+                break
+        if reference is None:
+            error = f'answer bibliography entry [{label}] does not resolve to supplied evidence'
+        entries[label.casefold()] = _BibliographyEntry(
+            label=label, reference=reference, error=error
+        )
+    return entries, definition_lines
+
+
+def _citation_candidates(
+    text: str,
+    index: _CitationIndex,
+    bibliography: Mapping[str, _BibliographyEntry] | None = None,
+    definition_lines: set[int] | None = None,
+) -> list[_CitationCandidate]:
+    candidates = _direct_citation_candidates(text, index)
+    if not bibliography:
+        return candidates
+    definition_lines = definition_lines or set()
+    candidates = [
+        candidate
+        for candidate in candidates
+        if _line_for_position(text, candidate.start)[0] not in definition_lines
+    ]
+    seen_spans = {(candidate.start, candidate.end) for candidate in candidates}
+    for match in _INLINE_LABEL_PATTERN.finditer(text):
+        line_index, _ = _line_for_position(text, match.start())
+        if line_index in definition_lines:
+            continue
+        label = match.group('label')
+        if label.casefold() not in bibliography:
+            continue
+        span = (match.start(), match.end())
+        if any(start < span[1] and span[0] < end for start, end in seen_spans):
+            continue
+        seen_spans.add(span)
+        candidates.append(
+            _CitationCandidate(
+                start=match.start(),
+                end=match.end(),
+                marker=f'[{label}]',
+                kind='bibliography',
+                token=label,
+            )
+        )
+    candidates.sort(key=lambda item: (item.start, item.end))
+    return candidates
+
+
 def _resolve_citation(
     candidate: _CitationCandidate,
     index: _CitationIndex,
+    bibliography: Mapping[str, _BibliographyEntry] | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     marker = candidate.marker
     token = candidate.token
     errors: list[str] = []
     reference: EvidenceRef | None = None
 
-    if candidate.kind == 'evidence_key':
+    if candidate.kind == 'bibliography':
+        entry = (bibliography or {}).get(token.casefold())
+        if entry is None:
+            errors.append(f'answer citation references unknown bibliography entry: {marker}')
+        elif entry.reference is None:
+            errors.append(entry.error or f'answer bibliography entry {marker} is invalid')
+        else:
+            reference = entry.reference
+    elif candidate.kind == 'evidence_key':
         reference = index.by_key.get(token)
         if reference is None:
             # A scenario field token may cite the human-readable field path.
@@ -500,7 +598,13 @@ def _validate_citations(
     index: _CitationIndex,
     contract: TemplateContract,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    candidates = _citation_candidates(answer, index)
+    bibliography, definition_lines = _bibliography_entries(answer, index)
+    candidates = _citation_candidates(
+        answer,
+        index,
+        bibliography=bibliography,
+        definition_lines=definition_lines,
+    )
     items: list[dict[str, Any]] = []
     errors: list[str] = []
     source_keys: list[str] = []
@@ -510,7 +614,7 @@ def _validate_citations(
     seen_items: set[tuple[str, int, str | None]] = set()
     for candidate in candidates:
         line_index, line_text = _line_for_position(answer, candidate.start)
-        record, citation_errors = _resolve_citation(candidate, index)
+        record, citation_errors = _resolve_citation(candidate, index, bibliography)
         record['line_index'] = line_index
         if not record['valid']:
             invalid_count += 1
@@ -531,18 +635,13 @@ def _validate_citations(
     unique_errors = list(dict.fromkeys(errors))
     lines = answer.splitlines() or [answer]
     unsupported_lines: list[int] = []
-    has_citation_block = any(
-        _CITATION_SECTION_LINE_PATTERN.match(line) is not None
-        and any(item['valid'] for item in line_citations.get(line_index, []))
-        for line_index, line in enumerate(lines)
-    )
-    if contract.citations_required and not has_citation_block:
+    if contract.citations_required:
         for line_index, line in enumerate(lines):
-            if _is_heading_line(line, contract):
+            if line_index in definition_lines or _is_heading_line(line, contract):
                 continue
-            if not line_citations.get(line_index):
+            if not any(item['valid'] for item in line_citations.get(line_index, [])):
                 unsupported_lines.append(line_index)
-    if contract.citations_required and not candidates:
+    if contract.citations_required and not any(item['valid'] for item in items):
         unique_errors.append('answer requires at least one evidence citation')
     for line_index in unsupported_lines[:_MAX_RECORDED_CITATIONS]:
         unique_errors.append(f'answer claim {line_index + 1} has no supporting evidence citation')
@@ -796,6 +895,7 @@ def validate_generated_think(
         'version': ANSWER_VALIDATION_VERSION,
         'status': 'passed' if not issues else 'needs_review',
         'issues': issues,
+        'content_sha256': _content_digest(think),
         'template': {
             'version': template_version,
             'sha256': _content_digest(template),
@@ -873,12 +973,15 @@ def validate_generated_answer(
     think_summary: dict[str, Any] | None = None
     if think_validation is not None:
         think_summary = {
+            'version': think_validation.get('version'),
             'status': think_validation.get('status'),
             'issues': list(think_validation.get('issues') or []),
+            'content_sha256': think_validation.get('content_sha256'),
             'template': think_validation.get('template'),
             'template_adherence': think_validation.get('template_adherence'),
             'citations': think_validation.get('citations'),
             'evidence_support': think_validation.get('evidence_support'),
+            'scenario_binding': think_validation.get('scenario_binding'),
         }
         if think_validation.get('status') != 'passed':
             issues.append(
@@ -893,6 +996,7 @@ def validate_generated_answer(
         'version': ANSWER_VALIDATION_VERSION,
         'status': 'passed' if not issues else 'needs_review',
         'issues': issues,
+        'content_sha256': _content_digest(answer),
         'template': {
             'version': template_version,
             'sha256': _content_digest(template),
@@ -926,17 +1030,9 @@ def validation_feedback(validation: Mapping[str, Any], *, stage: str) -> str:
     )
 
 
-def _metadata_validation_shape_errors(validation: Any) -> list[str]:
-    if not isinstance(validation, Mapping):
-        return ['sample answer validation metadata must be an object']
-    if validation.get('version') != ANSWER_VALIDATION_VERSION:
-        return ['sample answer validation version is unknown or unsupported']
-    status = validation.get('status')
-    if status not in {'passed', 'needs_review', 'failed'}:
-        return ['sample answer validation status is invalid']
-    issues = validation.get('issues')
+def _validation_issue_list_errors(issues: Any, *, context: str) -> list[str]:
     if not isinstance(issues, list):
-        return ['sample answer validation issues must be a list']
+        return [f'sample {context} issues must be a list']
     for issue in issues:
         if (
             not isinstance(issue, Mapping)
@@ -946,7 +1042,26 @@ def _metadata_validation_shape_errors(validation: Any) -> list[str]:
             or not issue['message'].strip()
             or not isinstance(issue.get('retryable'), bool)
         ):
-            return ['sample answer validation issue is invalid']
+            return [f'sample {context} issue is invalid']
+    return []
+
+
+def _metadata_validation_shape_errors(validation: Any) -> list[str]:
+    if not isinstance(validation, Mapping):
+        return ['sample answer validation metadata must be an object']
+    if validation.get('version') != ANSWER_VALIDATION_VERSION:
+        return ['sample answer validation version is unknown or unsupported']
+    status = validation.get('status')
+    if status not in {'passed', 'needs_review', 'failed'}:
+        return ['sample answer validation status is invalid']
+    issue_errors = _validation_issue_list_errors(
+        validation.get('issues'), context='answer validation'
+    )
+    if issue_errors:
+        return issue_errors
+    content_sha256 = validation.get('content_sha256')
+    if content_sha256 is not None and not isinstance(content_sha256, str):
+        return ['sample answer validation content digest is invalid']
     citations = validation.get('citations')
     if citations is not None:
         if not isinstance(citations, Mapping):
@@ -967,6 +1082,30 @@ def _metadata_validation_shape_errors(validation: Any) -> list[str]:
     scenario = validation.get('scenario_binding')
     if scenario is not None and not isinstance(scenario, Mapping):
         return ['sample answer validation scenario binding must be an object']
+    think_validation = validation.get('think')
+    if think_validation is not None:
+        if not isinstance(think_validation, Mapping):
+            return ['sample think validation metadata must be an object']
+        if think_validation.get('status') not in {'passed', 'needs_review', 'failed'}:
+            return ['sample think validation status is invalid']
+        think_issue_errors = _validation_issue_list_errors(
+            think_validation.get('issues'), context='think validation'
+        )
+        if think_issue_errors:
+            return think_issue_errors
+        if 'content_sha256' in think_validation and not isinstance(
+            think_validation.get('content_sha256'), str
+        ):
+            return ['sample think validation content digest is invalid']
+        for field in (
+            'template',
+            'template_adherence',
+            'citations',
+            'evidence_support',
+            'scenario_binding',
+        ):
+            if field in think_validation and not isinstance(think_validation.get(field), Mapping):
+                return [f'sample think validation {field} must be an object']
     return []
 
 
@@ -1041,37 +1180,83 @@ def answer_validation_errors(sample: Any) -> list[str]:
     ]
     errors.extend(message[:500] for message in recomputed_issue_messages[:20])
 
-    if include_think is True and isinstance(think, str):
-        think_template = metadata.get('think_template_snapshot')
-        think_version = metadata.get('think_template_version')
-        if isinstance(think_template, str) and think_template.strip():
-            think_validation = validate_generated_think(
-                think=think,
-                template=think_template,
-                template_version=(
-                    think_version if isinstance(think_version, str) else 'legacy-think-template'
-                ),
-                evidence=evidence_refs,
-                scenario_id=scenario_id if isinstance(scenario_id, str) else None,
-                scenario_version=scenario_version if isinstance(scenario_version, str) else None,
-                scenario_snapshot_id=(
-                    scenario_snapshot_id if isinstance(scenario_snapshot_id, str) else None
-                ),
-                scenario_context=scenario_context if isinstance(scenario_context, str) else '',
-                scenario_evidence_version=(
-                    scenario_evidence_version
-                    if isinstance(scenario_evidence_version, str)
-                    else None
-                ),
-            )
-            for issue in think_validation.get('issues', []):
-                if isinstance(issue, Mapping) and isinstance(issue.get('message'), str):
-                    errors.append(str(issue['message'])[:500])
-            if validation is None and think_validation.get('status') != 'passed':
+    think_template_value = metadata.get('think_template_snapshot')
+    think_version_value = metadata.get('think_template_version')
+    think_template = (
+        think_template_value
+        if isinstance(think_template_value, str) and think_template_value.strip()
+        else None
+    )
+    think_version = (
+        think_version_value
+        if isinstance(think_version_value, str) and think_version_value.strip()
+        else None
+    )
+    if include_think is True:
+        if not isinstance(think, str) or not think.strip():
+            errors.append('sample think field is required when include_think is enabled')
+        if validation is not None and think_template is None:
+            errors.append('sample think template snapshot is required for validation')
+        if validation is not None and think_version is None:
+            errors.append('sample think template version is required for validation')
+        think_validation = validate_generated_think(
+            think=think if isinstance(think, str) else '',
+            template=think_template or 'legacy-think-template',
+            template_version=think_version or 'legacy-think-template',
+            evidence=evidence_refs,
+            scenario_id=scenario_id if isinstance(scenario_id, str) else None,
+            scenario_version=scenario_version if isinstance(scenario_version, str) else None,
+            scenario_snapshot_id=(
+                scenario_snapshot_id if isinstance(scenario_snapshot_id, str) else None
+            ),
+            scenario_context=scenario_context if isinstance(scenario_context, str) else '',
+            scenario_evidence_version=(
+                scenario_evidence_version if isinstance(scenario_evidence_version, str) else None
+            ),
+        )
+        for issue in think_validation.get('issues', []):
+            if isinstance(issue, Mapping) and isinstance(issue.get('message'), str):
+                errors.append(str(issue['message'])[:500])
+        if validation is None:
+            if think_validation.get('status') != 'passed':
                 errors.append('sample think content failed validation')
+        else:
+            stored_think = validation.get('think')
+            if not isinstance(stored_think, Mapping):
+                errors.append(
+                    'sample think validation metadata is required when include_think is enabled'
+                )
+            else:
+                if stored_think.get('status') != 'passed':
+                    errors.append('sample think validation status is not passed')
+                elif stored_think.get('issues'):
+                    errors.append(
+                        'sample think validation status conflicts with its recorded issues'
+                    )
+                for key in (
+                    'version',
+                    'status',
+                    'issues',
+                    'content_sha256',
+                    'template',
+                    'template_adherence',
+                    'citations',
+                    'evidence_support',
+                    'scenario_binding',
+                ):
+                    if key in stored_think and stored_think.get(key) != think_validation.get(key):
+                        errors.append('sample think validation does not match its current content')
+                        break
+    elif include_think is False and think is not None:
+        errors.append('sample think field must be omitted when include_think is disabled')
     if not isinstance(validation, Mapping):
         return list(dict.fromkeys(errors))[:20]
 
+    stored_answer_digest = validation.get('content_sha256')
+    if stored_answer_digest is not None and stored_answer_digest != recomputed.get(
+        'content_sha256'
+    ):
+        errors.append('sample answer validation content digest does not match its current content')
     stored_status = validation.get('status')
     if stored_status != 'passed':
         errors.append('sample answer validation status is not passed')
