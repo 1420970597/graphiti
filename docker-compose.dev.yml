@@ -37,7 +37,7 @@ services:
       BUSINESS_STORAGE_PATH: /data/documents
       BUSINESS_CODE_VERSION: ${BUSINESS_CODE_VERSION:-development}
       BUSINESS_TRUST_PROXY_HEADERS: "true"
-    BUSINESS_SESSION_COOKIE_SECURE: "false"
+      BUSINESS_SESSION_COOKIE_SECURE: "false"
       FASTEMBED_CACHE_PATH: /data/models
       EMBEDDING_DIM: ${EMBEDDING_DIM:-4096}
       GRAPHITI_EMBEDDING_MODEL: ${GRAPHITI_EMBEDDING_MODEL:-sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2}
