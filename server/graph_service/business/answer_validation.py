@@ -21,7 +21,12 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from business_core.datasets import THINK_CLOSE_MARKER, THINK_OPEN_MARKER
+from business_core.datasets import (
+    MAX_CONVERSATION_TURNS,
+    THINK_CLOSE_MARKER,
+    THINK_OPEN_MARKER,
+    ConversationTurnRole,
+)
 from business_core.documents import EvidenceRef
 
 ANSWER_VALIDATION_VERSION = 'answer-validation.v1'
@@ -666,7 +671,11 @@ def _validate_citations(
     )
     evidence_support = {
         'status': support_status,
-        'claim_count': sum(1 for line in lines if not _is_heading_line(line, contract))
+        'claim_count': sum(
+            1
+            for line_index, line in enumerate(lines)
+            if line_index not in definition_lines and not _is_heading_line(line, contract)
+        )
         if contract.citations_required
         else 0,
         'unsupported_claim_count': len(unsupported_lines),
@@ -1116,16 +1125,194 @@ def _validation_record_shape_errors(validation: Any, *, context: str) -> list[st
     return []
 
 
+def _turn_validations_shape_errors(turns: Any) -> list[str]:
+    if not isinstance(turns, list):
+        return ['sample answer validation turns must be a list']
+    if len(turns) > MAX_CONVERSATION_TURNS:
+        return ['sample answer validation turns exceed the conversation bound']
+    seen_indices: set[int] = set()
+    seen_ids: set[str] = set()
+    for record in turns:
+        if not isinstance(record, Mapping):
+            return ['sample answer validation turn metadata must be an object']
+        turn_index = record.get('turn_index')
+        if (
+            isinstance(turn_index, bool)
+            or not isinstance(turn_index, int)
+            or turn_index < 0
+            or turn_index in seen_indices
+        ):
+            return ['sample answer validation turn index is invalid']
+        seen_indices.add(turn_index)
+        turn_id = record.get('turn_id')
+        if not isinstance(turn_id, str) or not turn_id.strip() or turn_id in seen_ids:
+            return ['sample answer validation turn id is invalid']
+        seen_ids.add(turn_id)
+        for field in ('think', 'answer'):
+            if field not in record:
+                return [f'sample answer validation turn {turn_id} {field} is required']
+            value = record.get(field)
+            if value is None:
+                continue
+            nested_errors = _validation_record_shape_errors(
+                value, context=f'assistant turn {turn_id} {field} validation'
+            )
+            if nested_errors:
+                return nested_errors
+    return []
+
+
 def _metadata_validation_shape_errors(validation: Any) -> list[str]:
     shape_errors = _validation_record_shape_errors(validation, context='answer validation')
     if shape_errors:
         return shape_errors
+    if 'turns' in validation:
+        turn_errors = _turn_validations_shape_errors(validation.get('turns'))
+        if turn_errors:
+            return turn_errors
     think_validation = validation.get('think')
     if think_validation is not None:
         think_errors = _validation_record_shape_errors(think_validation, context='think validation')
         if think_errors:
             return think_errors
     return []
+
+
+def _conversation_turn_validation_errors(
+    sample: Any,
+    *,
+    validation: Mapping[str, Any] | None,
+    include_think: Any,
+    answer_template: str,
+    answer_template_version: str,
+    think_template: str,
+    think_template_version: str,
+    scenario_id: str | None,
+    scenario_version: str | None,
+    scenario_snapshot_id: str | None,
+    scenario_context: str,
+    scenario_evidence_version: str | None,
+) -> list[str]:
+    conversation = getattr(sample, 'conversation', None)
+    if conversation is None:
+        return []
+    turns = getattr(conversation, 'turns', None)
+    if not isinstance(turns, list | tuple):
+        return []
+    stored_by_index: dict[int, Mapping[str, Any]] | None = None
+    if validation is not None and 'turns' in validation:
+        stored_by_index = {}
+        stored_turns = validation.get('turns')
+        if isinstance(stored_turns, list):
+            for record in stored_turns:
+                if isinstance(record, Mapping) and isinstance(record.get('turn_index'), int):
+                    stored_by_index[record['turn_index']] = record
+    errors: list[str] = []
+    for turn in turns:
+        role = getattr(turn, 'role', None)
+        if getattr(role, 'value', role) != ConversationTurnRole.ASSISTANT.value:
+            continue
+        turn_index = getattr(turn, 'turn_index', None)
+        turn_id_value = getattr(turn, 'turn_id', None)
+        turn_id = (
+            turn_id_value
+            if isinstance(turn_id_value, str) and turn_id_value.strip()
+            else str(turn_index)
+        )
+        turn_evidence_value = getattr(turn, 'evidence', None)
+        turn_evidence = (
+            [item for item in turn_evidence_value if isinstance(item, EvidenceRef)]
+            if isinstance(turn_evidence_value, list | tuple)
+            else []
+        )
+        turn_think = getattr(turn, 'think', None)
+        turn_answer = getattr(turn, 'answer', None)
+        think_validation: dict[str, Any] | None = None
+        if include_think is True:
+            if not isinstance(turn_think, str) or not turn_think.strip():
+                errors.append(f'assistant turn {turn_id} think is required')
+            think_validation = validate_generated_think(
+                think=turn_think if isinstance(turn_think, str) else '',
+                template=think_template,
+                template_version=think_template_version,
+                evidence=turn_evidence,
+                scenario_id=scenario_id,
+                scenario_version=scenario_version,
+                scenario_snapshot_id=scenario_snapshot_id,
+                scenario_context=scenario_context,
+                scenario_evidence_version=scenario_evidence_version,
+            )
+            for issue in think_validation.get('issues', []):
+                if isinstance(issue, Mapping) and isinstance(issue.get('message'), str):
+                    errors.append(f'assistant turn {turn_id} think: {issue["message"][:500]}')
+        elif include_think is False and turn_think is not None:
+            errors.append(
+                f'assistant turn {turn_id} think must be omitted when include_think is disabled'
+            )
+        answer_validation: dict[str, Any] | None = None
+        if isinstance(turn_answer, str) and turn_answer.strip():
+            answer_validation = validate_generated_answer(
+                answer=turn_answer,
+                template=answer_template,
+                template_version=answer_template_version,
+                question=getattr(sample, 'question', '') or '',
+                scenario_context=scenario_context,
+                scenario_evidence_version=scenario_evidence_version,
+                evidence=turn_evidence,
+                think_validation=think_validation,
+                scenario_id=scenario_id,
+                scenario_version=scenario_version,
+                scenario_snapshot_id=scenario_snapshot_id,
+            )
+            for issue in answer_validation.get('issues', []):
+                if isinstance(issue, Mapping) and isinstance(issue.get('message'), str):
+                    errors.append(f'assistant turn {turn_id} answer: {issue["message"][:500]}')
+        elif turn_answer is not None and not getattr(turn, 'tool_calls', None):
+            errors.append(f'assistant turn {turn_id} answer is empty')
+        if stored_by_index is not None:
+            record = stored_by_index.get(turn_index) if isinstance(turn_index, int) else None
+            if record is None:
+                errors.append(
+                    f'sample answer validation is missing assistant turn {turn_id} metadata'
+                )
+                continue
+            if record.get('turn_id') != turn_id:
+                errors.append(f'sample answer validation assistant turn {turn_id} id mismatch')
+            stored_think = record.get('think')
+            if think_validation is not None:
+                if not isinstance(stored_think, Mapping):
+                    errors.append(
+                        f'sample answer validation assistant turn {turn_id} think is required'
+                    )
+                elif any(
+                    stored_think.get(key) != think_validation.get(key)
+                    for key in _REQUIRED_VALIDATION_FIELDS
+                ):
+                    errors.append(
+                        f'assistant turn {turn_id} think validation does not match its current content'
+                    )
+            elif stored_think is not None:
+                errors.append(
+                    f'assistant turn {turn_id} think validation must be omitted when disabled'
+                )
+            stored_answer = record.get('answer')
+            if answer_validation is not None:
+                if not isinstance(stored_answer, Mapping):
+                    errors.append(
+                        f'sample answer validation assistant turn {turn_id} answer is required'
+                    )
+                elif any(
+                    stored_answer.get(key) != answer_validation.get(key)
+                    for key in _REQUIRED_VALIDATION_FIELDS
+                ):
+                    errors.append(
+                        f'assistant turn {turn_id} answer validation does not match its current content'
+                    )
+            elif stored_answer is not None:
+                errors.append(
+                    f'sample answer validation assistant turn {turn_id} answer is unexpected'
+                )
+    return errors
 
 
 def answer_validation_errors(sample: Any) -> list[str]:
@@ -1258,6 +1445,32 @@ def answer_validation_errors(sample: Any) -> list[str]:
                         break
     elif include_think is False and think is not None:
         errors.append('sample think field must be omitted when include_think is disabled')
+    turn_include_think = include_think
+    if not isinstance(turn_include_think, bool):
+        conversation = getattr(sample, 'conversation', None)
+        conversation_include_think = getattr(conversation, 'include_think', None)
+        if isinstance(conversation_include_think, bool):
+            turn_include_think = conversation_include_think
+    errors.extend(
+        _conversation_turn_validation_errors(
+            sample,
+            validation=validation if isinstance(validation, Mapping) else None,
+            include_think=turn_include_think,
+            answer_template=objective_template or 'legacy-answer-template',
+            answer_template_version=objective_version or 'legacy-answer-template',
+            think_template=think_template or 'legacy-think-template',
+            think_template_version=think_version or 'legacy-think-template',
+            scenario_id=scenario_id if isinstance(scenario_id, str) else None,
+            scenario_version=scenario_version if isinstance(scenario_version, str) else None,
+            scenario_snapshot_id=(
+                scenario_snapshot_id if isinstance(scenario_snapshot_id, str) else None
+            ),
+            scenario_context=scenario_context if isinstance(scenario_context, str) else '',
+            scenario_evidence_version=(
+                scenario_evidence_version if isinstance(scenario_evidence_version, str) else None
+            ),
+        )
+    )
     if not isinstance(validation, Mapping):
         return list(dict.fromkeys(errors))[:20]
 

@@ -224,6 +224,7 @@ def test_explicit_bibliography_mapping_covers_each_body_claim():
 
     assert validation['status'] == 'passed', validation['issues']
     assert validation['evidence_support']['status'] == 'verified'
+    assert validation['evidence_support']['claim_count'] == 2
     assert validation['evidence_support']['unsupported_claim_count'] == 0
     assert validation['citations']['source_keys'] == [
         'graph_edge:edge-1',

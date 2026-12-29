@@ -2700,6 +2700,9 @@ async def review_sample(
             raise DatasetValidationError('approved preference samples require a review reason')
         if updated.status is DatasetStatus.APPROVED:
             validate_sample(updated)
+            answer_errors = answer_validation_errors(updated)
+            if answer_errors:
+                raise DatasetValidationError('; '.join(answer_errors))
             relation_errors = _relation_review_errors(updated, business_repository)
             if relation_errors:
                 raise DatasetValidationError('; '.join(relation_errors))
