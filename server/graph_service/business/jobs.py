@@ -1436,33 +1436,39 @@ class SQLiteJobQueue:
                 'SELECT * FROM business_jobs WHERE status = ? AND lease_expires_at <= ?',
                 (JobStatus.RUNNING.value, current),
             ).fetchall()
-            for row in expired:
-                if row['cancellation_requested']:
+            for expired_row in expired:
+                if expired_row['cancellation_requested']:
                     self._set_terminal(
-                        connection, row, JobStatus.CANCELLED, 'cancelled', now=current
+                        connection, expired_row, JobStatus.CANCELLED, 'cancelled', now=current
                     )
-                elif row['attempt'] >= row['max_attempts']:
+                elif expired_row['attempt'] >= expired_row['max_attempts']:
                     failure_error: str | None = None
-                    if row['job_type'] == 'dataset_generation' and row['result'] is not None:
-                        failure_error = self._generation_finalization_error(connection, row)
+                    if (
+                        expired_row['job_type'] == 'dataset_generation'
+                        and expired_row['result'] is not None
+                    ):
+                        failure_error = self._generation_finalization_error(connection, expired_row)
                         if failure_error is None:
                             continue
                     if failure_error is None:
                         failure_error = 'worker lease expired after the final attempt'
                     self._set_terminal(
                         connection,
-                        row,
+                        expired_row,
                         JobStatus.FAILED,
                         'failed',
                         error=failure_error,
                         now=current,
                     )
-                elif row['job_type'] == 'dataset_generation' and row['result'] is not None:
-                    shape_error = self._stored_result_shape_error(row['result'])
+                elif (
+                    expired_row['job_type'] == 'dataset_generation'
+                    and expired_row['result'] is not None
+                ):
+                    shape_error = self._stored_result_shape_error(expired_row['result'])
                     if shape_error is not None:
                         self._set_terminal(
                             connection,
-                            row,
+                            expired_row,
                             JobStatus.FAILED,
                             'failed',
                             error=shape_error,
