@@ -487,6 +487,15 @@ async def test_two_documents_share_one_fact_with_full_provenance_and_scope_visib
         assert evidence.excerpt == expected_chunk.text
     assert shared_relation.source_name == 'Harbor Office'
     assert shared_relation.target_name == 'Building Authority'
+    assert shared_relation.provenance is not None
+    assert shared_relation.provenance.source_count == 2
+    assert {
+        (source.episode_id, source.document_id, source.chunk_id)
+        for source in shared_relation.provenance.sources
+    } == {
+        (episode_shared_a, document_a.document_id, chunk_shared_a.chunk_id),
+        (episode_shared_b, document_b.document_id, chunk_shared_b.chunk_id),
+    }
     records_relation = relations_by_fact[FACT_RECORDS]
     assert [evidence.episode_id for evidence in records_relation.evidence] == [episode_records_a]
     assert records_relation.evidence[0].document_id == document_a.document_id

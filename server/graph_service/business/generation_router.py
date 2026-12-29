@@ -150,6 +150,7 @@ from graph_service.business.model_admission import (
 from graph_service.business.models import ScenarioSnapshot, utc_now
 from graph_service.business.provenance import (
     EVIDENCE_DECLARATION_FIELDS,
+    normalize_episode_ids,
     verified_stored_episode_reference,
 )
 from graph_service.business.provider_config import (
@@ -3643,7 +3644,7 @@ async def _verify_graph_edges(
             edge is None
             or edge.group_id != graph_scope
             or edge.fact[:10_000] != reference.excerpt
-            or tuple(edge.episodes or []) != reference.episode_source_ids
+            or normalize_episode_ids(edge.episodes) != reference.episode_source_ids
             or (reference.relation_name is not None and reference.relation_name != edge.name)
         ):
             raise HTTPException(status_code=403, detail='sample graph edge verification failed')

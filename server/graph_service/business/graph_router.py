@@ -6,7 +6,7 @@ from collections.abc import AsyncIterator
 from typing import Annotated, Any, Literal
 from weakref import WeakKeyDictionary
 
-from business_core.documents import EvidenceRef, SourceLocator
+from business_core.documents import EvidenceRef, RelationProvenance, SourceLocator
 from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from graphiti_core.errors import EdgeNotFoundError, NodeNotFoundError
 from graphiti_core.search.search_config import SearchResults, SearchScope
@@ -39,7 +39,11 @@ from graph_service.business.graph_search_filters import (
     MAX_GRAPH_SEARCH_FILTER_LENGTH,
     GraphSearchFilters,
 )
-from graph_service.business.provenance import verified_episode_reference
+from graph_service.business.provenance import (
+    normalize_episode_ids,
+    relation_provenance_from_references,
+    verified_episode_reference,
+)
 from graph_service.business.retrieval import (
     authorization_search_candidate_limits,
     business_query_vector,
@@ -86,7 +90,7 @@ def _graph_search_timeout_seconds() -> float:
         'BUSINESS_GRAPH_SEARCH_TIMEOUT_SECONDS',
     ):
         value = globals().get(name)
-        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+        if isinstance(value, int | float) and not isinstance(value, bool) and value > 0:
             return float(value)
     return GRAPH_SEARCH_TIMEOUT_SECONDS
 
@@ -200,6 +204,7 @@ class GraphRelation(BaseModel):
     raw_evidence_sha256: str | None = None
     fact_truncated: bool = False
     evidence: list[GraphEvidence]
+    provenance: RelationProvenance | None = None
     evidence_review: GraphEvidenceReview | None = None
     correction_revision: int = 0
     correction_stale: bool = False
@@ -358,8 +363,7 @@ async def _load_verified_relation(
         raise HTTPException(status_code=404, detail='graph relation not found') from error
     if getattr(edge, 'uuid', None) != edge_uuid or getattr(edge, 'group_id', None) != graph_scope:
         raise HTTPException(status_code=404, detail='graph relation not found')
-    raw_episode_ids = getattr(edge, 'episodes', None)
-    episode_ids = list(raw_episode_ids or []) if raw_episode_ids is not None else []
+    episode_ids = normalize_episode_ids(getattr(edge, 'episodes', None))
     if not episode_ids:
         raise HTTPException(status_code=409, detail='relation has no complete verified evidence')
     allowed_corpus_ids = None if principal.can_access_all_scopes else principal.corpus_ids or set()
@@ -456,6 +460,9 @@ async def _load_episode_batch(
     allowed_corpus_ids: set[str] | None,
 ) -> set[str]:
     """Load one bounded episode batch and return ids newly resolved as unverified."""
+    if not episode_ids:
+        return set()
+    episode_ids = list(normalize_episode_ids(episode_ids))
     if not episode_ids:
         return set()
     try:
@@ -630,7 +637,7 @@ async def _search_verified_relations(
             pending_ids: list[str] = []
             pending_seen: set[str] = set()
             for edge in window:
-                for episode_id in edge.episodes or []:
+                for episode_id in normalize_episode_ids(edge.episodes):
                     if episode_id in episode_cache or episode_id in pending_seen:
                         continue
                     pending_seen.add(episode_id)
@@ -647,7 +654,7 @@ async def _search_verified_relations(
             relations_before_window = len(relations)
             candidates: list[tuple[Any, list[GraphEvidence], list[EvidenceRef], str]] = []
             for edge in window:
-                episode_ids = edge.episodes or []
+                episode_ids = normalize_episode_ids(edge.episodes)
                 evidence: list[GraphEvidence] = []
                 for episode_id in episode_ids:
                     source = episode_cache.get(episode_id)
@@ -736,6 +743,7 @@ async def _search_verified_relations(
                     evidence_sha256=effective_evidence_sha256,
                     raw_evidence_sha256=raw_evidence_sha256 if include_raw_digest else None,
                     evidence=evidence,
+                    provenance=relation_provenance_from_references(evidence),
                     fact_truncated=len(edge.fact) > 20_000,
                     correction_revision=correction.revision if correction is not None else 0,
                     correction_stale=correction_stale,
