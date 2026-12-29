@@ -129,6 +129,7 @@ def _legacy_page_payload(
         'graph_scope': 'books-graph',
         'corpus_id': 'books',
         'page_numbers': [1] if page_numbers is None else page_numbers,
+        'actor': _principal().subject,
         'model_id': settings.model_name,
         'base_url': settings.openai_base_url,
     }
@@ -1559,4 +1560,355 @@ async def test_worker_rejects_legacy_generation_endpoint_without_fingerprint_or_
         assert queue.claim_next('no-retry-worker') is None
     finally:
         repository.close()
+        queue.close()
+
+
+@pytest.mark.asyncio
+async def test_worker_allows_document_ingest_with_matching_provider_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    queue = SQLiteJobQueue(':memory:')
+    try:
+        enqueued = queue.enqueue(
+            'document_ingest',
+            {
+                'document_id': 'book-1',
+                'graph_scope': 'books-graph',
+                'corpus_id': 'books',
+                'base_url': NEW_ENDPOINT,
+                'model_id': VISION_MODEL,
+                PROVIDER_CONFIG_FINGERPRINT_KEY: provider_config_fingerprint(
+                    NEW_ENDPOINT, VISION_MODEL
+                ),
+            },
+        )
+        job_id = enqueued.job_id
+
+        class ClosingGraph:
+            async def close(self) -> None:
+                return None
+
+        async def capture_ingest(*_args: Any, **_kwargs: Any) -> Any:
+            return SimpleNamespace(model_dump=lambda mode: {'ok': True})
+
+        monkeypatch.setattr(
+            worker_module, '_create_graphiti_client', lambda *_args, **_kwargs: ClosingGraph()
+        )
+        monkeypatch.setattr(worker_module, 'ingest_document_work', capture_ingest)
+        worker = BusinessJobWorker(
+            queue=queue,
+            business_repository=cast(Any, SimpleNamespace()),
+            document_store=cast(
+                Any,
+                SimpleNamespace(
+                    get=_page_document_store().get,
+                    reconcile_failed_ingestion=lambda *args, **kwargs: None,
+                    reconcile_cancelled_ingestion=lambda *args, **kwargs: None,
+                ),
+            ),
+            settings=_settings(base_url=NEW_ENDPOINT, model_name=VISION_MODEL, api_key=NEW_SECRET),
+            worker_id='ingest-matching-worker',
+        )
+        assert await worker.run_once() is True
+        completed = queue.get(job_id)
+        assert completed.status is JobStatus.SUCCEEDED
+    finally:
+        queue.close()
+
+
+@pytest.mark.asyncio
+async def test_worker_rejects_document_ingest_provider_drift_before_clients(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    queue = SQLiteJobQueue(':memory:')
+    try:
+        enqueued = queue.enqueue(
+            'document_ingest',
+            {
+                'document_id': 'book-1',
+                'graph_scope': 'books-graph',
+                'corpus_id': 'books',
+                'base_url': OLD_ENDPOINT,
+                'model_id': VISION_MODEL,
+                PROVIDER_CONFIG_FINGERPRINT_KEY: provider_config_fingerprint(
+                    OLD_ENDPOINT, VISION_MODEL
+                ),
+            },
+        )
+        job_id = enqueued.job_id
+
+        async def unexpected_ingest(*_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError('ingest client must not run after drift')
+
+        def unexpected_graphiti(*_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError('graph client must not be constructed after drift')
+
+        monkeypatch.setattr(worker_module, 'ingest_document_work', unexpected_ingest)
+        monkeypatch.setattr(worker_module, '_create_graphiti_client', unexpected_graphiti)
+        worker = BusinessJobWorker(
+            queue=queue,
+            business_repository=cast(Any, SimpleNamespace()),
+            document_store=cast(
+                Any,
+                SimpleNamespace(
+                    get=_page_document_store().get,
+                    reconcile_failed_ingestion=lambda *args, **kwargs: None,
+                    reconcile_cancelled_ingestion=lambda *args, **kwargs: None,
+                ),
+            ),
+            settings=_settings(base_url=NEW_ENDPOINT, model_name=VISION_MODEL, api_key=NEW_SECRET),
+            worker_id='ingest-drift-worker',
+        )
+        with caplog.at_level(logging.WARNING):
+            assert await worker.run_once() is True
+
+        failed = queue.get(job_id)
+        assert failed.status is JobStatus.FAILED
+        assert failed.attempt == 1
+        assert failed.error == PROVIDER_CONFIG_DRIFT_ERROR
+        assert queue.claim_next('no-retry-worker') is None
+    finally:
+        queue.close()
+
+
+def _ingest_worker_document_store() -> Any:
+    return SimpleNamespace(
+        get=_page_document_store().get,
+        reconcile_failed_ingestion=lambda *args, **kwargs: None,
+        reconcile_cancelled_ingestion=lambda *args, **kwargs: None,
+    )
+
+
+def _legacy_document_ingest_payload() -> dict[str, Any]:
+    return {
+        'document_id': 'book-1',
+        'graph_scope': 'books-graph',
+        'corpus_id': 'books',
+        'allow_unresolved_pages': False,
+    }
+
+
+@pytest.mark.asyncio
+async def test_worker_rejects_historical_unbound_document_ingest_payload_with_valid_settings(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    queue = SQLiteJobQueue(':memory:')
+    try:
+        enqueued = queue.enqueue('document_ingest', _legacy_document_ingest_payload())
+
+        async def unexpected_ingest(*_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError('unbound historical ingest must not run')
+
+        def unexpected_graphiti(*_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError(
+                'graph client must not be constructed for unbound historical ingest'
+            )
+
+        monkeypatch.setattr(worker_module, 'ingest_document_work', unexpected_ingest)
+        monkeypatch.setattr(worker_module, '_create_graphiti_client', unexpected_graphiti)
+        worker = BusinessJobWorker(
+            queue=queue,
+            business_repository=cast(Any, SimpleNamespace()),
+            document_store=_ingest_worker_document_store(),
+            settings=_settings(base_url=NEW_ENDPOINT, model_name=VISION_MODEL, api_key=NEW_SECRET),
+            worker_id='unbound-legacy-ingest-worker',
+        )
+        with caplog.at_level(logging.WARNING):
+            assert await worker.run_once() is True
+        failed = queue.get(enqueued.job_id)
+        assert failed.status is JobStatus.FAILED
+        assert failed.attempt == 1
+        assert failed.error == PROVIDER_CONFIG_UNVERIFIABLE_ERROR
+        assert queue.claim_next('no-retry-worker') is None
+        assert NEW_ENDPOINT not in caplog.text
+        assert NEW_SECRET not in caplog.text
+    finally:
+        queue.close()
+
+
+@pytest.mark.asyncio
+async def test_worker_allows_historical_recorded_document_ingest_payload_with_matching_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    queue = SQLiteJobQueue(':memory:')
+    try:
+        payload = {
+            **_legacy_document_ingest_payload(),
+            'base_url': 'https://NEW-PROVIDER.invalid/v1/',
+            'model_id': VISION_MODEL,
+        }
+        enqueued = queue.enqueue('document_ingest', payload)
+        captured: dict[str, Any] = {}
+
+        class ClosingGraph:
+            async def close(self) -> None:
+                return None
+
+        async def capture_ingest(document_id: str, *_args: Any, **_kwargs: Any) -> Any:
+            captured['document_id'] = document_id
+            return SimpleNamespace(model_dump=lambda mode: {'ok': True})
+
+        monkeypatch.setattr(
+            worker_module, '_create_graphiti_client', lambda *_args, **_kwargs: ClosingGraph()
+        )
+        monkeypatch.setattr(worker_module, 'ingest_document_work', capture_ingest)
+        worker = BusinessJobWorker(
+            queue=queue,
+            business_repository=cast(Any, SimpleNamespace()),
+            document_store=_ingest_worker_document_store(),
+            settings=_settings(base_url=NEW_ENDPOINT, model_name=VISION_MODEL, api_key=NEW_SECRET),
+            worker_id='recorded-legacy-ingest-worker',
+        )
+        assert await worker.run_once() is True
+        assert queue.get(enqueued.job_id).status is JobStatus.SUCCEEDED
+        assert captured == {'document_id': 'book-1'}
+    finally:
+        queue.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'recorded_provider',
+    [
+        {'base_url': OLD_ENDPOINT, 'model_id': VISION_MODEL},
+        {'base_url': NEW_ENDPOINT, 'model_id': 'different-model'},
+    ],
+)
+async def test_worker_rejects_historical_recorded_document_ingest_provider_drift(
+    recorded_provider: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    queue = SQLiteJobQueue(':memory:')
+    try:
+        enqueued = queue.enqueue(
+            'document_ingest',
+            {**_legacy_document_ingest_payload(), **recorded_provider},
+        )
+
+        async def unexpected_ingest(*_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError('ingest must not run after recorded provider drift')
+
+        def unexpected_graphiti(*_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError(
+                'graph client must not be constructed after recorded provider drift'
+            )
+
+        monkeypatch.setattr(worker_module, 'ingest_document_work', unexpected_ingest)
+        monkeypatch.setattr(worker_module, '_create_graphiti_client', unexpected_graphiti)
+        worker = BusinessJobWorker(
+            queue=queue,
+            business_repository=cast(Any, SimpleNamespace()),
+            document_store=_ingest_worker_document_store(),
+            settings=_settings(base_url=NEW_ENDPOINT, model_name=VISION_MODEL, api_key=NEW_SECRET),
+            worker_id='recorded-legacy-drift-worker',
+        )
+        assert await worker.run_once() is True
+        failed = queue.get(enqueued.job_id)
+        assert failed.status is JobStatus.FAILED
+        assert failed.attempt == 1
+        assert failed.error == PROVIDER_CONFIG_DRIFT_ERROR
+        assert queue.claim_next('no-retry-worker') is None
+    finally:
+        queue.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'incomplete_settings',
+    [
+        SimpleNamespace(
+            openai_api_key=OLD_SECRET,
+            openai_base_url=OLD_ENDPOINT,
+            model_name=None,
+            business_worker_concurrency=1,
+        ),
+        SimpleNamespace(
+            openai_api_key=OLD_SECRET,
+            openai_base_url='not-a-url',
+            model_name=VISION_MODEL,
+            business_worker_concurrency=1,
+        ),
+    ],
+)
+async def test_worker_rejects_historical_unbound_document_ingest_with_incomplete_settings(
+    incomplete_settings: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    queue = SQLiteJobQueue(':memory:')
+    try:
+        enqueued = queue.enqueue('document_ingest', _legacy_document_ingest_payload())
+
+        async def unexpected_ingest(*_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError('ingest must not run with incomplete provider settings')
+
+        def unexpected_graphiti(*_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError('graph client must not be constructed with incomplete settings')
+
+        monkeypatch.setattr(worker_module, 'ingest_document_work', unexpected_ingest)
+        monkeypatch.setattr(worker_module, '_create_graphiti_client', unexpected_graphiti)
+        worker = BusinessJobWorker(
+            queue=queue,
+            business_repository=cast(Any, SimpleNamespace()),
+            document_store=_ingest_worker_document_store(),
+            settings=incomplete_settings,
+            worker_id='legacy-ingest-incomplete-worker',
+        )
+        with caplog.at_level(logging.WARNING):
+            assert await worker.run_once() is True
+        failed = queue.get(enqueued.job_id)
+        assert failed.status is JobStatus.FAILED
+        assert failed.attempt == 1
+        assert failed.error == PROVIDER_CONFIG_UNVERIFIABLE_ERROR
+        assert queue.claim_next('no-retry-worker') is None
+        assert 'not-a-url' not in caplog.text
+        assert OLD_SECRET not in caplog.text
+    finally:
+        queue.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'partial_binding',
+    [
+        {'model_id': VISION_MODEL},
+        {'base_url': OLD_ENDPOINT},
+        {PROVIDER_CONFIG_FINGERPRINT_KEY: '0' * 64},
+    ],
+)
+async def test_worker_rejects_partial_document_ingest_provider_binding_as_unverifiable(
+    partial_binding: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    queue = SQLiteJobQueue(':memory:')
+    try:
+        enqueued = queue.enqueue(
+            'document_ingest',
+            {**_legacy_document_ingest_payload(), **partial_binding},
+        )
+
+        async def unexpected_ingest(*_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError('ingest must not run for a partial provider binding')
+
+        def unexpected_graphiti(*_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError('graph client must not be constructed for a partial binding')
+
+        monkeypatch.setattr(worker_module, 'ingest_document_work', unexpected_ingest)
+        monkeypatch.setattr(worker_module, '_create_graphiti_client', unexpected_graphiti)
+        worker = BusinessJobWorker(
+            queue=queue,
+            business_repository=cast(Any, SimpleNamespace()),
+            document_store=_ingest_worker_document_store(),
+            settings=_settings(base_url=OLD_ENDPOINT, model_name=VISION_MODEL, api_key=NEW_SECRET),
+            worker_id='partial-ingest-binding-worker',
+        )
+        assert await worker.run_once() is True
+        failed = queue.get(enqueued.job_id)
+        assert failed.status is JobStatus.FAILED
+        assert failed.attempt == 1
+        assert failed.error == PROVIDER_CONFIG_UNVERIFIABLE_ERROR
+        assert queue.claim_next('no-retry-worker') is None
+    finally:
         queue.close()

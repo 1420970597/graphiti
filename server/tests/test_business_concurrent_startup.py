@@ -377,7 +377,10 @@ def _seed_legacy_database(database_path: Path) -> LegacyExportSeed:
             ),
         )
         connection.execute(
-            'INSERT INTO dataset_tasks VALUES (?, ?, ?, 1, ?, ?, 0, NULL, NULL, ?, ?)',
+            'INSERT INTO dataset_tasks '
+            '(task_id, task_type, scenario_id, scenario_snapshot_version, graph_scope, '
+            'status, progress, error, idempotency_key, created_at, updated_at) '
+            'VALUES (?, ?, ?, 1, ?, ?, 0, NULL, NULL, ?, ?)',
             (task_id, 'generation', scenario_id, 'legacy-scope', 'queued', timestamp, timestamp),
         )
         connection.execute(
@@ -593,12 +596,18 @@ def _assert_expected_schema(connection: sqlite3.Connection) -> None:
         'scenario_snapshots',
         'dataset_tasks',
         'dataset_samples',
+        'dataset_sample_returns',
+        'dataset_sample_return_children',
         'dataset_exports',
         'graph_relation_reviews',
         'audit_events',
         'business_jobs',
         'business_job_events',
         'business_job_queue_migrations',
+        'business_job_queue_rotation',
+        'business_job_idempotency_aliases',
+        'business_model_call_admissions',
+        'business_model_call_attempts',
         'business_documents',
         'business_graph_embedding_profiles',
         'business_graph_extraction_profiles',
@@ -667,6 +676,8 @@ def _assert_expected_schema(connection: sqlite3.Connection) -> None:
             'domain_reconciled',
             'idempotency_key',
             'resource_key',
+            'actor_subject',
+            'resource_identity',
             'lease_owner',
             'lease_token',
             'lease_expires_at',
@@ -764,11 +775,52 @@ def _assert_expected_schema(connection: sqlite3.Connection) -> None:
 
     expected_indexes = {
         'dataset_samples_task_status': ('dataset_samples', False, False),
+        'dataset_tasks_idempotency_actor_scope': ('dataset_tasks', True, True),
         'dataset_exports_created_at': ('dataset_exports', False, False),
         'business_jobs_ready': ('business_jobs', False, False),
         'business_jobs_expired_lease': ('business_jobs', False, False),
         'business_jobs_active_resource': ('business_jobs', True, True),
+        'business_jobs_resource': ('business_jobs', False, False),
+        'business_jobs_resource_identity': ('business_jobs', False, True),
+        'business_jobs_actor_active': ('business_jobs', False, True),
+        'business_jobs_idempotency_actor_scope': ('business_jobs', True, True),
+        'business_jobs_unreconciled': ('business_jobs', False, True),
+        'business_job_idempotency_aliases_job': (
+            'business_job_idempotency_aliases',
+            False,
+            False,
+        ),
+        'business_job_idempotency_aliases_actor_scope': (
+            'business_job_idempotency_aliases',
+            True,
+            True,
+        ),
         'business_job_events_job': ('business_job_events', False, False),
+        'business_model_call_admissions_running': (
+            'business_model_call_admissions',
+            False,
+            False,
+        ),
+        'business_model_call_admissions_actor': (
+            'business_model_call_admissions',
+            False,
+            False,
+        ),
+        'business_model_call_admissions_updated': (
+            'business_model_call_admissions',
+            False,
+            False,
+        ),
+        'business_model_call_admissions_actor_key_scope': (
+            'business_model_call_admissions',
+            True,
+            True,
+        ),
+        'business_model_call_attempts_actor_window': (
+            'business_model_call_attempts',
+            False,
+            False,
+        ),
         'business_sessions_user_id': ('business_sessions', False, False),
         'business_login_attempts_window': ('business_login_attempts', False, False),
     }
@@ -798,7 +850,7 @@ def test_concurrent_api_and_worker_startup_on_fresh_database(tmp_path):
         _assert_expected_schema(connection)
         assert connection.execute(
             'SELECT version FROM schema_migrations ORDER BY version'
-        ).fetchall() == [(version,) for version in range(1, 9)]
+        ).fetchall() == [(version,) for version in [*range(1, 9), 12, 13]]
         users = connection.execute(
             'SELECT username, roles_json, corpus_ids_json, graph_scopes_json FROM business_users'
         ).fetchall()
@@ -818,7 +870,7 @@ def test_concurrent_api_and_worker_startup_migrates_legacy_database(tmp_path):
         migrations = connection.execute(
             'SELECT version, applied_at FROM schema_migrations ORDER BY version'
         ).fetchall()
-        assert [row['version'] for row in migrations] == list(range(1, 9))
+        assert [row['version'] for row in migrations] == [*range(1, 9), 12, 13]
         assert migrations[0]['applied_at'] == '2026-01-01T00:00:00+00:00'
 
         template = connection.execute(

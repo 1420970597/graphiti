@@ -28,10 +28,14 @@ from business_core.datasets import (
     DatasetSample,
     DatasetStatus,
     DatasetValidationError,
+    GRPO_REWARD_STATUS_VALID,
     GenerationProvenance,
     GenerationStageProvenance,
     RewardScore,
     Rubric,
+    grpo_prompt_text,
+    grpo_rubric_hash,
+    validate_teacher_scoring_provenance,
 )
 from business_core.documents import EvidenceRef
 from graphiti_core.errors import NodeNotFoundError
@@ -3638,8 +3642,9 @@ async def score_candidates(
     request: ScoreCandidatesRequest,
     llm_call: LLMCall,
     reward_model_version: str,
+    teacher_scoring: Mapping[str, Any],
 ) -> DatasetSample:
-    """Score candidates with the selected rubric and retain model/version provenance."""
+    """Score candidates and persist exact reward, rubric, and teacher provenance links."""
     if sample.status in {DatasetStatus.APPROVED, DatasetStatus.REJECTED}:
         raise ValueError('approved or rejected samples cannot be rescored')
     dimension_names = list(request.rubric.dimensions)
@@ -3656,6 +3661,21 @@ async def score_candidates(
     completion_ids = [candidate.completion_id for candidate in request.candidates]
     if len(completion_ids) != len(set(completion_ids)):
         raise ValueError('completion_id values must be unique')
+    normalized_teacher_scoring = validate_teacher_scoring_provenance(
+        teacher_scoring,
+        rubric_version=request.rubric.version,
+        context=sample.sample_id,
+        label='teacher_scoring',
+        expected_model_id=reward_model_version,
+        string_map=True,
+    )
+    scored_rubric = request.rubric.model_copy(update={'weights': normalized_weights})
+    rubric_payload = scored_rubric.model_dump(mode='json')
+    rubric_id = scored_rubric.rubric_id or scored_rubric.version
+    rubric_hash = grpo_rubric_hash(rubric_payload)
+    if scored_rubric.rubric_hash is not None and scored_rubric.rubric_hash != rubric_hash:
+        raise ValueError('rubric_hash does not match the rubric content')
+    prompt_text = grpo_prompt_text(sample)
     scored: list[CandidateCompletion] = []
     for candidate in request.candidates:
         result = _parse_score(
@@ -3674,12 +3694,21 @@ async def score_candidates(
                     dimensions=result['dimensions'],
                     rationale=result['rationale'],
                     reward_model_version=reward_model_version,
+                    completion_id=candidate.completion_id,
+                    prompt=prompt_text,
+                    prompt_id=sample.sample_id,
+                    rubric_id=rubric_id,
+                    rubric_version=scored_rubric.version,
+                    rubric_hash=rubric_hash,
+                    teacher_scoring=normalized_teacher_scoring,
+                    status=GRPO_REWARD_STATUS_VALID,
                 ),
+                reward_status=GRPO_REWARD_STATUS_VALID,
             )
         )
     return sample.model_copy(
         update={
-            'rubric': request.rubric.model_copy(update={'weights': normalized_weights}),
+            'rubric': scored_rubric,
             'completions': scored,
             'chosen': None,
             'rejected': None,

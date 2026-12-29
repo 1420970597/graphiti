@@ -63,9 +63,11 @@ class Settings(BaseSettings):
     business_retention_archive_path: str | None = Field(None)
     business_session_retention_days: int = Field(default=30, ge=1)
     business_job_event_retention_days: int = Field(default=90, ge=1)
+    business_job_retention_days: int = Field(default=90, ge=1)
     business_export_manifest_retention_days: int = Field(default=365, ge=1)
     business_retention_batch_size: int = Field(default=200, ge=1, le=5000)
     business_retention_max_batches: int = Field(default=5, ge=1, le=100)
+    business_retention_sweep_interval_seconds: int = Field(default=3600, ge=1, le=86400)
     # 1.0 keeps the default full request audit; lower values may sample only
     # the exact non-sensitive successful metadata reads in business_app.
     business_audit_read_sample_rate: float = Field(default=1.0, ge=0.0, le=1.0)
