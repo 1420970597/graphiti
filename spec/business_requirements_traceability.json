@@ -354,6 +354,7 @@
         "server/graph_service/business/exports.py",
         "server/graph_service/business/generation_router.py",
         "server/graph_service/business/generation.py",
+        "server/graph_service/business/evidence_packages.py",
         "frontend/src/main.jsx",
         "server/graph_service/business/graph_corrections.py",
         "scripts/compare_chunk_profiles.py",
@@ -374,9 +375,10 @@
         "server/tests/test_business_corrected_evidence.py",
         "server/tests/test_business_generation_evidence_race.py",
         "server/tests/test_business_generation_templates.py",
+        "server/tests/test_business_evidence_packages.py",
         "frontend/tests/generation-template-state.test.js"
       ],
-      "gaps": "已有场景快照、分阶段提示/模型/参数、条件模板版本、阶段来源摘要及导出 manifest/代码版本校验；生成模板注册表为入队任务和生成样本固定精确模板版本内容、版本标签与 SHA-256 快照，模板停用/新版本不影响既有任务、样本或退回重生成；仍缺完整采样参数、不可变证据包快照与复现命令，需验收方确认复现口径。"
+      "gaps": "已有场景快照、分阶段提示/模型/参数、条件模板版本、阶段来源摘要及导出 manifest/代码版本校验；生成模板注册表为入队任务和生成样本固定精确模板版本内容、版本标签与 SHA-256 快照，模板停用/新版本不影响既有任务、样本或退回重生成；已实现版本化不可变证据包 `evidence-package.v1`，在 SQLite 同写事务内为每样本固定有序证据引用/摘要、场景快照标识与规范哈希、阶段来源、provenance、模板版本/摘要和生成输入，`evidence_packages` 触发器禁止更新/删除，重开/读取/审核/导出均校验 payload 哈希与样本/任务/场景绑定，旧无包样本保持兼容，退回重生成子样本也生成独立不可变包（回归见 `server/tests/test_business_evidence_packages.py`）；仍缺完整采样参数、独立完整复现命令与验收方复现口径确认。"
     },
     {
       "id": "FR-12",

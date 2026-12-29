@@ -44,6 +44,10 @@ from graph_service.business.documents_router import (
     get_document_store,
     ingest_document_work,
 )
+from graph_service.business.evidence_packages import (
+    attach_evidence_package,
+    build_evidence_package,
+)
 from graph_service.business.generation import (
     GENERATION_REQUEST_MISMATCH_ERROR,
     GENERATION_REQUEST_UNVERIFIABLE_ERROR,
@@ -1178,6 +1182,12 @@ class BusinessJobWorker:
             answer=answer,
             answer_validation=answer_validation,
         )
+        child_package = build_evidence_package(
+            sample=child,
+            task=task,
+            snapshot=verified.snapshot,
+        )
+        child = attach_evidence_package(child, child_package)
         result = regeneration_result(child, task_id=task_id)
 
         def revalidate() -> None:
@@ -1207,6 +1217,7 @@ class BusinessJobWorker:
             lease_token=self._token(job),
             result=result,
             before_persist=revalidate,
+            evidence_package=child_package,
             audit=lambda item: self.business_repository.record_audit(
                 actor=str(payload.get('actor') or 'system'),
                 action='dataset_sample_regenerated',
